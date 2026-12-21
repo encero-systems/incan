@@ -1,0 +1,35 @@
+# behavior: A function that takes its dictionary owned is read as a Callable value whose type lends the dictionary, from another module and into a local or an imported parameter; its forwarder copies the dictionary once and the caller keeps its own
+# expect-stdout:
+#   imported pointer kept=2 caller=2
+#   local parameter kept=2 caller=2
+#   shared configuration kept=2 caller=2
+
+from activation import keep, keep_configured
+from graph_model import Config, Graph, Manifest
+from locking import lock, lock_configured
+
+
+def lock_here(
+    activate: Callable[(str, Dict[str, Manifest]) -> Result[Graph, str]], manifests: Dict[str, Manifest],
+) -> int:
+    """Activate the manifests through a Callable parameter of this module."""
+    match activate("here", manifests):
+        Ok(graph) => return len(graph.sources)
+        Err(_) => return -1
+
+
+def staged() -> Dict[str, Manifest]:
+    """Two staged manifests."""
+    mut manifests: Dict[str, Manifest] = {}
+    manifests["a"] = Manifest(root="r")
+    manifests["b"] = Manifest(root="s")
+    return manifests
+
+
+def main() -> None:
+    """Pass each storing function as a Callable value and keep using the caller's dictionary."""
+    manifests = staged()
+    println(f"imported pointer kept={lock(keep, manifests)} caller={len(manifests)}")
+    println(f"local parameter kept={lock_here(keep, manifests)} caller={len(manifests)}")
+    configured = lock_configured(Config(triple="x"), keep_configured, manifests)
+    println(f"shared configuration kept={configured} caller={len(manifests)}")

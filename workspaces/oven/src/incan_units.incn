@@ -70,7 +70,7 @@ from compiler_signature_documentation import (
     SIGNATURE_DOCUMENTATION_FILE, SignatureDocSelection, read_signature_documentation,
 )
 from observation import file_digest, trace, trace_launch
-from project_library import library_loaf, library_output, shared_library
+from project_library import library_loaf, library_output, program_executable_name, shared_library
 from provider_body_work import ProviderBodyWork
 from scratch import scratch_directory
 from verification_execution_layout import require_short_test_path, selected_test_directory, verification_execution_root
@@ -1061,9 +1061,14 @@ pub class ProgramLaunch:
             trace(f"execution pin cleanup: {reason}")
 
 
-pub def program_binary(unit: UnitDescription) -> Path:
-    """Where a program unit's executable is stored in its project."""
-    return stored_executable(unit, "bin")
+pub def program_binary(unit: UnitDescription) -> Result[Path, str]:
+    """
+    Where a program unit's executable is stored in its project: `target/incan/<profile>/bin/<crate>`, or under its
+    declaration's name when the project declares more than one program (see `program_executable_name`).
+    """
+    match program_executable_name(unit)?:
+        Some(name) => return Ok(executable_view(Path(unit.project_root), unit.profile, "bin", name))
+        None => return Ok(stored_executable(unit, "bin"))
 
 
 pub def stored_executable(unit: UnitDescription, directory: str) -> Path:

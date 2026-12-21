@@ -9,6 +9,7 @@ from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_sou
 from compiler_body_keys import IDENTITY_PROFILE
 from compiler_graph_records import REVERSE_EDGE, decode_record_key
 from compiler_source_projection import SourceFamily
+from graph_read_demands import note_graph_demand
 from files import json_text, parse_json
 from std.json import JsonValue
 from graph_queries import nested
@@ -68,7 +69,9 @@ pub def rust_reader_keys(selected: Snapshot, origin: str, family: str, profile: 
 
 pub def rust_replay_demand(selected: Snapshot, origin: str, authority: str) -> Result[Option[list[str]], str]:
     """Send prior selectors after an authority change to the compiler that owns their native vocabulary."""
-    marker = store_result(get(selected, rust_selection_key(origin)))?
+    key = rust_selection_key(origin)
+    note_graph_demand("rust-selection", selected, key)
+    marker = store_result(get(selected, key))?
     if marker == Some(authority.encode("utf-8")):
         return Ok(None)
     keys = rust_reader_keys(selected, origin, SourceFamily.DeclarationLookup.value(), SOURCE_PROFILE)?
@@ -89,6 +92,7 @@ pub def stage_rust_replay(
         stage_delete(transaction, key)
         changed.append(decode_record_key(key)?)
     for key in values.present.keys():
+        note_graph_demand("rust-replay-value", selected, key)
         if store_result(get(selected, key))? != Some(values.present[key]):
             stage_put(transaction, key, values.present[key])
             changed.append(decode_record_key(key)?)
@@ -101,6 +105,7 @@ def obsolete_rust_keys(
     """Retire the old catalog once, then consider only prior reads when this origin's authority changes."""
     legacy = f"incan.engine.rust-record-selection/3\t{origin}"
     mut retired: set[str] = set()
+    note_graph_demand("rust-selection", selected, legacy)
     if store_result(get(selected, legacy))? is not None:
         for family, profile in [
             (SourceFamily.DeclarationLookup, SOURCE_PROFILE),
@@ -116,6 +121,7 @@ def obsolete_rust_keys(
     if len(values.selectors) == 0:
         return Ok(retired)
     for key in values.absent:
+        note_graph_demand("rust-replay-value", selected, key)
         if store_result(get(selected, key))? is not None:
             retired.add(key)
     for key in rust_reader_keys(selected, origin, SourceFamily.LibraryDeclaration.value(), IDENTITY_PROFILE)?:

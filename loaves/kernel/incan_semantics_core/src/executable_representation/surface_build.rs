@@ -4,7 +4,7 @@ use super::{
     AdmittedDeclaration, BTreeMap, BTreeSet, Body, BodyIrModule, CanonicalSymbolId, ClassReceiverMembers,
     CompilerNodeId, CoverageReason, DeclarationCoverage, ExecutableDeclaration, ExecutableRepresentationError,
     PublicationSource, PublishedSource, SurfaceIndex,
-    checked_bodies::CheckedBodies,
+    checked_bodies::{CheckedBodies, EncodedBody},
     crumb_projection::{self, Kind},
     linked_layout_codec, publication, source_locations, trait_fields,
 };
@@ -90,7 +90,7 @@ pub struct CompiledSurfaceBodies<'a> {
     /// The authored callable inventory, in its checked declaration scope.
     pub modules: &'a [BodyIrModule],
     /// Read the original checked encoding when a declaration has already released its body to an archive.
-    pub archived: &'a dyn Fn(&Body) -> Result<Option<Vec<u8>>, ExecutableRepresentationError>,
+    pub archived: &'a dyn Fn(&Body) -> Result<Option<EncodedBody>, ExecutableRepresentationError>,
 }
 
 impl<'a> CompiledSurfaceBodies<'a> {

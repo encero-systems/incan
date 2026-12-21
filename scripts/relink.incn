@@ -40,7 +40,9 @@ from release_residents import ReleaseResidents
 from rust_std_dispatch import build_rust_std_dispatch
 from release_support import TOOLCHAIN_DIRECTORY, TOOLCHAIN_VERSION, digest, installed_toolchain
 from relink_home import (
-    build_conductor,
+    RelinkTools,
+    build_relink_tools,
+    candidate_tools,
     commit_candidate,
     install_release_archive,
     pack_release_home,
@@ -185,7 +187,8 @@ def run_relink(relink: Relink, bootstrap: Option[tuple[Path, bool]]) -> Result[D
     1. When the version or installed support sources change, select the seed source and build the support helper.
        Publish source-matched providers in a private home and build the driver against them.
     2. When the home's Oven has a different or unavailable source identity, build this tree's Oven using the same
-       provider home as the driver.
+       provider home as the driver. A candidate support reader that step 4 needs before readmission builds beside it,
+       linking the same shared library of the Oven project.
     3. Start a candidate home beside the installation, as a release starts its candidate home from its seed, with that
        Oven or the home's own, and install the driver there.
     4. Rebuild the support crates and standard Loaves with the relinked compiler. The seed helper prepares these
@@ -236,18 +239,27 @@ def run_relink(relink: Relink, bootstrap: Option[tuple[Path, bool]]) -> Result[D
     early_support = build_support_here and (rebuild_native or platform_changed)
     compiler_home = relink.compiler_home()
     prepared = prepare_relink_build(relink, context, toolchain, seed_version, seed, helper, rebuild_native)?
-    outcome = compile_relink(relink, prepared, sysroot, source, started)
+    # Built beside this tree's Oven, the candidate's support reader shares the Oven project's library.
+    mut beside = false
+    if let Some(decision) = source.clone():
+        beside = early_support and not decision.keep
+    outcome = compile_relink(relink, prepared, sysroot, source, started, beside)
     mut candidate_support: Result[Option[Path], str] = Ok(helper)
-    if outcome.is_ok() and early_support:
+    if outcome.is_ok() and early_support and not beside:
         package = match platform_changed:
             true => "incan_relink_support"
             false => ""
         candidate_support = prepare_candidate_support(prepared, package=package).map((built) => Some(built))
     if rebuild_native:
         remove_resident_scratch(Path(relink.builder), prepared.home)?
-    built, before_compile, compiled, schema, conductor = outcome?
+    compiled = outcome?
+    built = compiled.built
     helper = candidate_support?
+    if compiled.tools.support is not None:
+        helper = compiled.tools.support
     if get_or("INCAN_DRIVER_INSTALL", "1") == "0":
+        timings = relink_timings(compiled.prepared, compiled.compiled, started.elapsed().as_secs_f64(), false)
+        report_relink_timing(relink.trace_directory, timings)
         return Ok(built)
     if relink.install:
         decision: OvenSourceDecision = match source:
@@ -256,8 +268,8 @@ def run_relink(relink: Relink, bootstrap: Option[tuple[Path, bool]]) -> Result[D
         relinked = InstalledRelink(
             built=built,
             sysroot=sysroot,
-            schema=schema,
-            conductor=conductor,
+            schema=compiled.schema,
+            conductor=compiled.tools.conductor,
             helper=helper,
             build_candidate_helper=build_support_here and not early_support,
             compiler_home=compiler_home,
@@ -266,27 +278,22 @@ def run_relink(relink: Relink, bootstrap: Option[tuple[Path, bool]]) -> Result[D
         relink_installed_home(relink, relinked)?
     else:
         # A release relinks into its own candidate home, which it finishes itself.
-        driver = install_driver(toolchain, built.executable, built.companion, sysroot, DriverRustRecords(), schema)?
+        driver = install_driver(
+            toolchain, built.executable, built.companion, sysroot, DriverRustRecords(), compiled.schema,
+        )?
         println(f"{relink.profile} driver installed: {driver.0}")
         finish_relink(relink, helper, compiler_home)?
-    ended = started.elapsed().as_secs_f64()
-    report_relink_timing(
-        relink.trace_directory,
-        [
-            ("setup", before_compile), ("compilation", compiled - before_compile),
-            ("install", ended - compiled), ("total", ended),
-        ],
-    )
+    timings = relink_timings(compiled.prepared, compiled.compiled, started.elapsed().as_secs_f64(), true)
+    report_relink_timing(relink.trace_directory, timings)
     return Ok(built)
 
 
 pub def prepare_candidate_support(prepared: NativeContext, package: str = "") -> Result[Path, str]:
-    """Build the support reader with the candidate Oven's sources and admitted native providers."""
-    mut tools = prepared.clone()
-    tools.lane = prepared.lane.joinpath("candidate-tools")
-    tools.evidence = prepared.evidence.joinpath("candidate-tools")
-    make_directory(tools.evidence)?
-    return build_support_tool(tools, prepared.home, package=package)
+    """
+    Build the support reader alone with the candidate Oven's sources and admitted native providers. Built beside this
+    tree's Oven, `build_relink_tools` builds it instead.
+    """
+    return build_support_tool(candidate_tools(prepared)?, prepared.home, package=package)
 
 
 def prepare_relink_build(
@@ -357,10 +364,24 @@ pub def seed_standard_context(context: NativeContext, seed: str, installed_stdli
     return Ok(standards)
 
 
+model CompiledRelink:
+    """The driver a relink built, its unit schema, the tools built beside it, and when compiling began and ended."""
+
+    built: DriverBuild
+    prepared: float
+    compiled: float
+    schema: str = ""
+    tools: RelinkTools = RelinkTools()
+
+
 def compile_relink(
     relink: Relink, tools: NativeContext, sysroot: str, source: Option[OvenSourceDecision], started: Instant,
-) -> Result[tuple[DriverBuild, float, float, str, Option[Path]], str]:
-    """Build the driver and any needed Oven while their selected providers are still available."""
+    support: bool,
+) -> Result[CompiledRelink, str]:
+    """
+    Build the driver, then any needed Oven and, beside it, the candidate's support reader (`support`) while their
+    selected providers are still available.
+    """
     mut compiler_home = relink.compiler_home()
     if tools.home.0 != relink.toolchain_home.0:
         compiler_home = tools.home
@@ -368,19 +389,18 @@ def compile_relink(
     mut selected = relink.built_by(Path(tools.builder))
     selected.stdlib = tools.stdlib
     built = build_driver(selected, tools.builder, sysroot, compiler_home, relink.log)?
-    compiled = started.elapsed().as_secs_f64()
-    println(f"{relink.profile} driver built: {built.executable.0}")
+    mut compiled = CompiledRelink(built=built, prepared=prepared, compiled=started.elapsed().as_secs_f64())
+    println(f"{relink.profile} driver built: {compiled.built.executable.0}")
     if get_or("INCAN_DRIVER_INSTALL", "1") == "0":
-        return Ok((built, prepared, compiled, "", None))
-    schema = driver_unit_schema(built.executable)?
-    mut conductor: Option[Path] = None
+        return Ok(compiled)
+    compiled.schema = driver_unit_schema(compiled.built.executable)?
     if let Some(decision) = source:
         if decision.keep:
             println("kept the home's Oven: its source identity matches this tree")
         else:
             println("building this tree's Oven: the home's source identity differs or is unavailable")
-            conductor = Some(build_conductor(tools)?)
-    return Ok((built, prepared, compiled, schema, conductor))
+            compiled.tools = build_relink_tools(tools, support)?
+    return Ok(compiled)
 
 
 def finish_relink(relink: Relink, helper: Option[Path], compiler_home: Path) -> Result[None, str]:
@@ -1214,10 +1234,10 @@ pub def readmit(builder: str, home: Path, removed: list[str], seed_driver_home: 
 
 def report_relink_timing(trace_directory: str, timings: list[tuple[str, float]]) -> None:
     """
-    Record the relink's phase timings as `relink` records in the tracing channel (`INCAN_ENGINE_TRACE`). For one more
-    release `INCAN_RELINK_TRACE=1` prints them, after one notice naming the replacement. A record that cannot be
-    written is dropped.
+    Print the relink's phase timings, and record them as `relink` records in the tracing channel
+    (`INCAN_ENGINE_TRACE`). A record that cannot be written is dropped.
     """
+    lines = relink_timing_lines(timings)
     mut directory = trace_directory.clone()
     if directory == "":
         directory = get_or("INCAN_ENGINE_TRACE", "")
@@ -1226,20 +1246,36 @@ def report_relink_timing(trace_directory: str, timings: list[tuple[str, float]])
             Err(_) => pass
             Ok(opened) =>
                 mut sink = opened.clone()
-                for name, seconds in timings:
+                for line in lines:
                     record = JsonValue.object(
                         {"schema": JsonValue.string("incan.engine.trace/1"), "kind": JsonValue.string("line"), "producer": JsonValue.string(
                             "relink",
                         ), "operation": JsonValue.string("relink"), "key": JsonValue.string(
-                            f"relink timing {name}: {seconds}",
+                            line,
                         ), "process": JsonValue.int(int(id()))},
                     )
                     match record.to_json():
                         Ok(text) => _ = sink.write(text + "\n")
                         Err(_) => pass
     if get_or("INCAN_RELINK_TRACE", "0") == "1":
-        println(
-            "relink: `INCAN_RELINK_TRACE` is replaced by `INCAN_ENGINE_TRACE`, whose `relink` records carry what it " + "selected; it is read for one more release",
-        )
-        for name, seconds in timings:
-            println(f"relink timing {name}: {seconds}")
+        println("relink: `INCAN_RELINK_TRACE` is no longer needed; every relink prints its phase timings")
+    for line in lines:
+        println(line)
+
+
+pub def relink_timing_lines(timings: list[tuple[str, float]]) -> list[str]:
+    """One `relink timing PHASE: SECONDS` line for each phase, in order."""
+    return [f"relink timing {name}: {seconds}" for name, seconds in timings]
+
+
+pub def relink_timings(prepared: float, compiled: float, ended: float, installed: bool) -> list[tuple[str, float]]:
+    """
+    A relink's phases from when it began: its setup until compiling, compiling the driver and the tools beside it, and
+    installing them when it installs (`installed`), then its total.
+    """
+    mut timings = [("setup", prepared), ("compilation", compiled - prepared)]
+    if installed:
+        timings.append(("install", ended - compiled))
+    timings.append(("total", ended))
+    return timings
+

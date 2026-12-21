@@ -13,6 +13,8 @@ from support_closure import PLATFORM, support_paths
 const NATIVE_MAIN: str = "def main() -> Result[None, str]:"
 const RUST_PIN_MODULE: str = "rust_release_pin.incn"
 pub const BOOTSTRAP_PACKAGE: str = "incan_relink_bootstrap"
+# The helper's own program declaration in a seed Oven manifest that builds it beside the Oven.
+const NATIVE_DECLARATION: str = "toolchain-native = \"src/toolchain_native.incn\"\n"
 
 
 pub def prepare_bootstrap(location: RelinkLocation, platform: Path, seed: str) -> Result[Path, str]:
@@ -47,12 +49,16 @@ pub def prepare_bootstrap(location: RelinkLocation, platform: Path, seed: str) -
 
 
 def name_bootstrap_package(manifest: Path) -> Result[None, str]:
-    """Keep the helper's checked records under its own package while reusing the seed workspace's dependencies."""
+    """
+    Keep the helper's checked records under its own package while reusing the seed workspace's dependencies. The
+    bootstrap is the projection's one program: without a second declaration it links no shared library of every module.
+    """
     document = read(manifest)?
     original = "[project]\nname = \"oven\"\n"
     if len(document.split(original)) != 2:
         return Err(f"{manifest.0}: expected one Oven project name")
-    return write(manifest, document.replace(original, f"[project]\nname = \"{BOOTSTRAP_PACKAGE}\"\n"))
+    named = document.replace(original, f"[project]\nname = \"{BOOTSTRAP_PACKAGE}\"\n")
+    return write(manifest, named.replace(NATIVE_DECLARATION, ""))
 
 
 pub def prepare_seed_scripts(repo: Path, root: Path, platform: Path, seed: str) -> Result[None, str]:

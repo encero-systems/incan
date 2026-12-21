@@ -1,10 +1,15 @@
 """A project's test and program units link its shared library, which each of them describes the same way."""
 
 from rust::std::process import Command
+from rust::std::os::unix::process import CommandExt
 from std.environ import get_or
 from std.fs import Path
 from engine_protocol_fixtures import json_text_is
+from error_text import intake_result
 from files import make_directory, parse_json, read, write
+from incan_units import program_binary
+from intake import intake
+from lowering_record_fixtures import stop_example_engine
 from observation import children
 from project_library import (
     LIBRARY_SUFFIX,
@@ -108,9 +113,12 @@ pub def test_two_test_sources_share_one_shared_library() -> Result[None, str]:
 
 pub def test_a_program_unit_links_the_shared_library_its_projects_tests_link() -> Result[None, str]:
     """
-    Two distinct declared executable sources and the project's tests share the same provider. Duplicate script names
-    for one executable and library aliases leave a single executable on its source graph. A direct source, an
-    undeclared executable, or a program with further program entries also keeps its source graph.
+    Two distinct declared executable sources and the project's tests share the same provider, and each program has an
+    executable of its own: `main` the package's name, the other its declaration's, which `oven describe-unit
+    --executable` names for each. Duplicate script names for one executable and library aliases leave a single
+    executable on its source graph, under the package's name. A direct source, an undeclared executable, or a program
+    with further program entries also keeps its source graph. Another program declared under the package's name would
+    build `main`'s executable, so intake refuses it by both names.
     """
     scratch = scratch_directory()?
     root = scratch.path()
@@ -119,22 +127,60 @@ pub def test_a_program_unit_links_the_shared_library_its_projects_tests_link() -
     tested = with_project_library(project_unit(root, "test_reader.incn"))?
     project = "[project]\nname = \"demo-app\"\nversion = \"1\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n"
     manifest = root.joinpath("loaf.toml")
+    executables = root.joinpath("target/incan/debug/bin")
+    described = io_result(root.resolve())?.joinpath("target/incan/debug/bin")
     write(root.joinpath("src/lib.incn"), "\"\"\"The library entry.\"\"\"\n")?
     write(manifest, project + "alias = \"./src/main.incn\"\nlibrary = \"src/lib.incn\"\n")?
     assert planned_program(project_unit(root, "main.incn", "program"), false)?.project_library == None
+    assert program_binary(project_unit(root, "main.incn", "program"))? == executables.joinpath("demo_app")
     write(manifest, project + "reader = \"src/reader.incn\"\n")?
-    for entry in ["main.incn", "reader.incn"]:
+    for entry, executable in [("main.incn", "demo_app"), ("reader.incn", "reader")]:
         program = planned_program(project_unit(root, entry, "program"), false)?
         assert program.project_library == Some(key), entry
         assert program.excluded_sources == tested.excluded_sources, entry
         assert description_digest(shared_library(program, key)?)? == description_digest(shared_library(tested, key)?)?
         assert planned_program(project_unit(root, entry, "program"), true)?.project_library == None, entry
+        assert program_binary(project_unit(root, entry, "program"))? == executables.joinpath(executable), entry
+        assert described_executable(root, entry)? == described.joinpath(executable).0, entry
+    assert program_binary(project_unit(root, "nested/shape.incn", "program"))? == executables.joinpath("demo_app")
     mut entries = project_unit(root, "main.incn", "program")
     entries.program_entries = [root.joinpath("src/reader.incn").0]
     assert with_project_library(entries)?.project_library == None
     assert planned_program(project_unit(root, "nested/shape.incn", "program"), false)?.project_library == None
     assert with_project_library(project_unit(root, "reader.incn", "library"))?.project_library == None
+    write(manifest, project + "demo_app = \"src/reader.incn\"\n")?
+    match intake(root):
+        Ok(_) => return Err("intake admitted two programs that build one executable")
+        Err(error) =>
+            assert error.field == ["project", "scripts", "demo_app"] and error.location is not None, error.message()
+            named = "`demo_app = \"src/reader.incn\"` and `main = \"src/main.incn\"`"
+            assert f"{named} both build the executable `demo_app`" in error.message(), error.message()
+    write(manifest, project + "demo_app = \"src/main.incn\"\n")?
+    intake_result(intake(root))?
+    if root.joinpath("bakery").is_dir():
+        stop_example_engine(engine_binary(), root.joinpath("bakery"))?
     return Ok(None)
+
+
+def described_executable(root: Path, entry: str) -> Result[str, str]:
+    """The executable path `oven describe-unit --executable` prints for the program `src/<entry>` of `root`."""
+    result = Command.new(engine_binary())
+        .arg0("oven")
+        .args(["describe-unit", f"src/{entry}", "--executable"])
+        .current_dir(root.0)
+        .env("INCAN_BAKERY", root.joinpath("bakery").0)
+        .env_remove("INCAN_ENGINE_TRACE")
+        .output()
+        .map_err((error) => str(error))?
+    stdout = result.stdout.decode().map_err((error) => str(error))?
+    stderr = result.stderr.decode().map_err((error) => str(error))?
+    assert result.status.success(), f"{entry}: {stderr}"
+    return Ok(stdout.strip())
+
+
+def engine_binary() -> str:
+    """The Oven these tests run: the engine under test, or the installed one."""
+    return get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
 
 
 pub def test_a_nested_project_keeps_its_modules_out_of_the_enclosing_shared_library() -> Result[None, str]:
@@ -217,8 +263,7 @@ def run_project_test(root: Path, placement: str) -> Result[tuple[int, int], str]
     trace = root.joinpath(f"{placement}-trace")
     make_directory(execution)?
     make_directory(trace)?
-    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
-    result = Command.new(binary)
+    result = Command.new(engine_binary())
         .args(["test", "src/test_view.incn"])
         .current_dir(root.0)
         .env("INCAN_BAKERY", root.joinpath("bakery").0)

@@ -232,9 +232,12 @@ model SourceStaging:
         return captured_source_identity(self.unit, path, project_member, self.roots)
 
     def captured(mut self, inputs: list[CapturedInput]) -> Result[None, str]:
-        """Stage authored project paths directly and select one source per editable dependency module."""
+        """
+        Stage authored project paths and one selected source per editable dependency module, in the order they were
+        captured.
+        """
         mut selected: Dict[str, int] = {}
-        mut dependencies: list[tuple[int, tuple[str, str]]] = []
+        mut chosen: list[tuple[int, tuple[str, str]]] = []
         for index in range(len(inputs)):
             input = inputs[index]
             if not is_incan_source_name(input.path) or input.role not in [
@@ -244,19 +247,23 @@ model SourceStaging:
             if let Some(identity) = self.identity(input.path, input.role == InputRole.ProjectMember)?:
                 package, module = identity
                 if package == self.origin:
-                    self.stage(input, identity)?
+                    chosen.append((index, identity))
                     continue
                 key = editable_dependency_projection_key(package, module)
                 if key not in selected:
-                    selected[key] = len(dependencies)
-                    dependencies.append((index, identity))
+                    selected[key] = len(chosen)
+                    chosen.append((index, identity))
                 else:
                     position = selected[key]
-                    previous = inputs[dependencies[position][0]].path
+                    previous = inputs[chosen[position][0]].path
                     if self.prefers_dependency_source(package, module, previous, input.path)?:
-                        dependencies[position] = (index, identity)
-        for index, identity in dependencies:
-            self.stage(inputs[index], identity)?
+                        chosen[position] = (index, identity)
+        mut staged: Dict[int, tuple[str, str]] = {}
+        for index, identity in chosen:
+            staged[index] = identity
+        for index in range(len(inputs)):
+            if index in staged:
+                self.stage(inputs[index], staged[index])?
         return Ok(None)
 
     def prefers_dependency_source(self, package: str, module: str, previous: str, current: str) -> Result[bool, str]:

@@ -342,9 +342,8 @@ impl CheckedUnit<'_> {
                 }
             }
         };
-        if self.kind == UnitKind::Program
-            && let Some(selection) = self.selection.take()
-        {
+        // Oven selects plan pages only for a unit compiled with records; a library applies them as a program does.
+        if let Some(selection) = self.selection.take() {
             frames.select_plan_pages(selection, &tables)?;
         }
         let mut open_callables = crate::rust_caller_open::OpenCallables::select(

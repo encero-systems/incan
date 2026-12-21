@@ -12,7 +12,10 @@ from compiler_worker import Completion, TestWorker, open_test_worker, show_compi
 from files import parse_json
 from json_fields import array_value, required_text
 from program_authority import program_policy
-from project_library import with_testing_features
+from engine_client import settle_tested_library
+from engine_unit_options import unit_options_text
+from observation import trace
+from project_library import shared_library, with_project_library, with_testing_features
 from runner_options import RunnerOptions
 from rust_activation import ActivationPurpose
 from rust_target import decoded
@@ -21,7 +24,7 @@ from testing import TestCase, compile_tests, decode_cases, matching_cases, may_s
 from toolchain import Toolchain
 from unit import UnitDescription, describe, with_c_abi_target
 from unit_options import Options
-from unit_rust import toolchain_for
+from unit_rust import library_is_sealed, toolchain_for
 from unit_transport import publish_unit_document
 
 
@@ -123,8 +126,18 @@ model ModuleCollection:
         mut selected: list[list[TestCase]] = []
         for cases in found:
             selected.append(matching_cases(cases, runner)?)
-        for partition in execution_partitions(selected, runner.jobs == 1):
+        partitions = execution_partitions(selected, runner.jobs == 1)
+        # A partition of several modules compiles its whole source graph and links no shared library.
+        mut refused: i32 = 0
+        for partition in partitions:
+            if len(partition) == 1:
+                refused = settle_shared_library(options, members[partition[0]].unit, toolchain)
+                break
+        for partition in partitions:
             lead = members[partition[0]].position
+            if refused != 0 and len(partition) == 1:
+                self.partitions[lead] = Collected(compiled=refused)
+                continue
             self.partitions[lead] = compile_partition(options, members, partition, root, here, toolchain, worker)?
         return Ok(None)
 
@@ -169,6 +182,36 @@ def module_contexts(
             groups.append([])
         groups[indexed[key]].append(TestModule(position=position, source=source, unit=unit))
     return Ok(groups)
+
+
+def settle_shared_library(options: Options, unit: UnitDescription, toolchain: Toolchain) -> i32:
+    """
+    Have the records engine compile the shared library that `unit`'s context links before its test units link it, so an
+    edit checks and lowers only what it changed. A refused library returns its compiler's status, with its diagnostics
+    already relayed; no test unit then compiles it again. Without an engine the first test unit compiles the library.
+    """
+    if options.direct or options.unattended or unit.standalone_script:
+        return 0
+    match settled_library_code(options, unit, toolchain):
+        Ok(code) => return code
+        Err(reason) =>
+            trace(f"records library of {unit.project_root} unavailable: {reason}")
+            return 0
+
+
+def settled_library_code(options: Options, unit: UnitDescription, toolchain: Toolchain) -> Result[i32, str]:
+    """
+    The engine's exit code for the shared library `unit` links. A unit that links none, or whose library is sealed as
+    it is after an edit to a test module, returns 0 without an engine.
+    """
+    linked = with_project_library(unit)?
+    match linked.project_library:
+        None => return Ok(0)
+        Some(key) =>
+            if library_is_sealed(shared_library(linked, key)?, toolchain)?:
+                return Ok(0)
+    text = unit_options_text(options)?
+    return settle_tested_library(Path(unit.source), Path(unit.project_root), options.profile, text)
 
 
 def execution_partitions(found: list[list[TestCase]], batch: bool) -> list[list[int]]:

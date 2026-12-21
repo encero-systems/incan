@@ -1,6 +1,6 @@
 """Submit program requests to the records engine, hand off execution and relay only the caller's console."""
 
-from rust::std::io import Write, stderr
+from rust::std::io import Write, stderr, stdout
 from rust::std::string import String as RustString
 from std.fs import Path
 from std.environ import get_optional, get_or
@@ -85,13 +85,24 @@ pub model CheckAnswer:
 
 pub def build_overlay(editor: str, target: Path, profile: str) -> Result[i32, str]:
     """Build a saved overlay in its editor view, collecting the compiler's console instead of relaying it."""
+    begin_console_capture()
+    mut admission = ClientStoreAdmission()
+    built = execute_in("build", target, profile, [], None, "", false, editor, None, admission)
+    _ = end_console_capture()
+    return built
+
+
+def begin_console_capture() -> None:
+    """Keep the console of the requests that follow instead of relaying it, until `end_console_capture`."""
     console_capture["capturing"] = "yes"
     console_capture["captured"] = ""
     console_capture["errors"] = ""
-    mut admission = ClientStoreAdmission()
-    built = execute_in("build", target, profile, [], None, "", false, editor, None, admission)
+
+
+def end_console_capture() -> tuple[str, str]:
+    """Relay consoles again and return what was kept: standard output, then the error stream."""
     console_capture["capturing"] = ""
-    return built
+    return (console_capture.get("captured", ""), console_capture.get("errors", ""))
 
 
 pub def submit_check(
@@ -120,13 +131,9 @@ pub def submit_check(
         issuing_oven=executable()?,
     )
     send(channel, request, Message.Submit(submit))?
-    console_capture["capturing"] = "yes"
-    console_capture["captured"] = ""
-    console_capture["errors"] = ""
+    begin_console_capture()
     completed = await_answer(channel, request).map_err((lost) => lost.detail)
-    report_text = console_capture.get("captured", "")
-    errors = console_capture.get("errors", "")
-    console_capture["capturing"] = ""
+    report_text, errors = end_console_capture()
     complete, _ = completed?
     mut work = JsonValue.null()
     if complete.observation_handle != "":
@@ -217,6 +224,29 @@ pub def execute(
     )
 
 
+pub def settle_tested_library(
+    module: Path, project: Path, profile: str, unit_options: str,
+) -> Result[i32, str]:
+    """
+    Compile the shared library of the project `module` belongs to through the records engine, so the test units
+    compiled next link a library whose records the next edit reuses. Every test module of a project and profile asks
+    in one view. A refused library's console is relayed; an accepted library's warnings are kept back, because the
+    test unit that links it replays them.
+    """
+    bound = selected_home_view()?
+    scope = view_scope(bound)?
+    view = project_view_name(scope, project.0, profile + "+test", None, unit_options)?
+    begin_console_capture()
+    mut admission = ClientStoreAdmission()
+    settled = execute_in("test", module, profile, [], None, "", false, view, bound, admission, unit_options)
+    output, errors = end_console_capture()
+    code = settled?
+    if code != 0:
+        _ = stdout().write_all(output.encode("utf-8"))
+        _ = stderr().write_all(errors.encode("utf-8"))
+    return Ok(code)
+
+
 pub def view_scope(bound: Option[str]) -> Result[str, str]:
     """
     What a home's project views are named from: its bound view key, or, for an `INCAN_BAKERY` invocation that binds
@@ -266,7 +296,7 @@ def execute_in(
             # A project's first build forks its home view when it has no selected physical input to inherit.
             if let Some(found) = bound:
                 fork_project_view(store, found, view)?
-    if local_selected and not proofs and command != "check" and output == "" and unit_options == "":
+    if local_selected and not proofs and command not in ["check", "test"] and output == "" and unit_options == "":
         match prepare_local(store, admission, view, compiler.compiler, command, absolute, profile)?:
             LocalExecution.Miss => pass
             LocalExecution.Built => return Ok(0)
@@ -308,8 +338,8 @@ def execute_in(
         record_work(Operation.EngineSidecarAuthentication, "foreground-proof-render-and-write", rendering)
     if complete.status != CompletionStatus.Success:
         return Ok(1)
-    # A check, and a library build, selects no program.
-    if command == "check" or (command == "build" and absolute.name() == "lib.incn"):
+    # A check, a tested project's library and a library build select no program.
+    if command in ["check", "test"] or (command == "build" and absolute.name() == "lib.incn"):
         _ = channel.transport.close()
         return Ok(0)
     selecting_result = begin_work()

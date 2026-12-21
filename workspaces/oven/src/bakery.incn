@@ -422,7 +422,7 @@ pub def seal(
     3. Remove the staging directory.
     """
     clock = begin_work()
-    prepared = prepare_seal(store, identity, staged, kind, name, reaches, provenance, repairing)?
+    prepared = prepare_seal(store, identity, staged, kind, name, reaches, provenance, repairing, publishing=true)?
     published = commit_group_receipt([prepared.transaction]).map_err(store_failure)?
     if let Some(notice) = published.maintenance_notice():
         trace(notice)
@@ -447,12 +447,14 @@ pub def prepare_seal(
     reaches: list[str],
     provenance: str,
     repairing: bool = false,
+    publishing: bool = false,
 ) -> Result[PreparedFact, str]:
     """
     Store immutable payloads before preparing their records; only the caller's commit makes the unit visible.
 
     Copying the staged files into the store is admitted first. A refusal removes the staging directory, so the
-    decision-required outcome leaves no private state of the attempt behind.
+    decision-required outcome leaves no private state of the attempt behind. A caller `publishing` the transaction
+    in the same request names the name binding it replaces among the request's graph demands.
     """
     relatives = staged_files(staged, "")?
     match extend(store, staged.name(), f"seal {identity}", tree_bytes(staged), preview_collection):
@@ -479,6 +481,9 @@ pub def prepare_seal(
         EXPECT_REPAIR,
     )
     selection = name_key(name)
+    if publishing:
+        # The commit authenticates the binding it replaces, which no lookup in this request may have selected.
+        note_graph_demand("bakery-name", current, selection)
     transaction = put(transaction, selection, encode_binding(selection, identity)?)
     _ = staged.remove_tree()
     release(store, staged.name())
@@ -975,6 +980,15 @@ pub def bakery_command(request: int, installed: list[Path] = []) -> Result[i32, 
         + f"reclaimed {collected.layouts_removed} layouts and {collected.payloads_removed} payloads "
         + f"({collected.bytes_reclaimed} bytes)",
     )
+    inputs = collected.link_inputs
+    println(
+        f"superseded {collected.tests_superseded} test slots, segments held {collected.segment_bytes} bytes "
+        + f"({collected.live_segment_bytes} live), compacted {collected.compacted_frames} frames into "
+        + f"{collected.compacted_segments} segments ({collected.compacted_segment_bytes} bytes), "
+        + f"kept {inputs.kept} link inputs and removed {inputs.removed} ({inputs.bytes} bytes)",
+    )
+    if inputs.deferred != "":
+        println(f"kept every link input: {inputs.deferred}")
     return Ok(0)
 
 

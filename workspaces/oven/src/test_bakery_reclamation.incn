@@ -1,0 +1,116 @@
+"""Collection reclaims the Bakery's dead frames and the native link inputs no retained unit reads."""
+
+from rust::std::fs import Permissions, set_permissions
+from rust::std::os::unix::fs import PermissionsExt
+from rust::std::mem import drop
+from std.fs import Path
+from std.json import JsonValue
+from bakery import claim, find, seal, staging
+from bakery_roots import collect, register_root
+from bakery_registration import Registration
+from pub::incan_platform.store import begin, commit, delete, get, put
+from store_path_conversion import snapshot
+from files import json_text, make_directory, write as write_file
+from scratch import scratch_directory
+from pub::incan_platform.error_text import store_result
+
+
+pub def test_collection_compacts_once_dead_frames_reach_half_the_live_ones() -> Result[None, str]:
+    """
+    Collection leaves retained segments whose dead frames are under half the live ones, and rewrites the live frames
+    once the dead ones reach that, removing the segments they leave.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    large = "".join(list.repeat("x", 4096)).encode("utf-8")
+    mut writing = begin(store_result(snapshot(store))?)
+    for index in range(6):
+        writing = put(writing, f"frame-{index}", large)
+    _ = store_result(commit(writing))?
+    _ = store_result(commit(delete(begin(store_result(snapshot(store))?), "frame-0")))?
+    light = collect(store, 0)?
+    held = f"held {light.segment_bytes} bytes, {light.live_segment_bytes} live"
+    assert light.compacted_frames == 0 and light.segment_bytes - light.live_segment_bytes >= 4096, held
+    mut deleting = begin(store_result(snapshot(store))?)
+    for index in range(1, 4):
+        deleting = delete(deleting, f"frame-{index}")
+    _ = store_result(commit(deleting))?
+    heavy = collect(store, 0)?
+    observed = (
+        f"held {heavy.segment_bytes} bytes, {heavy.live_segment_bytes} live, compacted {heavy.compacted_frames} "
+        + f"frames into {heavy.compacted_segment_bytes} bytes"
+    )
+    assert heavy.compacted_frames > 0 and heavy.compacted_segments > 0, observed
+    assert heavy.compacted_segment_bytes < heavy.live_segment_bytes + 4096, observed
+    current = store_result(snapshot(store))?
+    for index in range(4, 6):
+        assert store_result(get(current, f"frame-{index}"))? == Some(large), "compaction lost a live frame"
+    return Ok(None)
+
+
+pub def test_collection_keeps_only_the_link_inputs_retained_units_read() -> Result[None, str]:
+    """
+    A retained executable's native object list names the regular objects its next link reuses. Every other
+    content-named object or archive leaves, unless a producer is still publishing a unit whose link may use it.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    reused = link_input(store, digest_of("d1"), "o")?
+    loose_object = link_input(store, digest_of("d2"), "o")?
+    loose_archive = link_input(store, digest_of("d3"), "a")?
+    product = JsonValue.object({
+        "group": JsonValue.string("app"), "saved_name": JsonValue.string("app.o"),
+        "sha256": JsonValue.string(digest_of("d1")),
+    })
+    witness = json_text(JsonValue.object({"format": JsonValue.int(2), "products": JsonValue.array([product])}))?
+    program = digest_of("d4")
+    # A debug executable that is not a Mach-O image has no debug map to read.
+    files = [("app", "not an executable image", true), ("app.native-objects.json", witness, false)]
+    assert bake_files(store, program, files, "app\t0.1.0\tprogram\tdebug\t")?
+    project = scratch.path().joinpath("project")
+    make_directory(project)?
+    register_root(store, project.0, "unit-v2\tprogram\tapp\tvariant", [program])?
+    # 1. A producer leasing a unit that is not yet a record keeps every input.
+    publishing = Registration.start(store, project.0, "unit-v2\tprogram\tapp\tvariant", [digest_of("d5")])?
+    held = collect(store, 0)?
+    assert held.link_inputs.deferred != "" and loose_object.is_file() and loose_archive.is_file()
+    drop(publishing)
+    # 2. Only the named object stays.
+    inputs = collect(store, 0)?.link_inputs
+    assert inputs.kept == 1 and inputs.removed == 2, f"kept {inputs.kept}, removed {inputs.removed}"
+    assert reused.is_file() and not loose_object.exists() and not loose_archive.exists()
+    assert find(store, program)?.is_some(), "the registered executable expired"
+    return Ok(None)
+
+
+def link_input(store: Path, digest: str, suffix: str) -> Result[Path, str]:
+    """Write one content-named link input where the driver puts it."""
+    path = store.joinpath("native-shared/link-inputs/sha256").joinpath(digest[:2]).joinpath(f"{digest}.{suffix}")
+    write(path, f"link input {suffix}")?
+    return Ok(path)
+
+
+def bake_files(store: Path, identity: str, files: list[tuple[str, str, bool]], name: str) -> Result[bool, str]:
+    """Bake one program unit from named files, the programs among them executable."""
+    held = claim(store, identity)?
+    staged = staging(store, identity)?
+    for relative, content, program in files:
+        path = staged.joinpath(relative)
+        write(path, content)?
+        if program:
+            set_permissions(path.0, Permissions.from_mode(493)).map_err((error) => str(error))?
+    return Ok(seal(store, identity, staged, "program", name, [], "test")?.identity == identity)
+
+
+def write(path: Path, text: str) -> Result[None, str]:
+    """Create or replace a file, creating its directory."""
+    make_directory(path.parent())?
+    return write_file(path, text)
+
+
+def digest_of(prefix: str) -> str:
+    """A 64-character identity that starts with `prefix`."""
+    mut text = prefix.clone()
+    while len(text) < 64:
+        text += "0"
+    return text

@@ -9,6 +9,8 @@ from std.json import JsonValue
 from files import parse_json, read, read_bytes, write
 from observation import file_digest
 from engine_protocol_fixtures import json_text_is
+from dwarf_line_program import LineAnchor
+from macho_debug_object import authored_debug_object
 from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
@@ -56,6 +58,30 @@ pub def test_development_link_does_not_rehash_an_unchanged_regular_object() -> R
         stop_example_engine(binary, root.joinpath("bakery"))?
     outcome?
     return exercise_query_edits(root, binary)
+
+
+pub def test_a_c_object_keeps_its_own_debug_version() -> Result[None, str]:
+    """
+    A C member of a native archive passes through the debug rewrite unchanged, whatever DWARF version it carries.
+
+    Apple's C compiler writes DWARF 5 by default, so blake3, zstd and lzma objects do not match the compiler's own units.
+    """
+    if OS != "macos":
+        return Ok(None)
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    source = root.joinpath("member.c")
+    write(source, "int member(int value) { return value + 1; }\n")?
+    positions: Dict[str, list[LineAnchor]] = {"source/main.incn": []}
+    for version in ["4", "5"]:
+        object = root.joinpath(f"member-{version}.o")
+        arguments = ["clang", f"-gdwarf-{version}", "-c", source.0, "-o", object.0]
+        built = Command.new("/usr/bin/xcrun").args(arguments).output().map_err((error) => str(error))?
+        if not built.status.success():
+            return Err(f"clang could not compile the DWARF {version} member")
+        if let Some(_) = authored_debug_object(read_bytes(object)?, positions)?:
+            return Err(f"the DWARF {version} member was rewritten")
+    return Ok(None)
 
 
 def exercise_development_link(root: Path, binary: str) -> Result[None, str]:

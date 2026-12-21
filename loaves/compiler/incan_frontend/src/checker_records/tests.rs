@@ -17,6 +17,7 @@ use crate::library_manifest::LibraryManifest;
 use crate::loaf_index::LoafIndex;
 use crate::typechecker::TypeChecker;
 
+mod call_artifacts;
 mod graph_bodies;
 
 #[test]
@@ -569,21 +570,22 @@ fn checked_overload_reader_names_the_candidates_it_consulted() -> Result<(), Box
     Ok(())
 }
 
-/// Frame raw producer headers the same way as the Incan codec's native-fields projection.
+/// Pass one owner's rows through the record codec as a build does, so a row the record schema refuses fails here
+/// instead of making every build check that owner again.
 fn selected_graph_record(
-    mut owner: super::CheckedOwnerRecordFields,
+    owner: super::CheckedOwnerRecordFields,
 ) -> Result<super::GraphBodyRecord, Box<dyn std::error::Error>> {
-    for (fields, family) in [(&mut owner.local, "local"), (&mut owner.final_value, "final")] {
-        fields
-            .rows
-            .first_mut()
-            .ok_or("missing checked record header")?
-            .insert(3, family.into());
-    }
+    let refused = |family: &str, fault| format!("{} has a refused {family} record: {fault:?}", owner.name);
+    let local = internal_models_native::from_native_local_fields(&owner.local)
+        .and_then(|record| internal_models_native::native_fields(&record))
+        .map_err(|fault| refused("local", fault))?;
+    let final_value = internal_models_native::from_native_final_fields(&owner.final_value)
+        .and_then(|record| internal_models_native::native_fields(&record))
+        .map_err(|fault| refused("final", fault))?;
     Ok(super::GraphBodyRecord {
         identity: owner.identity,
-        local: owner.local.into(),
-        final_value: owner.final_value.into(),
+        local: local.into(),
+        final_value: final_value.into(),
         body_ir: None,
     })
 }
@@ -982,5 +984,55 @@ fn restored_module_alias_passes_the_final_type_guard() -> Result<(), Box<dyn std
     assert_eq!(replayed.check_work().function_bodies, 0, "{result:?}");
     assert_eq!(replayed.check_work().body_view_reuses, 1, "{result:?}");
     result.map_err(|errors| format!("{errors:?}"))?;
+    Ok(())
+}
+
+/// A method that reads an enum's generated `from_value` member reuses its records after its module shifts.
+#[test]
+fn restored_method_keeps_its_generated_enum_member_read() -> Result<(), Box<dyn std::error::Error>> {
+    let source = concat!(
+        "enum Kind(str):\n    File = \"file\"\n    Module = \"module\"\n\n",
+        "model Tally:\n    files: int = 0\n    unknown: int = 0\n\n",
+        "    def add(mut self, record: str) -> None:\n",
+        "        match Kind.from_value(record):\n",
+        "            Some(Kind.File) =>\n                self.files += 1\n",
+        "            Some(Kind.Module) =>\n                self.files += 2\n",
+        "            None =>\n                self.unknown += 1\n",
+    );
+    let consumer = program(source)?;
+    let mut checker = TypeChecker::new();
+    checker.set_current_module_path(Some(vec!["main".into()]));
+    checker
+        .check_test_program(&consumer)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let mut records = Vec::new();
+    for owner in super::checked_graph_record_outputs(&consumer, &checker, &["main".into()])? {
+        match owner {
+            CheckedOwnerRecordOutput::Value(owner) => records.push(selected_graph_record(owner)?),
+            CheckedOwnerRecordOutput::Fallback(fallback) => {
+                return Err(format!("owner {} fell back: {}", fallback.name, fallback.reason).into());
+            }
+        }
+    }
+    let moved = program(&format!("# shifted declaration\n{source}"))?;
+    let mut selected = TypeChecker::new();
+    selected.set_current_module_path(Some(vec!["main".into()]));
+    selected.set_graph_body_records(super::GraphBodyRecords::new(records)?);
+    selected
+        .check_test_program(&moved)
+        .map_err(|errors| format!("{errors:?}"))?;
+    assert_eq!(selected.check_work().method_bodies, 0);
+    let mut cold = TypeChecker::new();
+    cold.set_current_module_path(Some(vec!["main".into()]));
+    cold.check_test_program(&moved)
+        .map_err(|errors| format!("{errors:?}"))?;
+    assert_eq!(
+        selected.type_info().calls.compiler_generated_member_identities,
+        cold.type_info().calls.compiler_generated_member_identities
+    );
+    assert_eq!(
+        selected.type_info().references.resolved_identities,
+        cold.type_info().references.resolved_identities
+    );
     Ok(())
 }
