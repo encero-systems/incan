@@ -582,7 +582,7 @@ impl PreparedOrdinaryFrames {
         prepared: PreparedLowering,
         mut inputs: SourceInputs,
         sources: &[String],
-        pending: PendingDeclarations,
+        mut pending: PendingDeclarations,
         original_owners: usize,
         kind: &str,
     ) -> Result<(Self, OrdinaryDeclarationTables), LoweringError> {
@@ -617,6 +617,17 @@ impl PreparedOrdinaryFrames {
             open_scope: None,
         };
         let bridges = comparison_bridge_positions(&prepared.context, &inventories.models, &inventories.enums);
+        // No checked call selects the instance a generated root calls, such as a generic newtype's checked
+        // deserialization hook. A nongeneric body has no arguments and is admitted by its position instead.
+        pending
+            .callables
+            .extend(inventories.instances.drain(..).filter_map(|request| {
+                let template = request.body.canonical?;
+                (!request.arguments.is_empty()).then_some(ClosedCallable {
+                    template,
+                    arguments: request.arguments,
+                })
+            }));
         let DeclaredFrames {
             positions,
             statics,
