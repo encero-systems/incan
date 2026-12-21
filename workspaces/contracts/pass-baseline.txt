@@ -655,6 +655,7 @@ format/strings/spellings
 graph/cli/invalid
 graph/incan/admitted_relationships
 graph/incan/relationships
+graph/rust/interop_receipt
 graph/rust/mixed_receipt
 graph/rust/relationships
 interop/calls/borrowed_reader_source_signature_refused

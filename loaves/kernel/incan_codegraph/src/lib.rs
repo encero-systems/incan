@@ -167,6 +167,12 @@ pub enum CodegraphProvenance {
     Syntax,
     /// Fact came from checked compiler artifacts.
     Checked,
+    /// Fact came from a Rust item observed by rustc.
+    RustInspection,
+    /// Fact came from a selected Oven plan or its completed payload receipt.
+    OvenResolved,
+    /// Fact describes a generated native artifact or its recorded origin.
+    Generated,
     /// Fact came from checked compiler diagnostics.
     Diagnostic,
     /// Fact came from manifest/tooling context.

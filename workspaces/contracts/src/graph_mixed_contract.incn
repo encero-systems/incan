@@ -71,7 +71,7 @@ pub def selected_record(
     return Ok(hits[0])
 
 
-def unit_receipt(project: Path, publication: JsonValue) -> Result[None, str]:
+pub def unit_receipt(project: Path, publication: JsonValue) -> Result[None, str]:
     """Require the selected archive, its graph and its checker records to share one native producer."""
     output = project.joinpath("target/incan/rust/debug")
     artifact = required_text(publication, "artifact")?

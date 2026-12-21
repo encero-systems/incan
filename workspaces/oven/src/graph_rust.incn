@@ -3,13 +3,16 @@
 from rust::std::process import id
 from rust::std::time import Instant
 from std.fs import Path
-from bakery import bakery, claim, fact_file, find
+from bakery import bakery, claim, fact_file, fact_member, find
+from bakery_records import Fact
+from std.json import JsonValue
 from features import FeatureRequest
 from git_store import GitStore
 from driver_command import driver_command
 from rust_macro_compiler import capture_rust_compiler
 from graph_cache import GraphUnit, content_facts, is_unchecked, publish_unchecked
 from graph_exports import exported, pending_export, publish_export
+from graph_interop import publication as receipt_fields, rust_target, selected_program_product
 from intake import entry_source
 from incan_units import program_binary
 from mixed_macro_compiler import capture_mixed_compiler
@@ -30,7 +33,7 @@ from graph_loaves import registry_artifacts, registry_graphs, standard_graphs
 from loaf_local_graph import LocalFacet
 from observation import trace
 from rust_library_items import graph_publication, publish_rust_graph, selected_library_graph
-from rust_library_item_paths import mixed_rust_graph
+from rust_library_item_paths import declaration_set, mixed_rust_graph
 from rust_activation import DependencyDomain
 from rust_binaries import binary_arguments, binary_environment
 from rust_build import library_arguments, linking, selected_toolchain, source_scope_arguments
@@ -164,7 +167,8 @@ def library_graph(
     if declared.mixed:
         root = Path(facet.project)
         if let Some(source) = entry_source(root, prepared.request.manifests)?:
-            return mixed_source_graph(source, root, facet.features, prepared, toolchain, false)
+            graphs = mixed_source_graph(source, root, facet.features, prepared, toolchain, false)?
+            return Ok(graphs[0])
         return Err(f"{declared.package}: no Incan entry for its shared Rust graph")
     # 2. Any other library is exported once per digest of its sources, features and inputs.
     arguments = library_arguments(declared) + linking(facet, prepared.request, prepared.built, search)?
@@ -180,18 +184,14 @@ pub def inspect_mixed_source(
     """Select both languages' records from one checked native unit."""
     for facet in prepared.facets:
         if facet.project == root.0 and facet.domain == DependencyDomain.Target:
-            native = mixed_source_graph(source, root, facet.features, prepared, toolchain, true)?
-            incan = native.path.parent().joinpath(MIXED_INCAN_GRAPH)
-            if not is_unchecked(native.path) and incan.is_file():
-                return Ok([native, GraphUnit(path=incan, root=root, source_root=root.0)])
-            return Ok([native])
+            return mixed_source_graph(source, root, facet.features, prepared, toolchain, true)
     return Err(f"{root.0}: no selected mixed target")
 
 
 def mixed_source_graph(
     source: Path, root: Path, features: list[str], prepared: GraphDependencies, toolchain: Toolchain,
     include_incan: bool,
-) -> Result[GraphUnit, str]:
+) -> Result[list[GraphUnit], str]:
     """Prepare the selected mixed unit, retaining a normal unchecked observation on refusal."""
     request = FeatureRequest(features=features, default_features=false)
     mut described = describe(source, prepared.request.profile, request, prepared.request.manifests, Some(toolchain))?
@@ -206,32 +206,74 @@ def mixed_source_graph(
             held = claim(bakery()?, identity)?
             pending = pending_export(identity, root)?
             publish_unchecked(pending, package, "contributing no facts", reason)?
-            return Ok(GraphUnit(path=pending, root=root, source_root=root.0))
+            return Ok([GraphUnit(path=pending, root=root, source_root=root.0)])
 
 
-def checked_mixed_graph(unit: UnitDescription, toolchain: Toolchain, include_incan: bool) -> Result[GraphUnit, str]:
-    """Read the exact baked graph, or retain an observation of the same unit's checked declarations."""
+def checked_mixed_graph(unit: UnitDescription, toolchain: Toolchain, include_incan: bool) -> Result[list[GraphUnit], str]:
+    """Read a completed mixed receipt and obtain any checked source rows the receipt does not carry."""
     root = Path(unit.project_root)
     key = unit_key(unit, toolchain)?
     store = bakery()?
-    if not include_incan:
+    mut native: Option[GraphUnit] = None
+    mut product: Option[JsonValue] = None
+    if key.refusal == "":
         if let Some(fact) = find(store, key.digest)?:
-            name = crate_name(unit)
             filename = match unit.kind:
-                "library" => f"lib{name}.rlib"
+                "library" => f"lib{crate_name(unit)}.rlib"
                 _ => program_binary(unit).name()
-            if let Some(graph) = fact_file(store, fact, mixed_rust_graph(Path(filename)).name()):
-                return Ok(GraphUnit(path=graph, root=root, source_root=root.0))
-    identity = fingerprint(["incan.mixed-codegraph/1", key.digest])?
+            native = baked_mixed_graph(store, fact, unit, filename)?
+            if let Some(graph) = native:
+                if not include_incan:
+                    return Ok([graph])
+                product = selected_program_product(store, fact, unit.profile, filename)?
+    observed = mixed_observation(unit, root, key.digest, store, toolchain)?
+    if is_unchecked(observed):
+        return Ok([GraphUnit(path=observed, root=root, source_root=root.0)])
+    mut graphs = [native.unwrap_or(GraphUnit(path=observed, root=root, source_root=root.0))]
+    if include_incan:
+        incan = observed.parent().joinpath(MIXED_INCAN_GRAPH)
+        if incan.is_file():
+            graphs.append(GraphUnit(path=incan, root=root, source_root=root.0, program_product=product))
+    return Ok(graphs)
+
+
+def mixed_observation(unit: UnitDescription, root: Path, key: str, store: Path, toolchain: Toolchain) -> Result[Path, str]:
+    """Read or publish the mixed unit's checked-source observation through the existing analysis route."""
+    identity = fingerprint(["incan.mixed-codegraph/1", key])?
     held = claim(store, identity)?
     if let Some(graph) = exported(identity)?:
-        return Ok(GraphUnit(path=graph, root=root, source_root=root.0))
+        return Ok(graph)
     pending = pending_export(identity, root)?
     observe_mixed(unit, toolchain, pending)?
     if is_unchecked(pending):
-        return Ok(GraphUnit(path=pending, root=root, source_root=root.0))
-    graph = publish_export(identity, pending)?
-    return Ok(GraphUnit(path=graph, root=root, source_root=root.0))
+        return Ok(pending)
+    return publish_export(identity, pending)
+
+
+def baked_mixed_graph(store: Path, fact: Fact, unit: UnitDescription, filename: str) -> Result[Option[GraphUnit], str]:
+    """Build the Rust graph address and publication from members of the same selected mixed bake."""
+    declared = match unit.mixed_rust:
+        Some(facet) => facet
+        None => return Ok(None)
+    name = mixed_rust_graph(Path(filename))
+    if fact_member(fact, declaration_set(name).0) is None:
+        return Ok(None)
+    if let Some(graph) = fact_file(store, fact, name.0):
+        if let Some(artifact) = fact_member(fact, filename):
+            mut proof = receipt_fields(
+                fact.identity, fact.identity, artifact.path, artifact.digest, unit.profile,
+                rust_target(DependencyDomain.Target),
+            )?
+            proof["crate"] = JsonValue.string(declared.crate_name)
+            proof["package"] = JsonValue.string(unit.package)
+            proof["version"] = JsonValue.string(declared.version)
+            proof["features"] = JsonValue.array([JsonValue.string(feature) for feature in sorted(unit.active_features)])
+            proof["dependencies"] = JsonValue.array([])
+            return Ok(Some(GraphUnit(
+                path=graph, root=Path(unit.project_root), source_root=unit.project_root,
+                native_publication=Some(JsonValue.object(proof)),
+            )))
+    return Ok(None)
 
 
 def observe_mixed(unit: UnitDescription, toolchain: Toolchain, graph: Path) -> Result[None, str]:
@@ -277,7 +319,10 @@ def published_library_graph(facet: LocalFacet, declared: RustFacet, prepared: Gr
         graph = selected_library_graph(Path(library.artifact), shipped, toolchain.driver)?
         if graph.is_file():
             native = NativeCrate(name=declared.crate_name, path=library.artifact)
-            publication = graph_publication(native, graph, prepared.request.profile)?
+            publication = graph_publication(
+                native, graph, prepared.request.profile, rust_target(facet.domain),
+                declared.package, declared.version, facet.features,
+            )?
             project = Path(GitStore.authored_path(facet.project)?)
             return Ok(Some(GraphUnit(
                 path=graph, root=project, package=declared.crate_name, version=declared.version,

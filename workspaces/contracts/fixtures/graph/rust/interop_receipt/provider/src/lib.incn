@@ -1,0 +1,3 @@
+pub def bump(value: int) -> int:
+    """Return the next value through the Incan caller facade."""
+    return value + 1

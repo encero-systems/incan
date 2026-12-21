@@ -462,7 +462,7 @@ def index_row(record: JsonValue, offset: int, length: int, root: str) -> Result[
             fields = fields + [str(offset), str(length), source, target, relationship]
         return Ok("\t".join([escape(field) for field in fields]))
     mut bonus = 0
-    if text(record, "provenance") == "checked":
+    if text(record, "provenance") in ["checked", "rust_inspection"]:
         bonus += 20
     if text(record, "visibility") == "public":
         bonus += 10

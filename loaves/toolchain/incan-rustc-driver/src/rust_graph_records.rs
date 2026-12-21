@@ -250,7 +250,7 @@ pub fn declarations(tcx: TyCtxt<'_>, mut items: HashMap<DefId, String>, records:
                 internal: false,
                 name: path(tcx, def),
                 span: source.clone(),
-                provenance: CodegraphProvenance::Checked,
+                provenance: CodegraphProvenance::RustInspection,
                 degraded: false,
             }));
         }
@@ -274,7 +274,7 @@ pub fn declarations(tcx: TyCtxt<'_>, mut items: HashMap<DefId, String>, records:
             semantic_digest: items.remove(&def),
             doc_digest: None,
             span: source,
-            provenance: CodegraphProvenance::Checked,
+            provenance: CodegraphProvenance::RustInspection,
             degraded: false,
         }));
     }
@@ -329,7 +329,7 @@ fn imports(tcx: TyCtxt<'_>, records: &mut Vec<CodegraphRecord>) {
                 }
                 .to_owned(),
                 span: Some(source),
-                provenance: CodegraphProvenance::Checked,
+                provenance: CodegraphProvenance::RustInspection,
                 degraded: false,
             }));
         }
