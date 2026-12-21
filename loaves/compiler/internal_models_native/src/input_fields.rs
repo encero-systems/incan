@@ -188,7 +188,7 @@ impl<'a> Reader<'a> {
         receivers: bool,
         results: bool,
         observers: bool,
-        capture_snapshots: bool,
+        captures: Captures,
     ) -> Checked<()> {
         self.strict = strict;
         self.handle()?;
@@ -243,20 +243,7 @@ impl<'a> Reader<'a> {
             Ok(())
         })?;
         self.map(Self::handle, |r| r.invocation(loans, receivers, results, observers))?;
-        self.map(Self::handle, |r| {
-            if capture_snapshots {
-                return r.snapshot_closure(loans);
-            }
-            r.handle()?;
-            for _ in 0..r.count()? {
-                r.handle()?;
-            }
-            r.optional_index(loans)?;
-            for _ in 0..r.count()? {
-                r.node()?;
-            }
-            Ok(())
-        })?;
+        self.map(Self::handle, |r| r.closure(loans, captures))?;
         let nodes = self.count()?;
         if strict && self.max_node >= nodes {
             return Err(Malformed);
@@ -279,9 +266,31 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// A closure's optional destination, canonical captures and the loans that liveness can replace with copies.
-    fn snapshot_closure(&mut self, loans: usize) -> Checked<()> {
-        if self.present()? {
+    /// A call's overlapping inputs: each pair's slots and expressions and how the call keeps them apart. The second
+    /// version adds an alias to read through, an exclusive input and a copy of the owner.
+    fn overlaps(&mut self, extended: bool) -> Checked<()> {
+        self.handle()?;
+        for _ in 0..self.count()? {
+            self.number()?;
+            self.number()?;
+            self.handle()?;
+            self.handle()?;
+            let repairs: &[&str] = if extended {
+                &["none", "some", "alias", "exclusive", "copy-owner"]
+            } else {
+                &["none", "some"]
+            };
+            if matches!(self.tag(repairs)?, "some" | "alias") {
+                self.handle()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A closure's destination, its captures, the loan each borrowed capture keeps, the node that reads each copied
+    /// capture and the loans that liveness can replace with copies.
+    fn closure(&mut self, loans: usize, captures: Captures) -> Checked<()> {
+        if captures == Captures::Local || self.present()? {
             self.handle()?;
         }
         for _ in 0..self.count()? {
@@ -295,11 +304,24 @@ impl<'a> Reader<'a> {
             self.handle()?;
             self.node()?;
         }
-        for _ in 0..self.count()? {
-            self.index(loans)?;
+        if captures == Captures::Snapshots {
+            for _ in 0..self.count()? {
+                self.index(loans)?;
+            }
         }
         Ok(())
     }
+}
+
+/// Which facts a graph keeps for its closures beside their captures.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Captures {
+    /// Every closure is bound to a local.
+    Local,
+    /// Some closure is an argument that no local names.
+    Inline,
+    /// Some closure captures a loan that liveness can replace with a copy.
+    Snapshots,
 }
 
 /// Compare the exact sequence of decimal UTF-8 lengths, colons and token bytes without building joined keys.
@@ -344,21 +366,22 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
         max_node: 0,
         tuple_slots: false,
     };
-    let version = r.tag(&["1", "2", "5", "6", "7", "8", "9", "10", "12"])?;
     let family = (field.family.as_str(), field.selector.as_str());
-    let is_flow = family == ("input-flow", "graph");
-    let input_copy = family == ("input-copy", "types");
-    if (input_copy && version != "2") || (is_flow && !matches!(version, "5" | "6" | "7" | "8" | "9" | "10" | "12")) {
-        return Err(Malformed);
-    }
-    if !input_copy && !is_flow && version != "1" {
-        return Err(Malformed);
-    }
-    let capture_snapshots = version == "12";
-    let version = if capture_snapshots {
-        r.tag(&["5", "10"])?
-    } else {
+    let version = r.tag(match family {
+        ("input-copy", "types") => &["2"],
+        ("input-flow", "graph") => &["5", "6", "7", "8", "9", "10", "11", "12"],
+        ("input-call", _) => &["1", "2"],
+        _ => &["1"],
+    })?;
+    let captures = match version {
+        "11" => Captures::Inline,
+        "12" => Captures::Snapshots,
+        _ => Captures::Local,
+    };
+    let version = if captures == Captures::Local {
         version
+    } else {
+        r.tag(&["5", "10"])?
     };
     r.tuple_slots = matches!(version, "6" | "7" | "8" | "9" | "10");
     match family {
@@ -374,19 +397,11 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
             r.handle()?;
             r.tag(&["none", "shared", "exclusive"])?;
             r.pos = parameters_end(r.tokens, r.pos, 0)?;
-        }
-        ("input-call", "overlap") => {
-            r.handle()?;
-            for _ in 0..r.count()? {
+            if version == "2" && r.tag(&["receiver", "parameter"])? == "parameter" {
                 r.number()?;
-                r.number()?;
-                r.handle()?;
-                r.handle()?;
-                if r.present()? {
-                    r.take()?;
-                }
             }
         }
+        ("input-call", "overlap") => r.overlaps(version == "2")?,
         ("input-local", "mode") => {
             r.handle()?;
             r.handle()?;
@@ -395,18 +410,18 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
             r.handle()?;
             r.value_type()?;
         }
-        ("input-flow", "graph") => read_input_flow(&mut r, version, capture_snapshots)?,
+        ("input-flow", "graph") => read_input_flow(&mut r, version, captures)?,
         _ => return Err(Malformed),
     }
     Ok(r.pos)
 }
 
 /// Read the retained graph under its admitted ownership profile, including versioned roots and capture state.
-fn read_input_flow(r: &mut Reader<'_>, version: &str, capture_snapshots: bool) -> Checked<()> {
+fn read_input_flow(r: &mut Reader<'_>, version: &str, captures: Captures) -> Checked<()> {
     match version {
         "7" | "8" => {
             r.tag(&["prospective"])?;
-            r.graph(false, true, true, true, false)?;
+            r.graph(false, true, true, true, Captures::Local)?;
             r.node()?;
             for _ in 0..r.count()? {
                 r.handle()?;
@@ -428,7 +443,7 @@ fn read_input_flow(r: &mut Reader<'_>, version: &str, capture_snapshots: bool) -
             }
         }
         _ => match r.tag(&["checked", "invalid", "unavailable"])? {
-            "unavailable" if !capture_snapshots => {
+            "unavailable" if captures == Captures::Local => {
                 r.handle()?;
                 r.handle()?;
                 r.handle()?;
@@ -436,7 +451,7 @@ fn read_input_flow(r: &mut Reader<'_>, version: &str, capture_snapshots: bool) -
             "unavailable" => return Err(Malformed),
             state => {
                 let ordinary = matches!(version, "9" | "10");
-                r.graph(state == "checked" && !ordinary, true, true, true, capture_snapshots)?;
+                r.graph(state == "checked" && !ordinary, true, true, true, captures)?;
                 if ordinary {
                     for _ in 0..r.count()? {
                         r.handle()?;

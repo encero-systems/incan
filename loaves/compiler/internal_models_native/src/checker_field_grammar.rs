@@ -107,11 +107,11 @@ fn ownership_end(v: &[String]) -> Result<usize, CodecFault> {
     match at(v, end)? {
         "none" if count == 0 => return Err(Malformed),
         "none" => return Ok(end + 1),
-        "parameter" => {
+        "parameter" | "aggregate_parameter" => {
             decimal(at(v, end + 1)?)?;
             end += 2;
         }
-        "receiver" => end += 1,
+        "receiver" | "aggregate_receiver" => end += 1,
         _ => return Err(Malformed),
     }
     let size = number(at(v, end)?)?;
@@ -193,7 +193,7 @@ fn field_end(field: &CanonicalField) -> Result<usize, CodecFault> {
         "type" => {
             match selector {
                 "expr" | "body-expr" | "assignment" | "destination" => {}
-                "vocabulary-expr" if node => {}
+                "vocabulary-expr" | "nominal-callable" if node => {}
                 _ => return unsupported(selector),
             }
             type_end(values, 0, 0)
@@ -391,7 +391,7 @@ fn signature_end(values: &[String], selector: &str) -> Result<usize, CodecFault>
             type_end(values, end, 0)
         }
         "call" | "body-call" => parameters_end(values, 0, 0),
-        "monomorphs" | "type-arguments" => {
+        "monomorphs" | "type-arguments" | "membership-operands" => {
             if values.is_empty() {
                 return Err(Malformed);
             }

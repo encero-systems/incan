@@ -582,11 +582,11 @@ def invocation_receiver_grammar(record: CheckedRecord) -> Result[None, str]:
 
 
 def closure_capture_grammar(record: CheckedRecord) -> Result[None, str]:
-    """A closure bound to a local keeps its captures, its loan and the bounded nodes reading its Copy captures."""
+    """A closure keeps its captures, each borrowed capture's loan and the bounded node reading each Copy capture."""
     # One permission, no loans or other inventories, and one closure whose one Copy capture node 1 reads.
     mut prefix = ["5", "checked", "owner", "0", "1", "binding", "source", "false", "false", "false"]
     prefix += ["0", "0", "0", "0", "0", "0", "0"]
-    closure = ["closure-anchor", "add", "1", "source", "none", "1", "1"]
+    closure = ["closure-anchor", "add", "1", "source", "0", "1", "source", "1"]
     mut nodes = ["2", "nothing", "1", "1", "owner", "access", "binding", "source", "0", "read", "none"]
     nodes += ["0", "closure-anchor"]
     retained = CheckedRecord(
@@ -607,10 +607,10 @@ def closure_capture_grammar(record: CheckedRecord) -> Result[None, str]:
     )?
     assert decoded == retained
     malformed = [
-        prefix + ["1", "closure-anchor", "add", "1", "source", "none", "1", "2"] + nodes,
-        prefix + ["1", "closure-anchor", "add", "1", "source", "some", "0", "1", "1"] + nodes,
+        prefix + ["1", "closure-anchor", "add", "1", "source", "0", "1", "source", "2"] + nodes,
+        prefix + ["1", "closure-anchor", "add", "1", "source", "1", "source", "0", "1", "source", "1"] + nodes,
         prefix + ["2"] + closure + closure + nodes,
-        prefix + ["2", "z-closure", "add", "0", "none", "0", "a-closure", "add", "0", "none", "0"] + nodes,
+        prefix + ["2", "z-closure", "add", "0", "0", "0", "a-closure", "add", "0", "0", "0"] + nodes,
     ]
     for values in malformed:
         broken = CheckedRecord(
