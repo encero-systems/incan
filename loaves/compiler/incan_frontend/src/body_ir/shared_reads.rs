@@ -37,10 +37,11 @@ use string_parameter_reads::retain_shared_call_temporaries;
 
 type Candidate = (usize, usize, usize);
 
-/// One canonical callable's already checked closed storage signature.
+/// One canonical callable's already checked storage signature, in the callable's own type parameters.
 struct Signature {
     identity: CanonicalSymbolId,
-    generic: bool,
+    /// The binders a call's type arguments close, in declaration order. A method's owner contributes none.
+    type_parameters: Vec<String>,
     arguments: Vec<IncanType>,
     parameters: Vec<SignatureParameter>,
 }
@@ -214,13 +215,9 @@ impl SignatureParameter {
         }
     }
 
-    /// Return the underlying owner when this slot already receives shared access for fixed-point analysis.
-    fn shared_owner(&self, candidates: &HashSet<Candidate>) -> Option<&IncanType> {
-        match &self.ty {
-            IncanType::Ref(owner) => Some(owner),
-            owner if self.access(candidates).is_shared() => Some(owner),
-            _ => None,
-        }
+    /// Whether this slot receives shared access under the current hypothesis.
+    fn takes_loan(&self, candidates: &HashSet<Candidate>) -> bool {
+        matches!(self.ty, IncanType::Ref(_)) || self.access(candidates).is_shared()
     }
 }
 
@@ -703,7 +700,7 @@ fn loaf_signature(callable: &bir::LoafCallable) -> Signature {
         });
     Signature {
         identity: callable.canonical.clone(),
-        generic: !callable.type_parameters.is_empty(),
+        type_parameters: callable.type_parameters.clone(),
         arguments: callable.native_type_arguments.clone(),
         parameters,
     }
@@ -716,7 +713,7 @@ fn loaf_signature(callable: &bir::LoafCallable) -> Signature {
 fn body_signature(body: &bir::Body, owner: Option<(usize, usize)>) -> Option<Signature> {
     Some(Signature {
         identity: body.canonical.clone()?,
-        generic: !body.type_parameters.is_empty(),
+        type_parameters: body.type_parameters.clone(),
         arguments: Vec::new(),
         parameters: body
             .params
@@ -868,6 +865,16 @@ fn operand_type(value: &bir::Operand, locals: &[bir::LocalDecl], field_types: &F
     place_type(&read.place, locals, field_types)
 }
 
+/// Return the checked value type of one of a call's place arguments.
+fn argument_type(
+    arguments: &[bir::ArgumentElement],
+    index: usize,
+    locals: &[bir::LocalDecl],
+    field_types: &FieldTypes,
+) -> Option<IncanType> {
+    operand_type(arguments.get(index)?.as_one()?, locals, field_types)
+}
+
 /// Hashed collection operations keep their key and inserted-value carriers owned. Their native runtime methods do
 /// not accept an inferred `StringRef`, even though the collection receiver itself is shared.
 fn collection_argument_requires_owned(callee: &bir::Callee, index: usize) -> bool {
@@ -944,14 +951,24 @@ fn read_only_callee(callee: &bir::Callee) -> bool {
 }
 
 /// Resolve a checked call slot once its full declaration signature agrees under the current hypothesis.
+fn call_input<'a>(
+    callee: &'a bir::Callee,
+    index: usize,
+    signatures: &'a Signatures,
+    candidates: &HashSet<Candidate>,
+) -> Option<call_proofs::CallInput<'a>> {
+    let (input, agreement) = call_proofs::Checks::current(candidates).slot(signatures, callee, index)?;
+    agreement.holds(candidates).then_some(input)
+}
+
+/// Read the declared slot of a call input where the type it closes to at the call does not matter.
 fn call_parameter<'a>(
-    callee: &bir::Callee,
+    callee: &'a bir::Callee,
     index: usize,
     signatures: &'a Signatures,
     candidates: &HashSet<Candidate>,
 ) -> Option<&'a SignatureParameter> {
-    let (parameter, agreement) = call_proofs::Checks::current(candidates).slot(signatures, callee, index)?;
-    agreement.holds(candidates).then_some(parameter)
+    call_input(callee, index, signatures, candidates).map(|input| input.parameter)
 }
 
 /// Read the same checked declaration and slot for settlement and for linking source overlap positions.
@@ -979,9 +996,9 @@ pub(super) fn call_argument_slot(
 }
 
 /// Record the callee's shared passing decision at each source call. A read of the selected owner, or of a checked
-/// reference to it, becomes a loan. Lowering lends by its plan types, so three reads keep their facts: a conversion
+/// reference to it, becomes a loan. Lowering lends by its plan types, so two reads keep their facts: a conversion
 /// and a temporary, which may hold a range declared as the list it converts to, because each holds a value this call
-/// consumes or lends once; and a read whose type is only exact after instantiation.
+/// consumes or lends once.
 ///
 /// A read moved to another input of the same call would leave that loan reading moved storage, so the move becomes the
 /// clone the lent read no longer needs.
@@ -997,14 +1014,18 @@ fn retain_call_loans(
     };
     let mut lent = Vec::new();
     let mut ended = Vec::new();
-    for (index, argument) in args.iter_mut().enumerate() {
-        let bir::ArgumentElement::One(bir::Operand::Place(read)) = argument else {
+    for index in 0..args.len() {
+        if !matches!(args[index].as_one(), Some(bir::Operand::Place(_))) {
+            continue;
+        }
+        let Some(input) = call_input(callee, index, signatures, candidates) else {
             continue;
         };
-        let Some(parameter) = call_parameter(callee, index, signatures, candidates) else {
+        let Some(owner) = input.shared_owner(candidates, || argument_type(args, 0, locals, field_types)) else {
             continue;
         };
-        let Some(owner) = parameter.shared_owner(candidates) else {
+        let owner = owner.as_ref();
+        let bir::ArgumentElement::One(bir::Operand::Place(read)) = &mut args[index] else {
             continue;
         };
         lent.push((index, read.place.clone()));
@@ -1021,7 +1042,7 @@ fn retain_call_loans(
                 actual == *owner || matches!(actual, IncanType::Ref(referent) if referent.as_ref() == owner)
             })
         {
-            if !parameter.result_holds_loan && ended_loans::replaces_last_transfer(read, locals, owner) {
+            if !input.parameter.result_holds_loan && ended_loans::replaces_last_transfer(read, locals, owner) {
                 ended.extend(read.place.local_id());
             }
             read.fact = bir::OwnershipFact::Borrow;

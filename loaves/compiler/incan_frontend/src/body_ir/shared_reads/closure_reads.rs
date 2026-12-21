@@ -7,8 +7,8 @@ use std::sync::Arc;
 use super::call_proofs::{Checks, Proof};
 use super::read_rules;
 use super::{
-    Candidate, FieldTypes, IncanType, ReadContext, Signatures, bir, call_parameter, operand_type, scalar_projection,
-    uses, walk_mut, walk_neighbors,
+    Candidate, FieldTypes, IncanType, ReadContext, Signatures, argument_type, bir, call_input, call_parameter,
+    scalar_projection, uses, walk_mut, walk_neighbors,
 };
 use incan_lang::lang::surface::result_methods::ResultMethodId;
 
@@ -209,14 +209,15 @@ fn frame_dependencies(statements: &[bir::Statement], context: &ReadContext<'_>, 
                 if !callback && !uses(value, context) {
                     continue;
                 }
-                if let Some(dependency) = call_parameter(callee, index, context.signatures, context.candidates)
+                let argument = |index| argument_type(args, index, context.locals, context.field_types);
+                if let Some(dependency) = call_input(callee, index, context.signatures, context.candidates)
                     .filter(|selected| {
                         callback
-                            || selected.shared_owner(context.candidates).is_some_and(|owner| {
-                                operand_type(value, context.locals, context.field_types).as_ref() == Some(owner)
-                            })
+                            || selected
+                                .shared_owner(context.candidates, || argument(0))
+                                .is_some_and(|owner| argument(index).as_ref() == Some(owner.as_ref()))
                     })
-                    .and_then(|selected| selected.candidate)
+                    .and_then(|selected| selected.parameter.candidate)
                     .filter(|dependency| context.candidates.contains(dependency))
                 {
                     dependencies.insert(dependency);

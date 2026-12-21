@@ -899,13 +899,51 @@ def copied[T with Clone](values: list[T]) -> list[T]:
     for value in values:
         copies.append(value)
     return copies
+
+def read[K](value: K) -> int:
+    return 1
+
+def viewed[K](value: Borrowed[K]) -> int:
+    return 1
+
+def paired[K](left: K, right: K) -> int:
+    return 1
+
+def handed[T](values: list[T], slot: Option[T]) -> int:
+    mut count = 0
+    for given in values:
+        count += read(given) + viewed(given)
+    match slot:
+        Some(stored) => count += read(stored)
+        None => pass
+    return count
+
+def passed[U with (Clone, Ord)](shelf: Shelf[U], values: list[U]) -> int:
+    mut count = 0
+    for given in values:
+        count += shelf.count_below(given)
+    return count
+
+def widened[T](values: list[T], slot: Option[T]) -> int:
+    mut count = 0
+    for given in values:
+        count += paired(slot, given)
+    return count
+
+def handed_over[T](value: T) -> int:
+    return read(value)
+
+def named(name: str, count: int) -> int:
+    return read(name) + read(count)
 "#;
 
 /// A plain input of a generic function or a generic model's method is lent when its body only reads it: compared,
 /// tested for equality, or handed on to another such input. An input the body stores, and a type parameter it calls as
 /// a Callable, keep their by-value passing. A loop item or a match payload of a plain type parameter that the body only
 /// reads, ordering or equality through its bound included, is an inferred loan that keeps its type for each instance to
-/// settle, and one it stores is not.
+/// settle, and one it stores is not. A call into another generic callable, or into a method of another instance, is
+/// compared at the call's type arguments, so a parameter's name decides nothing, and a value the call converts is not
+/// lent.
 #[test]
 fn a_generic_frame_lends_the_plain_inputs_it_only_reads() -> Result<(), Box<dyn std::error::Error>> {
     use incan_semantics_core::IncanInputAccess;
@@ -945,6 +983,13 @@ fn a_generic_frame_lends_the_plain_inputs_it_only_reads() -> Result<(), Box<dyn 
     assert_eq!(binding("stored_below", "stored")?, lent);
     assert_eq!(binding("count_equal", "found")?, lent);
     assert_eq!(binding("count_equal", "slot")?, lent);
-    assert_eq!(binding("copied", "value")?, (parameter, false));
+    assert_eq!(binding("copied", "value")?, (parameter.clone(), false));
+    assert_eq!(binding("handed", "given")?, lent);
+    assert_eq!(binding("handed", "stored")?, lent);
+    let argument = super::IncanType::TypeVar("U".into());
+    assert_eq!(binding("passed", "given")?, (argument, true));
+    assert_eq!(binding("widened", "given")?, (parameter, false));
+    assert_eq!(access("handed_over")?, vec![shared]);
+    assert_eq!(access("named")?, vec![shared, inferred]);
     Ok(())
 }

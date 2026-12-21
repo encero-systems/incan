@@ -1,6 +1,9 @@
 //! Materialize a call-scoped copy of a projection before an overlapping owner transfers.
 
-use super::{Candidate, FieldTypes, HashMap, HashSet, Signatures, bir, call_argument_slot, call_parameter, place_type};
+use super::{
+    Candidate, FieldTypes, HashMap, HashSet, Signatures, argument_type, bir, call_argument_slot, call_input,
+    call_parameter, place_type,
+};
 use crate::typechecker::{CallInputOverlaps, OverlapRepair};
 use incan_semantics_core::{HirSourceSpan, IncanInputAccess, IncanType};
 
@@ -49,10 +52,11 @@ pub(super) fn prepare(
             }
             continue;
         }
-        let Some(parameter) = call_parameter(callee, projected, signatures, candidates) else {
+        let Some(input) = call_input(callee, projected, signatures, candidates) else {
             continue;
         };
-        let shared = parameter.shared_owner(candidates);
+        let parameter = input.parameter;
+        let shared = input.shared_owner(candidates, || argument_type(args, 0, locals, field_types));
         let lends = shared.is_some();
         if (lends && parameter.result_holds_loan)
             || (!lends && !takes_argument(callee, projected, signatures, candidates))
@@ -73,7 +77,7 @@ pub(super) fn prepare(
         let Some(ty) = projection_type(&view.place, locals, field_types) else {
             continue;
         };
-        if shared.is_some_and(|referent| referent != &ty) {
+        if shared.is_some_and(|referent| *referent != ty) {
             continue;
         }
         let Some(from) = view.place.local_id().and_then(|id| locals.get(id.index())) else {
