@@ -27,7 +27,7 @@ use crate::strings::CheckedTextHelper;
 use crate::text_plan::owned_literal;
 use crate::value_enums::validate_layout;
 
-/// Keep the checked receiver's dereference and field projections before reading its native enum discriminant.
+/// Keep the checked receiver's own projections. Reading its tag dereferences a borrowed one.
 fn value_enum_receiver_place(
     builder: &mut Builder,
     argument: &ArgumentElement,
@@ -36,13 +36,7 @@ fn value_enum_receiver_place(
     let Some(SourceOperand::Place(read)) = argument.as_one() else {
         return Err("unsupported Body IR nonplace value enum receiver".into());
     };
-    let place = scalar_place(builder, &read.place, span)?;
-    match place_type(&builder.locals, &place) {
-        PlanType::EnumRef(owner, name) | PlanType::EnumMutRef(owner, name) => {
-            dereferenced_place(&place, PlanType::Enum(owner, name), span)
-        }
-        _ => Ok(place),
-    }
+    scalar_place(builder, &read.place, span)
 }
 
 /// Select the retained raw value by native tag, preserving repeated reads and text ownership.
@@ -200,7 +194,7 @@ pub fn select_value_enum_raw(
     let result_type = value_enum_raw_type(builder, owner);
     let join = builder.new_block(span);
     let owners = builder.owned.clone();
-    let branches = tag_branches(builder, source, raw_values.len(), span);
+    let branches = tag_branches(builder, source, raw_values.len(), span)?;
     // 2. Materialize that variant's retained scalar value.
     for (branch, raw_value) in branches.into_iter().zip(raw_values) {
         builder.select(branch);
@@ -222,10 +216,16 @@ pub fn select_value_enum_raw(
     Ok(())
 }
 
-/// Branch on the native tag of the enum `source` holds, returning one block per variant in variant order.
+/// Branch on the native tag of the enum `source` holds or borrows, returning one block per variant in variant order.
 ///
 /// Each returned block runs only for its variant; the caller fills it and ends it with a jump to its own join.
-fn tag_branches(builder: &mut Builder, source: Place, count: usize, span: &SourceSpan) -> Vec<i64> {
+fn tag_branches(builder: &mut Builder, source: Place, count: usize, span: &SourceSpan) -> Result<Vec<i64>, String> {
+    let source = match place_type(&builder.locals, &source) {
+        PlanType::EnumRef(owner, name) | PlanType::EnumMutRef(owner, name) => {
+            dereferenced_place(&source, PlanType::Enum(owner, name), span)?
+        }
+        _ => source,
+    };
     let raw_tag = temporary(builder, PlanType::EnumTag, span);
     let tag = temporary(builder, PlanType::Int, span);
     builder.emit(plan_assign(raw_tag.clone(), RvalueKind::Discriminant(source), span));
@@ -256,7 +256,7 @@ fn tag_branches(builder: &mut Builder, source: Place, count: usize, span: &Sourc
         branches.push(selected);
         builder.select(next);
     }
-    branches
+    Ok(branches)
 }
 
 /// Select the variant whose raw value equals the argument, as the generated `from_value()` does: `Some` of the first
@@ -397,7 +397,7 @@ pub fn lower_enum_message(
         .collect();
     let join = builder.new_block(span);
     let owners = builder.owned.clone();
-    let branches = tag_branches(builder, source, names.len(), span);
+    let branches = tag_branches(builder, source, names.len(), span)?;
     for (branch, name) in branches.into_iter().zip(names) {
         builder.select(branch);
         let name = text_literal(&name, span);

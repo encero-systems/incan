@@ -38,3 +38,4 @@ mod scalar_reads;
 mod selected_body_lease;
 mod static_field_reads;
 pub(crate) mod test_rows;
+mod value_enum_tags;
