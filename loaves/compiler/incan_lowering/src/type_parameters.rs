@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, VecDeque};
 
 use incan_lang::lang::types::collections::{CollectionTypeId, from_str as collection_type};
 use incan_semantics_core::body_ir::{
-    Body, BodyIrModule, CallableParam, LocalDecl, LocalId, NOMINAL_CARRIER_KEY_PREFIX, NamedCallableTarget,
-    TraitDefaultInstantiation, TraitTypeArgument, nominal_carrier_key,
+    Body, CallableParam, LocalDecl, LocalId, NOMINAL_CARRIER_KEY_PREFIX, TraitDefaultInstantiation, TraitTypeArgument,
+    nominal_carrier_key,
 };
 use incan_semantics_core::{
     CanonicalSymbolId, HirSourceSpan, IncanType, SemanticSourceTargetKind, SymbolOrigin, function_type, generic,
@@ -125,8 +125,14 @@ pub(crate) fn request_instance_with_defaults(
     callable_defaults: Vec<GenericCallableDefault>,
 ) {
     if instances.iter().any(|retained| {
-        instance_matches(retained, body, &arguments, &owned_callable_slots, original_callable)
-            && retained.callable_defaults == callable_defaults
+        instance_matches(
+            retained,
+            body,
+            &arguments,
+            &owned_callable_slots,
+            original_callable,
+            &callable_defaults,
+        )
     }) {
         return;
     }
@@ -139,17 +145,21 @@ pub(crate) fn request_instance_with_defaults(
     });
 }
 
-/// Merge independent request lists in first-occurrence order, retaining each checked frame once.
-pub fn merge_instance_requests(instances: &mut Vec<Instance>, additions: &[Instance]) {
+/// Transfer independent request lists in first-occurrence order, retaining each checked frame once.
+pub fn merge_instance_requests(instances: &mut Vec<Instance>, additions: Vec<Instance>) {
     for added in additions {
-        request_instance_with_defaults(
-            instances,
-            &added.body,
-            added.arguments.clone(),
-            added.owned_callable_slots.clone(),
-            added.original_callable,
-            added.callable_defaults.clone(),
-        );
+        if !instances.iter().any(|retained| {
+            instance_matches(
+                retained,
+                &added.body,
+                &added.arguments,
+                &added.owned_callable_slots,
+                added.original_callable,
+                &added.callable_defaults,
+            )
+        }) {
+            instances.push(added);
+        }
     }
 }
 
@@ -160,6 +170,7 @@ fn instance_matches(
     arguments: &[IncanType],
     owned_callable_slots: &[i64],
     original_callable: bool,
+    defaults: &[GenericCallableDefault],
 ) -> bool {
     retained.body.canonical == body.canonical
         && retained.body.nominal_instantiation == body.nominal_instantiation
@@ -168,13 +179,7 @@ fn instance_matches(
         && retained.body.locals == body.locals
         && retained.owned_callable_slots == owned_callable_slots
         && retained.original_callable == original_callable
-}
-
-/// An associated call's checked owner arguments followed by its method arguments.
-pub fn static_type_arguments(module: &BodyIrModule, target: &NamedCallableTarget) -> Result<Vec<IncanType>, String> {
-    let mut arguments = static_owner_arguments(module, target)?;
-    arguments.extend(target.type_args.iter().cloned());
-    Ok(arguments)
+        && retained.callable_defaults == defaults
 }
 
 /// Validate the checked receiver and place its arguments before the call's own arguments.
@@ -199,25 +204,6 @@ pub fn indexed_associated_type_arguments(
     }
     arguments.extend(type_args.iter().cloned());
     Ok(arguments)
-}
-
-/// Read an applied receiver only when its retained canonical template confirms the owner and arity.
-fn static_owner_arguments(module: &BodyIrModule, target: &NamedCallableTarget) -> Result<Vec<IncanType>, String> {
-    let Some(IncanType::Generic { base, args }) = &target.receiver_type else {
-        return Ok(Vec::new());
-    };
-    for declaration in &module.nominal_declarations {
-        if declaration.template_carrier_name() != *base {
-            continue;
-        }
-        if declaration.type_parameters.len() != args.len() {
-            return Err(format!(
-                "unsupported Body IR static owner type argument arity on {base}"
-            ));
-        }
-        return Ok(args.clone());
-    }
-    Err(format!("unsupported Body IR static receiver {base}"))
 }
 
 /// Incan's list text, `["a", "b"]`, as diagnostics name a binding scope.
@@ -272,17 +258,36 @@ fn validate_instantiation(body: &Body, arguments: &[IncanType]) -> Result<(), St
 
 /// Close checked types and preserve the value ABI of captured callables passed to original generic parameters.
 pub fn instantiate(body: &Body, arguments: &[IncanType], owned_callable_slots: &[i64]) -> Result<Body, String> {
+    instantiate_frame(body, arguments, owned_callable_slots, Body::clone)
+}
+
+/// Close the same checked type bindings without copying the template's executable block into a signature reader.
+pub fn instantiate_declaration(
+    body: &Body,
+    arguments: &[IncanType],
+    owned_callable_slots: &[i64],
+) -> Result<Body, String> {
+    instantiate_frame(body, arguments, owned_callable_slots, Body::declaration_view)
+}
+
+/// Apply substitutions to the selected declaration or executable, preserving the original type and refusal order.
+fn instantiate_frame(
+    body: &Body,
+    arguments: &[IncanType],
+    owned_callable_slots: &[i64],
+    select: impl FnOnce(&Body) -> Body,
+) -> Result<Body, String> {
     validate_instantiation(body, arguments)?;
     let names = &body.type_parameters;
     let storage = callable_storage_arguments(body, arguments, owned_callable_slots)?;
-    let mut result = retain_owned_callable_storage(body, owned_callable_slots, &storage)?;
+    let mut result = select(body);
+    retain_owned_callable_storage(body, &mut result, owned_callable_slots, &storage)?;
     result.trait_default_instantiation = close_trait_environment(&body.trait_default_instantiation, names, arguments)?;
     for local in &mut result.locals {
         local.ty = instantiated_local_type(body, &local.ty, &storage)?;
     }
     for parameter in &mut result.params {
-        *parameter = instantiate_parameter(parameter, names, &storage)?;
-        parameter.ty = source_nominal_storage(&body.named_type_identities, &parameter.ty)?;
+        *parameter = instantiate_declaration_parameter(body, parameter, &storage)?;
     }
     result.return_type = instantiated_result_type(body, &storage)?;
     if crate::generic_callables::borrowed_callable_return_slot(&result).is_some()
@@ -294,15 +299,31 @@ pub fn instantiate(body: &Body, arguments: &[IncanType], owned_callable_slots: &
         );
     }
     close_result_requirements(&mut result, names, &storage)?;
-    let mut name = body.name.clone();
+    result.name = instance_name(&body.name, arguments, owned_callable_slots);
+    Ok(result)
+}
+
+/// Spell an application exactly as its prepared callable owner names the concrete frame.
+pub(crate) fn instance_name(source: &str, arguments: &[IncanType], owned_callable_slots: &[i64]) -> String {
+    let mut name = source.to_owned();
     for argument in arguments {
         name.push_str(&type_component(argument));
     }
     for slot in owned_callable_slots {
         name.push_str(&format!("__owned_callable_{slot}"));
     }
-    result.name = name;
-    Ok(result)
+    name
+}
+
+/// Close one parameter with the same checked nominal and ownership inputs as full frame instantiation.
+pub(crate) fn instantiate_declaration_parameter(
+    body: &Body,
+    parameter: &CallableParam,
+    arguments: &[IncanType],
+) -> Result<CallableParam, String> {
+    let mut resolved = instantiate_parameter(parameter, &body.type_parameters, arguments)?;
+    resolved.ty = source_nominal_storage(&body.named_type_identities, &resolved.ty)?;
+    Ok(resolved)
 }
 
 /// Close a checked local type at its original owner, preserving the diagnostic from full instantiation.
@@ -515,10 +536,15 @@ fn owned_callable_argument(argument: &IncanType) -> Result<IncanType, String> {
 }
 
 /// Preserve selected pointer storage and retain environments only for verified generic owners and their aliases.
-fn retain_owned_callable_storage(original: &Body, slots: &[i64], arguments: &[IncanType]) -> Result<Body, String> {
-    let mut result = retain_pointer_callable_storage(original, arguments)?;
+fn retain_owned_callable_storage(
+    original: &Body,
+    result: &mut Body,
+    slots: &[i64],
+    arguments: &[IncanType],
+) -> Result<(), String> {
+    retain_pointer_callable_storage(original, result, arguments)?;
     if slots.is_empty() {
-        return Ok(result);
+        return Ok(());
     }
     let mut names = Vec::new();
     for slot in slots {
@@ -548,12 +574,11 @@ fn retain_owned_callable_storage(original: &Body, slots: &[i64], arguments: &[In
         retained.closure_holding_return = true;
     }
     result.callable_representation = Some(retained);
-    Ok(result)
+    Ok(())
 }
 
 /// Keep a checked pointer instantiation concrete; environment-capable source parameters retain their shared ABI.
-fn retain_pointer_callable_storage(original: &Body, arguments: &[IncanType]) -> Result<Body, String> {
-    let mut result = original.clone();
+fn retain_pointer_callable_storage(original: &Body, result: &mut Body, arguments: &[IncanType]) -> Result<(), String> {
     let pointers: Vec<LocalId> = original
         .locals
         .iter()
@@ -561,7 +586,7 @@ fn retain_pointer_callable_storage(original: &Body, arguments: &[IncanType]) -> 
         .map(|local| local.id)
         .collect();
     if pointers.is_empty() {
-        return Ok(result);
+        return Ok(());
     }
     let Some(representation) = &result.callable_representation else {
         return Err("unsupported Body IR generic callable without representation facts".into());
@@ -573,7 +598,7 @@ fn retain_pointer_callable_storage(original: &Body, arguments: &[IncanType]) -> 
         retained.closure_holding_return = false;
     }
     result.callable_representation = Some(retained);
-    Ok(result)
+    Ok(())
 }
 
 /// Recognize a generic value's checked pointer argument; an authored callable keeps its environment capability.

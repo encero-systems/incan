@@ -1,0 +1,98 @@
+# behavior: a loop over a mut list input changes each stored item in place
+# expect-stdout:
+#   entries 2 3
+#   rows 3 9 5 9
+#   pairs 1 8
+#   shapes 2 7
+#   board 11 3 4
+#   tables 5
+#   groups true
+
+"""Change every kind of stored item through a loop over a mutable list input."""
+
+
+model Entry:
+    pub rank: int
+
+
+enum Shape:
+    Circle(int)
+    Row(list[int])
+
+
+model Board:
+    pub entries: list[Entry]
+    pub named: dict[str, list[int]]
+
+
+def raised(mut entries: list[Entry]) -> None:
+    """Raise each entry's rank."""
+    for entry in entries:
+        entry.rank = entry.rank + 1
+
+
+def extended(mut rows: list[list[int]]) -> None:
+    """Append to each nested list."""
+    for row in rows:
+        row.append(9)
+
+
+def paired(mut pairs: list[tuple[list[int], int]]) -> None:
+    """Append each tuple's number to its list."""
+    for pair in pairs:
+        pair[0].append(pair[1])
+
+
+def widened(mut shapes: list[Shape]) -> None:
+    """Append to the list that a variant stores."""
+    for shape in shapes:
+        match shape:
+            Shape.Circle(_) => pass
+            Shape.Row(values) => values.append(7)
+
+
+def updated(mut board: Board) -> None:
+    """Change the items of a stored list and a dictionary's list value."""
+    for entry in board.entries:
+        entry.rank += 10
+    for key in ["a"]:
+        board.named[key].append(4)
+
+
+def keyed(mut tables: list[dict[str, int]]) -> None:
+    """Replace a value in each dictionary."""
+    for table in tables:
+        table["k"] = 5
+
+
+def tagged(mut groups: list[set[int]]) -> None:
+    """Add to each set."""
+    for group in groups:
+        group.add(6)
+
+
+def main() -> None:
+    """Print each caller's own storage after the loop changed it."""
+    mut entries = [Entry(rank=1), Entry(rank=2)]
+    raised(entries)
+    println(f"entries {entries[0].rank} {entries[1].rank}")
+    mut rows = [[3], [5]]
+    extended(rows)
+    println(f"rows {rows[0][0]} {rows[0][1]} {rows[1][0]} {rows[1][1]}")
+    mut pairs = [([1], 8)]
+    paired(pairs)
+    println(f"pairs {pairs[0][0][0]} {pairs[0][0][1]}")
+    mut shapes = [Shape.Circle(1), Shape.Row([2])]
+    widened(shapes)
+    match shapes[1]:
+        Shape.Circle(_) => println("shapes unchanged")
+        Shape.Row(values) => println(f"shapes {values[0]} {values[1]}")
+    mut board = Board(entries=[Entry(rank=1)], named={"a": [3]})
+    updated(board)
+    println(f"board {board.entries[0].rank} {board.named['a'][0]} {board.named['a'][1]}")
+    mut tables = [{"k": 1}]
+    keyed(tables)
+    println(f"tables {tables[0]['k']}")
+    mut groups = [{1}]
+    tagged(groups)
+    println(f"groups {6 in groups[0]}")

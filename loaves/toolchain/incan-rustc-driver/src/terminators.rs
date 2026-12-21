@@ -123,7 +123,16 @@ fn call_operand<'tcx>(
     if let Some(owner) = open_owner
         && arguments.has_param()
     {
-        callees::verify_bounds_in(tcx, definition, arguments, TypingEnv::non_body_analysis(tcx, owner))?;
+        let environment = TypingEnv::non_body_analysis(tcx, owner);
+        if let crate::plan::CalleeKind::Instantiated(path, types) = &callee.kind
+            && !definition.is_local()
+        {
+            let plan = crate::adapter::active_plan().map_err(|_| PlanError::UnknownCallee(path.clone()))?;
+            let external = plan.external(tcx, path, types, crate::adapter::ExternalSite::Signature)?;
+            crate::adapter::verify_signature(tcx, definition, arguments, external, None, environment)?;
+        } else {
+            callees::verify_bounds_in(tcx, definition, arguments, environment)?;
+        }
     }
     Ok(mir::Operand::function_handle(
         tcx,
@@ -204,15 +213,12 @@ pub(crate) fn call_instance<'tcx>(
         let definition = callees::resolve(tcx, callee)?;
         if callees::has_const_parameters(tcx, definition) {
             let plan = crate::adapter::active_plan().map_err(|_| PlanError::UnknownCallee("external".into()))?;
-            let external = plan
-                .externals
-                .iter()
-                .find(|external| {
-                    external.type_arguments.as_slice() == types.as_slice()
-                        && external.path == callee_path(callee)
-                        && external.span == callee.span
-                })
-                .ok_or_else(|| PlanError::UnknownCallee(callee_path(callee).into()))?;
+            let external = plan.external(
+                tcx,
+                callee_path(callee),
+                types,
+                crate::adapter::ExternalSite::Call(&callee.span),
+            )?;
             arguments.extend(callees::external_arguments(tcx, definition, external)?.iter());
         } else {
             arguments.extend(callees::arguments(tcx, definition, types)?.iter());
@@ -228,15 +234,9 @@ pub(crate) fn call_instance<'tcx>(
     }
     if let crate::plan::CalleeKind::External(path) = &callee.kind {
         let definition = callees::resolve(tcx, callee)?;
-        if callees::has_const_parameters(tcx, definition) {
+        if callees::has_const_parameters(tcx, definition) || !callees::arity_admits(tcx, definition, 0) {
             let plan = crate::adapter::active_plan().map_err(|_| PlanError::UnknownCallee(path.clone()))?;
-            let external = plan
-                .externals
-                .iter()
-                .find(|external| {
-                    external.path == *path && external.type_arguments.is_empty() && external.span == callee.span
-                })
-                .ok_or_else(|| PlanError::UnknownCallee(path.clone()))?;
+            let external = plan.external(tcx, path, &[], crate::adapter::ExternalSite::Call(&callee.span))?;
             arguments.extend(callees::external_arguments(tcx, definition, external)?.iter());
         } else {
             arguments.extend(callees::arguments(tcx, definition, &[])?.iter());

@@ -30,6 +30,7 @@ from unit_compiler import crate_name, run_compiler
 from rust_units import build_rust, scheduled_unit
 from rust_caller_standard import install_standard_caller
 from standard_native_publication import publish_prepared as publish_standard_native
+from toolchain_native import describe_standard
 from rust_unit_receipts import inspect_caller_plan
 from rust_worker_reply import publish_worker_reply
 from rust_lint import lint_rust
@@ -314,8 +315,16 @@ def dispatch_internal_command(command: str, rest: list[str]) -> bool:
     if command == "--internal-standard-caller":
         finish(command, install_standard_caller(rest))
         return true
-    if command == "--internal-standard-native":
-        match publish_standard_native(rest, open_callables=true):
+    if command == "--internal-describe-standard":
+        if len(rest) != 3:
+            argument_error(command, "expected REPOSITORY PACKAGE PROFILE")
+            return true
+        match describe_standard(Path(rest[0]), rest[1], rest[2], include_crate_name=true):
+            Err(reason) => fail(f"{invoked()} {command}: {reason}", 1)
+            Ok(_) => return true
+        return true
+    if command in ["--internal-standard-native", "--internal-standard-native-closed"]:
+        match publish_standard_native(rest, open_callables=command == "--internal-standard-native"):
             Err(reason) => fail(f"{invoked()} {command}: {reason}", 1)
             Ok(_) => return true
         return true

@@ -131,6 +131,13 @@ pub enum StaticInitializer {
     Linked(Box<LinkedStaticAccessors>),
 }
 
+impl StaticInitializer {
+    /// A literal collection has native guarded storage and an effect-free initializer.
+    pub fn is_literal_collection(&self) -> bool {
+        matches!(self, Self::List(_) | Self::Dict(_) | Self::Set(_))
+    }
+}
+
 /// Producer-selected crate-relative native names for one Loaf static.
 ///
 /// These bindings do not grant Incan visibility. The consumer resolves them in the crate that the declaration's
@@ -193,12 +200,7 @@ impl LinkedStaticAccessors {
             let module = crate::encode_incan_symbol_identity(&stable);
             format!("{LINKED_STATIC_ACCESSOR_PREFIX}initialize_{module}")
         });
-        let guarded = (computed
-            || matches!(
-                declaration.initial,
-                StaticInitializer::List(_) | StaticInitializer::Dict(_)
-            ))
-        .then(|| LinkedStaticGuardAccessors {
+        let guarded = (computed || declaration.initial.is_literal_collection()).then(|| LinkedStaticGuardAccessors {
             force: path("force"),
             with_ref: path("with_ref"),
             with_mut: writable.then(|| path("with_mut")),

@@ -27,15 +27,18 @@ pub def compare_native_macro_load(incan: str, project: Path, header: Header) -> 
 
 
 def check_native_macro_load(incan: str, project: Path, header: Header, trace: Path) -> Result[list[str], str]:
-    """Compile an ordinary Incan program whose selected runtime metadata loads macro libraries before expansion."""
+    """
+    Compile an ordinary Incan program whose selected runtime metadata loads macro libraries before expansion. It
+    expands no macro, and the toolchain ships every macro library it registers, so no contained compiler runs.
+    """
     first = invoke(incan, ["run", "src/main.incn", "--profile", "release"], project, [f"INCAN_ENGINE_TRACE={trace.0}"])?
     failures = compare("interop", header, first, project)
     if len(failures) > 0:
         return Ok(failures + [first.stderr])
-    settled = "native macro compiler settled:"
-    completions = [line for line in trace_lines(trace) if settled in line and " mechanism=" in line]
-    if len(completions) != 1:
-        return Ok([f"expected one contained compiler completion, found {len(completions)}"])
+    started = "native macro compiler started:"
+    completions = [line for line in trace_lines(trace) if started in line]
+    if len(completions) != 0:
+        return Ok([f"expected no contained compiler, found {len(completions)}"])
     return Ok([])
 
 

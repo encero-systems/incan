@@ -26,16 +26,19 @@ impl TypeChecker {
         }
     }
 
-    /// Normalize a tuple index (supports negative indices) and emit bounds errors.
-    pub(super) fn resolve_tuple_index(&mut self, raw_idx: i64, len: usize, span: Span) -> Option<usize> {
-        let position = if raw_idx < 0 {
-            // A negative index counts back from the end, so `-1` names the last element.
-            usize::try_from(raw_idx.unsigned_abs())
-                .ok()
-                .and_then(|back| len.checked_sub(back))
+    /// Find the element a tuple index names. A negative index counts back from the end, so `-1` names the last one.
+    pub(crate) fn tuple_position(raw_idx: i64, len: usize) -> Option<usize> {
+        if raw_idx < 0 {
+            let back = usize::try_from(raw_idx.unsigned_abs()).ok()?;
+            len.checked_sub(back)
         } else {
             usize::try_from(raw_idx).ok().filter(|&position| position < len)
-        };
+        }
+    }
+
+    /// Normalize a tuple index (supports negative indices) and emit bounds errors.
+    pub(super) fn resolve_tuple_index(&mut self, raw_idx: i64, len: usize, span: Span) -> Option<usize> {
+        let position = Self::tuple_position(raw_idx, len);
         if position.is_none() {
             self.errors.push(errors::tuple_index_out_of_bounds(raw_idx, len, span));
         }

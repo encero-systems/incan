@@ -1,13 +1,11 @@
 //! Consume checker-selected list items through the standard concrete Vec iterator, without Clone or eager polling.
 
 use incan_mir_plan_native::{
-    BinaryOp, CalleeKind, Carrier, Constant, ExternalFunction, Operand, Place, PlanType, Projection, RvalueKind,
-    SourceSpan, TerminatorKind, assign as plan_assign, carrier_index,
+    BinaryOp, Carrier, Constant, EnumDeclaration, ExternalFunction, ListLeaf, Operand, Place, PlanType, Projection,
+    RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign, carrier_index,
 };
 
-use crate::frame::{
-    Builder, drop_owned, exhaust_loop, forget_owned, literal, place_type, read_place, temporary, terminate_call,
-};
+use crate::frame::{Builder, drop_owned, exhaust_loop, forget_owned, literal, place_type, read_place, temporary};
 use crate::lists::list_element;
 use crate::plan_indices::plan_index;
 
@@ -17,31 +15,28 @@ pub fn is_owned_list_iterator(ty: &PlanType) -> bool {
 }
 
 /// Call the public native trait with its exact concrete Self and metadata-validated signature.
-#[allow(clippy::too_many_arguments)] // One argument per part of the native call; the Incan helper takes the same eight.
 fn iterator_call(
     builder: &mut Builder,
-    path: &str,
-    owner: PlanType,
-    parameters: Vec<PlanType>,
-    result: PlanType,
+    declaration: ExternalFunction,
     arguments: Vec<Operand>,
     output: Place,
-    span: &SourceSpan,
-) {
-    builder.externals.push(ExternalFunction {
-        path: path.to_owned(),
-        type_arguments: vec![owner.clone()],
-        parameters,
-        return_type: result,
+) -> Result<(), String> {
+    let span = declaration.span.clone();
+    builder
+        .claim_declared(declaration, &span)?
+        .emit_unowned(builder, arguments, output, &span)
+}
+
+/// Declare the same Vec-to-iterator conversion before checking or emitting its owned move.
+pub(crate) fn list_iterator_start(leaf: &ListLeaf, depth: i64, span: &SourceSpan) -> ExternalFunction {
+    let source = PlanType::List(leaf.clone(), depth);
+    ExternalFunction {
+        path: "core::iter::IntoIterator::into_iter".into(),
+        type_arguments: vec![source.clone()],
+        parameters: vec![source],
+        return_type: PlanType::ListIntoIter(leaf.clone(), depth),
         span: span.clone(),
-    });
-    terminate_call(
-        builder,
-        CalleeKind::Instantiated(path.to_owned(), vec![owner]),
-        arguments,
-        output,
-        span,
-    );
+    }
 }
 
 /// Move an owned checked list into IntoIter; a caller-owned reference remains refused rather than cloned.
@@ -61,21 +56,17 @@ pub fn initialize_owned_list_iterator(
     }
     iterator_call(
         builder,
-        "core::iter::IntoIterator::into_iter",
-        source_type.clone(),
-        vec![source_type],
-        target_type.clone(),
+        list_iterator_start(leaf, *depth, span),
         vec![read_place(source.clone(), true, span)],
         target.clone(),
-        span,
-    );
+    )?;
     builder.owned.push(target.local);
     Ok(())
 }
 
 /// Use the retained standard Option layout for Iterator::next's checked item type.
-fn iterator_poll_type(builder: &Builder, element: &PlanType) -> Result<PlanType, String> {
-    for (index, carrier) in builder.intrinsics.iter().enumerate() {
+fn iterator_poll_type(intrinsics: &[EnumDeclaration], element: &PlanType) -> Result<PlanType, String> {
+    for (index, carrier) in intrinsics.iter().enumerate() {
         if carrier.carrier == Carrier::Option
             && carrier.variants.len() == 2
             && carrier.variants[1].fields.len() == 1
@@ -85,6 +76,22 @@ fn iterator_poll_type(builder: &Builder, element: &PlanType) -> Result<PlanType,
         }
     }
     Err("unsupported Body IR consuming iteration without retained Option output".into())
+}
+
+/// Declare the concrete iterator Self and its checked Option result without reading the cursor.
+pub(crate) fn list_iterator_next(
+    leaf: &ListLeaf,
+    depth: i64,
+    intrinsics: &[EnumDeclaration],
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    Ok(ExternalFunction {
+        path: "core::iter::Iterator::next".into(),
+        type_arguments: vec![PlanType::ListIntoIter(leaf.clone(), depth)],
+        parameters: vec![PlanType::ListIntoIterMutRef(leaf.clone(), depth)],
+        return_type: iterator_poll_type(intrinsics, &list_element(leaf, depth))?,
+        span: span.clone(),
+    })
 }
 
 /// Move one Some payload into the loop item, or take its existing exit on None; remaining items stay owned.
@@ -101,26 +108,20 @@ pub fn owned_list_next(
     if place_type(&builder.locals, target) != element {
         return Err("unsupported Body IR consuming iteration item layout".into());
     }
-    let iterator_type = PlanType::ListIntoIter(leaf.clone(), depth);
-    let reference_type = PlanType::ListIntoIterMutRef(leaf, depth);
-    let reference = temporary(builder, reference_type.clone(), span);
+    let declaration = list_iterator_next(&leaf, depth, &builder.intrinsics, span)?;
+    let reference = temporary(builder, declaration.parameters[0].clone(), span);
     builder.emit(plan_assign(
         reference.clone(),
         RvalueKind::MutBorrow(receiver.clone()),
         span,
     ));
-    let poll_type = iterator_poll_type(builder, &element)?;
-    let poll = temporary(builder, poll_type.clone(), span);
+    let poll = temporary(builder, declaration.return_type.clone(), span);
     iterator_call(
         builder,
-        "core::iter::Iterator::next",
-        iterator_type,
-        vec![reference_type],
-        poll_type,
+        declaration,
         vec![read_place(reference, true, span)],
         poll.clone(),
-        span,
-    );
+    )?;
     builder.owned.push(poll.local);
     let raw = temporary(builder, PlanType::EnumTag, span);
     let tag = temporary(builder, PlanType::Int, span);

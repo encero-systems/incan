@@ -260,10 +260,19 @@ fn finalization_matches_every_carried_frame_before_reusing_capture() -> Result<(
     assert_eq!(names, vec!["helper".to_owned()]);
     assert!(placed == positioned_product(&product, &nodes, "positions.incn", 10, &mut Vec::new())?);
     let finalize = |reused: bool, frames: &[Function]| {
-        finalized_plan_product(&text, &key, &function, reused, Vec::new(), &nodes, &captured, |names| {
-            assert_eq!(names, ["helper"]);
-            Ok(frames.to_vec())
-        })
+        finalized_plan_product(
+            Some(&text),
+            &key,
+            &function,
+            reused,
+            Vec::new(),
+            &nodes,
+            &captured,
+            |names| {
+                assert_eq!(names, ["helper"]);
+                Ok(frames.iter().collect())
+            },
+        )
         .map(|product| product.replacement)
     };
     assert!(finalize(false, &[frame.clone()])?.is_none());

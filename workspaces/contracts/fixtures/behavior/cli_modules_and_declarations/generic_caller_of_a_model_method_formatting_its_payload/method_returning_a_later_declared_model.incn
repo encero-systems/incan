@@ -1,5 +1,8 @@
 # Former case method_returning_a_later_declared_model: a method returning a model declared later in the file gives the call site that model's fields
 
+from std.primitives.crumb.typed_schema import RowCompatibility
+
+
 model Maker:
     def make(self) -> Made:
         return Made(x=1)
@@ -9,5 +12,27 @@ model Made:
     x: int
 
 
+model Holder[T]:
+    """Keep a model alongside a generic value."""
+
+    token: T
+    stored: Made
+
+    def copy_stored(self) -> Made:
+        """Return the stored model while the holder remains usable."""
+        return self.stored
+
+
+def checked_value[T](value: T, compatibility: RowCompatibility = RowCompatibility.create()) -> T:
+    """Return the value while the caller owns the selected compatibility state."""
+    return value
+
+
 pub def main() -> None:
+    """Read both a newly built model and a model copied from a generic receiver."""
     println(Maker().make().x)
+    holder = Holder(token="key", stored=Made(x=5))
+    assert holder.copy_stored().x == 5
+    assert holder.copy_stored().x == 5
+    assert checked_value[int](7) == 7
+    assert checked_value[int](8, RowCompatibility.create()) == 8

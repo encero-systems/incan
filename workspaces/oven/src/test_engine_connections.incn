@@ -176,7 +176,7 @@ def compile_macro_revisions(binary: str, source: Path, store: Path, trace: Path)
         assert len(staging) == 1
         exchange = staging[0]
         inputs = io_result(exchange.joinpath("in").iterdir())?
-        assert sorted([path.name() for path in inputs]) == ["frames", "objects"]
+        assert sorted([path.name() for path in inputs]) == ["checked-frames", "frames", "objects"]
         for member in ["tmp", "products", "report"]:
             assert len(io_result(exchange.joinpath("out").joinpath(member).iterdir())?) == 0
         assert not exchange.joinpath("out/compiler.stdout").exists()

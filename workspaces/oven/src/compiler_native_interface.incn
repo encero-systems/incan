@@ -13,8 +13,8 @@ from graph_read_demands import note_graph_demand
 from unit import UnitDescription
 
 const FAMILY: str = "incan.engine.native-interface/1"
-const INDEX: str = "native-interface.parts"
-const PART: str = ".interface-part"
+pub const INDEX: str = "native-interface.parts"
+pub const PART: str = ".interface-part"
 
 
 pub model SelectedInterface:
@@ -96,7 +96,7 @@ pub model SelectedInterface:
             None => return Err("native interface index selects a missing part")
 
 
-def index_parts(encoded: bytes) -> Result[Dict[str, str], str]:
+pub def index_parts(encoded: bytes) -> Result[Dict[str, str], str]:
     """Admit canonical part identifiers before using them as store keys and report file names."""
     if len(encoded) == 0:
         return Ok({})

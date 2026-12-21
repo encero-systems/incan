@@ -1,8 +1,8 @@
 //! Construct models, enum variants and tuples from checked aggregates, with their retained field order and ownership.
 
 use incan_mir_plan_native::{
-    CalleeKind, ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind, TupleElement,
-    Unwind, assign as plan_assign, tuple_element_type,
+    ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind, TupleElement, Unwind,
+    assign as plan_assign, tuple_element_type,
 };
 use incan_semantics_core::body_ir::{
     AggregateKind, ArgumentBinding, ArgumentElement, BodyIrModule, Constant as SourceConstant, NominalDeclaration,
@@ -18,9 +18,9 @@ use crate::enums::variant_index;
 use crate::explicit_arguments::reference_contract;
 use crate::formatting::{display_operand, lower_format};
 use crate::frame::{
-    Builder, cleanup_exit, forget_owned, place_type, read_place, temporary, terminate_call, track_rvalue_moves,
-    value_type,
+    Builder, cleanup_exit, forget_owned, place_type, read_place, temporary, track_rvalue_moves, value_type,
 };
+use crate::helper_sites::HelperSite;
 use crate::layout_types::{native_source_type, stored_field_type};
 use crate::list_values::value_operand;
 use crate::models::constructor_index;
@@ -48,7 +48,7 @@ pub fn checked_aggregate(
                 return Err("invalid Body IR enum constructor payload count".into());
             }
             let mut operands = Vec::with_capacity(elements.len());
-            for (element, field_type) in elements.iter().zip(&fields) {
+            for (slot, (element, field_type)) in elements.iter().zip(&fields).enumerate() {
                 let Some(value) = element.as_one() else {
                     return Err("unsupported Body IR spread enum payload".into());
                 };
@@ -67,7 +67,9 @@ pub fn checked_aggregate(
                 } else if ty == PlanType::FrozenStr {
                     operands.push(frozen_operand(builder, value, span)?);
                 } else {
-                    operands.push(boundary_operand(builder, value, &ty, span)?);
+                    operands.push(builder.at_helper_site(HelperSite::Input(slot), |builder| {
+                        boundary_operand(builder, value, &ty, span)
+                    })?);
                 }
             }
             Ok(RvalueKind::Enum(plan_index(owner), plan_index(variant), operands))
@@ -190,7 +192,9 @@ fn tuple_value(
         };
         let declared = element_types.get(slot);
         if let Some(field @ (TupleElement::Closure(_) | TupleElement::ExclusiveClosure(_))) = declared {
-            operands.push(carrier_payload(builder, value, &tuple_element_type(field), span)?);
+            operands.push(builder.at_helper_site(HelperSite::Input(slot), |builder| {
+                carrier_payload(builder, value, &tuple_element_type(field), span)
+            })?);
             continue;
         }
         // A tuple carrying a view holds the view's loan in its reference element.
@@ -210,7 +214,9 @@ fn tuple_value(
                     TupleElement::FunctionPointer(_) | TupleElement::Parameter(..) | TupleElement::Applied(..)
                 ))
         {
-            operands.push(boundary_operand(builder, value, &tuple_element_type(field), span)?);
+            operands.push(builder.at_helper_site(HelperSite::Input(slot), |builder| {
+                boundary_operand(builder, value, &tuple_element_type(field), span)
+            })?);
             continue;
         }
         if let Some(TupleElement::FrozenStr) = declared {
@@ -220,7 +226,7 @@ fn tuple_value(
         let owns_text = declared.is_some_and(|field| tuple_element_type(field) == PlanType::String);
         match value {
             SourceOperand::Constant(SourceConstant::Str(text)) => {
-                operands.push(read_place(owned_literal(builder, text, span), true, span));
+                operands.push(read_place(owned_literal(builder, text, span)?, true, span));
             }
             SourceOperand::Constant(_) => {
                 let operand = scalar_operand(builder, value, span)?;
@@ -269,7 +275,9 @@ fn model_field_operands(
     let mut operands = Vec::with_capacity(elements.len());
     for (slot, element) in elements.iter().enumerate() {
         match element.as_one() {
-            Some(value) => operands.push(model_field_operand(builder, index, slot, value, span)?),
+            Some(value) => operands.push(builder.at_helper_site(HelperSite::Input(slot), |builder| {
+                model_field_operand(builder, index, slot, value, span)
+            })?),
             None => return Err("unsupported Body IR spread model field".into()),
         }
     }
@@ -316,12 +324,10 @@ fn materialize_field(
         let text = display_operand(builder, value, span)?;
         return Ok(read_place(text, true, span));
     }
-    if let PlanType::Boxed(referent) = field_type
-        && let Some(inner) = referent.first()
-    {
+    if let Some(inner) = boxed_field_referent(field_type) {
         let operand = boundary_operand(builder, value, inner, span)?;
         let stored = coerce_numeric_operand(builder, operand, inner, span)?;
-        return Ok(boxed_operand(builder, stored, inner.clone(), span));
+        return boxed_operand(builder, stored, inner.clone(), span);
     }
     let operand = model_field_boundary(builder, value, declaration, slot, field_type, span)?;
     // Generic inference has already selected this field's carrier; retain its widening just as a call slot does.
@@ -345,27 +351,39 @@ fn model_field_boundary(
     })
 }
 
-/// Move a checked field value onto the heap for a boxed class field, as `Box::new` does.
-fn boxed_operand(builder: &mut Builder, value: Operand, referent: PlanType, span: &SourceSpan) -> Operand {
-    let path = "std::boxed::Box::new";
-    let boxed = PlanType::Boxed(vec![referent.clone()]);
-    builder.externals.push(ExternalFunction {
-        path: path.to_string(),
+/// Lend the one checked field value stored inside the recursive field's native box.
+pub(crate) fn boxed_field_referent(field: &PlanType) -> Option<&PlanType> {
+    match field {
+        PlanType::Boxed(fields) if fields.len() == 1 => fields.first(),
+        _ => None,
+    }
+}
+
+/// Close the exact native allocation shared by a recursive field and a stored callable adopter.
+pub(crate) fn box_value_declaration(referent: PlanType, span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path: "std::boxed::Box::new".into(),
         type_arguments: vec![referent.clone()],
         parameters: vec![referent.clone()],
-        return_type: boxed.clone(),
+        return_type: PlanType::Boxed(vec![referent]),
         span: span.clone(),
-    });
-    let destination = temporary(builder, boxed, span);
-    terminate_call(
-        builder,
-        CalleeKind::Instantiated(path.to_string(), vec![referent]),
-        vec![value],
-        destination.clone(),
-        span,
-    );
+    }
+}
+
+/// Move a checked field value onto the heap for a boxed class field, as `Box::new` does.
+fn boxed_operand(
+    builder: &mut Builder,
+    value: Operand,
+    referent: PlanType,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    let declaration = box_value_declaration(referent, span);
+    let destination = temporary(builder, declaration.return_type.clone(), span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit_unowned(builder, vec![value], destination.clone(), span)?;
     builder.owned.push(destination.local);
-    read_place(destination, true, span)
+    Ok(read_place(destination, true, span))
 }
 
 /// Replace a projected string after evaluating its new value, retaining the containing owner or borrowed slot.
@@ -375,13 +393,19 @@ pub fn lower_string_field_assignment(
     value: &Rvalue,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    // The text temporary is reserved before a displayed value selects its own storage, as the reference reserves it.
-    let mut replacement = temporary(builder, PlanType::String, span);
-    match value {
-        Rvalue::Use(operand) => replacement = display_operand(builder, operand, span)?,
-        Rvalue::Format(parts) => lower_format(builder, replacement.clone(), parts, span)?,
+    let replacement = match value {
+        Rvalue::Use(operand) => {
+            // Reserve the reference slot before display selects its own storage.
+            let _slot = temporary(builder, PlanType::String, span);
+            display_operand(builder, operand, span)?
+        }
+        Rvalue::Format(parts) => {
+            let slot = temporary(builder, PlanType::String, span);
+            lower_format(builder, slot.clone(), parts, span)?;
+            slot
+        }
         _ => return Err("unsupported Body IR string field Rvalue outside formatting".into()),
-    }
+    };
     let continuation = builder.new_block(span);
     let cleanup = cleanup_exit(builder, span);
     builder.finish(

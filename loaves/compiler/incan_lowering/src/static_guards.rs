@@ -1,12 +1,13 @@
 //! Reads that run under a guarded static's storage lock (RFC 052) and let only their own result leave it: one field
 //! copied out of a model static, or one read-only collection operation on a static's dictionary or set; and one
-//! collection mutation under a dictionary static’s exclusive guard.
+//! collection mutation under a set or dictionary static’s exclusive guard.
 //!
 //! A read never loads a snapshot of the whole stored value. Its operands are evaluated before the accessor takes the
 //! shared guard, as every guarded accessor's are, and its result is an owned local of the reading frame, so a later
 //! write of the static cannot change a value already read.
 
-use incan_lang::lang::derives::DeriveId;
+use incan_lang::lang::surface::dict_methods::DictMethodId;
+use incan_lang::lang::surface::methods::CLEAR;
 use incan_mir_plan_native::{
     Callee, CalleeKind, ExternalFunction, FieldProjection, Function, Local, Operand, Parameter, Place, PlanType,
     Projection, RvalueKind, SourceSpan, TerminatorKind, Unwind, assign as plan_assign, block as plan_block,
@@ -15,20 +16,20 @@ use incan_mir_plan_native::{
 use incan_semantics_core::body_ir::{ArgumentElement, GlobalPlace, Operand as SourceOperand, OwnershipFact, PlaceElem};
 
 use crate::collections::{
-    collection_arguments, collection_name, collection_reference, declare_collection_runtime,
-    dictionary_index_formatter, is_owned_collection, owned_runtime_operand,
+    collection_declaration, collection_insert_declaration, collection_reference, is_owned_collection,
+    owned_runtime_operand,
 };
 use crate::computed_statics::{
     guarded_static_call, has_native_static_cell, initialize_module_statics, is_computed_static, static_owner,
 };
-use crate::decls::{has_derive, static_slot};
+use crate::decls::static_slot;
 use crate::frame::{Builder, read_place, temporary, terminate_call};
-use crate::lists::list_element;
 use crate::models::field_path;
 use crate::plan_indices::plan_index;
 use crate::static_storage::{snapshot_owns, static_carrier};
 
 /// How a guarded accessor takes one field's value out of the borrowed static.
+#[derive(Clone)]
 pub enum FieldCopy {
     /// A plain value, copied out of its place.
     Copy,
@@ -36,99 +37,14 @@ pub enum FieldCopy {
     Clone { reference: PlanType, callee: CalleeKind },
 }
 
-/// Select how a field of type `result` is copied under the guard, declaring the runtime clone it calls; None for a
-/// carrier this route does not copy. Intrinsic carriers use the native Clone of their concrete payload layout.
-pub fn field_copy(builder: &mut Builder, result: &PlanType, span: &SourceSpan) -> Result<Option<FieldCopy>, String> {
-    if !snapshot_owns(result) {
-        return Ok(Some(FieldCopy::Copy));
+/// Name a field copier by its stable static and statement identities and its checked field path.
+pub(crate) fn field_copy_name(owner: &str, suffix: &str, fields: impl IntoIterator<Item = impl AsRef<str>>) -> String {
+    let mut name = format!("{owner}__incan_static_field{suffix}");
+    for field in fields {
+        name.push('_');
+        name.push_str(&hex::encode(field.as_ref()));
     }
-    let (reference, callee) = match result {
-        PlanType::String => {
-            let path = "incan_native_runtime::clone_text";
-            declare(builder, path, Vec::new(), vec![PlanType::StringRef], result, span);
-            (PlanType::StringRef, CalleeKind::External(path.into()))
-        }
-        PlanType::Enum(index, name) => {
-            if usize::try_from(*index)
-                .ok()
-                .and_then(|slot| builder.enums().get(slot))
-                .is_some_and(|declaration| {
-                    declaration.native_item.is_empty() && !has_derive(&declaration.derives, DeriveId::Clone)
-                })
-            {
-                return Ok(None);
-            }
-            let reference = PlanType::EnumRef(*index, name.clone());
-            let path = "core::clone::Clone::clone";
-            declare(
-                builder,
-                path,
-                vec![result.clone()],
-                vec![reference.clone()],
-                result,
-                span,
-            );
-            (reference, CalleeKind::Instantiated(path.into(), vec![result.clone()]))
-        }
-        PlanType::Tuple(elements) => {
-            let reference = PlanType::TupleRef(elements.clone());
-            let path = "core::clone::Clone::clone";
-            declare(
-                builder,
-                path,
-                vec![result.clone()],
-                vec![reference.clone()],
-                result,
-                span,
-            );
-            (reference, CalleeKind::Instantiated(path.into(), vec![result.clone()]))
-        }
-        PlanType::Model(index, name) => (
-            PlanType::ModelRef(*index, name.clone()),
-            CalleeKind::CloneModel(*index, name.clone()),
-        ),
-        PlanType::List(leaf, depth) => {
-            let reference = PlanType::ListRef(leaf.clone(), *depth);
-            let path = "incan_native_runtime::clone_list";
-            let element = list_element(leaf, *depth);
-            declare(
-                builder,
-                path,
-                vec![element.clone()],
-                vec![reference.clone()],
-                result,
-                span,
-            );
-            (reference, CalleeKind::Instantiated(path.into(), vec![element]))
-        }
-        PlanType::Dict(..) | PlanType::Set(..) => {
-            let reference = collection_reference(result, false);
-            let path = format!("incan_native_runtime::{}", collection_name(result, "clone")?);
-            let arguments = collection_arguments(result);
-            declare(builder, &path, arguments.clone(), vec![reference.clone()], result, span);
-            (reference, CalleeKind::Instantiated(path, arguments))
-        }
-        _ => return Ok(None),
-    };
-    Ok(Some(FieldCopy::Clone { reference, callee }))
-}
-
-/// Declare one external a guarded accessor calls.
-fn declare(
-    builder: &mut Builder,
-    path: &str,
-    type_arguments: Vec<PlanType>,
-    parameters: Vec<PlanType>,
-    result: &PlanType,
-    span: &SourceSpan,
-) {
-    builder.externals.push(ExternalFunction {
-        path: path.into(),
-        type_arguments,
-        parameters,
-        return_type: result.clone(),
-        span: span.clone(),
-    });
+    name
 }
 
 /// Copy the selected field, or the whole receiver when the path is empty, while the guard is held.
@@ -200,6 +116,11 @@ impl GuardedCollection {
     }
 }
 
+/// Identify an owned hash carrier whose static cell can lend it under its guard.
+pub(crate) fn has_guarded_hash_storage(ty: &PlanType) -> bool {
+    matches!(ty, PlanType::Dict(..) | PlanType::Set(_))
+}
+
 /// Resolve the guarded receiver of a read-only hashed collection call: the static itself or one of its model fields.
 pub fn guarded_collection(
     builder: &Builder,
@@ -223,7 +144,7 @@ pub fn guarded_collection(
     }
     let ty = static_carrier(builder, global)?;
     if read.place.projection.is_empty() {
-        return Ok(matches!(ty, PlanType::Dict(..) | PlanType::Set(_)).then(|| GuardedCollection::at_root(slot, ty)));
+        return Ok(has_guarded_hash_storage(&ty).then(|| GuardedCollection::at_root(slot, ty)));
     }
     let PlanType::Model(index, name) = &ty else {
         return Ok(None);
@@ -236,7 +157,7 @@ pub fn guarded_collection(
     let Some(last) = fields.last() else {
         return Ok(None);
     };
-    if fields.iter().any(|field| field.variant >= 0) || !matches!(last.ty, PlanType::Dict(..) | PlanType::Set(..)) {
+    if fields.iter().any(|field| field.variant >= 0) || !has_guarded_hash_storage(&last.ty) {
         return Ok(None);
     }
     Ok(Some(GuardedCollection {
@@ -268,7 +189,7 @@ pub fn guarded_collection_call(
 ) -> Result<(), String> {
     let GuardedOperation {
         operation,
-        mut parameters,
+        parameters,
         result,
         operands,
     } = request;
@@ -282,26 +203,24 @@ pub fn guarded_collection_call(
             None => return Err("unsupported Body IR collection runtime argument coercion".into()),
         }
     }
-    if let Some((parameter, formatter)) = dictionary_index_formatter(builder, &receiver.collection, operation, span)? {
-        parameters.push(parameter);
-        admitted.push(formatter);
-    }
     let reference = collection_reference(&receiver.collection, false);
-    let mut declared = vec![reference.clone()];
-    declared.extend(parameters.iter().cloned());
-    let callee = declare_collection_runtime(builder, &receiver.collection, operation, declared, result.clone(), span)?;
-    let name = format!(
-        "{}__incan_static_call_{}_{}",
-        builder.name,
-        receiver.slot,
-        builder.synthesized.len()
+    let native = guarded_collection_declaration(&receiver.collection, operation, &parameters, &result, span)?;
+    admitted.extend(crate::dictionary_key_text::dictionary_key_text(builder, &native, span)?);
+    let name = GuardedReadSignature::name(&builder.name, &builder.static_helper_suffix(receiver.slot));
+    let signature = GuardedReadSignature::new(
+        name.clone(),
+        receiver.root.clone(),
+        &native.parameters[1..],
+        result.clone(),
+        span,
     );
-    let accessor = collection_accessor(&name, receiver, reference, callee, &parameters, &result, span);
+    let callee = builder.claim_declared(native, span)?.callee(builder);
+    let accessor = collection_accessor(signature, receiver, reference, callee);
     builder.synthesized.push(accessor);
     let declaration = &builder.program.statics[receiver.slot];
     if operation != "get" && is_computed_static(declaration) {
         let owner_module = static_owner(declaration);
-        initialize_module_statics(builder, &owner_module, span);
+        initialize_module_statics(builder, &owner_module, span)?;
     }
     let local = destination.local;
     let callee = guarded_static_call(builder, receiver.slot, name, false)?;
@@ -312,22 +231,124 @@ pub fn guarded_collection_call(
     Ok(())
 }
 
-/// Call the runtime operation on a guarded collection, borrowing a field when the collection is nested in its cell.
-fn collection_accessor(
-    name: &str,
-    receiver: &GuardedCollection,
-    reference: PlanType,
-    callee: CalleeKind,
+/// Declare the native collection operation forwarded by both the guard header and emitted helper.
+pub(crate) fn guarded_collection_declaration(
+    collection: &PlanType,
+    operation: &str,
     inputs: &[PlanType],
     result: &PlanType,
     span: &SourceSpan,
-) -> Function {
-    let mut parameters = vec![parameter("__incan_receiver", &receiver.root, span)];
-    let mut locals = vec![local(result, span), local(&receiver.root, span)];
-    for (index, input) in inputs.iter().enumerate() {
-        parameters.push(parameter(&format!("__incan_argument_{index}"), input, span));
-        locals.push(local(input, span));
+) -> Result<ExternalFunction, String> {
+    let parameters = std::iter::once(collection_reference(collection, false))
+        .chain(inputs.iter().cloned())
+        .collect();
+    crate::collections::collection_declaration(collection, operation, parameters, result.clone(), span)
+}
+
+/// The copy a field copier's declaration selected, with the native declaration the copy calls, if any.
+#[derive(Clone)]
+pub(crate) struct DeclaredFieldCopy {
+    pub(crate) copy: FieldCopy,
+    pub(crate) declaration: Option<ExternalFunction>,
+}
+
+impl DeclaredFieldCopy {
+    /// Name the callee of the native copy this declaration selected. A plain copy or a model's own clone calls no
+    /// native declaration.
+    pub(crate) fn claim(self, builder: &mut Builder, span: &SourceSpan) -> Result<FieldCopy, String> {
+        match (self.copy, self.declaration) {
+            (FieldCopy::Clone { reference, .. }, Some(declaration)) => Ok(FieldCopy::Clone {
+                reference,
+                callee: builder.claim_declared(declaration, span)?.callee(builder),
+            }),
+            (copy, None) => Ok(copy),
+            (FieldCopy::Copy, Some(_)) => Err("checked static field copy declares a call it does not make".into()),
+        }
     }
+}
+
+/// The helper signature fixed by a checked guarded read.
+pub(crate) struct GuardedReadSignature {
+    pub(crate) name: String,
+    pub(crate) parameters: Vec<Parameter>,
+    pub(crate) result: PlanType,
+    pub(crate) span: SourceSpan,
+}
+
+impl GuardedReadSignature {
+    /// Match the exact name the caller's guarded read will publish.
+    pub(crate) fn name(owner: &str, suffix: &str) -> String {
+        format!("{owner}__incan_static_call{suffix}")
+    }
+
+    /// Declare the checked root loan followed by the forwarded operation inputs.
+    pub(crate) fn new(name: String, root: PlanType, inputs: &[PlanType], result: PlanType, span: &SourceSpan) -> Self {
+        let parameters = std::iter::once(parameter("__incan_receiver", &root, span))
+            .chain(
+                inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, input)| parameter(&format!("__incan_argument_{index}"), input, span)),
+            )
+            .collect();
+        Self {
+            name,
+            parameters,
+            result,
+            span: span.clone(),
+        }
+    }
+
+    /// Identify the reader by its native owner and the dictionary supplying its receiver and key ABI.
+    pub(crate) fn dictionary_entry_name(owner: &str, binding: &str) -> String {
+        format!("{owner}__incan_static_entry{binding}")
+    }
+
+    /// Name the guarded observer and declare its root loan followed by its already evaluated inputs.
+    pub(crate) fn observation(
+        owner: &str,
+        suffix: &str,
+        root: PlanType,
+        inputs: impl IntoIterator<Item = PlanType>,
+        result: PlanType,
+        span: &SourceSpan,
+    ) -> Self {
+        let parameters = std::iter::once(root)
+            .chain(inputs)
+            .enumerate()
+            .map(|(index, ty)| Parameter {
+                name: format!("__incan_input_{index}"),
+                ty,
+                span: span.clone(),
+            })
+            .collect();
+        Self {
+            name: format!("{owner}__incan_static_observation{suffix}"),
+            parameters,
+            result,
+            span: span.clone(),
+        }
+    }
+}
+
+/// Emit the accessor for the exact prepared root and forward the operation's inputs after borrowing the selected field.
+fn collection_accessor(
+    signature: GuardedReadSignature,
+    receiver: &GuardedCollection,
+    reference: PlanType,
+    callee: CalleeKind,
+) -> Function {
+    let GuardedReadSignature {
+        name,
+        parameters,
+        result,
+        span,
+        ..
+    } = signature;
+    let span = &span;
+    let mut locals = std::iter::once(local(&result, span))
+        .chain(parameters.iter().map(|parameter| local(&parameter.ty, span)))
+        .collect::<Vec<_>>();
     let mut statements = Vec::new();
     let collection = if receiver.fields.is_empty() {
         plan_place(1, span)
@@ -343,17 +364,17 @@ fn collection_accessor(
         borrowed
     };
     let mut arguments = vec![read_place(collection, false, span)];
-    for (index, input) in inputs.iter().enumerate() {
+    for (index, input) in parameters.iter().skip(1).enumerate() {
         arguments.push(read_place(
             plan_place(plan_index(index) + 2, span),
-            snapshot_owns(input),
+            snapshot_owns(&input.ty),
             span,
         ));
     }
     Function::new(
-        name.to_string(),
+        name,
         parameters,
-        result.clone(),
+        result,
         locals,
         vec![
             plan_block(statements, call(callee, arguments, span), span),
@@ -396,63 +417,79 @@ pub fn guarded_hashed_receiver(
     guarded_hashed_static(builder, global)
 }
 
-/// Insert evaluated elements into a set or dictionary static in place under its exclusive guard.
-pub fn guarded_insert(
-    builder: &mut Builder,
-    slot: usize,
-    ty: &PlanType,
-    operands: Vec<Operand>,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    let types = collection_arguments(ty);
-    if types.len() != operands.len() {
-        return Err("unsupported Body IR guarded collection insert arity".into());
-    }
-    let mut admitted = Vec::with_capacity(operands.len());
-    for (operand, parameter) in operands.into_iter().zip(&types) {
-        match owned_runtime_operand(builder, operand, parameter, span)? {
-            Some(operand) => admitted.push(operand),
-            None => return Err("unsupported Body IR collection element coercion".into()),
+/// Native mutations shared by the checked declaration table and guarded hash emission.
+#[derive(Clone, Copy)]
+pub(crate) enum GuardedHashMutation {
+    /// Insert the selected element or key/value pair.
+    Insert,
+    /// Remove every entry.
+    Clear,
+}
+
+impl GuardedHashMutation {
+    /// Declare the native ABI used inside the selected static's exclusive guard.
+    pub(crate) fn declare(self, ty: &PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
+        match self {
+            Self::Insert => collection_insert_declaration(ty, span),
+            Self::Clear => {
+                collection_declaration(ty, CLEAR, vec![collection_reference(ty, true)], PlanType::Unit, span)
+            }
         }
     }
-    guarded_hashed_write(builder, slot, ty, "insert", &types, admitted, span)
-}
 
-/// Mutate a set or dictionary static by forwarding evaluated operands under its exclusive guard.
-#[allow(clippy::too_many_arguments)] // The selected cell, runtime operation and its typed operands.
-pub fn guarded_hashed_write(
-    builder: &mut Builder,
-    slot: usize,
-    ty: &PlanType,
-    operation: &str,
-    types: &[PlanType],
-    operands: Vec<Operand>,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    let reference = collection_reference(ty, true);
-    let mut declared = vec![reference.clone()];
-    declared.extend(types.iter().cloned());
-    let callee = declare_collection_runtime(builder, ty, operation, declared, PlanType::Unit, span)?;
-    let name = format!(
-        "{}__incan_static_{operation}_{slot}_{}",
-        builder.name,
-        builder.synthesized.len()
-    );
-    builder
-        .synthesized
-        .push(write_accessor(name.clone(), reference, callee, types, span));
-    let declaration = &builder.program.statics[slot];
-    if is_computed_static(declaration) {
-        let owner_module = static_owner(declaration);
-        initialize_module_statics(builder, &owner_module, span);
+    /// Identify the helper by its selected mutation, enclosing occurrence and guarded cell.
+    pub(crate) fn name(self, owner: &str, suffix: &str) -> String {
+        let operation = match self {
+            Self::Insert => incan_lang::lang::surface::dict_methods::as_str(DictMethodId::Insert),
+            Self::Clear => CLEAR,
+        };
+        format!("{owner}__incan_static_{operation}{suffix}")
     }
-    let output = temporary(builder, PlanType::Unit, span);
-    let callee = guarded_static_call(builder, slot, name, true)?;
-    terminate_call(builder, callee, operands, output, span);
-    Ok(())
+
+    /// Coerce the evaluated operands before acquiring the guard, then forward the declared operation.
+    pub(crate) fn emit(
+        self,
+        builder: &mut Builder,
+        slot: usize,
+        ty: &PlanType,
+        operands: Vec<Operand>,
+        span: &SourceSpan,
+    ) -> Result<(), String> {
+        let declaration = self.declare(ty, span)?;
+        let (reference, types) = declaration
+            .parameters
+            .split_first()
+            .ok_or("guarded mutation has no receiver")?;
+        if types.len() != operands.len() {
+            return Err("unsupported Body IR guarded collection mutation arity".into());
+        }
+        let mut admitted = Vec::with_capacity(operands.len());
+        for (operand, parameter) in operands.into_iter().zip(types) {
+            match owned_runtime_operand(builder, operand, parameter, span)? {
+                Some(operand) => admitted.push(operand),
+                None => return Err("unsupported Body IR collection element coercion".into()),
+            }
+        }
+        let reference = reference.clone();
+        let types = types.to_vec();
+        let callee = builder.claim_declared(declaration, span)?.callee(builder);
+        let name = self.name(&builder.name, &builder.static_helper_suffix(slot));
+        builder
+            .synthesized
+            .push(write_accessor(name.clone(), reference, callee, &types, span));
+        let storage = &builder.program.statics[slot];
+        if is_computed_static(storage) {
+            let owner_module = static_owner(storage);
+            initialize_module_statics(builder, &owner_module, span)?;
+        }
+        let output = temporary(builder, PlanType::Unit, span);
+        let callee = guarded_static_call(builder, slot, name, true)?;
+        terminate_call(builder, callee, admitted, output, span);
+        Ok(())
+    }
 }
 
-/// Forward a guarded write to the runtime with the dictionary borrowed exclusively.
+/// Forward a guarded write to the runtime with the collection borrowed exclusively.
 fn write_accessor(
     name: String,
     reference: PlanType,

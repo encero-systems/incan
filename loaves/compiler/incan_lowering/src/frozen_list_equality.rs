@@ -1,16 +1,15 @@
 //! Compare frozen and owned list elements through shared content views, without changing storage lifetimes.
 
 use incan_mir_plan_native::{
-    BinaryOp, Constant, ListLeaf, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind, UnaryOp,
-    assign as plan_assign,
+    BinaryOp, Constant, ExternalFunction, ListLeaf, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind,
+    UnaryOp, assign as plan_assign,
 };
 
-use crate::builtins::list_call;
-use crate::calls::instantiated_external_call;
+use crate::builtins::emit_list_declaration;
 use crate::element_borrows::shared_list_element;
 use crate::frame::{Builder, literal, place_type, read_place, temporary};
 use crate::list_values::list_borrow;
-use crate::lists::{list_element, list_shape, require_list_shape};
+use crate::lists::{list_shape, require_list_shape};
 use crate::operand_borrows::list_slice_view;
 use crate::optional_text_equality::text_argument;
 
@@ -30,6 +29,33 @@ pub fn supports_frozen_list_equality(left: &PlanType, right: &PlanType) -> bool 
     }
     (first == ListLeaf::FrozenBytes && second == ListLeaf::U8 && second_depth == first_depth + 1)
         || (first == ListLeaf::U8 && second == ListLeaf::FrozenBytes && first_depth == second_depth + 1)
+}
+
+/// Identify the terminal text payloads that share the checked string comparison.
+fn is_text(ty: &PlanType) -> bool {
+    matches!(ty, PlanType::String | PlanType::FrozenStr)
+}
+
+/// Select generic string equality with the actual owned or frozen input loans.
+fn text_equality_declaration(parameters: [PlanType; 2], span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path: "incan_std_primitives::strings::str_eq".into(),
+        type_arguments: parameters.to_vec(),
+        parameters: parameters.into(),
+        return_type: PlanType::Bool,
+        span: span.clone(),
+    }
+}
+
+/// Select byte-slice equality for either arrangement of the owned and frozen byte payloads.
+fn byte_equality_declaration(span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path: "core::cmp::PartialEq::eq".into(),
+        type_arguments: vec![PlanType::NativeSlice(vec![PlanType::U8]); 2],
+        parameters: vec![PlanType::SliceRef(vec![PlanType::U8]); 2],
+        return_type: PlanType::Bool,
+        span: span.clone(),
+    }
 }
 
 /// Compare lengths and borrowed elements, stopping at the first mismatch and retaining both owners.
@@ -129,16 +155,13 @@ fn list_length(builder: &mut Builder, value: Place, span: &SourceSpan) -> Result
     )?;
     let reference = list_borrow(builder, value, false, span)?;
     let output = temporary(builder, PlanType::Int, span);
-    list_call(
+    emit_list_declaration(
         builder,
-        "length_list",
-        list_element(&leaf, depth),
-        vec![PlanType::ListRef(leaf, depth)],
-        PlanType::Int,
+        crate::list_methods::list_length_declaration(leaf, depth, span),
         vec![reference],
         output.clone(),
         span,
-    );
+    )?;
     Ok(read_place(output, false, span))
 }
 
@@ -150,35 +173,18 @@ fn compare_elements(builder: &mut Builder, left: Place, right: Place, span: &Sou
         return compare_lists(builder, left, right, span);
     }
     let output = temporary(builder, PlanType::Bool, span);
-    let text = |ty: &PlanType| matches!(ty, PlanType::String | PlanType::FrozenStr);
-    if text(&left_type) && text(&right_type) {
+    if is_text(&left_type) && is_text(&right_type) {
         let (first, first_type) = text_argument(builder, left, &left_type, span);
         let (second, second_type) = text_argument(builder, right, &right_type, span);
-        instantiated_external_call(
-            builder,
-            "incan_std_primitives::strings::str_eq",
-            vec![first_type.clone(), second_type.clone()],
-            vec![first_type, second_type],
-            PlanType::Bool,
-            vec![first, second],
-            output.clone(),
-            span,
-        )?;
+        builder
+            .claim_declared(text_equality_declaration([first_type, second_type], span), span)?
+            .emit_result(builder, vec![first, second], output.clone(), span)?;
     } else {
         let first = bytes_view(builder, left, &left_type, span)?;
         let second = bytes_view(builder, right, &right_type, span)?;
-        let slice_type = PlanType::NativeSlice(vec![PlanType::U8]);
-        let reference_type = PlanType::SliceRef(vec![PlanType::U8]);
-        instantiated_external_call(
-            builder,
-            "core::cmp::PartialEq::eq",
-            vec![slice_type.clone(), slice_type],
-            vec![reference_type.clone(), reference_type],
-            PlanType::Bool,
-            vec![first, second],
-            output.clone(),
-            span,
-        )?;
+        builder
+            .claim_declared(byte_equality_declaration(span), span)?
+            .emit_result(builder, vec![first, second], output.clone(), span)?;
     }
     Ok(read_place(output, false, span))
 }
@@ -191,16 +197,13 @@ pub(super) fn bytes_view(
     span: &SourceSpan,
 ) -> Result<Operand, String> {
     if *ty == PlanType::FrozenBytes {
+        let declaration = frozen_bytes_view_declaration(span);
         let reference_type = PlanType::ScalarRef(vec![ty.clone()]);
         let reference = temporary(builder, reference_type.clone(), span);
         builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(value), span));
         let output = temporary(builder, PlanType::SliceRef(vec![PlanType::U8]), span);
-        instantiated_external_call(
+        builder.claim_declared(declaration, span)?.emit_result(
             builder,
-            "incan_std_primitives::frozen::FrozenBytes::as_slice",
-            Vec::new(),
-            vec![reference_type],
-            PlanType::SliceRef(vec![PlanType::U8]),
             vec![read_place(reference, false, span)],
             output.clone(),
             span,
@@ -212,4 +215,15 @@ pub(super) fn bytes_view(
     }
     let reference = list_borrow(builder, value, false, span)?;
     list_slice_view(builder, reference, &[PlanType::U8], false, span)
+}
+
+/// Describe the static byte slice borrowed from the exact frozen wrapper.
+pub(super) fn frozen_bytes_view_declaration(span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path: "incan_std_primitives::frozen::FrozenBytes::as_slice".into(),
+        type_arguments: Vec::new(),
+        parameters: vec![PlanType::ScalarRef(vec![PlanType::FrozenBytes])],
+        return_type: PlanType::SliceRef(vec![PlanType::U8]),
+        span: span.clone(),
+    }
 }

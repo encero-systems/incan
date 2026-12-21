@@ -1,14 +1,145 @@
 //! One unit through the native pipeline: check its source, lower its plan, and compile or hand off rustc.
 
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
 use super::{
-    Arc, BTreeSet, CanonicalSymbolId, CheckedProgram, Dependencies, LibraryManifest, LoafNativeClosure, NativeAnchors,
-    NativeUnionDeclaration, Path, PathBuf, PlanAdmissions, PreparedSurface, RefusalReceipt, RuntimePlanRecords,
-    UnitCompiled, UnitDescription, UnitKind, callable_products, census_complete, check_compilation_source,
-    checked_program, lower_compilation_plan, macro_externs, native_crate_name, parse_dependencies,
-    prepare_loaf_publication, prepare_native_executable_surface, publication_sources, publish_native_unions,
-    reached_names, report_uncovered_declarations,
+    Arc, BTreeSet, CheckedProgram, Dependencies, LibraryManifest, LoafNativeClosure, NativeAnchors,
+    NativeUnionDeclaration, Path, PathBuf, PreparedSurface, RefusalReceipt, UnitCompiled, UnitDescription, UnitKind,
+    callable_products, census_complete, check_compilation_source, checked_program, native_crate_name,
+    parse_dependencies, prepare_loaf_publication, publish_native_unions,
 };
-use incan_driver::loaf_publication::{LoafPublicationStage, PreparedLoafPublication};
+use incan_driver::loaf_publication::{LoafPublicationStage, StagedLoafPublication};
+
+#[path = "native_positioned_handoff.rs"]
+mod native_positioned_handoff;
+pub(crate) use native_positioned_handoff::{
+    CheckedWorker, MAGIC as POSITIONED_NATIVE_HANDOFF, compile_positioned_handoff,
+};
+#[path = "native_unit_trial.rs"]
+mod native_unit_trial;
+
+#[cfg(test)]
+mod checked_fixture {
+    use super::native_unit_trial::PreparedCheckedNative;
+    use super::{Arc, BTreeMap, UnitDescription, UnitIntake, UnitKind};
+    use crate::adapter::CheckedNativeCompilation;
+    use sha2::{Digest, Sha256};
+    use std::path::Path;
+
+    /// Admit a real described library, including the installed declarations it reaches, before any body demand.
+    pub(crate) fn prepare_fixture_native(
+        source: &Path,
+        description: &[u8],
+        output: &Path,
+        bakery: &Path,
+        authored: &[&str],
+    ) -> Result<(CheckedNativeCompilation, tempfile::TempDir), Box<dyn std::error::Error>> {
+        let prepared = prepare_fixture_unit(
+            source,
+            description,
+            output,
+            bakery,
+            authored,
+            UnitKind::Library,
+            verify_stored_carrier_wire,
+        )?;
+        Ok((prepared.native, prepared.staging))
+    }
+
+    /// Prepare a cold program that reads a scalar declared by another source module.
+    pub(crate) fn prepare_fixture_sibling_scalar(
+        source: &Path,
+        description: &[u8],
+        output: &Path,
+        bakery: &Path,
+        transfer: bool,
+    ) -> Result<(CheckedNativeCompilation, tempfile::TempDir), Box<dyn std::error::Error>> {
+        let prepared = prepare_fixture_unit(
+            source,
+            description,
+            output,
+            bakery,
+            &["main.incn", "reader.incn", "provider.incn"],
+            UnitKind::Program,
+            |_| Ok(()),
+        )?;
+        if transfer {
+            prepared.reopen_fixture_transfer()
+        } else {
+            Ok((prepared.native, prepared.staging))
+        }
+    }
+
+    /// Admit the fixture's real authored modules and installed declarations through the unit intake.
+    fn prepare_fixture_unit(
+        source: &Path,
+        description: &[u8],
+        output: &Path,
+        bakery: &Path,
+        authored: &[&str],
+        kind: UnitKind,
+        verify: impl FnOnce(&super::CheckedProgram) -> Result<(), String>,
+    ) -> Result<PreparedCheckedNative, Box<dyn std::error::Error>> {
+        let unit = UnitDescription::parse(description, source).map_err(|why| why.message)?;
+        let identity = crate::identity::verify_loaded_test_sysroot()
+            .map_err(|why| format!("verify stored fixture sysroot: {why:?}"))?;
+        // The sysroot can live in the host cache. The unit names the generation that owns its standard Loaves.
+        let toolchain = unit
+            .loaves
+            .iter()
+            .filter(|loaf| loaf.standard)
+            .find_map(|loaf| loaf.dir.ancestors().find(|dir| dir.join("toolchain.json").is_file()))
+            .ok_or("the fixture has no installed standard Loaf")?;
+        let description_path = output.with_extension("unit.json");
+        std::fs::write(&description_path, description)?;
+        let mut arguments = vec![
+            description_path.to_string_lossy().into_owned(),
+            "stored_probe".to_owned(),
+            output.to_string_lossy().into_owned(),
+            identity.sysroot.to_string_lossy().into_owned(),
+            "--bakery-root".to_owned(),
+            bakery.to_string_lossy().into_owned(),
+            "--toolchain-root".to_owned(),
+            toolchain.to_string_lossy().into_owned(),
+        ];
+        if kind == UnitKind::Library {
+            arguments.push("--library".to_owned());
+        }
+        let intake = UnitIntake::new(&arguments, unit, crate::native_timing::Timing::requested())?;
+        let mut checked = intake.check(false, None, None, None)?;
+        assert_eq!(checked.kind, kind);
+        verify(&checked.program)?;
+        checked.prepare_checked_native(&arguments)
+    }
+
+    /// Verify that the published tape retains the stored receiver carrier selected by ordinary checking.
+    fn verify_stored_carrier_wire(program: &super::CheckedProgram) -> Result<(), String> {
+        use incan_frontend::typechecker::executable_frames::nominal_planning::{
+            decode_nominal_frames, encode_nominal_frames,
+        };
+        use internal_models_native::namespace_nominal_records::FrameCarrierRead;
+
+        let mut stored_walk = false;
+        for module in &program.modules[program.own..] {
+            let facts = incan_lowering::namespace_nominal_frames(module);
+            let restored = decode_nominal_frames(&encode_nominal_frames(&facts)?)?;
+            assert_eq!(restored, facts);
+            stored_walk |= restored.iter().any(|frame| {
+                frame
+                    .demands
+                    .carriers
+                    .iter()
+                    .any(|read| matches!(read, FrameCarrierRead::StoredWalk(_)))
+            });
+        }
+        assert!(stored_walk, "the published tape never exercised a stored walk receiver");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) use checked_fixture::{prepare_fixture_native, prepare_fixture_sibling_scalar};
 
 /// Stage and publish the checked Incan analysis graph requested by a mixed compilation.
 fn publish_mixed_graph(path: Option<PathBuf>, graph: Option<Vec<u8>>) -> Result<(), Box<dyn std::error::Error>> {
@@ -40,7 +171,8 @@ pub(super) fn compile_unit(
         );
     }
     let mut timing = crate::native_timing::Timing::requested();
-    let unit = UnitDescription::read(Path::new(&arguments[0])).map_err(|error| error.message)?;
+    let unit_path = Path::new(&arguments[0]);
+    let (unit, description) = UnitDescription::read_with_bytes(unit_path).map_err(|error| error.message)?;
     timing.mark("unit_descriptor");
     let source_path = unit.source.clone();
     let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::compile_unit", input = %source_path.display()).entered();
@@ -59,11 +191,8 @@ pub(super) fn compile_unit(
         return Ok(UnitCompiled::InProcess);
     }
     let receipt = checked.receipt.clone();
-    let lowered = receipt.checked_warnings(|| checked.lower())?;
     installed_reads.finish()?;
-    checked
-        .prepare_native(lowered, arguments)?
-        .compile(arguments, hands_off)
+    receipt.checked_warnings(|| checked.compile_native_trial(arguments, &description, hands_off))
 }
 
 /// One unit checked for native compilation: the native inputs its description grants, its dependencies, and its
@@ -91,30 +220,6 @@ struct CheckedUnit<'a> {
     /// The one native crate implementing this Loaf's Incan and Rust declarations.
     mixed_name: Option<String>,
     program: CheckedProgram,
-}
-
-/// A unit's lowered plan, with the executable surface and native unions its library publication needs.
-struct LoweredUnit {
-    plan: crate::plan::Plan,
-    surface: Option<StagedLibrarySurface>,
-    published_unions: Vec<NativeUnionDeclaration>,
-    tests: serde_json::Value,
-    plan_admissions: PlanAdmissions,
-    runtime_records: RuntimePlanRecords,
-}
-
-/// The encoded library surface and its privately staged checked implementations.
-struct StagedLibrarySurface {
-    surface: PreparedSurface,
-    stage: LoafPublicationStage,
-}
-
-/// Native inputs and the small execution state needed after checked source and record publication finish.
-struct PreparedUnit {
-    handoff: crate::rustc_process::RustcHandoff,
-    timing: crate::native_timing::Timing,
-    identity: crate::identity::DriverIdentity,
-    body_count: Option<(PathBuf, usize)>,
 }
 
 /// Validated inputs that can enter one checking session before or after local Rust declarations are available.
@@ -212,28 +317,25 @@ impl<'a> UnitIntake<'a> {
         })?;
         let mut publication = None;
         let mut incan_graph = None;
-        let receipt = self.receipt.clone();
         compiler.compile(declarations, |headers| {
-            let (checked, lowered) = receipt
-                .checked_warnings(|| {
-                    let mut checked = self.check(resident, Some(sources), Some(headers), Some(native_name))?;
-                    if incan_graph_path.is_some() {
-                        incan_graph = checked.program.graph.take();
-                    }
-                    let lowered = checked.lower()?;
-                    Ok::<_, Box<dyn std::error::Error>>((checked, lowered))
-                })
+            let mut checked = self
+                .check(resident, Some(sources), Some(headers), Some(native_name))
                 .map_err(|error| error.to_string())?;
-            let prepared = checked
-                .prepare_native(lowered, arguments)
+            if incan_graph_path.is_some() {
+                incan_graph = checked.program.graph.take();
+            }
+            let receipt = checked.receipt.clone();
+            let prepared = receipt
+                .checked_warnings(|| checked.prepare_checked_native(arguments))
                 .map_err(|error| error.to_string())?;
-            let handoff = prepared.handoff;
-            publication = handoff.publication;
+            publication = prepared.publication;
             Ok(MixedBodies {
-                plan: handoff.plan,
-                report: handoff.plan_record_report,
-                definitions: handoff.compact_definitions.unwrap_or_default(),
-                source_texts: handoff.captured_texts,
+                checked: prepared.native,
+                report: prepared.report,
+                products: prepared.products.map(|records| records.root),
+                staging: Some(prepared.staging),
+                source_texts: prepared.captured_texts,
+                native_documentation: prepared.native_documentation,
             })
         })?;
         publish_mixed_graph(incan_graph_path, incan_graph)?;
@@ -312,350 +414,37 @@ impl<'a> UnitIntake<'a> {
     }
 }
 
-impl CheckedUnit<'_> {
-    /// Lower the checked program and select its publication inputs while source diagnostics are still available.
-    fn lower(&mut self) -> Result<LoweredUnit, Box<dyn std::error::Error>> {
-        if let Some(activation) = self.dependencies.caller_activation.take() {
-            let manifest = self
-                .program
-                .manifest
-                .as_ref()
-                .ok_or("caller activation requires checked declarations")?;
-            self.dependencies.open_native_callables = activation.select(manifest, self.mixed_name.is_some())?;
-        }
-        let program = &mut self.program;
-        let mut recorded_layouts = match (&self.dependencies.namespace_pages, &self.dependencies.graph_body_output) {
-            (Some(pages), Some(output)) => tracing::trace_span!(
-                target: "incan::invocation", "incan_rustc_driver::prepare_namespace_layouts",
-            )
-            .in_scope(|| pages.prepare_layouts(program, &self.project_root, output))?,
-            _ => Arc::default(),
-        };
-        if self.native_products.is_some() {
-            Arc::make_mut(&mut recorded_layouts).select_dependencies(Arc::new(PlanDependencies {
-                loaves: Arc::clone(&program.dependencies.loaves),
-                generations: Default::default(),
-            }));
-        }
-        let release = tracing::trace_span!(
-            target: "incan::invocation", "incan_rustc_driver::release_checked_context",
-        )
-        .entered();
-        // Return the checker and publication pages before lowering allocates its contexts.
-        incan_platform_clock::release_free_heap();
-        self.timing.mark("checked_heap_released");
-        drop(release);
-        let mut fragments = prepare_native_executable_surface(program)?;
-        let linked_static_exports = fragments.as_mut().map_or_else(Arc::default, |surface| {
-            Arc::new(std::mem::take(&mut surface.fragments.linked_statics))
-        });
-        let mut published_unions = Vec::new();
-        let mut runtime_records = RuntimePlanRecords::read(self.dependencies.plan_products());
-        let mut plan_admissions = PlanAdmissions::with_selection(self.selection.take());
-        let mut open_callables = crate::rust_caller_open::OpenCallables::select(
-            program.manifest.as_ref(),
-            self.dependencies.open_native_callables,
-        );
-        let plan = lower_compilation_plan(
-            program,
-            self.kind,
-            self.overflow_checks,
-            &self.source_path,
-            &self.receipt,
-            &self.loaves,
-            &mut published_unions,
-            &linked_static_exports,
-            self.native_products.take(),
-            recorded_layouts,
-            self.dependencies
-                .plan_record_report
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned()),
-            &mut runtime_records,
-            &mut plan_admissions,
-            &self.dependencies.graph_body_records,
-            &self.dependencies.externs,
-            &mut open_callables,
-        )?;
-        open_callables.finish(program.manifest.as_mut());
-        if self.dependencies.open_native_callables
-            && let Some(manifest) = &program.manifest
-        {
-            tracing::debug!(target: "incan::invocation",
-                library = %manifest.name, release = !self.overflow_checks,
-                functions = plan.functions.iter().filter(|frame| !frame.open_parameters.is_empty()).count(),
-                traits = plan.open_traits.len(), "open native publication");
-        }
-        let surface = if let (Some(surface), Some(manifest)) = (fragments, program.manifest.as_ref()) {
-            // The Plan has consumed the provider modules. The archive reads only authored implementations.
-            let authored = std::mem::take(&mut program.modules).split_off(program.own);
-            let sources = publication_sources(
-                &authored,
-                &program.files[program.own..],
-                &program.sources[program.own..],
-                &self.project_root,
-            );
-            let native_export = |identity: &CanonicalSymbolId| {
-                let name = incan_semantics_core::encode_incan_symbol_identity(identity);
-                plan.exports.iter().any(|export| export.name == name)
-            };
-            let directory = self.output.parent().ok_or("library output has no directory")?;
-            let mut stage = LoafPublicationStage::new(directory).map_err(|error| error.to_string())?;
-            let surface = stage
-                .encode_checked_archive(&manifest.name, |archive| {
-                    surface.encode(manifest, true, native_export, &sources, &authored, archive)
-                })
-                .map_err(|error| error.to_string())?;
-            report_uncovered_declarations(manifest, &surface, &sources);
-            Some(StagedLibrarySurface { surface, stage })
-        } else {
-            None
-        };
-        if program.manifest.is_some() {
-            // Library attempts publish their bodies to the Loaf archive and keep no resident namespace bodies.
-            self.dependencies.graph_body_records.settle_namespace_retention();
-            incan_platform_clock::release_free_heap();
-        }
-        self.timing.mark("plan_lowered");
-        let tests = crate::test_unit::report(&program.tests, &plan.tests)?;
-        Ok(LoweredUnit {
-            plan,
-            surface,
-            published_unions,
-            tests,
-            plan_admissions,
-            runtime_records,
-        })
-    }
-
-    /// Finish the checked reads before publishing native plan records. Namespace bodies kept for reuse return to
-    /// their exact resident records, and rustc receives only its plan, link inputs, and captured source texts.
-    fn prepare_native(
-        mut self,
-        lowered: LoweredUnit,
-        arguments: &[String],
-    ) -> Result<PreparedUnit, Box<dyn std::error::Error>> {
-        // ---- Exact native dependencies, including checked Loaf implementation layouts ----
-        let LoweredUnit {
-            plan,
-            surface,
-            published_unions,
-            tests,
-            plan_admissions,
-            runtime_records,
-        } = lowered;
-        let dependencies = self.dependencies;
-        drop(dependencies.graph_body_records);
-        drop(dependencies.namespace_pages);
-        let native_inputs = tracing::trace_span!(
-            target: "incan::invocation", "incan_rustc_driver::prepare_native_inputs",
-        )
-        .entered();
-        let library_facades = crate::library_exports::resolve_facades(&plan, self.program.manifest.as_ref())?;
-        let native_externs = crate::native_crates::link_externs(
-            &plan,
-            &library_facades,
-            &dependencies.externs,
-            &self.loaves,
-            &reached_names(&self.program),
-            &dependencies.anchors,
-            self.mixed_name.as_deref(),
-        )?;
-        drop(self.loaves);
-        if let Some(documentation) = self.program.signature_documentation.as_deref() {
-            let directory = self.output.parent().ok_or("native output has no staging directory")?;
-            super::signature_documentation::write(directory, Some(documentation))?;
-        }
-        let body_evaluations = self.program.body_evaluations;
-        let capabilities = std::mem::take(&mut self.program.capabilities);
-        let captured_texts = if self.mixed_name.is_some() {
-            self.program
-                .files
-                .iter()
-                .zip(&mut self.program.sources)
-                .filter(|(file, text)| !file.starts_with("pub::") && !text.is_empty())
-                .map(|(file, text)| (file.clone(), std::mem::take(text)))
-                .collect()
-        } else {
-            checked_program::take_captured_texts(&mut self.program)
-        };
-        let native_documentation = Arc::new(std::mem::take(&mut self.program.native_documentation));
-        // A capture can contain only the edited files. Native spans also refer to the unchanged authored modules
-        // selected by the checker, so their exact filenames remain inputs to the detached compiler.
-        let mut source_paths = std::mem::take(&mut self.program.files);
-        source_paths.retain(|file| Path::new(file).is_absolute());
-        let closure = |manifest: &LibraryManifest| LoafNativeClosure {
-            externs: native_externs.clone(),
-            search: std::mem::take(&mut self.published_search),
-            macro_externs: macro_externs(manifest, &dependencies.externs, &self.loaf_links),
-        };
-        let publication = library_publication(
-            self.program,
-            published_unions,
-            self.output,
-            surface,
-            &dependencies.anchors,
-            closure,
-        )?;
-        self.timing.mark("native_inputs_prepared");
-        drop(native_inputs);
-        let release = tracing::trace_span!(
-            target: "incan::invocation", "incan_rustc_driver::release_planning_context",
-        )
-        .entered();
-        // Native compilation consumes the Plan and the selected libraries. Keep the generation-guarded path views
-        // for the next edit, but retire this request's decoded installed groups before the footprint decision.
-        incan_frontend::loaf_index::settle_retained_loaves(true);
-        // Stage publication before rustc starts. Native compilation consumes its plan while the encoded Loaf
-        // members wait on disk for native success.
-        let publication = publication
-            .map(|(stage, publication)| stage.finish(publication))
-            .transpose()?;
-        // Return frontend and publication buffers before checking the native handoff limit.
-        incan_platform_clock::release_free_heap();
-        self.timing.mark("frontend_heap_released");
-        drop(release);
-
-        // ---- Publish records using the retained plan and its selected evidence ----
-        let mut plan_record_products = dependencies.plan_record_products;
-        let compact_definitions = publish_lowered_records(
-            &plan,
-            &plan_admissions,
-            runtime_records,
-            &mut plan_record_products,
-            dependencies.plan_record_report.as_deref(),
-        )?;
-        drop(plan_admissions);
-        self.timing.mark("plan_records_published");
-
-        // Clove archives a checked binding links are found in the directories Oven compiled them into (RFC 159).
-        let mut rustc_args = dependencies.rustc_args;
-        if self.kind == UnitKind::Library && self.mixed_name.is_none() {
-            crate::native_plan_report::library_metadata(
-                &plan,
-                &self.project_root,
-                &self.identity.target,
-                &mut rustc_args,
-            )?;
-        }
-        rustc_args.extend(
-            crate::foreign::clove_link_arguments(&plan, &self.cloves).map_err(|error| {
-                self.receipt.deterministic();
-                error.to_string()
-            })?,
-        );
-        let kind = self.kind;
-        let handoff = crate::rustc_process::RustcHandoff {
-            plan,
-            crate_name: arguments[1].clone(),
-            output: self.output.to_path_buf(),
-            project_root: self.project_root,
-            source_paths,
-            sysroot: PathBuf::from(&arguments[3]),
-            externs: native_externs,
-            dependency_search_paths: dependencies.directories,
-            rustc_args,
-            access: self.access,
-            shared_store: dependencies.shared_native,
-            installed: dependencies.installed_native,
-            kind,
-            overflow_checks: self.overflow_checks,
-            library_facades: Arc::new(library_facades),
-            plan_record_report: plan_record_products.as_ref().and(dependencies.plan_record_report),
-            plan_record_products,
-            tests: (kind == UnitKind::Test)
-                .then(|| serde_json::to_vec(&tests))
-                .transpose()?,
-            capability_catalog: (kind != UnitKind::Library)
-                .then(|| serde_json::to_vec(&capabilities))
-                .transpose()?,
-            publication,
-            checked_sources: Vec::new(),
-            captured_sources: self.captured_sources,
-            captured_texts,
-            native_documentation,
-            compact_definitions,
-            macro_reach: None,
-            admitted_carriers: None,
-        };
-        Ok(PreparedUnit {
-            handoff,
-            timing: self.timing,
-            identity: self.identity,
-            body_count: dependencies
-                .compile_body_count_report
-                .map(|report| (report, body_evaluations)),
-        })
-    }
-}
-
-/// Publish selected Plan products after releasing source checking state. A report without product inputs
-/// still receives the standalone interface produced from the same assembled native Plan.
-fn publish_lowered_records(
-    plan: &crate::plan::Plan,
-    admissions: &PlanAdmissions,
-    runtime: RuntimePlanRecords,
-    products: &mut Option<crate::rustc_process::PlanRecordProducts>,
-    report: Option<&Path>,
-) -> Result<Option<Vec<incan_mir_plan_native::AdmittedDefinition>>, Box<dyn std::error::Error>> {
-    let Some(report) = report else {
-        return Ok(None);
-    };
-    let Some(products) = products else {
-        incan_lowering::publish_whole_plan_record(plan, report)?;
-        return Ok(None);
-    };
-    let _publication = tracing::trace_span!(
-        target: "incan::invocation", "incan_rustc_driver::publish_plan_records",
-    )
-    .entered();
-    let published = incan_lowering::publish_plan_records(
-        plan,
-        &products.root.to_string_lossy(),
-        &report.to_string_lossy(),
-        admissions,
-    )?;
-    products.compact_notes = published.pin;
-    runtime.publish(&products.root)?;
-    Ok(Some(published.definitions))
-}
-
-impl PreparedUnit {
-    /// Run or hand off rustc before certifying the original provider's observed body evaluations.
-    fn compile(
-        mut self,
-        arguments: &[String],
-        hands_off: Option<&dyn Fn() -> bool>,
-    ) -> Result<UnitCompiled, Box<dyn std::error::Error>> {
-        // A worker over its footprint ceiling answers with the handoff and retires; its caller runs rustc fresh.
-        let completed = if hands_off.is_some_and(|hands_off| hands_off()) {
-            UnitCompiled::HandedOff(self.handoff.hand_off(&self.identity, &mut self.timing)?)
-        } else if let Some(deferred) = self.handoff.compile(&self.identity, false)? {
-            UnitCompiled::HandedOff(deferred.hand_off(&self.identity, &mut self.timing)?)
-        } else {
-            UnitCompiled::InProcess
-        };
-        // The caller admits this observation only after the original native work succeeds, including when handed off.
-        if let Some((report, body_evaluations)) = self.body_count
-            && let Err(reason) = crate::checked_body_counts::publish_provider(&report, &arguments[0], body_evaluations)
-        {
-            tracing::warn!(target: "incan::invocation", %reason, "provider body tally unavailable");
-        }
-        Ok(completed)
-    }
-}
-
 /// Borrow the same authenticated dependency index after releasing the checker's owned projections.
 #[derive(Debug)]
 struct PlanDependencies {
     loaves: Arc<incan_frontend::loaf_index::LoafIndex>,
-    generations: std::sync::Mutex<std::collections::BTreeMap<String, Option<Arc<str>>>>,
+    definitions: Mutex<BTreeMap<String, Option<RustDefinition>>>,
+    generations: Mutex<BTreeMap<String, Option<Arc<str>>>>,
+}
+
+type RustDefinition = (String, incan_frontend::rust_abi_cache::LibraryDeclarationKey);
+
+impl PlanDependencies {
+    /// Retain the checked dependency producer and memoize only demanded key components.
+    fn new(loaves: &Arc<incan_frontend::loaf_index::LoafIndex>) -> Self {
+        Self {
+            loaves: Arc::clone(loaves),
+            definitions: Mutex::default(),
+            generations: Mutex::default(),
+        }
+    }
 }
 
 impl incan_lowering::PlanDependencySource for PlanDependencies {
     /// Follow the admitted Rust path lookup to the defining declaration.
-    fn definition(&self, path: &str) -> Option<(String, incan_frontend::rust_abi_cache::LibraryDeclarationKey)> {
-        self.loaves.rust_declaration_identity(path)
+    fn definition(&self, path: &str) -> Option<RustDefinition> {
+        let mut definitions = self.definitions.lock().ok()?;
+        if let Some(definition) = definitions.get(path) {
+            return definition.clone();
+        }
+        let definition = self.loaves.rust_declaration_identity(path);
+        definitions.insert(path.to_owned(), definition.clone());
+        definition
     }
 
     /// Read each governed provider's manifest identity once, from the package catalog already checked for ambiguity.
@@ -679,30 +468,28 @@ impl incan_lowering::PlanDependencySource for PlanDependencies {
 /// native closure, executable surface and install record. Drop the checked program before constructing the
 /// publication records. Other units publish nothing.
 fn library_publication(
-    mut program: CheckedProgram,
+    program: &mut CheckedProgram,
     published_unions: Vec<NativeUnionDeclaration>,
     output: &Path,
-    surface: Option<StagedLibrarySurface>,
+    surface: Option<(PreparedSurface, LoafPublicationStage)>,
     anchors: &NativeAnchors,
     closure: impl FnOnce(&LibraryManifest) -> LoafNativeClosure,
-) -> Result<Option<(LoafPublicationStage, PreparedLoafPublication)>, String> {
+) -> Result<Option<StagedLoafPublication>, String> {
     let Some(mut manifest) = program.manifest.take() else {
         return Ok(None);
     };
     publish_native_unions(&mut manifest, published_unions).map_err(|error| error.to_string())?;
     let directory = output.parent().ok_or("library output has no directory")?;
     let closure = closure(&manifest);
-    let loaves = std::mem::take(&mut program.dependencies.loaves);
+    let loaves = &program.dependencies.loaves;
     let graph = program.graph.take();
-    drop(program);
     let mut checker = incan_frontend::typechecker::TypeChecker::new();
-    checker.set_loaves(Arc::clone(&loaves));
+    checker.set_loaves(Arc::clone(loaves));
     let install = checker.loaf_install_record(&manifest.name, &manifest);
     drop(checker);
     loaves.validate_demands().map_err(|error| error.to_string())?;
-    drop(loaves);
-    let StagedLibrarySurface { surface, stage } = surface.ok_or("library plan has no prepared executable surface")?;
+    let (surface, stage) = surface.ok_or("library declarations have no prepared executable surface")?;
     let prepared = prepare_loaf_publication(directory, manifest, surface, &closure, anchors, graph, Some(&install))
         .map_err(|error| error.to_string())?;
-    Ok(Some((stage, prepared)))
+    stage.finish(prepared).map(Some).map_err(|why| why.to_string())
 }

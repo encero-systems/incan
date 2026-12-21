@@ -82,12 +82,12 @@ def main() -> Result[None, str]:
     if len(arguments) != 2 and len(arguments) != 4:
         return Err("usage: toolchain_native REPOSITORY [PACKAGE PROFILE]")
     # 2. Both modes use the same selected source tree and native generation.
-    repository = Path(arguments[REPOSITORY_ARGUMENT]).resolve().map_err((error) => f"cannot {error.message()}")?
+    repository = Path(arguments[REPOSITORY_ARGUMENT])
     # 3. Describing source never rebuilds the installed native support it binds.
     if len(arguments) == 4:
         package, profile = arguments[PACKAGE_ARGUMENT], arguments[PROFILE_ARGUMENT]
-        return describe_standard(repository, package, profile, load_toolchain()?)
-    return publish_support(repository)
+        return describe_standard(repository, package, profile)
+    return publish_support(repository.resolve().map_err((error) => f"cannot {error.message()}")?)
 
 
 def publish_support(repository: Path) -> Result[None, str]:
@@ -123,22 +123,34 @@ def publish_support(repository: Path) -> Result[None, str]:
     return publish(manifest, json_text(document)?)
 
 
-def describe_standard(repository: Path, package: str, profile: str, toolchain: Toolchain) -> Result[None, str]:
+pub def describe_standard(
+    repository: Path, package: str, profile: str, include_crate_name: bool = false,
+) -> Result[None, str]:
     """
     Describe one standard source unit without rebuilding the installed generation's Rust facets.
 
-    1. Prepare its source and native inputs against the installed support generation and select its Rust records.
-    2. Stage its vocabulary worker and emit the compiler's unit description.
+    1. Resolve the repository path before matching its native facets, then prepare the exact installed inputs.
+    2. Stage its vocabulary worker and emit the compiler's unit description. For a candidate build, include the
+       native crate name the candidate will publish.
     """
     # 1. Standard providers retain their admitted compiled dependencies.
-    stdlib = repository.joinpath("loaves/stdlib")
+    root = repository.resolve().map_err((error) => f"cannot {error.message()}")?
+    toolchain = load_toolchain()?
+    stdlib = root.joinpath("loaves/stdlib")
     mut project = stdlib.joinpath(package)
     if package == "incan_platform":
-        project = repository.joinpath("loaves/platform")
+        project = root.joinpath("loaves/platform")
     ready = bind_request_rust_records(prepared_source_unit(project, stdlib, profile, toolchain)?, toolchain)?
     # 2. Only standard publication stages a vocabulary worker.
     stage_standard_worker(ready)?
-    println(json_text(ready.to_json(toolchain.typed_unit_descriptions()))?)
+    unit = ready.to_json(toolchain.typed_unit_descriptions())
+    if include_crate_name:
+        println(json_text(JsonValue.object({
+            "unit": unit,
+            "crate_name": JsonValue.string(native_crate_name(ready.package)),
+        }))?)
+    else:
+        println(json_text(unit)?)
     return Ok(None)
 
 

@@ -38,7 +38,19 @@ pub enum CheckedFamily {
     Final,
 }
 
+/// One checked signature reflection at its canonical node, carried as its typed `sigref` record.
+#[derive(Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct CheckedReflection {
+    pub node: String,
+    pub record: Vec<u8>,
+}
+crate::incan_debug::incan_debug!(CheckedReflection { node, record });
+
 /// One checked owner; owner is its checked stable source identity, root its position-free semantic syntax.
+///
+/// Signature reflections are typed records beside the positional fields, ordered by node.
+///
+/// Defaults: `reflections` empty.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CheckedRecord {
     pub profile: String,
@@ -46,14 +58,25 @@ pub struct CheckedRecord {
     pub root: String,
     pub family: CheckedFamily,
     pub fields: Vec<CanonicalField>,
+    pub reflections: Vec<CheckedReflection>,
 }
 crate::incan_debug::incan_debug!(CheckedRecord {
     profile,
     owner,
     root,
     family,
-    fields
+    fields,
+    reflections
 });
+
+/// The transient native form of one checker record: positional rows for its field families, and its typed signature
+/// reflections beside them.
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CheckerFields {
+    pub rows: Vec<Vec<String>>,
+    pub reflections: Vec<CheckedReflection>,
+}
+crate::incan_debug::incan_debug!(CheckerFields { rows, reflections });
 
 /// One graph-selected owner's checker values and opaque kernel-owned executable frame.
 #[derive(Clone, PartialEq, Eq)]
@@ -74,8 +97,8 @@ crate::incan_debug::incan_debug!(GraphBodyValue {
 #[derive(Clone, PartialEq, Eq)]
 pub struct GraphBodyFields {
     pub identity: String,
-    pub local: Vec<Vec<String>>,
-    pub final_fields: Vec<Vec<String>>,
+    pub local: CheckerFields,
+    pub final_fields: CheckerFields,
     pub body_ir: Vec<u8>,
 }
 crate::incan_debug::incan_debug!(GraphBodyFields {

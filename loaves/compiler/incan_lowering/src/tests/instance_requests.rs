@@ -6,7 +6,9 @@ use std::sync::Arc;
 use incan_mir_plan_native::{
     NominalKind, NominalReference, decode_instance_request, describe_nominals, encode_instance_request,
 };
-use incan_semantics_core::body_ir::{BodyIrModule, CallableParam, CallableParamDefault, LocalId};
+use incan_semantics_core::body_ir::{
+    BodyIrModule, CallableParam, CallableParamDefault, LocalId, Statement, StatementKind,
+};
 use incan_semantics_core::{
     CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanCallableParamKind, IncanInputAccess, IncanPrimitiveType,
     IncanType, SemanticSourceTargetKind, SymbolOrigin,
@@ -15,13 +17,14 @@ use internal_models_native::library_declaration_rows::LibraryDeclarationKey;
 
 use super::bodies::empty_body;
 use super::model_types::nominal;
+use crate::function_frames::FrameRequests;
 use crate::instance_products::{InstanceProducts, InstanceSource, instance_key, request_identity, restore_requests};
 use crate::native_type_identity::constructor_index;
 use crate::nominal_instances::retain_frame_nominals;
 use crate::nominal_records::{PlanDependencySource, product_nominal_table, sync_product_models, unit_product_nominals};
-use crate::program_context::{retain_nominal_tables, synthetic_program_context};
+use crate::program_context::{ProgramContext, retain_nominal_tables, synthetic_program_context};
 use crate::symbols::model_symbol;
-use crate::type_parameters::Instance;
+use crate::type_parameters::{Instance, instantiate, instantiate_declaration, merge_instance_requests};
 
 fn function_identity(name: &str, start: usize, end: usize) -> CanonicalSymbolId {
     CanonicalSymbolId::module_declaration(
@@ -40,6 +43,26 @@ fn instance(body: incan_semantics_core::body_ir::Body) -> Instance {
         original_callable: false,
         callable_defaults: Vec::new(),
     }
+}
+
+/// Moving requests between frame producers preserves the selected body allocation and first occurrence order.
+#[test]
+fn merging_instance_requests_transfers_the_checked_template() {
+    let mut body = empty_body("compute");
+    body.canonical = Some(function_identity("compute", 1, 21));
+    std::sync::Arc::make_mut(&mut body.block).stmts.push(Statement {
+        kind: StatementKind::Return { value: None },
+        span: HirSourceSpan::new(12, 21),
+    });
+    let mut omitted = empty_body("other");
+    omitted.canonical = Some(function_identity("other", 22, 43));
+    let first = instance(body.clone());
+    let original = first.body.block.stmts.as_ptr();
+    let mut instances = Vec::new();
+    merge_instance_requests(&mut instances, vec![first, instance(body), instance(omitted)]);
+    assert_eq!(instances.len(), 2);
+    assert_eq!(instances[0].body.block.stmts.as_ptr(), original);
+    assert_eq!(instances[1].body.name, "other");
 }
 
 /// A TOML decoder product can name a document slot that only its closed instance adds to the unit.
@@ -145,6 +168,16 @@ fn generic_instance_requests_select_the_exact_overload() -> Result<(), String> {
     let mut one = empty_body("pick");
     one.canonical = Some(function_identity("pick", 0, 10));
     one.type_parameters = vec!["T".into()];
+    std::sync::Arc::make_mut(&mut one.block).stmts.push(Statement {
+        kind: StatementKind::Return { value: None },
+        span: one.span,
+    });
+    let concrete = [IncanType::Primitive(IncanPrimitiveType::Int)];
+    let executable = instantiate(&one, &concrete, &[])?;
+    let declaration = instantiate_declaration(&one, &concrete, &[])?;
+    assert!(!executable.block.stmts.is_empty());
+    assert!(declaration.block.stmts.is_empty());
+    assert_eq!(declaration, executable.declaration_view());
     let mut two = empty_body("pick");
     two.canonical = Some(function_identity("pick", 12, 28));
     two.span = HirSourceSpan::new(12, 28);
@@ -202,6 +235,22 @@ fn generic_instance_requests_select_the_exact_overload() -> Result<(), String> {
     verify_frozen_member()
 }
 
+/// A product's requests keep the carriers its callbacks return, in order and apart from its instances.
+fn verify_callback_carriers(request: Instance, module: &BodyIrModule, program: &ProgramContext) -> Result<(), String> {
+    let field = |payload| {
+        let stored = generic("Option".into(), vec![IncanType::Primitive(payload)]);
+        generic("Result".into(), vec![stored, IncanType::Named("CrumbError".into())])
+    };
+    let requests = FrameRequests {
+        instances: vec![request],
+        carriers: vec![field(IncanPrimitiveType::Str), field(IncanPrimitiveType::Int)],
+    };
+    let encoded = requests.encode(module, program)?;
+    assert_eq!(encoded.len(), 3);
+    assert_eq!(FrameRequests::restore(&encoded, module, program), Some(requests));
+    Ok(())
+}
+
 /// A checked dependency retains a method closed over its own parameters or over its receiver's parameters.
 fn verify_frozen_member() -> Result<(), String> {
     use std::sync::Arc;
@@ -237,7 +286,11 @@ fn verify_frozen_member() -> Result<(), String> {
     program.body_indices = body_index(&module);
     let request = instance(member);
     let encoded = encode_requests(std::slice::from_ref(&request), &module, &program)?;
-    assert_eq!(restore_requests(&encoded, &module, Some(&program)), Some(vec![request]));
+    assert_eq!(
+        restore_requests(&encoded, &module, Some(&program)),
+        Some(vec![request.clone()])
+    );
+    verify_callback_carriers(request, &module, &program)?;
     module.bodies.push(module.bodies[0].clone());
     program.body_indices = body_index(&module);
     assert!(restore_requests(&encoded, &module, Some(&program)).is_none());

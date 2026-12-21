@@ -1,6 +1,8 @@
 //! Call argument storage: the parameter representation each frame slot holds and each call materializes.
 
-use incan_mir_plan_native::{Constant, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
+use incan_mir_plan_native::{
+    Constant, EnumDeclaration, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
+};
 use incan_semantics_core::body_ir::{
     ArgumentBinding, ArgumentElement, Body, BoundArgument, CallableParam, CallableParamDefault,
     Constant as SourceConstant, Operand as SourceOperand, OwnershipFact, PlaceElem,
@@ -24,6 +26,7 @@ use crate::frame::{
 use crate::frozen_equality::{borrow_frozen, frozen_place, frozen_reference_type};
 use crate::generators::is_generator_type;
 use crate::generators::{generator_reference, is_generator_reference};
+use crate::helper_sites::HelperSite;
 use crate::layout_types::native_source_type;
 use crate::list_iteration::list_root_place;
 use crate::list_methods::materialized_receiver;
@@ -35,11 +38,36 @@ use crate::mutable_parameters::{exclusive_referent, mutable_argument};
 use crate::numerics::numeric_carrier;
 use crate::operand_borrows::{borrow_scalar_operand, borrow_slice_operand, borrow_str_operand, borrow_text_operand};
 use crate::plan_indices::table_position;
+use crate::program_context::ProgramContext;
 use crate::slice_inputs::{read_only_list_slot, slice_element, vector_input_item};
 use crate::statements::is_nominal_type;
 use crate::static_storage::computed_static_root;
 use crate::text_plan::owned_literal;
 use crate::validation_errors::validation_error_reference;
+
+/// Lend a callable's closed signature and the original declaration that owns its deferred-execution shape.
+#[derive(Clone, Copy)]
+pub(crate) struct CallFrame<'a> {
+    pub(crate) signature: &'a Body,
+    pub(crate) template: &'a Body,
+}
+
+impl<'a> From<&'a Body> for CallFrame<'a> {
+    /// Use the same body as the signature and its declaration when no generic substitution is needed.
+    fn from(body: &'a Body) -> Self {
+        Self {
+            signature: body,
+            template: body,
+        }
+    }
+}
+
+impl CallFrame<'_> {
+    /// Use the checked generator fact for the template without requiring its blocks at a call site.
+    pub(crate) fn is_generator(self, recorded: &crate::RecordedLayouts) -> Result<bool, String> {
+        recorded.is_generator(self.template)
+    }
+}
 
 /// A deferred producer owns its value parameters; ordinary frames retain the shared collection ABI.
 ///
@@ -49,19 +77,31 @@ use crate::validation_errors::validation_error_reference;
 /// arrives at a type with a shared executable form for a private callable, and at any read-only type for a published
 /// callable, as on the base; lowering lends both through the same carriers. An immutable list input of a synchronous
 /// frame is then lent as a slice of the caller's list (`read_only_list_slot`).
-pub fn stored_parameter_type(body: &Body, parameter: &CallableParam, ty: PlanType) -> Result<PlanType, String> {
-    stored_parameter_type_for_frame(body, parameter, ty, body.is_generator())
-}
-
-/// Determine storage from the checked declaration and its independently available deferred-execution fact.
 pub(crate) fn stored_parameter_type_for_frame(
     body: &Body,
     parameter: &CallableParam,
     ty: PlanType,
     generator: bool,
 ) -> Result<PlanType, String> {
+    stored_parameter_at_result(body, parameter, ty, &body.return_type, generator)
+}
+
+/// Read the storage decision for a frame that runs as its body says.
+#[cfg(test)]
+pub(crate) fn stored_parameter_type(body: &Body, parameter: &CallableParam, ty: PlanType) -> Result<PlanType, String> {
+    stored_parameter_type_for_frame(body, parameter, ty, body.is_generator())
+}
+
+/// Decide the storage once for either an ordinary frame or a selected generic signature's result type.
+fn stored_parameter_at_result(
+    body: &Body,
+    parameter: &CallableParam,
+    ty: PlanType,
+    result: &IncanType,
+    generator: bool,
+) -> Result<PlanType, String> {
     let stored = lent_parameter_type(parameter, ty, generator)?;
-    if lends_list_slice(body, parameter, generator) {
+    if lends_list_slice_at_result(body, parameter, result, generator) {
         return Ok(read_only_list_slot(stored));
     }
     Ok(stored)
@@ -73,6 +113,11 @@ pub(crate) fn stored_parameter_type_for_frame(
 /// may borrow keeps the caller's vector, since a construct without a slice route reads a copy the result cannot
 /// outlive.
 pub fn lends_list_slice(body: &Body, parameter: &CallableParam, generator: bool) -> bool {
+    lends_list_slice_at_result(body, parameter, &body.return_type, generator)
+}
+
+/// Test the same loan policy with the checked result selected for this signature.
+fn lends_list_slice_at_result(body: &Body, parameter: &CallableParam, result: &IncanType, generator: bool) -> bool {
     !body.is_async
         && !generator
         && !parameter.mutable
@@ -83,18 +128,18 @@ pub fn lends_list_slice(body: &Body, parameter: &CallableParam, generator: bool)
             parameter.input_access,
             IncanInputAccess::Inferred | IncanInputAccess::InferredShared | IncanInputAccess::Shared
         )
-        && !result_may_borrow(body, parameter)
+        && !result_may_borrow(body, parameter, result)
 }
 
 /// Whether the body's result may borrow from `parameter`: a returned view names its source, and a result that holds a
 /// reference borrows from the frame's reference inputs, as Rust's lifetime elision ties it to them.
-fn result_may_borrow(body: &Body, parameter: &CallableParam) -> bool {
+fn result_may_borrow(body: &Body, parameter: &CallableParam, result: &IncanType) -> bool {
     let viewed = body
         .returned_view
         .as_ref()
         .and_then(|view| body.params.get(view.slot))
         .is_some_and(|source| source.local == parameter.local);
-    viewed || holds_reference(&body.return_type)
+    viewed || holds_reference(result)
 }
 
 /// Whether `ty` holds a shared or exclusive reference, directly or inside a type argument or tuple element.
@@ -152,21 +197,63 @@ pub fn owned_collection(ty: &PlanType) -> bool {
 /// `mut` text, models and enums take an exclusive reference to the caller's value; a `mut` scalar is the callee's own
 /// copy. Rest parameters consume their checked owned packs. A `mut` tuple borrows its complete layout; an iterator
 /// without retained exclusive storage stays refused.
-pub fn call_parameter_type(builder: &Builder, body: &Body, parameter: &CallableParam) -> Result<PlanType, String> {
-    let declared = native_source_type(
-        builder.constructors(),
-        builder.nominals(),
-        builder.enums(),
+pub(crate) fn call_parameter_type(
+    builder: &Builder,
+    frame: CallFrame<'_>,
+    parameter: &CallableParam,
+) -> Result<PlanType, String> {
+    declare_call_parameter_type(
+        &builder.program,
+        frame,
+        parameter,
         &builder.unions,
-        &parameter.ty,
         &builder.intrinsics,
         &builder.file,
+    )
+}
+
+/// Determine an argument's exact native contract without opening the caller or callee's executable.
+pub(crate) fn declare_call_parameter_type(
+    program: &ProgramContext,
+    frame: CallFrame<'_>,
+    parameter: &CallableParam,
+    unions: &[IncanType],
+    intrinsics: &[EnumDeclaration],
+    file: &str,
+) -> Result<PlanType, String> {
+    let body = frame.signature;
+    let ty = declared_parameter_representation(program, body, parameter, true, unions, intrinsics, file)?;
+    stored_parameter_type_for_frame(body, parameter, ty, frame.is_generator(&program.recorded)?)
+}
+
+/// Resolve the parameter's checked type and, when `retained`, the representation retained for its original local.
+fn declared_parameter_representation(
+    program: &ProgramContext,
+    body: &Body,
+    parameter: &CallableParam,
+    retained: bool,
+    unions: &[IncanType],
+    intrinsics: &[EnumDeclaration],
+    file: &str,
+) -> Result<PlanType, String> {
+    let declared = native_source_type(
+        &program.constructors,
+        &program.nominals,
+        &program.enums,
+        unions,
+        &parameter.ty,
+        intrinsics,
+        file,
     )?;
-    let ty = parameter_representation(body, parameter.local.index(), declared)?;
+    let ty = if retained {
+        parameter_representation(body, parameter.local.index(), declared)?
+    } else {
+        declared
+    };
     if parameter.input_access == IncanInputAccess::Inferred && parameter.mutable && lacks_exclusive_parameter(&ty) {
         return Err("unsupported Body IR mutable tuple or iterator parameter".into());
     }
-    stored_parameter_type_for_frame(body, parameter, ty, builder.program.recorded.is_generator(body)?)
+    Ok(ty)
 }
 
 /// Report whether a resolved call leaves at least one declared slot to its default.
@@ -239,14 +326,11 @@ pub fn ordered_slot_operands(
                 match &elements[index + policy.offset] {
                     ArgumentElement::One(value) => {
                         let access = argument_access(&policy.accesses, count, index)?;
-                        operands.push(call_argument_operand(
-                            builder,
-                            value,
-                            &types[index],
-                            span,
-                            policy.owned,
-                            access,
-                        )?);
+                        operands.push(
+                            builder.at_helper_site(HelperSite::CallInput(index + policy.offset), |builder| {
+                                call_argument_operand(builder, value, &types[index], span, policy.owned, access)
+                            })?,
+                        );
                     }
                     _ => return Err("unsupported Body IR named or spread ArgumentElement".into()),
                 }
@@ -281,7 +365,9 @@ fn resolved_slot_operands(
         match elements[index + policy.offset].as_one() {
             Some(value) => {
                 let access = argument_access(&policy.accesses, count, slot)?;
-                operands[slot] = call_argument_operand(builder, value, &types[slot], span, policy.owned, access)?;
+                operands[slot] = builder.at_helper_site(HelperSite::CallInput(slot + policy.offset), |builder| {
+                    call_argument_operand(builder, value, &types[slot], span, policy.owned, access)
+                })?;
             }
             None => return Err("unsupported Body IR named or spread ArgumentElement".into()),
         }
@@ -691,7 +777,7 @@ fn explicit_constant_argument(
         if *expected != PlanType::String {
             return Err("unsupported Body IR owned text literal carrier mismatch".into());
         }
-        return Ok(read_place(owned_literal(builder, text, span), true, span));
+        return Ok(read_place(owned_literal(builder, text, span)?, true, span));
     }
     if !numeric_carrier(expected) && !matches!(expected, PlanType::Bool | PlanType::Unit) {
         return Err("unsupported Body IR explicit owned constant carrier".into());

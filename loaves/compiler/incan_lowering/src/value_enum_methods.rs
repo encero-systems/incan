@@ -15,28 +15,28 @@ use crate::checked_values::scalar_place;
 use crate::decls::library_enum_item;
 use crate::formatting::lower_string_assignment;
 use crate::frame::{
-    Builder, drop_owned, external_call, literal, place_type, read_place, temporary, text_literal, track_rvalue_moves,
-    value_type,
+    Builder, dereferenced_place, drop_owned, literal, place_type, read_place, temporary, text_literal,
+    track_rvalue_moves, value_type,
 };
 use crate::layout_types::native_source_type;
-use crate::list_methods::{argument_place, argument_value, call_destination};
+use crate::list_methods::{argument_value, call_destination};
 use crate::list_values::value_operand;
 use crate::options::{assign_carrier, carrier_layout};
 use crate::plan_indices::{plan_index, table_position};
-use crate::strings::emit_text_helper;
+use crate::strings::CheckedTextHelper;
 use crate::text_plan::owned_literal;
 use crate::value_enums::validate_layout;
 
-/// Keep the checked receiver's dereference and field projections before reading its native enum discriminant.
+/// Keep the checked receiver's own projections. Reading its tag dereferences a borrowed one.
 fn value_enum_receiver_place(
     builder: &mut Builder,
     argument: &ArgumentElement,
     span: &SourceSpan,
 ) -> Result<Place, String> {
-    match argument.as_one() {
-        Some(SourceOperand::Place(read)) => scalar_place(builder, &read.place, span),
-        _ => Err("unsupported Body IR nonplace value enum receiver".into()),
-    }
+    let Some(SourceOperand::Place(read)) = argument.as_one() else {
+        return Err("unsupported Body IR nonplace value enum receiver".into());
+    };
+    scalar_place(builder, &read.place, span)
 }
 
 /// Select the retained raw value by native tag, preserving repeated reads and text ownership.
@@ -194,7 +194,7 @@ pub fn select_value_enum_raw(
     let result_type = value_enum_raw_type(builder, owner);
     let join = builder.new_block(span);
     let owners = builder.owned.clone();
-    let branches = tag_branches(builder, source, raw_values.len(), span);
+    let branches = tag_branches(builder, source, raw_values.len(), span)?;
     // 2. Materialize that variant's retained scalar value.
     for (branch, raw_value) in branches.into_iter().zip(raw_values) {
         builder.select(branch);
@@ -216,10 +216,16 @@ pub fn select_value_enum_raw(
     Ok(())
 }
 
-/// Branch on the native tag of the enum `source` holds, returning one block per variant in variant order.
+/// Branch on the native tag of the enum `source` holds or borrows, returning one block per variant in variant order.
 ///
 /// Each returned block runs only for its variant; the caller fills it and ends it with a jump to its own join.
-fn tag_branches(builder: &mut Builder, source: Place, count: usize, span: &SourceSpan) -> Vec<i64> {
+fn tag_branches(builder: &mut Builder, source: Place, count: usize, span: &SourceSpan) -> Result<Vec<i64>, String> {
+    let source = match place_type(&builder.locals, &source) {
+        PlanType::EnumRef(owner, name) | PlanType::EnumMutRef(owner, name) => {
+            dereferenced_place(&source, PlanType::Enum(owner, name), span)?
+        }
+        _ => source,
+    };
     let raw_tag = temporary(builder, PlanType::EnumTag, span);
     let tag = temporary(builder, PlanType::Int, span);
     builder.emit(plan_assign(raw_tag.clone(), RvalueKind::Discriminant(source), span));
@@ -250,7 +256,7 @@ fn tag_branches(builder: &mut Builder, source: Place, count: usize, span: &Sourc
         branches.push(selected);
         builder.select(next);
     }
-    branches
+    Ok(branches)
 }
 
 /// Select the variant whose raw value equals the argument, as the generated `from_value()` does: `Some` of the first
@@ -355,14 +361,15 @@ fn raw_value_matches(
     let SourceConstant::Str(spelling) = value else {
         return Err("unsupported Body IR value enum raw value".into());
     };
-    let text = owned_literal(builder, &spelling, span);
+    let text = owned_literal(builder, &spelling, span)?;
     let left = temporary(builder, PlanType::StringRef, span);
     builder.emit(plan_assign(left.clone(), RvalueKind::Borrow(raw.clone()), span));
     let right = temporary(builder, PlanType::StringRef, span);
     builder.emit(plan_assign(right.clone(), RvalueKind::Borrow(text.clone()), span));
     let operands = vec![read_place(left, false, span), read_place(right, false, span)];
-    let parameters = vec![PlanType::StringRef, PlanType::StringRef];
-    let result = emit_text_helper(builder, "equal_text", PlanType::Bool, parameters, operands, span);
+    let helper = CheckedTextHelper::for_operation(incan_semantics_core::body_ir::HelperOp::StrEq)
+        .ok_or("checked text equality has no native declaration")?;
+    let result = helper.emit(builder, operands, span)?;
     drop_owned(builder, text.local, span);
     Ok(read_place(result, false, span))
 }
@@ -378,7 +385,7 @@ pub fn lower_enum_message(
     if arguments.len() != 1 {
         return Err("unsupported Body IR enum message arguments".into());
     }
-    let source = argument_place(builder, arguments, 0, span)?;
+    let source = value_enum_receiver_place(builder, &arguments[0], span)?;
     let output = call_destination(builder, destination, PlanType::String, span)?;
     if place_type(&builder.locals, &output) != PlanType::String || builder.owned.contains(&output.local) {
         return Err("unsupported Body IR enum message destination".into());
@@ -390,19 +397,11 @@ pub fn lower_enum_message(
         .collect();
     let join = builder.new_block(span);
     let owners = builder.owned.clone();
-    let branches = tag_branches(builder, source, names.len(), span);
+    let branches = tag_branches(builder, source, names.len(), span)?;
     for (branch, name) in branches.into_iter().zip(names) {
         builder.select(branch);
-        let texts = vec![text_literal(&name, span), text_literal("", span)];
-        external_call(
-            builder,
-            "incan_std_primitives::strings::str_concat",
-            vec![PlanType::StrRef, PlanType::StrRef],
-            PlanType::String,
-            texts,
-            output.clone(),
-            span,
-        );
+        let name = text_literal(&name, span);
+        crate::frame_runtime::FrameRuntimeCall::CloneTextSlice.emit(builder, vec![name], output.clone(), span)?;
         builder.finish(TerminatorKind::Goto(join), span);
         builder.owned = owners.clone();
     }

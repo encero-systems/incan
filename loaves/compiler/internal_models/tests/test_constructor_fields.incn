@@ -1,20 +1,22 @@
 """A constructor call's checked rows: its argument-to-field binding and the field each argument initializes."""
 
-from checker_records import CHECKER_PROFILE, CodecFault, from_native_final_fields, native_fields
+from checker_records import (
+    CHECKER_PROFILE, CheckedFamily, CodecFault, checker_fields, from_checker_fields, from_native_final_fields,
+)
 from rust::incan_frontend::checker_records import fixture_record, verify_fixture
 
 
 pub def test_a_constructor_caller_records_and_restores_its_field_binding() -> Result[None, str]:
     """A body that constructs a model keeps its field binding and field requirement, and restores from them."""
     source = "model Flag:\n    ready: bool\n    weight: int = 2\n\n\ndef main() -> None:\n    flag = Flag(ready=true)\n    println(flag.ready)\n"
-    rows = fixture_record(source, "main", false).map_err((error) => error.to_string())?
-    record = match from_native_final_fields(rows):
+    fields = fixture_record(source, "main", false).map_err((error) => error.to_string())?
+    record = match from_checker_fields(fields, CheckedFamily.Final):
         Ok(value) => value
         Err(CodecFault.Unsupported(name)) => return Err("unsupported constructor row: " + name)
         Err(fault) => return Err(f"refused constructor row: {fault:?}")
     assert len([field for field in record.fields if field.family == "constructor"]) == 1
     assert len([field for field in record.fields if field.family == "requirement"]) == 1
-    verify_fixture(source, "main", native_fields(record).map_err((_) => "constructor fields")?).map_err(
+    verify_fixture(source, "main", checker_fields(record).map_err((_) => "constructor fields")?).map_err(
         (error) => "constructor restore: " + error.to_string(),
     )?
     return Ok(None)

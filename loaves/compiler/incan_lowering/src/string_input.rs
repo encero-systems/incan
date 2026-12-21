@@ -2,13 +2,37 @@
 
 use std::sync::Arc;
 
-use incan_mir_plan_native::{EnumDeclaration, Local, PlanType, SourceSpan};
+use incan_mir_plan_native::{EnumDeclaration, Local, Parameter, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::{IncanInputAccess, IncanType};
 
 use crate::frame::Builder;
 use crate::native_type_identity::ConstructorIndex;
 use crate::program_context::{ProgramContext, synthetic_program_context};
+
+/// Lend the common ABI of generated owned-string ingress without allocating executable storage.
+pub(crate) fn string_ingress_signature<'a>(
+    name: &'a str,
+    parameter: &'a Parameter,
+    result: &'a PlanType,
+) -> crate::OrdinaryFrameSignature<'a> {
+    crate::OrdinaryFrameSignature {
+        name,
+        parameters: std::slice::from_ref(parameter),
+        yield_parameter: None,
+        return_type: result,
+        span: &parameter.span,
+        is_async: false,
+        attributes: &[],
+        signature_lifetimes: &[],
+        generic_loans: &[],
+        retained_result_source: -1,
+        injected_call: None,
+        native_effects: &[],
+        rust_items: &[],
+        future_callee: None,
+    }
+}
 
 /// Keep the sole input owned until a planned call or construction consumes it, with one local cleanup ledger.
 pub fn owned_string_frame(
@@ -63,9 +87,8 @@ pub fn synthetic_builder(program: ProgramContext, frame: SyntheticFrame) -> Buil
         parameter_count: frame.parameter_count,
         blocks: Vec::new(),
         current: 0,
-        source: String::new(),
         file: frame.file,
-        line_starts: Vec::new(),
+        line_starts: None,
         refusal_span: None,
         module_identity: frame.module_identity,
         callable_identity: None,
@@ -93,6 +116,7 @@ pub fn synthetic_builder(program: ProgramContext, frame: SyntheticFrame) -> Buil
         intrinsics: frame.intrinsics,
         generator_handle: -1,
         instances: Vec::new(),
+        callback_carriers: Vec::new(),
         type_parameters: Vec::new(),
         type_arguments: Vec::new(),
         callable_type_arguments: Vec::new(),
@@ -100,10 +124,12 @@ pub fn synthetic_builder(program: ProgramContext, frame: SyntheticFrame) -> Buil
         function_pointer_locals: Vec::new(),
         name: frame.name,
         synthesized: Vec::new(),
+        helper_sites: Vec::new(),
+        guarded_methods: Default::default(),
         materialized_closures: Vec::new(),
         step_element: None,
         anchor: None,
-        iteration_locals: Vec::new(),
+        iteration_locals: Default::default(),
         step_bindings: Vec::new(),
         step_clauses: Vec::new(),
         scoped_locals: Vec::new(),

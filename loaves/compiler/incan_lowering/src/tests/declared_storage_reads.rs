@@ -1,0 +1,421 @@
+//! A frame declares each native call that lowering selects for its storage: every body here is lowered through the
+//! same declaration and claims as an authored frame, so an undeclared call refuses it.
+
+use std::sync::Arc;
+
+use incan_mir_plan_native::{CalleeKind, Function, TerminatorKind};
+use incan_semantics_core::body_ir::{
+    AggregateKind, ArgumentBinding, ArgumentElement, Block, Body, BodyIrModule, BoundArgument, CallableParam,
+    CallableParamDefault, CallableTarget, Callee, DictEntry, GlobalPlace, GlobalWritePolicy, IterProtocol, LocalDecl,
+    LocalId, LocalOrigin, MethodTarget, NamedCallableTarget, Operand, OwnershipFact, Place, PlaceElem, Rvalue, ScopeId,
+    Statement, StatementKind, StaticDeclaration, StaticInitializer,
+};
+use incan_semantics_core::{
+    CanonicalSymbolId, IncanCallableParamKind, IncanInputAccess, IncanPrimitiveType, IncanType,
+    SemanticSourceTargetKind, generic,
+};
+
+use super::bodies::empty_body;
+use super::enum_layouts::source_enum;
+use super::model_types::nominal;
+use crate::decorator_caches::DecoratorFrame;
+use crate::function_frames::FrameSelection;
+use crate::namespace_executable::NamespaceBodyDemand;
+use crate::native_type_identity::constructor_index;
+use crate::program_context::synthetic_program_context;
+
+fn integer() -> IncanType {
+    IncanType::Primitive(IncanPrimitiveType::Int)
+}
+
+fn list_of(element: IncanType) -> IncanType {
+    generic("List".to_owned(), vec![element])
+}
+
+/// A module holding the model `Entry` and the enum `Shape`, whose one variant carries a list.
+fn declarations() -> BodyIrModule {
+    let mut module = BodyIrModule::declarations_only("app".into());
+    let owner = CanonicalSymbolId::module_declaration(
+        vec!["app".into()],
+        "Entry",
+        SemanticSourceTargetKind::Model,
+        incan_semantics_core::HirSourceSpan::new(20, 30),
+    );
+    let mut entry = nominal(owner, "Entry", &[]);
+    entry.fields = vec!["rank".into()];
+    entry.field_types = vec![integer()];
+    entry.field_public = vec![true];
+    module.nominal_declarations.push(entry);
+    module
+        .enum_declarations
+        .push(source_enum("Shape", &[], vec![list_of(integer())]));
+    module
+}
+
+/// A body named `name` that a unit can select, with no statements.
+fn function(name: &str) -> Body {
+    let mut body = empty_body(name);
+    body.canonical = Some(CanonicalSymbolId::module_declaration(
+        vec!["app".into()],
+        name,
+        SemanticSourceTargetKind::Function,
+        body.span,
+    ));
+    body
+}
+
+/// Add a slot of type `ty` to `body`.
+fn local(body: &mut Body, ty: IncanType) -> LocalId {
+    let id = LocalId(u32::try_from(body.locals.len()).unwrap_or(u32::MAX));
+    body.locals.push(LocalDecl {
+        id,
+        name: None,
+        identity: None,
+        ty,
+        inferred_loan: false,
+        origin: LocalOrigin::Temporary,
+        scope: ScopeId(0),
+        span: body.span,
+    });
+    id
+}
+
+/// Add a parameter of type `ty`, which the body may change when it is `mutable`.
+fn parameter(body: &mut Body, name: &str, ty: IncanType, mutable: bool) -> LocalId {
+    let id = local(body, ty.clone());
+    body.params.push(CallableParam {
+        local: id,
+        name: name.into(),
+        ty,
+        kind: IncanCallableParamKind::Normal,
+        span: body.span,
+        default: CallableParamDefault::Required,
+        mutable,
+        native_owned: false,
+        native_vector: false,
+        input_access: IncanInputAccess::Inferred,
+    });
+    id
+}
+
+/// Append one statement of `kind` to `body`.
+fn push(body: &mut Body, kind: StatementKind) {
+    let span = body.span;
+    Arc::make_mut(&mut body.block).stmts.push(Statement { span, kind });
+}
+
+/// Lower `body` in `module` through its own declaration.
+fn lowered(module: &BodyIrModule, body: &Body) -> Result<Function, String> {
+    lowered_for(module, body, &[])
+}
+
+/// Lower the instance of `body` that `type_arguments` selects.
+fn lowered_for(module: &BodyIrModule, body: &Body, type_arguments: &[IncanType]) -> Result<Function, String> {
+    let constructors = Arc::new(constructor_index(&module.nominal_declarations));
+    let mut program = synthetic_program_context(module, constructors);
+    program.body_indices = crate::body_index::body_index(module);
+    let selection = FrameSelection {
+        module,
+        program: &program,
+        body,
+        unions: &[],
+        file: "reads.incn",
+        type_arguments,
+        role: DecoratorFrame::Normal,
+    };
+    let (function, ..) = selection
+        .prepare(" ", &[])
+        .open(NamespaceBodyDemand::OrdinaryFrame {
+            page_miss: "declared read fixture",
+        })?
+        .lower(&mut Vec::new())
+        .map_err(|why| why.to_string())?;
+    Ok(function)
+}
+
+/// Count the calls of the native function `path`.
+fn calls_of(function: &Function, path: &str) -> usize {
+    function
+        .blocks
+        .iter()
+        .filter(|block| {
+            matches!(&block.terminator.kind, TerminatorKind::Call(callee, ..)
+                if matches!(&callee.kind, CalleeKind::External(name) | CalleeKind::Instantiated(name, _) if name == path))
+        })
+        .count()
+}
+
+/// The body of `def change(mut items: list[Element]) -> None`, which loops over its input and changes each item.
+fn changing_loop(element: IncanType) -> Body {
+    let mut body = function("change");
+    let items = parameter(&mut body, "items", list_of(element.clone()), true);
+    let cursor = local(&mut body, list_of(element.clone()));
+    let item = local(&mut body, element);
+    let span = body.span;
+    let next = Statement {
+        span,
+        kind: StatementKind::IterNext {
+            destination: Place::from_local(item),
+            iterator: Operand::place(Place::from_local(cursor), OwnershipFact::Borrow, false),
+            protocol: IterProtocol::Builtin,
+        },
+    };
+    Arc::make_mut(&mut body.block).stmts = vec![
+        Statement {
+            span,
+            kind: StatementKind::Assign {
+                place: Place::from_local(cursor),
+                rvalue: Rvalue::Use(Operand::place(
+                    Place::from_local(items),
+                    OwnershipFact::MutBorrow,
+                    false,
+                )),
+            },
+        },
+        Statement {
+            span,
+            kind: StatementKind::Loop {
+                body: Block {
+                    scope: ScopeId(1),
+                    stmts: vec![next],
+                },
+            },
+        },
+    ];
+    body
+}
+
+/// A loop that changes its items borrows each one in the caller's list, whatever carrier the list stores.
+#[test]
+fn a_changing_loop_declares_the_borrow_of_each_item() -> Result<(), String> {
+    let module = declarations();
+    let elements = [
+        ("model", IncanType::Named("Entry".into())),
+        ("list", list_of(integer())),
+        ("tuple", IncanType::Tuple(vec![list_of(integer()), integer()])),
+        ("enum", IncanType::Named(module.enum_declarations[0].carrier_name())),
+        ("dict", generic("Dict".to_owned(), vec![integer(), integer()])),
+        ("set", generic("Set".to_owned(), vec![integer()])),
+    ];
+    for (kind, element) in elements {
+        let function = lowered(&module, &changing_loop(element)).map_err(|why| format!("{kind}: {why}"))?;
+        assert_eq!(
+            calls_of(&function, "incan_native_runtime::borrow_list_mut"),
+            1,
+            "{kind}"
+        );
+        assert_eq!(calls_of(&function, "incan_native_runtime::get_list"), 0, "{kind}");
+    }
+    // One cursor can be polled at several control-flow sites; its storage still settles exactly once.
+    let mut body = changing_loop(integer());
+    let StatementKind::Loop { body: nested } = &mut Arc::make_mut(&mut body.block).stmts[1].kind else {
+        return Err("fixture has no loop".into());
+    };
+    nested.stmts.push(nested.stmts[0].clone());
+    let storage = crate::frame_storage_inputs::FrameStorage::of(&body);
+    assert_eq!(storage.polls.len(), 1, "one classification per cursor slot");
+    Ok(())
+}
+
+/// `static SETTINGS: Settings`, whose model stores the list `tags`, and `static ITEMS: list[int]`, both guarded.
+fn guarded_statics() -> BodyIrModule {
+    let mut module = declarations();
+    let model = CanonicalSymbolId::module_declaration(
+        vec!["app".into()],
+        "Settings",
+        SemanticSourceTargetKind::Model,
+        incan_semantics_core::HirSourceSpan::new(40, 50),
+    );
+    let mut settings = nominal(model, "Settings", &[]);
+    settings.fields = vec!["tags".into()];
+    settings.field_types = vec![list_of(integer())];
+    settings.field_public = vec![true];
+    module.nominal_declarations.push(settings);
+    for (start, name, ty) in [
+        (60, "SETTINGS", IncanType::Named("Settings".into())),
+        (80, "ITEMS", list_of(integer())),
+    ] {
+        module.static_declarations.push(StaticDeclaration {
+            canonical: CanonicalSymbolId::module_declaration(
+                vec!["app".into()],
+                name,
+                SemanticSourceTargetKind::Static,
+                incan_semantics_core::HirSourceSpan::new(start, start + 10),
+            ),
+            ty,
+            initial: StaticInitializer::Computed(Box::new(empty_body(name))),
+        });
+    }
+    module
+}
+
+/// Read the static in `slot` of `module`, or the list field it stores.
+fn static_read(module: &BodyIrModule, slot: usize, field: Option<&str>) -> Operand {
+    let storage = &module.static_declarations[slot];
+    let mut place = Place::from_global(GlobalPlace {
+        identity: storage.canonical.clone(),
+        ty: storage.ty.clone(),
+        write_policy: GlobalWritePolicy::Rebindable,
+    });
+    if let Some(field) = field {
+        let owner = module
+            .nominal_declarations
+            .iter()
+            .find(|owner| owner.fields.iter().any(|name| name == field));
+        let identity = owner.and_then(|owner| owner.field_identities.first().cloned());
+        place.projection.push(PlaceElem::field(field, identity));
+    }
+    Operand::place(place, OwnershipFact::Clone, false)
+}
+
+/// A guarded static's list field is copied under its guard wherever a literal stores it.
+#[test]
+fn a_literal_declares_the_copy_of_a_guarded_static_field() -> Result<(), String> {
+    let mut module = guarded_statics();
+    module
+        .nominal_declarations
+        .last_mut()
+        .ok_or("missing model")?
+        .field_identities = vec![CanonicalSymbolId::module_declaration(
+        vec!["app".into()],
+        "tags",
+        SemanticSourceTargetKind::Field,
+        incan_semantics_core::HirSourceSpan::new(42, 46),
+    )];
+    let tags = || static_read(&module, 0, Some("tags"));
+    let one = || Operand::Constant(incan_semantics_core::body_ir::Constant::Int(1));
+    let cases = [
+        (
+            "tuple",
+            IncanType::Tuple(vec![integer(), list_of(integer())]),
+            Rvalue::Aggregate(
+                AggregateKind::Tuple,
+                vec![ArgumentElement::One(one()), ArgumentElement::One(tags())],
+            ),
+        ),
+        (
+            "list",
+            list_of(list_of(integer())),
+            Rvalue::Aggregate(AggregateKind::List, vec![ArgumentElement::One(tags())]),
+        ),
+        (
+            "dict",
+            generic("Dict".to_owned(), vec![integer(), list_of(integer())]),
+            Rvalue::Dict(vec![DictEntry::Pair(one(), Box::new(tags()))]),
+        ),
+    ];
+    for (kind, ty, rvalue) in cases {
+        let mut body = function("store");
+        let stored = local(&mut body, ty);
+        let place = Place::from_local(stored);
+        push(&mut body, StatementKind::Assign { place, rvalue });
+        lowered(&module, &body).map_err(|why| format!("{kind}: {why}"))?;
+    }
+    Ok(())
+}
+
+/// A static passed whole is lent to the parameter as the owned copy its guard released, in the bound slot's position.
+#[test]
+fn a_call_declares_the_loan_of_a_static_argument() -> Result<(), String> {
+    let mut module = guarded_statics();
+    let mut callee = function("total");
+    callee.return_type = integer();
+    parameter(&mut callee, "values", list_of(integer()), false);
+    parameter(&mut callee, "extra", integer(), false);
+    let target = NamedCallableTarget {
+        name: callee.name.clone(),
+        direct_call_id: Some(callee.direct_call_id.clone()),
+        builtin: None,
+        type_args: Vec::new(),
+        binding: ArgumentBinding::Resolved {
+            arguments: vec![
+                BoundArgument {
+                    slot: 1,
+                    written_position: 0,
+                },
+                BoundArgument {
+                    slot: 0,
+                    written_position: 1,
+                },
+            ],
+            defaulted_slots: Vec::new(),
+        },
+        canonical: callee.canonical.clone(),
+        receiver_type: None,
+        trait_arguments: None,
+    };
+    module.bodies.push(callee);
+    let mut caller = function("measure");
+    let result = local(&mut caller, integer());
+    let args = vec![
+        ArgumentElement::One(Operand::Constant(incan_semantics_core::body_ir::Constant::Int(2))),
+        ArgumentElement::One(static_read(&module, 1, None)),
+    ];
+    push(
+        &mut caller,
+        StatementKind::Call {
+            callee: Callee::Function(CallableTarget::Named(target)),
+            args,
+            destination: Some(Place::from_local(result)),
+            may_panic: false,
+        },
+    );
+    lowered(&module, &caller).map(drop)
+}
+
+/// `item == key` in a generic body compares a tuple or list instance by the operator's own contract.
+#[test]
+fn a_generic_comparison_declares_its_structural_instance() -> Result<(), String> {
+    let module = declarations();
+    let mut body = function("matches");
+    body.type_parameters = vec!["K".into()];
+    let item = parameter(&mut body, "item", IncanType::TypeVar("K".into()), false);
+    let key = parameter(&mut body, "key", IncanType::TypeVar("K".into()), false);
+    let equal = local(&mut body, IncanType::Primitive(IncanPrimitiveType::Bool));
+    let borrowed = |slot| ArgumentElement::One(Operand::place(Place::from_local(slot), OwnershipFact::Borrow, false));
+    push(
+        &mut body,
+        StatementKind::Call {
+            callee: Callee::Method(comparison()),
+            args: vec![borrowed(item), borrowed(key)],
+            destination: Some(Place::from_local(equal)),
+            may_panic: false,
+        },
+    );
+    for (kind, argument) in [
+        ("tuple", IncanType::Tuple(vec![integer(), integer()])),
+        ("list", list_of(integer())),
+        ("text", IncanType::Primitive(IncanPrimitiveType::Str)),
+    ] {
+        let arguments = [argument];
+        let instance = crate::type_parameters::instantiate(&body, &arguments, &[])?;
+        lowered_for(&module, &instance, &arguments).map_err(|why| format!("{kind}: {why}"))?;
+    }
+    Ok(())
+}
+
+/// The standard `__eq__` slot that `==` selects for a value of a bounded type parameter.
+fn comparison() -> MethodTarget {
+    MethodTarget {
+        name: "__eq__".into(),
+        intrinsic_carrier: None,
+        operation: None,
+        loaf_trait: None,
+        trait_arguments: None,
+        canonical: Some(CanonicalSymbolId::module_declaration(
+            vec!["std".into(), "derives".into(), "comparison".into()],
+            "__eq__",
+            SemanticSourceTargetKind::Method,
+            incan_semantics_core::HirSourceSpan::new(1, 2),
+        )),
+        type_args: Vec::new(),
+        native_trait_delegation: None,
+        binding: ArgumentBinding::Resolved {
+            arguments: vec![BoundArgument {
+                slot: 0,
+                written_position: 0,
+            }],
+            defaulted_slots: Vec::new(),
+        },
+    }
+}

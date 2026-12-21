@@ -3,6 +3,7 @@
 
 pub mod body;
 pub mod codec;
+pub mod frame_headers;
 pub mod function;
 pub(crate) mod interface_parts;
 mod interface_tables;

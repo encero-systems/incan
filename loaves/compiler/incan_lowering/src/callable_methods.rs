@@ -1,7 +1,7 @@
 //! Native callable forwarding selected from complete checked standard adoptions.
 
 use incan_lang::lang::callables;
-use incan_mir_plan_native::{EnumDeclaration, FunctionSlot, ModelDeclaration, PlanType, RvalueKind, StatementKind};
+use incan_mir_plan_native::{EnumDeclaration, ModelDeclaration, PlanType};
 use incan_semantics_core::body_ir::{BodyIrModule, callable_slot_owner};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 
@@ -10,7 +10,6 @@ use crate::decls::library_item;
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::plan_indices::{plan_index, table_position};
-use crate::trait_links::contains;
 
 /// Require a canonical callable adoption and the checked ABI and mutable access of its selected source method.
 pub fn callable_methods(
@@ -99,41 +98,23 @@ pub fn callable_methods(
     Err("unsupported Body IR unavailable native callable source body".into())
 }
 
-/// Attach the native callable implementation only for a nominal that an emitted view actually erases.
-/// Generic and ordinary calls through the same adopter keep using their direct source methods.
-pub fn retain_stored_adopter_bridges(
-    constructors: &ConstructorIndex,
+/// Give a nominal its native callable implementation when a lowered frame boxes it into a callable view. Other calls
+/// through the same adopter keep using their source methods.
+pub(crate) fn declare_boxed_adopter_bridges<'a>(
+    program: &crate::program_context::ProgramContext,
     module: &BodyIrModule,
     intrinsics: &[EnumDeclaration],
     unions: &[IncanType],
-    functions: &[FunctionSlot],
+    adopters: impl IntoIterator<Item = &'a (i64, Vec<PlanType>)>,
     models: &mut [ModelDeclaration],
 ) -> Result<(), String> {
-    for statement in functions
-        .iter()
-        .flat_map(|function| function.blocks.iter())
-        .flat_map(|block| &block.statements)
-    {
-        let StatementKind::Assign(_, value) = &statement.kind else {
-            continue;
-        };
-        let RvalueKind::UnsizeTraitObject(
-            _,
-            PlanType::Boxed(referent),
-            PlanType::Closure(required) | PlanType::ExclusiveClosure(required),
-        ) = &value.kind
-        else {
-            continue;
-        };
-        let [PlanType::Model(owner, _)] = referent.as_slice() else {
-            continue;
-        };
+    for (owner, required) in adopters {
         let index = table_position(*owner);
         let model = models
             .get_mut(index)
             .ok_or("invalid native stored callable adopter index")?;
         if model.callable_method.is_empty() {
-            let (method, signature, _) = callable_methods(constructors, module, index, intrinsics, unions)?;
+            let (method, signature, _) = callable_methods(&program.constructors, module, index, intrinsics, unions)?;
             model.callable_method = method;
             model.callable_signature = signature;
         }

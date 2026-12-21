@@ -20,6 +20,9 @@ pub use incan_semantics_core::OWNED_CALLABLE_STORAGE;
 /// `package_versions` retain the authenticated project inputs needed when a checked trait identity becomes a plan
 /// fact. `validated_constructors` admits generated Validate calls without rescanning every declaration at every call
 /// site. `count` is the inventory length indexed so far.
+///
+/// Open binder scopes are local to the defining Loaf while it places the selected generic callables. Detached
+/// readers receive those placed products and only reopen the ordinary constructor tables.
 #[derive(Clone, Debug, Default)]
 pub struct ConstructorIndex {
     tables: Arc<ConstructorTables>,

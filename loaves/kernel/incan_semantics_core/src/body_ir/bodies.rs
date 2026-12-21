@@ -125,14 +125,51 @@ pub struct Body {
 }
 
 impl Body {
-    /// Move the statement block out without copying shared statements. A declaration-only projection retains its
-    /// root scope and can restore the same block afterward.
+    /// Move the shared statement storage out without reading its statements, keeping the declaration scope.
     pub fn take_statement_block(&mut self) -> Arc<Block> {
         let empty = Block {
             scope: self.block.scope,
             stmts: Vec::new(),
         };
         std::mem::replace(&mut self.block, empty.into())
+    }
+
+    /// Copy the callable declaration and its default-argument inputs without reading its executable frame.
+    ///
+    /// The original still owns the statement block, lexical scope tree, and panic sites. Consumers of the
+    /// declaration take execution-shape facts such as generator ownership from that original or its checked record.
+    pub fn declaration_view(&self) -> Self {
+        Self {
+            nominal_instantiation: self.nominal_instantiation.clone(),
+            trait_default_instantiation: self.trait_default_instantiation.clone(),
+            type_parameters: self.type_parameters.clone(),
+            decl_id: self.decl_id.clone(),
+            direct_call_id: self.direct_call_id.clone(),
+            canonical: self.canonical.clone(),
+            implements: self.implements.clone(),
+            name: self.name.clone(),
+            span: self.span,
+            return_type: self.return_type.clone(),
+            callable_representation: self.callable_representation.clone(),
+            checked_input_profile: self.checked_input_profile.clone(),
+            explicit_input_bindings: self.explicit_input_bindings.clone(),
+            returned_view: self.returned_view.clone(),
+            named_type_identities: std::sync::Arc::clone(&self.named_type_identities),
+            locals: self.locals.clone(),
+            params: self.params.clone(),
+            param_locals: self.param_locals.clone(),
+            scopes: Vec::new(),
+            block: Block {
+                scope: self.block.scope,
+                stmts: Vec::new(),
+            }
+            .into(),
+            runtime_requirements: self.runtime_requirements.clone(),
+            panic_facts: Vec::new(),
+            is_async: self.is_async,
+            retired_rust_facade_wire: self.retired_rust_facade_wire.clone(),
+            native_attributes: self.native_attributes.clone(),
+        }
     }
 
     /// Borrow the declaring nominal receiver that closes an instance signature.
@@ -162,7 +199,7 @@ fn declaring_receiver_type(locals: &[LocalDecl]) -> Option<&IncanType> {
 }
 
 /// The checked adoption used to specialize a default body; nominal and method instances subsequently close its types.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TraitDefaultInstantiation {
     /// The adopter's retained receiver type, including its owner parameters before nominal instantiation.
     pub receiver_type: IncanType,
@@ -301,13 +338,23 @@ impl Body {
     /// ordinary. Consumers must check this relationship after canonical call resolution: a missing persisted caller
     /// profile cannot be detected from its ordinary parameter ABI alone.
     pub fn input_call_profile_gap(&self, callee: &Body) -> Option<&'static str> {
+        self.input_call_profile_gap_using(callee, None)
+    }
+
+    /// Validate an explicit call when the callee's closed declaration lends its independently known generator shape.
+    pub fn input_call_profile_gap_for_frame(&self, callee: &Body, generator: bool) -> Option<&'static str> {
+        self.input_call_profile_gap_using(callee, Some(generator))
+    }
+
+    /// Validate both sides of the call, using the callee's executable shape only when its profile requires it.
+    fn input_call_profile_gap_using(&self, callee: &Body, generator: Option<bool>) -> Option<&'static str> {
         if callee.explicit_result_dependency().is_some()
             || callee
                 .params
                 .iter()
                 .any(|parameter| !parameter.input_access.is_inferred())
         {
-            if let Some(gap) = callee.input_profile_gap() {
+            if let Some(gap) = callee.input_profile_gap_using(generator) {
                 return Some(gap);
             }
         } else if self.explicit_input_bindings.is_empty() {
@@ -437,10 +484,16 @@ impl Body {
 
     /// Identify the rejected form without losing its position inside a deferred or nested computation.
     pub fn first_representation_gap_at(&self) -> Option<(&str, HirSourceSpan)> {
+        self.first_representation_gap_with(&self.block)
+    }
+
+    /// Check the effective declaration and its original statements in diagnostic order.
+    /// A closed declaration can borrow the executable checked under the same template without copying it.
+    pub fn first_representation_gap_with<'a>(&'a self, executable: &'a Block) -> Option<(&'a str, HirSourceSpan)> {
         self.input_profile_gap()
             .map(|description| (description, self.span))
             .or_else(|| params_default_representation_gap(&self.params))
-            .or_else(|| statements_representation_gap(&self.block.stmts, self.has_checked_nested_callables()))
+            .or_else(|| statements_representation_gap(&executable.stmts, self.has_checked_nested_callables()))
     }
 
     /// Whether this declaration's authenticated body admits independently checked nested callable frames.
@@ -455,6 +508,11 @@ impl Body {
     /// source defaults, with a method's receiver keeping its ordinary borrowed slot; deferred and native boundaries
     /// remain staged.
     pub fn input_profile_gap(&self) -> Option<&'static str> {
+        self.input_profile_gap_using(None)
+    }
+
+    /// Validate the profile against either an admitted declaration shape or this body's live definition.
+    fn input_profile_gap_using(&self, generator: Option<bool>) -> Option<&'static str> {
         let explicit = self
             .params
             .iter()
@@ -529,7 +587,7 @@ impl Body {
             profile.owner.kind,
             crate::SemanticSourceTargetKind::Function | crate::SemanticSourceTargetKind::Method
         ) || self.is_async
-            || self.is_generator()
+            || generator.unwrap_or_else(|| self.is_generator())
             || !self.native_attributes.is_empty()
         {
             return Some("explicit input profile does not admit this callable boundary");

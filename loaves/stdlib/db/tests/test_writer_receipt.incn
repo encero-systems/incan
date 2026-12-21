@@ -1,0 +1,14 @@
+"""Verify that a source-owned Writer can propagate its database module's receipt."""
+
+from loaf.db import DbError, memory
+from std.data import BatchLimits
+
+
+def test_writer_declare_propagates_receipt() -> Result[None, DbError]:
+    """Declare one family and propagate any failure before discarding the successful receipt."""
+    database = memory()
+    store = database.acquire()?
+    entries = store.family[BatchLimits]("limits")?
+    writer = database.write().acquire()?
+    _ = writer.declare(entries)?
+    return Ok(None)

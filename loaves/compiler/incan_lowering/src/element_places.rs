@@ -166,23 +166,30 @@ pub(crate) fn projected_type(builder: &Builder, ty: PlanType, projection: &Place
             }
         }
         PlaceElem::Slice { .. } => {
-            if matches!(source, PlanType::String | PlanType::FrozenStr) {
-                return Ok(PlanType::String);
-            }
-            if source == PlanType::FrozenBytes {
-                return Ok(PlanType::List(ListLeaf::U8, 1));
-            }
-            if let Some(element) = slice_element(&source) {
-                return list_type_for_element(&element);
-            }
-            return match list_shape(&source) {
-                Some((leaf, depth)) => Ok(PlanType::List(leaf, depth)),
-                None => Err("unsupported Body IR slicing non-list".into()),
-            };
+            return slice_result_type(&source);
         }
         _ => {}
     }
     field_step_type(builder.tables(), &source, projection)
+}
+
+/// Select the owned carrier a checked slice produces for emission and native declaration closure.
+pub(crate) fn slice_result_type(source: &PlanType) -> Result<PlanType, String> {
+    if matches!(
+        source,
+        PlanType::String | PlanType::StringRef | PlanType::StringMutRef | PlanType::FrozenStr
+    ) {
+        return Ok(PlanType::String);
+    }
+    if *source == PlanType::FrozenBytes {
+        return Ok(PlanType::List(ListLeaf::U8, 1));
+    }
+    if let Some(element) = slice_element(source) {
+        return list_type_for_element(&element);
+    }
+    list_shape(source)
+        .map(|(leaf, depth)| PlanType::List(leaf, depth))
+        .ok_or_else(|| "unsupported Body IR slicing non-list".into())
 }
 
 /// A dictionary index selects its value type; a set has no indexable elements.

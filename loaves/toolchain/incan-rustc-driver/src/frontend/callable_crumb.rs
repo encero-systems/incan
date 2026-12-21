@@ -8,33 +8,37 @@ use internal_models::CheckedFamily;
 struct CheckerRows;
 
 impl CallableCheckerRows for CheckerRows {
-    fn write(&self, family: CallableRowFamily, fields: &[Vec<String>]) -> Result<Vec<u8>, String> {
-        let rows = fields.to_vec();
-        match family {
-            CallableRowFamily::Declaration => internal_models::from_native_fields(&rows),
-            CallableRowFamily::Local => internal_models::from_native_local_fields(&rows),
-            CallableRowFamily::Final => internal_models::from_native_final_fields(&rows),
-        }
-        .and_then(|record| internal_models::encode_record(&record))
-        .map_err(|error| format!("callable checker row: {error:?}"))
+    fn write(&self, family: CallableRowFamily, fields: &internal_models::CheckerFields) -> Result<Vec<u8>, String> {
+        internal_models::from_checker_fields(fields, checked_family(family))
+            .and_then(|record| internal_models::encode_record(&record))
+            .map_err(|error| format!("callable checker row: {error:?}"))
     }
-    fn read(&self, family: CallableRowFamily, value: &[u8], owner: &str) -> Result<Vec<Vec<String>>, String> {
+    fn read(
+        &self,
+        family: CallableRowFamily,
+        value: &[u8],
+        owner: &str,
+    ) -> Result<internal_models::CheckerFields, String> {
         let record = internal_models::decode_owned_record(
             &value.to_vec(),
             &incan_frontend::checker_records::GRAPH_BODY_RECORD_PROFILE.to_owned(),
             &owner.to_owned(),
         )
         .map_err(|error| format!("invalid callable checker row: {error:?}"))?;
-        let expected = match family {
-            CallableRowFamily::Declaration => CheckedFamily::Declaration,
-            CallableRowFamily::Local => CheckedFamily::Local,
-            CallableRowFamily::Final => CheckedFamily::Final,
-        };
-        if record.family != expected {
+        if record.family != checked_family(family) {
             return Err("callable checker row has a different family".into());
         }
         internal_models::callable_checker_fields(&record)
             .map_err(|error| format!("invalid callable checker fields: {error:?}"))
+    }
+}
+
+/// Name the schema-owned family of one callable checker row family.
+fn checked_family(family: CallableRowFamily) -> CheckedFamily {
+    match family {
+        CallableRowFamily::Declaration => CheckedFamily::Declaration,
+        CallableRowFamily::Local => CheckedFamily::Local,
+        CallableRowFamily::Final => CheckedFamily::Final,
     }
 }
 

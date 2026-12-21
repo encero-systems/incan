@@ -158,7 +158,7 @@ impl OwnerRecordContext<'_> {
             checker.record_body_check_outcome(span, "fresh");
         }
         let rust_witnesses = checker
-            .rust_lookup_witnesses(declaration_record.iter().chain(&final_record))
+            .rust_lookup_witnesses(declaration_record.rows.iter().chain(&final_record.rows))
             .map_err(CheckedRecordError::RustWitness)?;
         Ok(CheckedOwnerRecordOutput::Value(CheckedOwnerRecordFields {
             name: name.to_owned(),

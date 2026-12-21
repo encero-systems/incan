@@ -1,5 +1,6 @@
 //! Specialize calls that omit arguments of a statically retained generic function item.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -7,9 +8,9 @@ use incan_lang::lang::callables;
 use incan_mir_plan_native::{CallableDefaultSourceRecord, PlanType};
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{
-    ArgumentBinding, ArgumentElement, Body, BodyIrModule, BoundArgument, CallableParamDefault, CallableTarget, Callee,
-    LocalId, NamedCallableTarget, Operand, OperandAccess, OwnershipFact, Rvalue, Statement, StatementKind,
-    StorageAccess,
+    ArgumentBinding, ArgumentElement, Body, BodyIrModule, BoundArgument, CallableParam, CallableParamDefault,
+    CallableTarget, Callee, DefaultComputation, LocalId, NamedCallableTarget, Operand, OperandAccess, OwnershipFact,
+    Rvalue, Statement, StatementKind, StorageAccess,
 };
 use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::stable_identity::StableDeclarationId;
@@ -26,7 +27,7 @@ use crate::plan_product_inputs::signed_template;
 use crate::program_context::ProgramContext;
 
 /// Default authority for one generic parameter. Its portable identity excludes source positions.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) struct GenericCallableDefault {
     pub(crate) slot: usize,
     supplier: String,
@@ -39,6 +40,18 @@ impl GenericCallableDefault {
     /// An ordinary request keeps source proof for replay, but it does not specialize the executable frame.
     pub(crate) fn demanded(&self) -> bool {
         !self.omitted.is_empty()
+    }
+
+    /// Lend the durable identity shared by declaration scheduling and native instance naming.
+    pub(crate) fn recipe_key(&self) -> (usize, &str, &[IncanType], Option<&str>, &[usize], &str) {
+        (
+            self.slot,
+            &self.supplier,
+            &self.source.arguments,
+            self.source.provider_item.as_deref(),
+            &self.omitted,
+            &self.witness,
+        )
     }
 }
 
@@ -65,17 +78,10 @@ pub(crate) fn named_default_suppliers(
         let Some((source, input_count)) = argument_supplier(builder, argument) else {
             continue;
         };
-        let omitted = omission_demand(
-            module,
-            &builder.program.body_indices,
-            template,
-            parameter.local,
-            input_count,
-        )
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-        let (supplier, witness) = supplier_witness(module, source, &omitted)?;
+        let omitted = selected_omissions(module, &builder.program, template, bound.slot, input_count)?
+            .into_iter()
+            .collect::<Vec<_>>();
+        let (supplier, witness) = supplier_witness(module, Some(&builder.program), source, &omitted)?;
         defaults.push(GenericCallableDefault {
             slot: bound.slot,
             supplier,
@@ -91,7 +97,7 @@ pub(crate) fn named_default_suppliers(
 /// Read a named item or a frame parameter that still holds the exact statically selected item.
 fn argument_supplier<'a>(builder: &'a Builder, argument: &ArgumentElement) -> Option<(&'a ItemDefaultSource, usize)> {
     let (source, signature) = match argument_storage(builder, argument)? {
-        PlanType::FunctionItem(item, signature) => (builder.item_defaults.get(&item)?, signature),
+        PlanType::FunctionItem(item, signature) => (builder.item_defaults.get(item)?, signature),
         PlanType::FunctionPointer(signature) => {
             let Some(Operand::Place(read)) = argument.as_one() else {
                 return None;
@@ -247,15 +253,18 @@ fn forwarded_parameter<'a>(
         return None;
     };
     let parameter = body.params.get(bindings.get(position)?.slot)?;
-    (read.place.projection.is_empty()
-        && read.place.local_id() == Some(local)
-        && matches!(parameter.ty, IncanType::TypeVar(_))
-        && parameter.input_access == incan_semantics_core::IncanInputAccess::Inferred)
+    (read.place.projection.is_empty() && read.place.local_id() == Some(local) && forwards_callable_value(parameter))
         .then_some((body, parameter.local))
 }
 
+/// An inferred generic value slot can rebind its own parameter without replacing the caller's selected item.
+pub(crate) fn forwards_callable_value(parameter: &CallableParam) -> bool {
+    matches!(parameter.ty, IncanType::TypeVar(_))
+        && parameter.input_access == incan_semantics_core::IncanInputAccess::Inferred
+}
+
 /// Recognize a checked standard Callable invocation of this exact place, including a retained local target.
-fn selected_call<'a>(
+pub(crate) fn selected_call<'a>(
     callee: &'a Callee,
     arguments: &'a [ArgumentElement],
     local: LocalId,
@@ -289,6 +298,17 @@ fn mutable_read(operand: &Operand, local: LocalId) -> bool {
 
 /// A checked argument binding carries its omissions; a wider supplied declaration adds its trailing optional slots.
 fn omitted_slots(binding: &ArgumentBinding, input_count: usize) -> Option<Vec<usize>> {
+    let (required_count, defaulted) = omission_binding(binding)?;
+    if input_count < required_count {
+        return None;
+    }
+    let mut omitted = defaulted.to_vec();
+    omitted.extend(required_count..input_count);
+    Some(omitted)
+}
+
+/// Keep the invocation's checked arity and omissions as facts independent of its future supplier.
+pub(crate) fn omission_binding(binding: &ArgumentBinding) -> Option<(usize, &[usize])> {
     let (arguments, defaulted) = match binding {
         ArgumentBinding::Resolved {
             arguments,
@@ -300,22 +320,85 @@ fn omitted_slots(binding: &ArgumentBinding, input_count: usize) -> Option<Vec<us
         } => (arguments, defaulted_slots),
         ArgumentBinding::UnresolvedPositional => return None,
     };
-    let required_count = arguments.len() + defaulted.len();
-    if input_count < required_count {
-        return None;
+    Some((arguments.len() + defaulted.len(), defaulted))
+}
+
+/// Traverse checked forwarding edges without opening the generic template or the supplied implementation.
+fn projected_omissions(
+    module: &BodyIrModule,
+    program: &ProgramContext,
+    target: &Body,
+    parameter: usize,
+    arity: usize,
+) -> Result<Option<BTreeSet<usize>>, String> {
+    let mut pending = vec![(target, parameter)];
+    let mut seen = BTreeSet::new();
+    let mut demand = BTreeSet::new();
+    while let Some((template, parameter)) = pending.pop() {
+        if !seen.insert((&template.direct_call_id, parameter)) {
+            continue;
+        }
+        let Some(record) = program.recorded.namespace_frame(template)? else {
+            return Ok(None);
+        };
+        let Some(uses) = record.facts.demands.callable_uses.get(&parameter) else {
+            return Ok(None);
+        };
+        if uses.mutable {
+            if std::ptr::eq(template, target) {
+                return Ok(Some(BTreeSet::new()));
+            }
+            continue;
+        }
+        for (required, explicit) in &uses.invokes {
+            if *required <= arity {
+                demand.extend(explicit.iter().copied());
+                demand.extend(*required..arity);
+            }
+        }
+        for (callee, parameter) in &uses.forwards {
+            let callee = record.rebound_calls.and_then(|held| held.get(callee)).unwrap_or(callee);
+            let Some(position) = program.body_indices.unique(callee) else {
+                continue;
+            };
+            let body = &module.bodies[position];
+            if body.params.get(*parameter).is_some_and(forwards_callable_value) {
+                pending.push((body, *parameter));
+            }
+        }
     }
-    let mut omitted = defaulted.clone();
-    omitted.extend(required_count..input_count);
-    Some(omitted)
+    Ok(Some(demand))
+}
+
+/// Prefer prepared omission facts. A resident body with no checked record still owns its executable.
+fn selected_omissions(
+    module: &BodyIrModule,
+    program: &ProgramContext,
+    template: &Body,
+    slot: usize,
+    arity: usize,
+) -> Result<BTreeSet<usize>, String> {
+    if let Some(omitted) = projected_omissions(module, program, template, slot, arity)? {
+        return Ok(omitted);
+    }
+    if program.recorded.is_deferred(template)? {
+        return Err("generic callable has no checked omission witness".into());
+    }
+    let parameter = template
+        .params
+        .get(slot)
+        .ok_or("invalid generic callable default parameter")?;
+    Ok(omission_demand(module, &program.body_indices, template, parameter.local, arity).unwrap_or_default())
 }
 
 /// Reuse the supplier's own checked default computations, with source coordinates excluded from the identity.
 fn supplier_witness(
     module: &BodyIrModule,
+    program: Option<&ProgramContext>,
     source: &ItemDefaultSource,
     omitted: &[usize],
 ) -> Result<(String, String), String> {
-    let (supplier, defaults): (String, Vec<&CallableParamDefault>) = if let Some(item) = &source.provider_item {
+    let (supplier, defaults) = if let Some(item) = &source.provider_item {
         let declaration = module
             .loaf_callables
             .iter()
@@ -326,16 +409,20 @@ fn supplier_witness(
             .and_then(signed_template)
             .or_else(|| StableDeclarationId::from_canonical(&declaration.canonical, None, None))
             .ok_or("provider callable default source has no stable declaration")?;
-        let slots = omitted
-            .iter()
-            .map(|&slot| {
-                declaration
-                    .declaration_frame()
-                    .and_then(|frame| frame.params.get(slot).map(|param| &param.default))
-                    .or_else(|| declaration.parameter_defaults.get(slot))
-                    .ok_or("invalid provider callable default slot")
-            })
-            .collect::<Result<_, _>>()?;
+        let slots = if let Some(body) = declaration.declaration_frame() {
+            supplier_defaults(body, program, omitted)?
+        } else {
+            omitted
+                .iter()
+                .map(|&slot| {
+                    declaration
+                        .parameter_defaults
+                        .get(slot)
+                        .ok_or("invalid provider callable default slot")
+                        .map(SupplierDefault::Inline)
+                })
+                .collect::<Result<_, _>>()?
+        };
         (stable.render_compact(), slots)
     } else {
         let body = module
@@ -344,25 +431,54 @@ fn supplier_witness(
             .find(|body| body.canonical.as_ref() == Some(&source.declaration))
             .ok_or("missing checked callable default declaration")?;
         let stable = signed_template(body).ok_or("callable default source has no stable declaration")?;
-        let defaults = omitted
-            .iter()
-            .map(|&slot| {
-                body.params
-                    .get(slot)
-                    .map(|param| &param.default)
-                    .ok_or("invalid callable default slot")
-            })
-            .collect::<Result<_, _>>()?;
-        (stable.render_compact(), defaults)
+        (stable.render_compact(), supplier_defaults(body, program, omitted)?)
     };
     if defaults
         .iter()
-        .any(|default| matches!(default, CallableParamDefault::Required))
+        .any(|default| matches!(default, SupplierDefault::Inline(CallableParamDefault::Required)))
     {
         return Err("generic callable source cannot omit a required parameter".into());
     }
     let witness = semantic_digest(&defaults).map_err(|error| error.to_string())?;
     Ok((supplier, witness))
+}
+
+/// Lend only the omitted computations, following their independent checked record when selected.
+fn supplier_defaults<'a>(
+    body: &'a Body,
+    program: Option<&'a ProgramContext>,
+    omitted: &[usize],
+) -> Result<Vec<SupplierDefault<'a>>, String> {
+    omitted
+        .iter()
+        .map(|&slot| {
+            let default = &body.params.get(slot).ok_or("invalid callable default slot")?.default;
+            if let (Some(program), CallableParamDefault::Source(inline)) = (program, default) {
+                return program
+                    .recorded
+                    .source_default(body, slot, inline)
+                    .map(SupplierDefault::Source);
+            }
+            Ok(SupplierDefault::Inline(default))
+        })
+        .collect()
+}
+
+enum SupplierDefault<'a> {
+    Inline(&'a CallableParamDefault),
+    Source(Cow<'a, DefaultComputation>),
+}
+
+impl serde::Serialize for SupplierDefault<'_> {
+    /// Keep the digest of the ordinary checked variant after rebinding its separately retained computation.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Inline(default) => default.serialize(serializer),
+            Self::Source(default) => {
+                serializer.serialize_newtype_variant("CallableParamDefault", 1, "Source", default.as_ref())
+            }
+        }
+    }
 }
 
 /// Serialize only stable inputs of the generic request, excluding current source positions.
@@ -416,7 +532,7 @@ pub(crate) fn restore_supplier(
     if omitted.windows(2).any(|pair| pair[0] >= pair[1]) {
         return None;
     }
-    let (supplier, witness) = supplier_witness(module, &source, &omitted).ok()?;
+    let (supplier, witness) = supplier_witness(module, program, &source, &omitted).ok()?;
     (supplier == record.supplier && witness == record.witness).then_some(GenericCallableDefault {
         slot: usize::try_from(record.slot).ok()?,
         supplier,
@@ -432,15 +548,7 @@ pub(crate) fn name_default_instance(body: &mut Body, sources: &[GenericCallableD
         let names = sources
             .iter()
             .filter(|source| source.demanded())
-            .map(|source| {
-                (
-                    source.slot,
-                    &source.supplier,
-                    &source.source.arguments,
-                    &source.source.provider_item,
-                    &source.witness,
-                )
-            })
+            .map(GenericCallableDefault::recipe_key)
             .collect::<Vec<_>>();
         let hash = semantic_digest(&names).map_err(|error| error.to_string())?;
         body.name.push_str("__callable_defaults_");
@@ -456,6 +564,7 @@ pub(crate) fn name_default_instance(body: &mut Body, sources: &[GenericCallableD
 pub(crate) fn current_default_requests(
     module: &BodyIrModule,
     indices: &BodyIndex,
+    program: Option<&ProgramContext>,
     template: &Body,
     sources: &[GenericCallableDefault],
 ) -> bool {
@@ -466,6 +575,14 @@ pub(crate) fn current_default_requests(
         let Ok((_, input_count)) = default_target(module, &selected.source) else {
             return false;
         };
+        if let Some(program) = program {
+            match projected_omissions(module, program, template, selected.slot, input_count) {
+                Ok(Some(demand)) => return demand.into_iter().eq(selected.omitted.iter().copied()),
+                Err(_) => return false,
+                Ok(None) if template.block.stmts.is_empty() => return false,
+                Ok(None) => {}
+            }
+        }
         omission_demand(module, indices, template, parameter.local, input_count)
             .into_iter()
             .flatten()
@@ -477,7 +594,7 @@ pub(crate) fn current_default_requests(
 /// Frames with no omitted calls keep sharing the original statement block.
 pub(crate) fn specialize_default_calls(
     module: &BodyIrModule,
-    indices: &BodyIndex,
+    program: &ProgramContext,
     body: &mut Body,
     sources: &[GenericCallableDefault],
 ) -> Result<(), String> {
@@ -488,8 +605,7 @@ pub(crate) fn specialize_default_calls(
             .ok_or("invalid generic callable default parameter")?
             .local;
         let (target, input_count) = default_target(module, &selected.source)?;
-        let observed = omission_demand(module, indices, body, local, input_count)
-            .ok_or("closed frame has no checked callable default demand")?;
+        let observed = selected_omissions(module, program, body, selected.slot, input_count)?;
         if observed.iter().copied().ne(selected.omitted.iter().copied()) {
             return Err("closed frame differs from the checked callable default request".into());
         }

@@ -5,7 +5,7 @@ use incan_semantics_core::body_ir::{
     ArgumentElement, BodyIrModule, EnumDeclaration, MethodTarget, NamedCallableTarget, Operand as SourceOperand,
     ValueEnumDeclaration, ValueEnumVariantTarget,
 };
-use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace};
+use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolNamespace};
 
 use crate::frame::{Builder, place_type};
 use crate::models::{PlaceTables, model_place};
@@ -157,17 +157,23 @@ pub fn enum_message_layout(
     let Some(layout) = module.enum_declarations.get(position) else {
         return Ok(None);
     };
-    let owner = &layout.canonical;
-    if identity.origin != owner.origin
-        || identity.scope_discriminant != owner.scope_discriminant
-        || identity.declaration_span != owner.declaration_span
-    {
+    if !generated_enum_message(identity, &layout.canonical) {
         return Ok(None);
     }
     if !target.type_args.is_empty() {
         return Err("unsupported Body IR generic enum message".into());
     }
     Ok(Some(position))
+}
+
+/// Authenticate the generated message member against the exact checked enum declaration.
+pub(crate) fn generated_enum_message(target: &CanonicalSymbolId, owner: &CanonicalSymbolId) -> bool {
+    target.declaration_name == "message"
+        && target.kind == SemanticSourceTargetKind::Method
+        && target.namespace == SymbolNamespace::Member
+        && target.origin == owner.origin
+        && target.scope_discriminant == owner.scope_discriminant
+        && target.declaration_span == owner.declaration_span
 }
 
 /// Read the enum carrier from the receiver place; other carriers keep their ordinary method path.

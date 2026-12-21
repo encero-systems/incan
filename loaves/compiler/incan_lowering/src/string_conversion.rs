@@ -15,22 +15,21 @@ use crate::native_type_identity::ConstructorIndex;
 use crate::options::{propagate_result, result_layout, retain_carrier};
 use crate::plan_indices::plan_index;
 use crate::string_conversion_contracts::{conversion_name, conversion_trait};
-use crate::string_input::owned_string_frame;
+use crate::string_input::{owned_string_frame, string_ingress_signature};
 use crate::type_parameters::substitute;
 
-/// Plan selected raw chain roots from `start`, leaving a continuation's unchanged roots intact.
-pub fn lower_string_conversions(
-    constructors: &Arc<ConstructorIndex>,
+/// Visit selected raw chain declarations from `start`, leaving a continuation's unchanged roots intact.
+pub(crate) fn visit_string_conversions(
+    constructors: &ConstructorIndex,
     module: &BodyIrModule,
     file: &str,
     intrinsics: &mut Vec<EnumDeclaration>,
     start: usize,
     unions: &[IncanType],
-) -> Result<(Vec<Function>, Vec<ExternalFunction>), String> {
-    let mut functions = Vec::new();
-    let mut externals = Vec::new();
+    mut accept: impl FnMut(StringConversionRoot, &[EnumDeclaration]) -> Result<(), String>,
+) -> Result<(), String> {
     if conversion_trait(module)?.is_empty() {
-        return Ok((functions, externals));
+        return Ok(());
     }
     for index in start..module.nominal_declarations.len() {
         let declaration = &module.nominal_declarations[index];
@@ -53,20 +52,19 @@ pub fn lower_string_conversions(
         let underlying_result =
             native_source_type(constructors, nominals, enums, unions, &input_result, intrinsics, "")?;
         let span = plan_span(file, 1, 1);
-        let (function, runtime) = conversion_function(
-            constructors.clone(),
+        let conversion = StringConversionRoot::declare(
+            constructors,
             module,
             index,
             name,
             (result, underlying_result),
             intrinsics,
-            &span,
+            span,
             unions,
         )?;
-        functions.push(function);
-        externals.extend(runtime);
+        accept(conversion, intrinsics)?;
     }
-    Ok((functions, externals))
+    Ok(())
 }
 
 /// The newtype's single underlying field type.
@@ -77,96 +75,159 @@ fn underlying_field(declaration: &NominalDeclaration) -> Result<&IncanType, Stri
         .ok_or_else(|| "invalid Body IR automatic string conversion newtype without a field".to_string())
 }
 
-/// Convert the owned string once, propagate Err unchanged, and wrap only the successful underlying value.
-fn conversion_function(
-    constructors: Arc<ConstructorIndex>,
-    module: &BodyIrModule,
-    index: usize,
+/// A stored conversion root selected by one checked newtype, with its input ABI and callee already resolved.
+#[derive(serde::Serialize)]
+pub(crate) struct StringConversionRoot {
     name: String,
-    (result, underlying_result): (PlanType, PlanType),
-    intrinsics: &[EnumDeclaration],
-    span: &SourceSpan,
-    unions: &[IncanType],
-) -> Result<(Function, Vec<ExternalFunction>), String> {
-    let declaration = &module.nominal_declarations[index];
-    let mut builder = owned_string_frame(constructors.clone(), module, &name, result.clone(), intrinsics, span);
-    let underlying = native_source_type(
-        &constructors,
-        &module.nominal_declarations,
-        &module.enum_declarations,
-        unions,
-        underlying_field(declaration)?,
-        intrinsics,
-        "",
-    )?;
-    let payload = temporary(&mut builder, underlying.clone(), span);
-    if underlying == PlanType::String {
-        builder.emit(plan_assign(
-            payload.clone(),
-            RvalueKind::Use(read_place(plan_place(1, span), true, span)),
+    span: SourceSpan,
+    parameter: Parameter,
+    result: PlanType,
+    underlying_result: PlanType,
+    underlying: PlanType,
+    owner: PlanType,
+    index: i64,
+    callee: Option<CalleeKind>,
+    runtime: Vec<ExternalFunction>,
+}
+
+impl StringConversionRoot {
+    /// Select the leaf parser or nested newtype converter using the already checked declaration and carrier tables.
+    #[allow(clippy::too_many_arguments)]
+    fn declare(
+        constructors: &ConstructorIndex,
+        module: &BodyIrModule,
+        index: usize,
+        name: String,
+        (result, underlying_result): (PlanType, PlanType),
+        intrinsics: &[EnumDeclaration],
+        span: SourceSpan,
+        unions: &[IncanType],
+    ) -> Result<Self, String> {
+        let declaration = &module.nominal_declarations[index];
+        let underlying = native_source_type(
+            constructors,
+            &module.nominal_declarations,
+            &module.enum_declarations,
+            unions,
+            underlying_field(declaration)?,
+            intrinsics,
+            "",
+        )?;
+        let (callee, runtime) = if underlying == PlanType::String {
+            (None, Vec::new())
+        } else {
+            let (callee, runtime) = underlying_conversion(module, declaration, &underlying_result, &span)?;
+            (Some(callee), runtime.into_iter().collect())
+        };
+        let index = plan_index(index);
+        Ok(Self {
+            name,
+            parameter: Parameter {
+                name: "value".into(),
+                ty: PlanType::String,
+                span: span.clone(),
+            },
             span,
-        ));
-        forget_owned(&mut builder, 1);
-        builder.owned.push(payload.local);
-    } else {
-        let parsed = temporary(&mut builder, underlying_result.clone(), span);
-        let callee = underlying_conversion(module, &mut builder, declaration, &underlying_result, span)?;
-        terminate_call(
-            &mut builder,
+            result,
+            underlying_result,
+            underlying,
+            owner: PlanType::Model(index, declaration.name.clone()),
+            index,
             callee,
-            vec![read_place(plan_place(1, span), true, span)],
-            parsed.clone(),
-            span,
-        );
-        builder.owned.push(parsed.local);
-        propagate_result(&mut builder, parsed, payload.clone(), span)?;
+            runtime,
+        })
     }
-    let owner = PlanType::Model(plan_index(index), declaration.name.clone());
-    let wrapped = temporary(&mut builder, owner, span);
-    let construction = RvalueKind::Model(plan_index(index), vec![read_place(payload, true, span)]);
-    track_rvalue_moves(&mut builder, &construction);
-    builder.emit(plan_assign(wrapped.clone(), construction, span));
-    builder.owned.push(wrapped.local);
-    let (result_owner, _) = result_layout(&builder, &result)?;
-    let success = RvalueKind::Enum(result_owner, 0, vec![read_place(wrapped, true, span)]);
-    track_rvalue_moves(&mut builder, &success);
-    builder.emit(plan_assign(plan_place(0, span), success, span));
-    drop_all_owned(&mut builder, span);
-    builder.finish(TerminatorKind::Return, span);
-    let function = Function::new(
-        name,
-        vec![Parameter {
-            name: "value".into(),
-            ty: PlanType::String,
-            span: span.clone(),
-        }],
-        result,
-        builder.locals,
-        builder.blocks,
-        span.clone(),
-    );
-    Ok((function, builder.externals))
+
+    /// Lend the owned text input and its checked Result output independently of the executable.
+    pub(crate) fn signature(&self) -> crate::OrdinaryFrameSignature<'_> {
+        string_ingress_signature(&self.name, &self.parameter, &self.result)
+    }
+
+    /// Lend the selected leaf parser, when conversion requires an external call.
+    pub(crate) fn externals(&self) -> &[ExternalFunction] {
+        &self.runtime
+    }
+
+    /// Convert once, propagate Err unchanged and wrap only the successful underlying value.
+    pub(crate) fn lower(
+        self,
+        constructors: &Arc<ConstructorIndex>,
+        module: &BodyIrModule,
+        intrinsics: &[EnumDeclaration],
+    ) -> Result<(Function, Vec<ExternalFunction>), String> {
+        let Self {
+            name,
+            span,
+            parameter,
+            result,
+            underlying_result,
+            underlying,
+            owner,
+            index,
+            callee,
+            runtime,
+        } = self;
+        let span = &span;
+        let mut builder = owned_string_frame(constructors.clone(), module, &name, result.clone(), intrinsics, span);
+        let payload = temporary(&mut builder, underlying, span);
+        if let Some(callee) = callee {
+            let parsed = temporary(&mut builder, underlying_result, span);
+            let text = vec![read_place(plan_place(1, span), true, span)];
+            match runtime.first() {
+                // A leaf calls the runtime parser its declaration selected; a named edge calls its local root.
+                Some(parser) => builder.claim_declared(parser.clone(), span)?.emit_unowned(
+                    &mut builder,
+                    text,
+                    parsed.clone(),
+                    span,
+                )?,
+                None => terminate_call(&mut builder, callee, text, parsed.clone(), span),
+            }
+            builder.owned.push(parsed.local);
+            propagate_result(&mut builder, parsed, payload.clone(), span)?;
+        } else {
+            builder.emit(plan_assign(
+                payload.clone(),
+                RvalueKind::Use(read_place(plan_place(1, span), true, span)),
+                span,
+            ));
+            forget_owned(&mut builder, 1);
+            builder.owned.push(payload.local);
+        }
+        let wrapped = temporary(&mut builder, owner, span);
+        let construction = RvalueKind::Model(index, vec![read_place(payload, true, span)]);
+        track_rvalue_moves(&mut builder, &construction);
+        builder.emit(plan_assign(wrapped.clone(), construction, span));
+        builder.owned.push(wrapped.local);
+        let (result_owner, _) = result_layout(&builder, &result)?;
+        let success = RvalueKind::Enum(result_owner, 0, vec![read_place(wrapped, true, span)]);
+        track_rvalue_moves(&mut builder, &success);
+        builder.emit(plan_assign(plan_place(0, span), success, span));
+        drop_all_owned(&mut builder, span);
+        builder.finish(TerminatorKind::Return, span);
+        let function = Function::new(
+            name,
+            vec![parameter],
+            result,
+            builder.locals,
+            builder.blocks,
+            span.clone(),
+        );
+        Ok((function, builder.externals))
+    }
 }
 
 /// A primitive leaf calls the authored Incan parser; a named edge calls only its previously validated local root.
 fn underlying_conversion(
     module: &BodyIrModule,
-    builder: &mut Builder,
     owner: &NominalDeclaration,
     result: &PlanType,
     span: &SourceSpan,
-) -> Result<CalleeKind, String> {
+) -> Result<(CalleeKind, Option<ExternalFunction>), String> {
     match underlying_field(owner)? {
         IncanType::Primitive(IncanPrimitiveType::Int) => {
-            let path = "incan_native_runtime::parse_newtype_int";
-            builder.externals.push(ExternalFunction {
-                path: path.to_owned(),
-                type_arguments: Vec::new(),
-                parameters: vec![PlanType::String],
-                return_type: result.clone(),
-                span: span.clone(),
-            });
-            Ok(CalleeKind::External(path.to_owned()))
+            let external = integer_conversion(result, span);
+            Ok((CalleeKind::External(external.path.clone()), Some(external)))
         }
         IncanType::Named(name) => {
             if let Some(identity) = owner.named_type_identities.get(name) {
@@ -175,7 +236,7 @@ fn underlying_conversion(
                     if declaration.canonical == *identity {
                         let root = conversion_name(module, declaration)?;
                         if !root.is_empty() {
-                            return Ok(CalleeKind::Planned(root));
+                            return Ok((CalleeKind::Planned(root), None));
                         }
                     }
                 }
@@ -186,6 +247,37 @@ fn underlying_conversion(
     }
 }
 
+/// Describe the same checked integer parser from a direct invocation or a raw newtype chain.
+fn integer_conversion(result: &PlanType, span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path: "incan_native_runtime::parse_newtype_int".into(),
+        type_arguments: Vec::new(),
+        parameters: vec![PlanType::String],
+        return_type: result.clone(),
+        span: span.clone(),
+    }
+}
+
+/// Recover the exact consumer-authenticated conversion method.
+fn selected_conversion(
+    module: &BodyIrModule,
+    target: &incan_semantics_core::CanonicalSymbolId,
+) -> Result<bool, String> {
+    Ok(
+        matches!(&module.string_conversion_contract, StringConversionContract::Selected(selection)
+        if selection.method_identity == *target)
+            && !conversion_trait(module)?.is_empty(),
+    )
+}
+
+/// Form the standard conversion's owned success or text error carrier.
+fn conversion_result(receiver: IncanType) -> IncanType {
+    generic(
+        "Result".into(),
+        vec![receiver, IncanType::Primitive(IncanPrimitiveType::Str)],
+    )
+}
+
 /// Dispatch only the actual selected Package trait slot at its checked closed receiver, never a method spelling.
 pub fn string_conversion_callee(
     module: &BodyIrModule,
@@ -193,13 +285,10 @@ pub fn string_conversion_callee(
     target: &NamedCallableTarget,
     span: &SourceSpan,
 ) -> Result<Option<(CalleeKind, PlanType)>, String> {
-    if conversion_trait(module)?.is_empty() {
-        return Ok(None);
-    }
-    let StringConversionContract::Selected(selection) = &module.string_conversion_contract else {
+    let Some(identity) = target.canonical.as_ref() else {
         return Ok(None);
     };
-    if target.canonical.as_ref() != Some(&selection.method_identity) {
+    if !selected_conversion(module, identity)? {
         return Ok(None);
     }
     if !target.type_args.is_empty() {
@@ -212,10 +301,7 @@ pub fn string_conversion_callee(
         return Err("unsupported Body IR string conversion without checked receiver".into());
     };
     let closed = substitute(receiver, &builder.type_parameters, &builder.type_arguments)?;
-    let output = generic(
-        "Result".into(),
-        vec![closed.clone(), IncanType::Primitive(IncanPrimitiveType::Str)],
-    );
+    let output = conversion_result(closed.clone());
     let result = native_source_type(
         builder.constructors(),
         builder.nominals(),
@@ -225,24 +311,32 @@ pub fn string_conversion_callee(
         &builder.intrinsics,
         "",
     )?;
-    match &closed {
+    let (kind, external) = conversion_callee(module, &closed, &result, span)?;
+    let kind = match external {
+        Some(external) => builder.claim_declared(external, span)?.callee(builder),
+        None => kind,
+    };
+    Ok(Some((kind, result)))
+}
+
+/// Select the raw chain entry or primitive parser using the closed receiver and its retained result ABI.
+fn conversion_callee(
+    module: &BodyIrModule,
+    closed: &IncanType,
+    result: &PlanType,
+    span: &SourceSpan,
+) -> Result<(CalleeKind, Option<ExternalFunction>), String> {
+    match closed {
         IncanType::Primitive(IncanPrimitiveType::Int) => {
-            let path = "incan_native_runtime::parse_newtype_int";
-            builder.externals.push(ExternalFunction {
-                path: path.to_owned(),
-                type_arguments: Vec::new(),
-                parameters: vec![PlanType::String],
-                return_type: result.clone(),
-                span: span.clone(),
-            });
-            Ok(Some((CalleeKind::External(path.to_owned()), result)))
+            let external = integer_conversion(result, span);
+            Ok((CalleeKind::External(external.path.clone()), Some(external)))
         }
         IncanType::Named(name) => {
             for declaration in &module.nominal_declarations {
                 if declaration.name == *name || declaration.carrier_name() == *name {
                     let root = conversion_name(module, declaration)?;
                     if !root.is_empty() {
-                        return Ok(Some((CalleeKind::Planned(root), result)));
+                        return Ok((CalleeKind::Planned(root), None));
                     }
                 }
             }

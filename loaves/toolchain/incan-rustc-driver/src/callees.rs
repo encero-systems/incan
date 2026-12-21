@@ -37,7 +37,7 @@ pub fn constant(tcx: TyCtxt<'_>, path: &str) -> Result<DefId, PlanError> {
 /// Resolve a planned source name, canonical external path, or explicit runtime operation to its exact function.
 /// Explicit plan arguments are checked separately.
 pub fn resolve(tcx: TyCtxt<'_>, callee: &Callee) -> Result<DefId, PlanError> {
-    match &callee.kind {
+    let definition = match &callee.kind {
         CalleeKind::Planned(name) => planned(tcx, name),
         CalleeKind::InstallPanicHook(signature) => planned(tcx, &crate::panic_hooks::name(signature)),
         CalleeKind::Foreign(declaration) => crate::foreign::resolve(tcx, &declaration.name),
@@ -64,16 +64,40 @@ pub fn resolve(tcx: TyCtxt<'_>, callee: &Callee) -> Result<DefId, PlanError> {
         CalleeKind::CollectGenerator(leaf, depth) => generator_method(tcx, "Generator", "collect", leaf, *depth),
         CalleeKind::External(path) => external(tcx, path),
         CalleeKind::CloneModel(_, _) | CalleeKind::CloneEnum(_, _) => clone_method(tcx),
-        CalleeKind::StaticLoad(slot) => planned(tcx, &crate::statics::load_name(*slot)),
-        CalleeKind::StaticStore(slot) => planned(tcx, &crate::statics::store_name(*slot)),
-        CalleeKind::StaticForce(slot) => planned(tcx, &crate::statics::force_name(*slot)),
-        CalleeKind::ModuleInitialized(slot) => planned(tcx, &crate::statics::initialized_name(*slot)),
-        CalleeKind::ModuleComplete(slot) => planned(tcx, &crate::statics::complete_name(*slot)),
+        CalleeKind::StaticLoad(slot) => static_call(tcx, *slot, |cell| cell.accessor("load")),
+        CalleeKind::StaticStore(slot) => static_call(tcx, *slot, |cell| cell.accessor("store")),
+        CalleeKind::StaticForce(slot) => static_call(tcx, *slot, |cell| cell.accessor("force")),
+        CalleeKind::ModuleInitialized(slot) => static_call(tcx, *slot, |cell| cell.completion("initialized")),
+        CalleeKind::ModuleComplete(slot) => static_call(tcx, *slot, |cell| cell.completion("complete")),
+        CalleeKind::FieldMetadata(owner, _) => field_metadata(tcx, *owner),
+        CalleeKind::StaticMethod(slot, method) => static_call(tcx, *slot, |cell| cell.method(method)),
         CalleeKind::ShapeMetadata(name, ..) => planned(tcx, name),
-        CalleeKind::FieldMetadata(owner, _) => planned(tcx, &crate::field_metadata::name(*owner)),
-        CalleeKind::StaticMethod(slot, method) => planned(tcx, &crate::statics::method_name(*slot, method)),
         CalleeKind::LinkedStaticMethod(path, method) => planned(tcx, &crate::statics::linked_method_name(path, method)),
+    }?;
+    // MIR calls depend on the callable's signature, independently of the selected definition's body record.
+    if definition.is_local() && tcx.def_kind(definition) == DefKind::Fn {
+        let _ = tcx.fn_sig(definition);
     }
+    Ok(definition)
+}
+
+/// Resolve an operation by its checked cell declaration and native symbol within the active session.
+fn static_call(
+    tcx: TyCtxt<'_>,
+    slot: i64,
+    operation: impl FnOnce(&crate::static_native_names::StaticNativeName) -> String,
+) -> Result<DefId, PlanError> {
+    let plan = crate::adapter::active_plan().map_err(|why| PlanError::UnknownCallee(why.to_string()))?;
+    let name = operation(plan.static_names.cell(slot)?);
+    plan.item(tcx, &name).ok_or(PlanError::UnknownCallee(name))
+}
+
+/// Resolve the placed model to its stable checked metadata accessor in the active declarations.
+fn field_metadata(tcx: TyCtxt<'_>, owner: i64) -> Result<DefId, PlanError> {
+    let reader =
+        crate::adapter::active_plan().map_err(|_| PlanError::UnknownCallee(format!("field metadata owner {owner}")))?;
+    let name = crate::field_metadata::name_at(&reader.models, owner)?;
+    reader.item(tcx, &name).ok_or(PlanError::UnknownCallee(name))
 }
 
 /// Resolve the `Clone::clone` trait method through the language item, never through a source-spelled path.
@@ -301,11 +325,7 @@ pub fn external(tcx: TyCtxt<'_>, path: &str) -> Result<DefId, PlanError> {
 /// `Option<&mut T>::copied`; the checked parameters and result do.
 fn instantiated_external(tcx: TyCtxt<'_>, path: &str, types: &[crate::plan::PlanType]) -> Result<DefId, PlanError> {
     let plan = crate::adapter::active_plan().map_err(|_| PlanError::UnknownCallee(path.into()))?;
-    let external = plan
-        .externals
-        .iter()
-        .find(|external| external.path == path && external.type_arguments == types)
-        .ok_or_else(|| PlanError::UnknownCallee(path.into()))?;
+    let external = plan.external(tcx, path, types, crate::adapter::ExternalSite::Signature)?;
     external_with_signature(tcx, path, Some(external))
 }
 
@@ -325,7 +345,7 @@ fn external_with_signature(
     if let Some(name) = path.strip_prefix("crate::")
         && let Ok(plan) = crate::adapter::active_plan()
         && plan
-            .function(name)
+            .callable_declaration(name)
             .is_some_and(|function| !function.open_parameters.is_empty())
     {
         return planned(tcx, name);
@@ -472,11 +492,6 @@ fn object_inherent_function(
 }
 
 /// Select one public inherent associated function from the exact nominal owner. The caller instantiates the owner's
-/// type parameters separately before validating the signature.
-fn inherent_function(tcx: TyCtxt<'_>, owner: DefId, name: &str) -> Option<DefId> {
-    inherent_function_in(tcx, &owner_inherent_impls(tcx, owner), name)
-}
-
 /// Select one inherent function, specializing a genuinely ambiguous method set by the complete checked external
 /// signature. This preserves the adapter's unique-callee rule without guessing from method names or impl order.
 fn inherent_function_for_external(

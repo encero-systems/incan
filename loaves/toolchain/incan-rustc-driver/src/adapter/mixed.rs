@@ -52,10 +52,12 @@ pub(crate) struct MixedDeclarations {
 
 /// A checked body plan and the same authenticated plan inputs used by the standalone adapter.
 pub(crate) struct MixedBodies {
-    pub(crate) plan: Plan,
+    pub(crate) checked: super::CheckedNativeCompilation,
     pub(crate) report: Option<PathBuf>,
-    pub(crate) definitions: Vec<incan_mir_plan_native::AdmittedDefinition>,
+    pub(crate) products: Option<PathBuf>,
+    pub(crate) staging: Option<tempfile::TempDir>,
     pub(crate) source_texts: std::collections::BTreeMap<String, String>,
+    pub(crate) native_documentation: Arc<crate::spans::NativeDocumentation>,
 }
 
 /// The immutable rustc invocation surviving the handoff from source intake to the body continuation.
@@ -144,12 +146,15 @@ impl MixedCompiler {
                 completed_objects: None,
                 partition: false,
                 reader: None,
+                requirements: Default::default(),
+                plan_report: None,
                 external_verification: std::mem::take(&mut *lease),
                 macro_selection: None,
                 deferred: None,
-                plan_census: Ok(None),
+                native_trace: None,
             },
             capture: None,
+            staging: None,
             project: self.project,
             graph: self.graph,
             observation: None,
@@ -186,6 +191,7 @@ struct Mixed<F> {
     refusal: Option<String>,
     native: Callbacks,
     capture: Option<crate::spans::CapturedSourceScope>,
+    staging: Option<tempfile::TempDir>,
     project: PathBuf,
     graph: Option<PathBuf>,
     observation: Option<crate::rust_codegraph::StagedObservation>,
@@ -208,6 +214,9 @@ where
             config.opts.unstable_features = rustc_feature::UnstableFeatures::Allow;
         }
         crate::cross_target::configure(config);
+        if !self.analysis_only {
+            super::completed_codegen::install(config, None, false);
+        }
         config.override_queries = Some(|_, providers| {
             providers.queries.lower_to_hir = late_hir::lower_to_hir;
             providers.queries.hir_crate_items = crate::rust_facts::hir_crate_items;
@@ -298,17 +307,17 @@ where
         let headers = RustAbiCache::decode_owned(bytes).map_err(|error| error.to_string())?;
         let finish = self.finish.take().ok_or("the mixed body phase already ran")?;
         let bodies = finish(Arc::new(headers))?;
-        let plan = PlanReader::new(bodies.plan, bodies.report.as_deref(), bodies.definitions)?;
+        let (plan, requirements) =
+            bodies
+                .checked
+                .into_mixed_reader(self.kind, bodies.report.as_deref(), bodies.products.as_deref())?;
         compare_declarations(&self.declarations.written.plan, &plan)?;
-        super::validate_compile_plan(
-            &plan,
-            self.kind,
-            tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str(),
-        )
-        .map_err(|error| error.to_string())?;
+        self.native.requirements = requirements;
+        self.staging = bodies.staging;
         self.capture = Some(crate::spans::captured_source_scope(
             crate::spans::CapturedSourceInput {
                 texts: bodies.source_texts,
+                documentation: bodies.native_documentation,
                 ..Default::default()
             },
             crate::spans::CapturedSourceNames::Diagnostics,
@@ -358,17 +367,17 @@ fn resolve_written_models(
 
 /// A body may refine source-owned facts only if Rust's already-resolved callable ABI stays identical.
 fn compare_declarations(written: &Plan, checked: &PlanReader) -> Result<(), String> {
+    let declarations = checked.declarations_for(checked);
     for declaration in &written.functions {
-        let function = checked
+        let function = declarations
             .function(&declaration.name)
-            .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("Incan declaration `{}` has no checked native body", declaration.name))?;
         if declaration
             .parameters
             .iter()
             .map(|param| &param.ty)
             .ne(function.parameters.iter().map(|param| &param.ty))
-            || declaration.return_type != function.return_type
+            || &declaration.return_type != function.return_type
             || declaration.is_async != function.is_async
             || !function.generic_loans.is_empty()
             || function.retained_result_source >= 0

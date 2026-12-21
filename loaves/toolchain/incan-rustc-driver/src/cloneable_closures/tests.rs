@@ -1,6 +1,7 @@
 //! Erased callable aliases retained by one native declaration.
 
-use super::{Plan, PlanType, signatures};
+use super::{Plan, PlanType};
+use crate::native_requirements::NativeRequirements;
 use crate::plan::{Function, Parameter, TupleElement};
 use incan_mir_plan_native::source_span;
 
@@ -33,6 +34,10 @@ fn a_callable_needs_its_alias_even_when_only_a_nested_parameter_reaches_it() {
             span.clone(),
         );
         let plan = Plan::new(vec![], vec![], vec![function], vec![], span);
-        assert_eq!(signatures(&plan), vec![signature.clone()], "{parameter:?}");
+        assert_eq!(
+            NativeRequirements::from_plan(&plan).cloned_signatures,
+            vec![signature.clone()],
+            "{parameter:?}"
+        );
     }
 }

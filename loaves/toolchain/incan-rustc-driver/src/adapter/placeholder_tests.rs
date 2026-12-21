@@ -44,7 +44,7 @@ impl rustc_driver::Callbacks for MissingClosureReader {
         let Some(closure) = closure else {
             tcx.dcx().fatal("test constructor did not declare a closure");
         };
-        tcx.mir_built(closure);
+        let _ = tcx.mir_built(closure);
         Compilation::Stop
     }
 }
@@ -55,7 +55,14 @@ fn missing_closure_mir_refuses_the_placeholder() -> Result<(), Box<dyn std::erro
     let span = source_span("probe.rs", 1, 1);
     let empty = Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), span);
     let mut callbacks = MissingClosureReader {
-        empty_reader: Some(Arc::new(PlanReader::new(empty, None, Vec::new())?)),
+        empty_reader: Some(Arc::new(PlanReader::for_unit(
+            empty,
+            crate::native_declarations::DeclarationIndexes::new(&[], &[]),
+            Default::default(),
+            None,
+            Vec::new(),
+            false,
+        )?)),
     };
     let source = "pub fn probe_constructor() -> Box<dyn Fn()> { Box::new(move || loop {}) }\n";
     assert_missing_mir(source, &mut callbacks, CONSTRUCTOR, "closure constructor")

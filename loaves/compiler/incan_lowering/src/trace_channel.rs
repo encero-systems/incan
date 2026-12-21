@@ -146,6 +146,22 @@ pub fn frame_product(outcome: &str, kind: &str, name: &str) {
     }
 }
 
+/// Trace into the channel only what became of one frame's stored header: `read`, `unread` when it names something
+/// this unit no longer has, `kept` for the next build, or `unkept` or `unwritten` with the reason.
+pub fn frame_header(outcome: &str, frame: &str) {
+    if !channel().is_empty() {
+        emit("frame_header", "", &format!("{outcome} {frame}"));
+    }
+}
+
+/// Trace into the channel only how one settled function reached the native handoff: `encoded` when this build lowered
+/// it, or `retained` when an earlier build's record passes on as its own bytes.
+pub fn frame_body(outcome: &str, function: &str) {
+    if !channel().is_empty() {
+        emit("frame_body", "", &format!("{outcome} {function}"));
+    }
+}
+
 /// Whether frame product outcomes are traced, so a caller computes a miss's reason only for the channel.
 pub fn tracing_products() -> bool {
     !channel().is_empty()

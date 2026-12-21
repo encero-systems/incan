@@ -71,3 +71,33 @@ fn an_augmented_index_assignment_evaluates_its_index_once() -> Result<(), Box<dy
     assert_in_order(&rendered, &["a-index", "b-value"]);
     Ok(())
 }
+
+/// A negative position counts back from the end of the tuple, so it names the same place as the position from the
+/// front, at every depth. A position before the first element is still refused by its written number.
+#[test]
+fn a_negative_tuple_position_names_the_element_from_the_front() -> Result<(), Box<dyn std::error::Error>> {
+    let read = |outer: &str, inner: &str| {
+        run_body(&format!(
+            "    pair = (1, ([2], 3))\n    println(len(pair[{outer}][{inner}]))\n    println(pair[{outer}][1])"
+        ))
+    };
+    let places = |rendered: &str| -> Vec<String> {
+        rendered
+            .match_indices("Index(")
+            .map(|(at, _)| rendered[at..].chars().take(32).collect())
+            .collect()
+    };
+    let front = places(&read("1", "0")?);
+    assert!(front.len() >= 4, "{front:?}");
+    assert_eq!(places(&read("-1", "-2")?), front);
+    let refused = run_body("    pair = (1, 2)\n    println(pair[-3])")
+        .err()
+        .ok_or("a position before the tuple")?;
+    assert!(
+        refused
+            .to_string()
+            .contains("Tuple index -3 is out of bounds for tuple of length 2"),
+        "{refused}"
+    );
+    Ok(())
+}

@@ -6,15 +6,15 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::SemanticSourceTargetKind;
 use incan_semantics_core::body_ir::{
-    ArgumentElement, MethodTarget, NamedCallableTarget, Place as SourcePlace, ReflectionOperation,
+    ArgumentElement, MethodTarget, NamedCallableTarget, NominalDeclaration, Place as SourcePlace, ReflectionOperation,
 };
 
 use crate::builtins::list_call;
 use crate::checked_values::scalar_place;
 use crate::formatting::display_plan_value;
 use crate::frame::{
-    Builder, appended_field, drop_owned, external_call, place_type, read_place, temporary, terminate_call,
-    track_rvalue_moves, value_type,
+    Builder, appended_field, drop_owned, place_type, read_place, temporary, terminate_call, track_rvalue_moves,
+    value_type,
 };
 use crate::layout_types::native_source_type;
 use crate::list_values::append_list_value;
@@ -204,14 +204,8 @@ pub fn emit_field_metadata(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<bool, String> {
-    if builder.nominals()[table_position(owner)].reflection_metadata.is_none() {
-        return Err("unsupported Body IR field metadata declaration".into());
-    }
-    let Some(info) = builder.nominals().iter().position(is_field_metadata_carrier) else {
-        return Err("the standard library field metadata layout is unsupported".into());
-    };
-    let name = builder.nominals()[info].name.to_string();
-    let ty = PlanType::FrozenCollection("FrozenList".into(), vec![PlanType::Model(plan_index(info), name)]);
+    let (info, name) = field_metadata_carrier(builder.nominals(), owner)?;
+    let ty = PlanType::FrozenCollection("FrozenList".into(), vec![PlanType::Model(info, name.into())]);
     let mut output = temporary(builder, ty.clone(), span);
     if let Some(place) = destination {
         output = scalar_place(builder, place, span)?;
@@ -221,12 +215,23 @@ pub fn emit_field_metadata(
     }
     terminate_call(
         builder,
-        CalleeKind::FieldMetadata(owner, plan_index(info)),
+        CalleeKind::FieldMetadata(owner, info),
         Vec::new(),
         output,
         span,
     );
     Ok(true)
+}
+
+/// Lend the exact field metadata carrier of a selected native model declaration.
+pub(crate) fn field_metadata_carrier(nominals: &[NominalDeclaration], owner: i64) -> Result<(i64, &str), String> {
+    if nominals[table_position(owner)].reflection_metadata.is_none() {
+        return Err("unsupported Body IR field metadata declaration".into());
+    }
+    let Some(info) = nominals.iter().position(is_field_metadata_carrier) else {
+        return Err("the standard library field metadata layout is unsupported".into());
+    };
+    Ok((plan_index(info), &nominals[info].name))
 }
 
 /// Project only an in-range retained source field using its canonical declared type.
@@ -335,7 +340,7 @@ fn string_field(builder: &mut Builder, field: Place, span: &SourceSpan) -> Resul
     builder.finish(TerminatorKind::Goto(join), span);
     builder.select(missing);
     builder.owned = owners;
-    let text = owned_literal(builder, "None", span);
+    let text = owned_literal(builder, "None", span)?;
     replace_owned_destination(
         builder,
         output.clone(),
@@ -408,12 +413,12 @@ fn reflect_items(builder: &mut Builder, reflected: &Reflected, output: Place, sp
         Vec::new(),
         output.clone(),
         span,
-    );
+    )?;
     for slot in &reflected.fields {
         let field = reflected_field(builder, reflected.owner, &reflected.receiver, *slot, span)?;
         let value = field_value(builder, field, reflected.string, &expected, span)?;
         let field_name = builder.nominals()[table_position(reflected.owner)].fields[table_position(*slot)].to_string();
-        let name = owned_literal(builder, &field_name, span);
+        let name = owned_literal(builder, &field_name, span)?;
         let pair = temporary(builder, element.clone(), span);
         let operation = RvalueKind::Tuple(vec![read_place(name, true, span), value]);
         track_rvalue_moves(builder, &operation);
@@ -445,18 +450,15 @@ fn reflect_value(
             let yes = builder.new_block(span);
             let no = builder.new_block(span);
             let condition = temporary(builder, PlanType::Bool, span);
-            let text = owned_literal(builder, &name, span);
+            let text = owned_literal(builder, &name, span)?;
             let reference = temporary(builder, PlanType::StringRef, span);
             builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(text.clone()), span));
-            external_call(
+            crate::frame_runtime::FrameRuntimeCall::EqualText.emit(
                 builder,
-                "incan_native_runtime::equal_text",
-                vec![PlanType::StringRef, PlanType::StringRef],
-                PlanType::Bool,
                 vec![key.clone(), read_place(reference, false, span)],
                 condition.clone(),
                 span,
-            );
+            )?;
             drop_owned(builder, text.local, span);
             builder.finish(
                 TerminatorKind::SwitchBool(read_place(condition, false, span), no, yes),

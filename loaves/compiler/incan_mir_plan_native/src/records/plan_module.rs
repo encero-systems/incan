@@ -10,8 +10,9 @@ use sha2::{Digest, Sha256};
 
 use crate::records::lowering_events::{AdmittedDefinition, projected_definition};
 use crate::wire::{
-    MAX_RECORD_BYTES, Schema, Shape, ShapeBody, ShapeField, Wire, WireField, admit_root_view, boolean_value,
-    borrowed_text, decode_graph_row, encode_graph_row, field, items, number, required, text, tuple_items,
+    MAX_RECORD_BYTES, MappedAdmittedRow, Schema, Shape, ShapeBody, ShapeField, Wire, WireField, admit_root_view,
+    boolean_value, borrowed_text, decode_graph_row, encode_graph_row, field, items, number, required, text,
+    tuple_items,
 };
 
 /// The family of a module's plan record.
@@ -36,6 +37,7 @@ pub const MAX_PLAN_MODULE_SELECTION_BYTES: u64 = MAX_RECORD_BYTES.unsigned_abs()
 const PLAN_MODULE_SELECTOR: &[u8] = b"plnmod\x00";
 const SEALED_MODULE_SELECTOR: &[u8] = b"plnmu3\x00";
 const CARRIER_MODULE_SELECTOR: &[u8] = b"plnmu4\x00";
+const TYPED_MODULE_SELECTOR: &[u8] = b"plnmu5\x00";
 const MAX_PLAN_MODULE_FUNCTIONS: usize = 65_536;
 const FUNCTION_FIELDS: usize = 4;
 
@@ -82,6 +84,12 @@ static CARRIER_MODULE: Shape = Shape {
     body: ShapeBody::Record(SEALED_FIELDS),
 };
 static CARRIER_MODULE_SCHEMA: Schema = Schema::new(&[&CARRIER_MODULE]);
+static TYPED_MODULE: Shape = Shape {
+    selector: TYPED_MODULE_SELECTOR,
+    path: "incan.plan-module/5",
+    body: ShapeBody::Record(SEALED_FIELDS),
+};
+static TYPED_POSITIONED_MODULE_SCHEMA: Schema = Schema::new(&[&TYPED_MODULE]);
 
 /// Detect the optional committed reuse field from the bounded Crumb description reference.
 fn references_format(bytes: &[u8], selector: &[u8]) -> bool {
@@ -126,6 +134,34 @@ pub struct PlanModuleMember {
 pub fn read_plan_module_directory(view: &MappedView) -> Result<(String, Vec<PlanModuleMember>), String> {
     let (selector, schema) = module_format(view.0.as_bytes());
     let mut page = admit_root_view(view, selector, schema, "Plan module")?;
+    module_directory(&mut page, view)
+}
+
+/// Read positioned member and reuse fields from one admitted page. Repositioning only needs the member directory.
+pub fn read_plan_module_selection(
+    view: &MappedView,
+    module: &str,
+    positioned: bool,
+) -> Result<(Vec<PlanModuleMember>, Option<crate::PlanModuleReuse>), String> {
+    let (selector, schema) = module_format(view.0.as_bytes());
+    let mut page = admit_root_view(view, selector, schema, "Plan module")?;
+    let (owner, members) = module_directory(&mut page, view)?;
+    if owner != module {
+        return Err("Plan module directory differs from the selected owner".into());
+    }
+    let reuse = if positioned {
+        module_reuse(&mut page, selector)?
+    } else {
+        None
+    };
+    Ok((members, reuse))
+}
+
+/// Project the directory and event extents without materializing any event or reuse value.
+fn module_directory(
+    page: &mut MappedAdmittedRow<'_>,
+    view: &MappedView,
+) -> Result<(String, Vec<PlanModuleMember>), String> {
     let module = text(&page.row.read_field(b"module")?)?;
     let names = page.row.read_field(b"funcs_")?;
     let fields = items(&names)?;
@@ -173,12 +209,21 @@ pub fn read_plan_module_directory(view: &MappedView) -> Result<(String, Vec<Plan
 /// Open the exact compiler-authored reuse evidence from the already authenticated page.
 pub fn read_plan_module_reuse(view: &MappedView) -> Result<Option<crate::PlanModuleReuse>, String> {
     let (selector, schema) = module_format(view.0.as_bytes());
+    let mut page = admit_root_view(view, selector, schema, "Plan module")?;
+    module_reuse(&mut page, selector)
+}
+
+/// Project the reuse attachment under the admitted reader's exact schema.
+fn module_reuse(page: &mut MappedAdmittedRow<'_>, selector: &[u8]) -> Result<Option<crate::PlanModuleReuse>, String> {
     if selector == PLAN_MODULE_SELECTOR {
         return Ok(None);
     }
-    let mut page = admit_root_view(view, selector, schema, "Plan module")?;
     let payload = page.binary_view(b"reuse_")?;
-    let reuse = crate::PlanModuleReuse::decode(payload.0.as_bytes())?;
+    let bytes = payload.0.as_bytes();
+    if selector == TYPED_MODULE_SELECTOR {
+        return crate::PlanModuleReuse::decode_typed(bytes).map(Some);
+    }
+    let reuse = crate::PlanModuleReuse::decode_legacy(bytes)?;
     if (selector == CARRIER_MODULE_SELECTOR) == reuse.carriers.is_empty() {
         return Err("positioned Plan module has the wrong carrier schema".into());
     }
@@ -187,7 +232,9 @@ pub fn read_plan_module_reuse(view: &MappedView) -> Result<Option<crate::PlanMod
 
 /// Choose the Crumb shape from the independently declared reference selector.
 fn module_format(bytes: &[u8]) -> (&'static [u8], &'static Schema) {
-    if references_format(bytes, SEALED_MODULE_SELECTOR) {
+    if references_format(bytes, TYPED_MODULE_SELECTOR) {
+        (TYPED_MODULE_SELECTOR, &TYPED_POSITIONED_MODULE_SCHEMA)
+    } else if references_format(bytes, SEALED_MODULE_SELECTOR) {
         (SEALED_MODULE_SELECTOR, &SEALED_MODULE_SCHEMA)
     } else if references_format(bytes, CARRIER_MODULE_SELECTOR) {
         (CARRIER_MODULE_SELECTOR, &CARRIER_MODULE_SCHEMA)
@@ -272,12 +319,13 @@ pub fn encode_plan_module_with_reuse(value: &PlanModuleValue, reuse: &[u8]) -> R
                 .iter()
                 .all(|member| members.remove(member.function.as_str()))
         {
-            fields.push(required(b"reuse_", Wire::Binary(reuse.to_vec())));
-            format = if summary.carriers.is_empty() {
-                (SEALED_MODULE_SELECTOR, &SEALED_MODULE_SCHEMA)
+            let attachment = if reuse.starts_with(b"CRMB") {
+                reuse.to_vec()
             } else {
-                (CARRIER_MODULE_SELECTOR, &CARRIER_MODULE_SCHEMA)
+                summary.encode()?
             };
+            fields.push(required(b"reuse_", Wire::Binary(attachment)));
+            format = (TYPED_MODULE_SELECTOR, &TYPED_POSITIONED_MODULE_SCHEMA);
         }
     }
     encode_graph_row(format.0, format.1, fields)
@@ -286,18 +334,14 @@ pub fn encode_plan_module_with_reuse(value: &PlanModuleValue, reuse: &[u8]) -> R
 /// Decode one complete module row and refuse unordered, empty or trailing function fields.
 pub fn decode_plan_module(encoded: &[u8]) -> Result<PlanModuleValue, String> {
     let (selector, schema) = module_format(encoded);
-    let fields = decode_graph_row(
-        encoded,
-        selector,
-        schema,
-        if selector == PLAN_MODULE_SELECTOR { 3 } else { 4 },
-    )?;
-    let events = items(&fields[0].value)?;
-    let flattened = items(&fields[1].value)?
+    let (mut row, _) = crate::wire::admit_root(encoded, selector, schema, "Plan module")?;
+    let event_field = row.read_field(b"events")?;
+    let events = items(&event_field)?;
+    let flattened = items(&row.read_field(b"funcs_")?)?
         .iter()
         .map(text)
         .collect::<Result<Vec<_>, _>>()?;
-    let module = text(&fields[2].value)?;
+    let module = text(&row.read_field(b"module")?)?;
     if module.is_empty()
         || events.is_empty()
         || events.len() > MAX_PLAN_MODULE_FUNCTIONS
@@ -368,7 +412,7 @@ static PLAN_MODULE_ROSTER_SCHEMA: Schema = Schema::new(&[&PLAN_MODULE_ROSTER]);
 static PLAN_MODULE_PAGE_SCHEMA: Schema = Schema::new(&[&PLAN_MODULE_PAGE_SHAPE]);
 
 /// The exact graph and producer against which Oven selected the request's module pages.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PlanSelectionScope {
     pub store_root: String,
     pub placement: String,
@@ -381,7 +425,7 @@ pub struct PlanSelectionScope {
 }
 
 /// The selected output key, content, function count, placement and namespace order of one module.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PlanSelectedModule {
     pub module: String,
     pub output: String,
@@ -393,7 +437,7 @@ pub struct PlanSelectedModule {
 }
 
 /// One activation's module selection, independent of the files through which the compiler reads the page bodies.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PlanModuleSelectionRecord {
     pub scope: PlanSelectionScope,
     pub modules: Vec<PlanSelectedModule>,
@@ -587,7 +631,7 @@ pub(crate) static WHOLE_ADMISSION: Shape = Shape {
 static WHOLE_ADMISSION_SCHEMA: Schema = Schema::new(&[&WHOLE_ADMISSION]);
 
 /// A lowering outcome that names the entire current positioned module selected by this compile request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WholeModuleAdmission {
     pub module: String,
     pub output: String,
@@ -848,18 +892,59 @@ mod tests {
                 function: "probe_run".into(),
                 line: 1,
                 helpers: Vec::new(),
-                references: Vec::new(),
+                references: vec![crate::PlanModuleReference::from(&crate::EventReference {
+                    kind: "enum".into(),
+                    index: 0,
+                    name: "probe_carrier".into(),
+                })],
             }],
-            externals: Vec::new(),
+            externals: vec![crate::ExternalFunction {
+                path: "std::probe".into(),
+                type_arguments: Vec::new(),
+                parameters: vec![crate::PlanType::Int],
+                return_type: crate::PlanType::Bool,
+                span: source_span("probe.incn", 12, 3),
+            }],
             requests: Vec::new(),
         };
-        let bytes = encode_plan_module_with_reuse(&value, &sealed.encode()?)?;
+        let exchange = sealed.encode()?;
+        assert!(exchange.starts_with(b"CRMB"));
+        let bytes = encode_plan_module_with_reuse(&value, &exchange)?;
         let backing = complete_view(&mapped_bytes(&bytes)?).ok_or("sealed module has no backing")?;
         assert_eq!(decode_plan_module(&bytes)?, value);
         assert_eq!(read_plan_module_directory(&backing)?.1[0].function, "probe_run");
         let restored = read_plan_module_reuse(&backing)?.ok_or("sealed module lost reuse")?;
         assert_eq!(restored.context, sealed.context);
         assert_eq!(restored.carriers, sealed.carriers);
+        assert!(restored.externals == sealed.externals);
+        let legacy = serde_json::to_vec(&sealed).map_err(|why| why.to_string())?;
+        let legacy_fields = vec![
+            super::required(b"events", super::Wire::List(vec![super::Wire::Binary(event.clone())])),
+            super::required(
+                b"funcs_",
+                super::Wire::List(
+                    [
+                        value.functions[0].identity.clone(),
+                        value.functions[0].symbol.clone(),
+                        value.functions[0].function.clone(),
+                        value.functions[0].key.clone(),
+                    ]
+                    .into_iter()
+                    .map(super::Wire::Text)
+                    .collect(),
+                ),
+            ),
+            super::required(b"module", super::Wire::Text(value.module.clone())),
+            super::required(b"reuse_", super::Wire::Binary(legacy)),
+        ];
+        let legacy = super::encode_graph_row(
+            super::CARRIER_MODULE_SELECTOR,
+            &super::CARRIER_MODULE_SCHEMA,
+            legacy_fields,
+        )?;
+        let legacy_view = complete_view(&mapped_bytes(&legacy)?).ok_or("legacy module has no backing")?;
+        let legacy = read_plan_module_reuse(&legacy_view)?.ok_or("legacy module lost reuse")?;
+        assert_eq!(legacy.encode()?, exchange);
         let edited = PlanModuleValue {
             module: "probe".into(),
             functions: vec![PlanModuleFunction {
