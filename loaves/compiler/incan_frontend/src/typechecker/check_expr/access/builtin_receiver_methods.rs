@@ -478,7 +478,7 @@ impl TypeChecker {
             }
             list_methods::ListMethodId::Pop => element,
             list_methods::ListMethodId::Contains => {
-                self.refuse_operator_only_comparison(
+                self.refuse_operation_without_comparison(
                     &element,
                     incan_lang::lang::derives::DeriveId::PartialEq,
                     call.method,

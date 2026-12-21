@@ -242,6 +242,9 @@ mod tests {
             traits: Vec::new(),
             trait_adoptions: Vec::new(),
             derives: Vec::new(),
+            stored_borrows: None,
+            builtin_derives: Vec::new(),
+            derive_list_complete: false,
             fields: vec![
                 field("visible", Some(visible), MemberVisibilityExport::Public),
                 field("secret", Some(private), MemberVisibilityExport::Private),

@@ -28,6 +28,18 @@ struct Signature<'a> {
     receiver_mode: Option<Receiver>,
 }
 
+/// The mode of a result that is one whole view type: the caller owns the value, and the value keeps its source.
+fn owned_view_result(result: &ResolvedType) -> AccessMode<ResolvedType> {
+    AccessMode {
+        mode: ownership::OwnershipMode::Owned,
+        component: TypeComponent {
+            parameter: None,
+            children: Vec::new(),
+        },
+        underlying: result.clone(),
+    }
+}
+
 impl TypeChecker {
     /// Retain one compiler-selected builtin `Clone.clone` invocation after its receiver and zero-argument surface
     /// have checked. Compiler-owned Clone members have no source declaration, so this exact fact lets source flow
@@ -411,6 +423,31 @@ impl TypeChecker {
                     && mode.component.children.is_empty()
                     && mode.mode != ownership::OwnershipMode::Reference
             })
+    }
+
+    /// Complete the contracts whose result is a view type of a module collected later in the same import cycle. That
+    /// type had no fields yet when the contract was collected, so the contract names a source and no view.
+    pub(in crate::typechecker) fn settle_imported_view_results(&mut self) {
+        let unsettled = self.dependency_input_contracts.iter().filter(|(_, contract)| {
+            contract.result_source.is_some() && !contract.modes.iter().any(|mode| mode.component.parameter.is_none())
+        });
+        let settled = unsettled
+            .filter_map(|(identity, _)| {
+                let result = &self.declaration_callables.get(identity)?.return_type;
+                let mut selected = result.clone();
+                Self::remap_resolved_type_with_import_aliases(
+                    &mut selected,
+                    self.declaration_nominal_scopes.get(identity)?.as_ref(),
+                );
+                self.direct_nominal_view_type(&selected)
+                    .then(|| (identity.clone(), owned_view_result(result)))
+            })
+            .collect::<Vec<_>>();
+        for (identity, mode) in settled {
+            if let Some(contract) = self.dependency_input_contracts.get_mut(&identity) {
+                contract.modes.push(mode);
+            }
+        }
     }
 
     /// Prepare method contracts and complete valid free-function contracts before any caller body is checked. Failed
@@ -847,14 +884,7 @@ impl TypeChecker {
         if self.direct_nominal_view_type(signature.result_type)
             && !contract.modes.iter().any(|mode| mode.component.parameter.is_none())
         {
-            contract.modes.push(AccessMode {
-                mode: incan_lang::lang::types::ownership::OwnershipMode::Owned,
-                component: TypeComponent {
-                    parameter: None,
-                    children: Vec::new(),
-                },
-                underlying: signature.result_type.clone(),
-            });
+            contract.modes.push(owned_view_result(signature.result_type));
         }
         let result_is_view_type = self.type_holds_borrow(signature.result_type);
         if result_is_view_type && signature.source.is_none() {

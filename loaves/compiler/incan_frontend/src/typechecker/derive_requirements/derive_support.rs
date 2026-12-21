@@ -6,6 +6,7 @@ use super::{
     collection_type_id, derives, is_relation_derive, magic_methods, needs_total_comparison, numerics,
     payload_defaults_equality, surface_types,
 };
+use crate::symbols::UNION_TYPE_NAME;
 use crate::typechecker::derive_contract::standard_comparison_signature;
 use incan_lang::lang::magic_methods::ComparisonDunderId;
 
@@ -135,6 +136,14 @@ impl TypeChecker {
                 }
                 if let Some(collection) = collection_type_id(name) {
                     return self.collection_derive_support(ty, collection, args, derive, assumed, visiting);
+                }
+                // Two values of a union compare as the member that both hold, so a member without equality takes it
+                // from the union.
+                if name == UNION_TYPE_NAME
+                    && derive == DeriveId::PartialEq
+                    && let DeriveSupport::Missing(member) = self.all_derive_support(args, derive, assumed, visiting)
+                {
+                    return DeriveSupport::Missing(member);
                 }
                 if let Some(surface_type) = self
                     .surface_type_named(name)
@@ -348,19 +357,20 @@ impl TypeChecker {
             return DeriveSupport::Unknown;
         };
         let own = match info {
-            TypeInfo::Model(model) => self
-                .automatic_nominal_derive(name, &model.derives, &model.traits, derive, false)
-                .map(|derived| derived || Self::dunder_provides(name, &model.type_params, &model.methods, derive)),
+            TypeInfo::Model(model) => {
+                Self::automatic_nominal_derive(&model.builtin_derives, model.derive_list_complete, derive, false)
+                    .map(|derived| derived || Self::dunder_provides(name, &model.type_params, &model.methods, derive))
+            }
             TypeInfo::Class(class) => {
                 let opaque_debug = self.class_omits_automatic_debug(name, class);
-                self.automatic_nominal_derive(name, &class.derives, &class.traits, derive, opaque_debug)
+                Self::automatic_nominal_derive(&class.builtin_derives, class.derive_list_complete, derive, opaque_debug)
                     .map(|derived| derived || Self::dunder_provides(name, &class.type_params, &class.methods, derive))
             }
             TypeInfo::Enum(en) => {
                 if Self::enum_supports_equality(name, en, derive) {
                     Some(true)
                 } else {
-                    self.automatic_nominal_derive(name, &en.derives, &en.traits, derive, false)
+                    Self::automatic_nominal_derive(&en.builtin_derives, en.derive_list_complete, derive, false)
                 }
             }
             TypeInfo::Newtype(newtype) if newtype.is_rusttype => {
@@ -407,7 +417,7 @@ impl TypeChecker {
     /// selected and rustc verifies the native fields' implementations; a private source-only class keeps its derive.
     pub(in crate::typechecker) fn class_omits_automatic_debug(&self, name: &str, class: &ClassInfo) -> bool {
         name.starts_with('_')
-            && self.declared_derive(name, &class.derives, &class.traits, DeriveId::Debug) != Some(true)
+            && Self::provided_derive(&class.builtin_derives, class.derive_list_complete, DeriveId::Debug) != Some(true)
             && class
                 .fields
                 .values()
@@ -419,17 +429,15 @@ impl TypeChecker {
     ///
     /// Enum equality is checked from its payload shapes and its own method before this fallback is queried.
     pub(super) fn automatic_nominal_derive(
-        &self,
-        name: &str,
-        derive_names: &[String],
-        trait_names: &[String],
+        builtin_derives: &[String],
+        complete: bool,
         derive: DeriveId,
         opaque_debug: bool,
     ) -> Option<bool> {
         match derive {
             DeriveId::Debug if opaque_debug => None,
             DeriveId::Clone | DeriveId::Debug => Some(true),
-            _ => self.declared_derive(name, derive_names, trait_names, derive),
+            _ => Self::provided_derive(builtin_derives, complete, derive),
         }
     }
 
@@ -504,76 +512,26 @@ impl TypeChecker {
         let Some(info) = self.lookup_semantic_type_info(name) else {
             return false;
         };
-        let declared =
-            |derives: &[String], traits: &[String]| self.declared_derive(name, derives, traits, derive) == Some(true);
+        let declared = |builtin_derives: &[String]| Self::provided_derive(builtin_derives, false, derive).is_some();
         match info {
-            TypeInfo::Model(model) => declared(&model.derives, &model.traits),
-            TypeInfo::Class(class) => declared(&class.derives, &class.traits),
-            TypeInfo::Enum(en) => {
-                declared(&en.derives, &en.traits) || Self::enum_automatic_derives(en).contains(&derive)
-            }
-            TypeInfo::Newtype(newtype) => {
-                !newtype.is_rusttype && self.newtype_declared_derive(newtype, derive) == Some(true)
-            }
+            TypeInfo::Model(model) => declared(&model.builtin_derives),
+            TypeInfo::Class(class) => declared(&class.builtin_derives),
+            TypeInfo::Enum(en) => declared(&en.builtin_derives) || Self::enum_automatic_derives(en).contains(&derive),
+            TypeInfo::Newtype(newtype) => !newtype.is_rusttype && declared(&newtype.builtin_derives),
             TypeInfo::Builtin | TypeInfo::TypeAlias => false,
         }
     }
 
-    /// Whether a declared type provides `derive` through its own derive list, trait adoptions and `@rust.derive`.
+    /// Whether a declaration provides `derive`, from the builtin derives that its own module resolved.
     ///
-    /// A derive counts together with what it implies (`Ord` implies `Eq`), under its own name or an import alias, and a
-    /// trait adoption counts when it names the builtin trait, except `Hash`: a set or dict hashes a type only through
-    /// the derive, and the `__hash__` an adopter of `std.derives.comparison.Hash` defines is an ordinary method
-    /// (#1822). A type declared in another module, or with a `@rust.derive(...)` the compiler cannot classify,
-    /// answers `None` when the derive is absent from what is known.
-    pub(super) fn declared_derive(
-        &self,
-        name: &str,
-        derive_names: &[String],
-        trait_names: &[String],
-        derive: DeriveId,
-    ) -> Option<bool> {
-        let local = self.local_derive_facts.get(name);
-        let native = local
-            .into_iter()
-            .flat_map(|facts| facts.rust_builtin_derives.iter().copied());
-        let complete = local.is_some_and(|facts| !facts.has_unclassified_rust_derive);
-        self.derive_from_declaration(derive_names, trait_names, native, complete, derive)
-    }
-
-    /// Resolve a newtype's derives using the evidence carried by its declaration across module and Loaf boundaries.
-    fn newtype_declared_derive(&self, info: &NewtypeInfo, derive: DeriveId) -> Option<bool> {
-        let native = info
-            .rust_builtin_derives
+    /// A derive counts together with what it implies (`Ord` implies `Eq`). `None` when the derive is absent from an
+    /// incomplete list: `@rust.derive(...)` names a derive that the compiler cannot classify.
+    fn provided_derive(builtin_derives: &[String], complete: bool, derive: DeriveId) -> Option<bool> {
+        let provided = builtin_derives
             .iter()
-            .filter_map(|name| derives::from_str(name));
-        self.derive_from_declaration(&info.derives, &info.traits, native, info.derive_list_complete, derive)
-    }
-
-    /// Combine the source and native derive lists with trait adoptions and the builtin implication table.
-    fn derive_from_declaration(
-        &self,
-        derive_names: &[String],
-        trait_names: &[String],
-        native: impl Iterator<Item = DeriveId>,
-        complete: bool,
-        derive: DeriveId,
-    ) -> Option<bool> {
-        let provided = derive_names
-            .iter()
-            .filter_map(|spelling| self.builtin_derive_named(spelling))
-            .chain(
-                trait_names
-                    .iter()
-                    .filter_map(|spelling| self.builtin_derive_bound(spelling))
-                    .filter(|adopted| *adopted != DeriveId::Hash),
-            )
-            .chain(native)
+            .filter_map(|name| derives::from_str(name))
             .any(|id| id == derive || derives::implied_derives(id).contains(&derive));
-        if provided {
-            return Some(true);
-        }
-        complete.then_some(false)
+        (provided || complete).then_some(provided)
     }
 
     /// Resolve an `@derive(...)` spelling, including an import alias, to the builtin derive it names.
@@ -598,7 +556,7 @@ impl TypeChecker {
         derive: DeriveId,
         visiting: &mut Vec<String>,
     ) -> Option<bool> {
-        let declared = self.newtype_declared_derive(info, derive);
+        let declared = Self::provided_derive(&info.builtin_derives, info.derive_list_complete, derive);
         if declared == Some(true) {
             return Some(true);
         }

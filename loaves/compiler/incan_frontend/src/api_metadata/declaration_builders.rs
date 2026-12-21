@@ -93,6 +93,9 @@ pub(super) fn api_model(
         traits: export.traits.clone(),
         trait_adoptions: export.trait_adoptions.iter().map(type_bound).collect(),
         derives: export.derives.clone(),
+        stored_borrows: export.stored_borrows.clone(),
+        builtin_derives: export.builtin_derives.clone(),
+        derive_list_complete: export.derive_list_complete,
         fields: fields_in_source_order(&model.fields, &export.fields),
         properties: properties(&export.properties),
         methods: methods(
@@ -128,6 +131,9 @@ pub(super) fn api_class(
         traits: export.traits.clone(),
         trait_adoptions: export.trait_adoptions.iter().map(type_bound).collect(),
         derives: export.derives.clone(),
+        stored_borrows: export.stored_borrows.clone(),
+        builtin_derives: export.builtin_derives.clone(),
+        derive_list_complete: export.derive_list_complete,
         // Class export order is the provider's constructor ABI: inherited fields first, then the class's own fields.
         // Reordering the checked sequence to the child's AST declaration order would make manifest-backed consumers
         // pass positional bridge arguments in a different order than the native constructor.
@@ -253,6 +259,9 @@ pub(super) fn api_enum(
             defaults,
         ),
         derives: export.derives.clone(),
+        stored_borrows: export.stored_borrows.clone(),
+        builtin_derives: export.builtin_derives.clone(),
+        derive_list_complete: export.derive_list_complete,
     }
 }
 
@@ -276,7 +285,8 @@ pub(super) fn api_newtype(
         traits: export.traits.clone(),
         trait_adoptions: export.trait_adoptions.iter().map(type_bound).collect(),
         derives: export.derives.clone(),
-        rust_builtin_derives: export.rust_builtin_derives.clone(),
+        stored_borrows: export.stored_borrows.clone(),
+        builtin_derives: export.builtin_derives.clone(),
         derive_list_complete: export.derive_list_complete,
         is_rusttype: export.is_rusttype,
         underlying: type_ref_from_resolved(&export.underlying),

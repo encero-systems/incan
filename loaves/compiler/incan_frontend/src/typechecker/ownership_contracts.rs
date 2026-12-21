@@ -32,6 +32,7 @@ pub(super) mod place_bindings;
 pub(super) mod projection;
 mod report;
 mod source;
+pub(super) mod stored_borrows;
 mod trait_inputs;
 pub(super) mod type_answers;
 mod view_arguments;
@@ -1097,4 +1098,4 @@ fn lazy_source_is_place(value: &Spanned<Expr>) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::typechecker) mod tests;

@@ -494,10 +494,14 @@ impl SymbolTable {
         &self,
     ) -> impl Iterator<Item = (SymbolId, &Symbol, Option<&CanonicalSymbolId>)> + '_ {
         self.symbols.iter().enumerate().filter_map(|(id, symbol)| {
-            self.dependency_interface_symbol_ids
-                .contains(&id)
+            (self.dependency_interface_symbol_ids.contains(&id) && !self.withheld_interface_symbol_ids.contains(&id))
                 .then_some((id, symbol, self.identities.get(&id)))
         })
+    }
+
+    /// Leave the symbols from `start` on out of the dependency declarations a sealed interface retains.
+    pub(crate) fn withhold_dependency_interface_symbols(&mut self, start: SymbolId) {
+        self.withheld_interface_symbol_ids.extend(start..self.symbols.len());
     }
 
     /// Return the index of the current scope; a scope entered later always has a larger index.

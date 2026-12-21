@@ -54,9 +54,8 @@ pub(in crate::typechecker) enum DeriveSupport {
 
 /// `@rust.derive(...)` facts about one nominal type declared in the module being checked.
 ///
-/// Recorded during collection for every local `model`, `class`, `enum` and newtype, so the presence of an entry is
-/// also what marks a declaration as local: the derive list of a local declaration is complete, while an imported one
-/// comes from a manifest that may omit derives.
+/// Recorded during collection for every local `model`, `class`, `enum` and newtype. The type itself carries what other
+/// modules need of them.
 #[derive(Debug, Clone, Default)]
 pub(in crate::typechecker) struct LocalDeriveFacts {
     /// Builtin derives spelled in `@rust.derive(...)`, by bare name (`Hash`) or by `std`/`core` path.
@@ -129,3 +128,6 @@ fn payload_defaults_equality(ty: &ResolvedType, derive: DeriveId) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+pub(in crate::typechecker) mod tests;

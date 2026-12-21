@@ -908,6 +908,19 @@ fn shape_source_slot() -> Description {
     )
 }
 
+/// The `checked_namespace.StoredBorrows` record description: whether a nominal's values hold a borrow, and the
+/// positions of the type arguments whose values they store.
+fn shape_stored_borrows() -> Description {
+    model_description(
+        b"\x46\x8a\xf2\x21\xf6\x71\x00",
+        "checked_namespace.StoredBorrows",
+        &[
+            ModelField::new(b"\x3b\x97\x26\x0d\x76\xd3", "holds", "boolean"),
+            ModelField::new(b"\xb1\x92\x01\x7d\xa4\x7f", "arguments", "list<u32>"),
+        ],
+    )
+}
+
 /// The `checked_namespace.SymbolNamespace` enum description: the lexical, member or module-path namespace of a symbol.
 fn shape_symbol_namespace() -> Description {
     enum_schema(

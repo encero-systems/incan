@@ -192,6 +192,7 @@ pub(crate) fn namespace_descriptions_for_signature(
         shape_semantic_source_target_kind(),
         shape_source_anchor(),
         shape_source_slot(),
+        shape_stored_borrows(),
         shape_symbol_namespace(),
         shape_symbol_origin(),
         shape_type_alias_export(),
