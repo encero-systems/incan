@@ -4,7 +4,7 @@ use crate::native_declarations::DeclarationInputs;
 use crate::plan::{Function, GenericLayoutType, Operand, PlanType};
 use incan_lang::interop::metadata::RustCollectionFamily;
 
-use super::{Leaf, PlanError, Scalar, enum_declaration, invalid, model, operand, scalar};
+use super::{Leaf, Numeric, PlanError, Scalar, enum_declaration, invalid, model, operand, scalar};
 
 /// Authenticate an open constructor against the same defining struct and field substitutions used for projections.
 pub(super) fn constructed(
@@ -199,7 +199,7 @@ fn matches_types(
             .all(|(layout, ty)| matches_type(plan, layout, ty, names, arguments))
 }
 
-/// Recover a scalar for list terms that the generic type expression can select directly.
+/// Name the type that one collection stores as `leaf`. Only a malformed nested carrier, without its elements, has none.
 fn leaf_type(leaf: &Leaf) -> Option<Scalar> {
     Some(match leaf {
         Leaf::Parameter(slot, name) => Scalar::Parameter(*slot, name.clone()),
@@ -210,12 +210,104 @@ fn leaf_type(leaf: &Leaf) -> Option<Scalar> {
         Leaf::Str => Scalar::String,
         Leaf::U8 => Scalar::U8,
         Leaf::USize => Scalar::USize,
+        Leaf::Numeric(kind) => sized_type(*kind),
         Leaf::Unit => Scalar::Unit,
         Leaf::Never => Scalar::Never,
         Leaf::Decimal => Scalar::Decimal,
         Leaf::Model(owner) => Scalar::Model(*owner),
         Leaf::Enum(owner) => Scalar::Enum(*owner),
         Leaf::Tuple(elements) => Scalar::Tuple(elements.clone()),
-        _ => return None,
+        Leaf::FrozenStr => Scalar::FrozenStr,
+        Leaf::FrozenBytes => Scalar::FrozenBytes,
+        Leaf::FrozenCollection(name, elements) => Scalar::FrozenCollection(name.clone(), elements.clone()),
+        Leaf::FunctionPointer(signature) => Scalar::FunctionPointer(signature.clone()),
+        Leaf::Closure(signature) => Scalar::Closure(signature.clone()),
+        Leaf::ExclusiveClosure(signature) => Scalar::ExclusiveClosure(signature.clone()),
+        Leaf::TypeToken(represented) => Scalar::TypeToken(represented.clone()),
+        Leaf::Reference(carrier) => carrier.first()?.clone(),
+        Leaf::List(element, depth) => Scalar::List(element.first()?.clone(), *depth),
+        Leaf::Set(element) => Scalar::Set(element.first()?.clone()),
+        Leaf::Dict(entry) => Scalar::Dict(entry.first()?.clone(), entry.get(1)?.clone()),
     })
+}
+
+/// The scalar of an exact-width number.
+fn sized_type(kind: Numeric) -> Scalar {
+    match kind {
+        Numeric::I8 => Scalar::I8,
+        Numeric::I16 => Scalar::I16,
+        Numeric::I32 => Scalar::I32,
+        Numeric::I128 => Scalar::I128,
+        Numeric::U8 => Scalar::U8,
+        Numeric::U16 => Scalar::U16,
+        Numeric::U32 => Scalar::U32,
+        Numeric::U64 => Scalar::U64,
+        Numeric::U128 => Scalar::U128,
+        Numeric::F32 => Scalar::F32,
+        Numeric::F64 => Scalar::F64,
+        Numeric::ISize => Scalar::ISize,
+        Numeric::USize => Scalar::USize,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Leaf, Scalar, leaf_type, scalar};
+    use crate::plan::{ListLeaf, PlanType, SizedNumeric, TupleElement, list_leaf_type};
+
+    /// Every element that a list, set or dictionary field can store names the type that the plan gives it.
+    #[test]
+    fn a_stored_element_has_the_type_of_its_plan_leaf() {
+        let numbers = [
+            SizedNumeric::I8,
+            SizedNumeric::I16,
+            SizedNumeric::I32,
+            SizedNumeric::I128,
+            SizedNumeric::U8,
+            SizedNumeric::U16,
+            SizedNumeric::U32,
+            SizedNumeric::U64,
+            SizedNumeric::U128,
+            SizedNumeric::F32,
+            SizedNumeric::F64,
+            SizedNumeric::ISize,
+            SizedNumeric::USize,
+        ];
+        let signature = || vec![PlanType::Int, PlanType::Unit];
+        let elements = numbers.into_iter().map(ListLeaf::Numeric).chain([
+            ListLeaf::Int,
+            ListLeaf::Float,
+            ListLeaf::Bool,
+            ListLeaf::Str,
+            ListLeaf::U8,
+            ListLeaf::USize,
+            ListLeaf::Unit,
+            ListLeaf::Never,
+            ListLeaf::Decimal,
+            ListLeaf::FrozenStr,
+            ListLeaf::FrozenBytes,
+            ListLeaf::FrozenCollection("FrozenList".into(), vec![PlanType::Int]),
+            ListLeaf::Parameter(0, "T".into()),
+            ListLeaf::Applied("crate::Entry".into(), vec![PlanType::Parameter(0, "T".into())]),
+            ListLeaf::Model(1, "Row".into()),
+            ListLeaf::Enum(2, "Shape".into()),
+            ListLeaf::Tuple(vec![TupleElement::Int, TupleElement::Int]),
+            ListLeaf::FunctionPointer(signature()),
+            ListLeaf::Closure(signature()),
+            ListLeaf::ExclusiveClosure(signature()),
+            ListLeaf::TypeToken(vec![PlanType::Int]),
+            ListLeaf::Reference(vec![PlanType::StringRef]),
+            ListLeaf::List(vec![ListLeaf::Numeric(SizedNumeric::U128)], 1),
+            ListLeaf::Set(vec![ListLeaf::Str]),
+            ListLeaf::Dict(vec![ListLeaf::Str, ListLeaf::Int]),
+        ]);
+        for element in elements {
+            assert_eq!(
+                leaf_type(&Leaf::of(&element)),
+                Some(scalar(&list_leaf_type(&element))),
+                "{element:?}"
+            );
+        }
+        assert_eq!(leaf_type(&Leaf::List(Vec::new(), 1)), None::<Scalar>);
+    }
 }
