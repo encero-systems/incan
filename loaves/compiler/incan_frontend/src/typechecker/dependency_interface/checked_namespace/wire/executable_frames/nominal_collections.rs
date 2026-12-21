@@ -639,12 +639,31 @@ pub(super) fn project_text_input(input: CheckedTextInput) -> Cell {
         CheckedTextInput::Literal => (1, None, false),
         CheckedTextInput::Frozen => (2, None, false),
         CheckedTextInput::Local { slot, clone } => (3, Some(slot), clone),
+        CheckedTextInput::Static => (4, None, false),
     };
     Cell::Tuple(vec![kind.project(), slot.project(), clone.project()])
 }
 
-/// Decode the typed text input with the payload allowed by its exact selector.
+/// Decode a text input that a collection key or element supplies. Static storage reaches only a call argument.
 pub(super) fn restore_text_input(input: Cell) -> Result<CheckedTextInput, String> {
+    match decode_text_input(input)? {
+        CheckedTextInput::Static => Err("static storage supplies an input outside a call".into()),
+        input => Ok(input),
+    }
+}
+
+/// Decode a call argument's source, which may be static storage once the row's version can name it.
+pub(super) fn restore_argument_input(input: Cell, version: NominalFrameVersion) -> Result<CheckedTextInput, String> {
+    match decode_text_input(input)? {
+        CheckedTextInput::Static if !version.has_storage_places() => {
+            Err("call argument names static storage before its version".into())
+        }
+        input => Ok(input),
+    }
+}
+
+/// Decode the typed text input with the payload allowed by its exact selector.
+fn decode_text_input(input: Cell) -> Result<CheckedTextInput, String> {
     let Cell::Tuple(fields) = input else {
         return Err("invalid indexed collection write input".into());
     };
@@ -660,6 +679,7 @@ pub(super) fn restore_text_input(input: Cell) -> Result<CheckedTextInput, String
         (1, None, false) => Ok(CheckedTextInput::Literal),
         (2, None, false) => Ok(CheckedTextInput::Frozen),
         (3, Some(slot), clone) => Ok(CheckedTextInput::Local { slot, clone }),
+        (4, None, false) => Ok(CheckedTextInput::Static),
         _ => Err("invalid indexed collection write input selector".into()),
     }
 }

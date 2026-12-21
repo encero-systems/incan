@@ -698,6 +698,8 @@ pub enum CheckedTextInput {
     Frozen,
     /// The local's declared storage and ownership operation determine whether it needs a copy.
     Local { slot: usize, clone: bool },
+    /// Static storage supplies an owned copy in the carrier its destination declares.
+    Static,
 }
 
 /// Interleave the next checked selection of each separately encoded external effect family.

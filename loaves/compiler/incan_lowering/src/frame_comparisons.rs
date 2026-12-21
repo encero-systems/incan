@@ -123,7 +123,7 @@ pub(crate) fn checked_indexed_comparison(statement: &Statement) -> Option<Collec
                 | CheckedOperandAccess::Slice
         ),
         CheckedTextInput::Literal | CheckedTextInput::Frozen => input.access == CheckedOperandAccess::Direct,
-        CheckedTextInput::Other => false,
+        CheckedTextInput::Other | CheckedTextInput::Static => false,
     }) {
         return None;
     }

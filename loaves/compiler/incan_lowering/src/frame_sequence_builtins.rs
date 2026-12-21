@@ -412,7 +412,9 @@ pub(crate) fn declare_enumeration(
         CheckedTextInput::Other if matches!(source.access, CheckedOperandAccess::BytesLiteral { .. }) => {
             PlanType::List(incan_mir_plan_native::ListLeaf::U8, 1)
         }
-        CheckedTextInput::Other => return Err("unsupported Body IR checked enumeration operand".into()),
+        CheckedTextInput::Other | CheckedTextInput::Static => {
+            return Err("unsupported Body IR checked enumeration operand".into());
+        }
     };
     let selected = Enumeration::for_source(&source_type)?;
     let declaration = selected.declare(span)?;

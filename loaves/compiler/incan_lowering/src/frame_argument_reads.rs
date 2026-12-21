@@ -164,7 +164,7 @@ pub(crate) fn declare_string_probe(
                 return Ok(());
             }
         }
-        CheckedTextInput::Other => return Ok(()),
+        CheckedTextInput::Other | CheckedTextInput::Static => return Ok(()),
     }
     externals.push(crate::operand_borrows::string_slice_declaration(span));
     Ok(())

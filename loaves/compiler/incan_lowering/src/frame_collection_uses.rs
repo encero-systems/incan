@@ -1259,7 +1259,7 @@ pub(crate) fn declare_text_input(
     }
     let formatter = || ScalarFormatter::for_type(&PlanType::FrozenStr).map(|formatter| formatter.declare(span));
     Ok(match input {
-        CheckedTextInput::Other => None,
+        CheckedTextInput::Other | CheckedTextInput::Static => None,
         CheckedTextInput::Literal => Some(FrameRuntimeCall::CloneTextSlice.declare(span)),
         CheckedTextInput::Frozen => formatter(),
         CheckedTextInput::Local { slot, clone } => {

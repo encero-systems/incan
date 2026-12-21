@@ -2,9 +2,9 @@
 
 use NominalFrameVersion as Version;
 use internal_models_native::namespace_nominal_records::{
-    CallableArgumentFacts, CheckedLiteralEntry, CheckedOperandAccess, CheckedSequenceRead, CloneReceiverStep,
-    CollectionCallKind, FrameCarrierRead, FrameDemandFacts, NativeCallFacts, NominalFrameFacts, NominalFrameVersion,
-    NominalOperationDirectory, StaticCollectionOperation,
+    CallableArgumentFacts, CheckedLiteralEntry, CheckedOperandAccess, CheckedSequenceRead, CheckedTextInput,
+    CloneReceiverStep, CollectionCallKind, FrameCarrierRead, FrameDemandFacts, NativeCallFacts, NominalFrameFacts,
+    NominalFrameVersion, NominalOperationDirectory, StaticCollectionOperation,
 };
 
 /// Find the recent demand capabilities and operation directory mode in the same pass.
@@ -13,9 +13,11 @@ pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> (Option<V
     let mut issued = false;
     let mut absent = false;
     let mut nonempty = false;
+    let mut compact = None;
     for frame in frames {
-        if frame.demands.static_collections.iter().any(|read| read.reversed) {
-            return (Some(Version::CompactOperationSites), NominalOperationDirectory::Compact);
+        compact = compact.max(compact_frame_version(&frame.demands));
+        if compact.is_some() {
+            continue;
         }
         match &frame.demands.operation_sites {
             Some(directory) => {
@@ -28,6 +30,9 @@ pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> (Option<V
             required = required.max(recent_frame_version(&frame.demands));
         }
     }
+    if compact.is_some() {
+        return (compact, NominalOperationDirectory::Compact);
+    }
     let directory = if !issued {
         NominalOperationDirectory::Absent
     } else if absent || nonempty {
@@ -36,6 +41,36 @@ pub(super) fn additional_read_version(frames: &[NominalFrameFacts]) -> (Option<V
         NominalOperationDirectory::Empty
     };
     (required, directory)
+}
+
+/// Find the profile of a demand that only a frame with a compact operation directory can record.
+fn compact_frame_version(demands: &FrameDemandFacts) -> Option<Version> {
+    if demands
+        .collection_calls
+        .iter()
+        .any(|call| changes_whole_items(&call.kind))
+        || demands.native_calls.iter().any(passes_static_storage)
+    {
+        return Some(Version::StoragePlaces);
+    }
+    let reversed = demands.static_collections.iter().any(|read| read.reversed);
+    reversed.then_some(Version::CompactOperationSites)
+}
+
+/// Whether a loop changes the items of a whole collection or of its field in place.
+fn changes_whole_items(call: &CollectionCallKind) -> bool {
+    matches!(
+        call,
+        CollectionCallKind::ProjectedCursor { source, writable: true, .. }
+            if source.access == CheckedOperandAccess::Direct
+    )
+}
+
+/// Whether a call passes an owned copy of static storage.
+fn passes_static_storage(call: &NativeCallFacts) -> bool {
+    call.operands
+        .iter()
+        .any(|operand| operand.value == CheckedTextInput::Static)
 }
 
 /// Classify each checked demand family once. The version belongs to the newest feature the frame actually uses.

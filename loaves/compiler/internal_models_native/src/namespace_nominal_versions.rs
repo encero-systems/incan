@@ -68,7 +68,7 @@ impl NominalFrameProfile {
     pub fn operation_directory(self) -> NominalOperationDirectory {
         match self {
             Self::Historical(NominalFrameVersion::OperationSites) => NominalOperationDirectory::Expanded,
-            Self::Historical(NominalFrameVersion::CompactOperationSites)
+            Self::Historical(NominalFrameVersion::CompactOperationSites | NominalFrameVersion::StoragePlaces)
             | Self::Positioned {
                 directory: PositionedOperationDirectory::Compact,
                 ..
@@ -363,6 +363,9 @@ nominal_profiles! {
     EmptyOperationSites = 84, "namespace nominal frames with issued empty operation sites";
     /// Retains positioned operations using registered selectors without repeating variant dictionaries.
     CompactOperationSites = 85, "namespace nominal frames with compact operation sites";
+    /// Additionally names the storage earlier rows leave out: a call argument copied out of static storage, and a
+    /// writable cursor over a whole collection or its field. Any operation directory is compact.
+    StoragePlaces = 87, "namespace nominal frames with complete storage places";
 }
 
 impl NominalFrameVersion {
@@ -741,7 +744,15 @@ impl NominalFrameVersion {
 
     /// Whether the row carries an explicit directory and the comparison order that refers to it.
     pub fn has_operation_sites(self) -> bool {
-        matches!(self, Self::OperationSites | Self::CompactOperationSites)
+        matches!(
+            self,
+            Self::OperationSites | Self::CompactOperationSites | Self::StoragePlaces
+        )
+    }
+
+    /// Whether a row may name static storage as an operand and lend a whole collection to a writable cursor.
+    pub fn has_storage_places(self) -> bool {
+        self >= Self::StoragePlaces
     }
 
     /// Whether the existing omission field grants default computation selections for named calls.

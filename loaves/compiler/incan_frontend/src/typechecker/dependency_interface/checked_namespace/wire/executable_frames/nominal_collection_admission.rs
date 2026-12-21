@@ -521,7 +521,7 @@ impl CollectionPayload {
                             CheckedTextInput::Literal | CheckedTextInput::Frozen => {
                                 operand.access == CheckedOperandAccess::Direct && operand.fields.is_empty()
                             }
-                            CheckedTextInput::Other => false,
+                            CheckedTextInput::Other | CheckedTextInput::Static => false,
                         }
                 }) || !operands.iter().any(|operand| is_indexed(operand.access))
                 {
@@ -573,13 +573,15 @@ impl CollectionPayload {
                     .payload
                     .take()
                     .ok_or("namespace projected cursor has no source path")?;
+                let admitted = match source.access {
+                    CheckedOperandAccess::IndexedField { borrowed: true } => true,
+                    CheckedOperandAccess::Slice => !writable,
+                    CheckedOperandAccess::Direct => writable && version.has_storage_places(),
+                    _ => false,
+                };
                 if source.parameter != 0
                     || !matches!(source.value, CheckedTextInput::Local { slot, clone: false } if slot == local)
-                    || !matches!(
-                        source.access,
-                        CheckedOperandAccess::IndexedField { borrowed: true } | CheckedOperandAccess::Slice
-                    )
-                    || writable && source.access == CheckedOperandAccess::Slice
+                    || !admitted
                 {
                     return Err("invalid namespace projected cursor source".into());
                 }

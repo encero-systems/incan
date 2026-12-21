@@ -4,7 +4,7 @@ use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType,
 use incan_semantics_core::body_ir::{
     ArgumentBinding, ArgumentElement, Body, Constant, Operand, OwnershipFact, PlaceElem,
 };
-use incan_semantics_core::{IncanInputAccess, IncanPrimitiveType, IncanType};
+use incan_semantics_core::{IncanInputAccess, IncanPrimitiveType, IncanType, SemanticSourceTargetKind};
 use internal_models_native::namespace_nominal_records::{
     CheckedOperandAccess, CheckedTextInput, CollectionCallFacts, CollectionCallKind, NativeOperandFacts, OwnedCloneKind,
 };
@@ -55,8 +55,27 @@ pub(crate) fn checked_positional_source_operands(
 
 /// An already evaluated source literal has no independent text fact to declare.
 pub(crate) fn source_operand_needs_facts(input: &NativeOperandFacts) -> bool {
-    matches!(input.value, CheckedTextInput::Local { .. })
+    matches!(input.value, CheckedTextInput::Local { .. } | CheckedTextInput::Static)
         || matches!(input.access, CheckedOperandAccess::BytesLiteral { .. })
+}
+
+/// Identify a call argument that lowering copies out of static storage into an owned temporary of the frame. A scalar
+/// is copied straight into its slot and needs no preparation.
+fn static_argument(parameter: usize, argument: &Operand) -> Option<NativeOperandFacts> {
+    let Operand::Place(read) = argument else { return None };
+    let storage = read.place.global()?;
+    let copied = matches!(
+        read.fact,
+        OwnershipFact::Borrow | OwnershipFact::Clone | OwnershipFact::Move
+    );
+    (copied && storage.identity.kind == SemanticSourceTargetKind::Static).then(|| NativeOperandFacts {
+        parameter,
+        value: CheckedTextInput::Static,
+        fields: Vec::new(),
+        access: CheckedOperandAccess::Direct,
+        indexed_field: Vec::new(),
+        payload_steps: Vec::new(),
+    })
 }
 
 /// Project the checked operand facts and, when needed, the binding of an input that has no separate boundary work.
@@ -76,7 +95,9 @@ fn collect_native_operands(
                 Some(slots) => slots.get(index)?.slot,
                 None => index,
             };
-            checked_body_operand(body, parameter, argument.as_one()?)
+            let argument = argument.as_one()?;
+            checked_body_operand(body, parameter, argument)
+                .or_else(|| static_argument(parameter, argument))
                 .filter(&keep)
                 .or_else(|| {
                     retain_inert.then(|| NativeOperandFacts {
@@ -376,6 +397,7 @@ pub(crate) fn declare_retained_operand(
     }
     match input.value {
         CheckedTextInput::Other => Ok(()),
+        CheckedTextInput::Static => declare_static_loan(expected, span, externals),
         CheckedTextInput::Literal | CheckedTextInput::Frozen => {
             declare_literal_operand(frame, input.value, expected, intrinsics, span, externals)
         }
@@ -605,6 +627,24 @@ fn declare_literal_operand(
         _ => {}
     }
     Ok(())
+}
+
+/// Declare the view a boundary takes of the owned copy read out of static storage. Checking proved that the static
+/// has the slot's own carrier, so the slot names the copy's type, and an owned slot takes the copy as it is.
+fn declare_static_loan(
+    expected: &PlanType,
+    span: &SourceSpan,
+    externals: &mut Vec<ExternalFunction>,
+) -> Result<(), String> {
+    let source = match expected {
+        PlanType::SliceRef(elements) => match elements.as_slice() {
+            [element] => crate::lists::list_type_for_element(element)?,
+            _ => return Ok(()),
+        },
+        PlanType::StrRef => PlanType::String,
+        _ => return Ok(()),
+    };
+    declare_stored_operand(false, &source, expected, span, externals)
 }
 
 /// Decide by both storage carriers whether the argument borrows storage or passes an owned copy.

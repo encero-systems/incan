@@ -92,7 +92,7 @@ fn frame_profile(frames: &[NominalFrameFacts]) -> NominalFrameProfile {
         .or_else(|| sequence_and_closure_frame_version(frames))
         .or_else(|| early_legacy_frame_version(frames))
         .unwrap_or(NominalFrameVersion::Storage);
-    if demands == NominalFrameVersion::CompactOperationSites || directory == NominalOperationDirectory::Absent {
+    if demands >= NominalFrameVersion::CompactOperationSites || directory == NominalOperationDirectory::Absent {
         NominalFrameProfile::Historical(demands)
     } else {
         NominalFrameProfile::Positioned {

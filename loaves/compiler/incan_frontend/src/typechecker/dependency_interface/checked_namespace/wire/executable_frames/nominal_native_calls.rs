@@ -348,7 +348,7 @@ pub(super) fn restore_native_operand(value: Cell, version: NominalFrameVersion) 
     let [parameter, value, fields] = fields
         .try_into()
         .map_err(|_| "invalid namespace native operand fields")?;
-    let value = collections::restore_text_input(value)?;
+    let value = collections::restore_argument_input(value, version)?;
     let fields = collections::restore_fields(fields)?;
     let is_local = matches!(value, CheckedTextInput::Local { .. });
     if (!fields.is_empty() || matches!(access, CheckedOperandAccess::Index { .. } | CheckedOperandAccess::Slice))

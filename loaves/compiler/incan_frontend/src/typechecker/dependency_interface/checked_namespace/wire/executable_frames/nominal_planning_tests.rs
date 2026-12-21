@@ -70,6 +70,70 @@ fn sliced_entry_operands_keep_their_indexed_path() -> Result<(), String> {
     Ok(())
 }
 
+/// A call argument copied out of static storage and a cursor that changes a whole list's items keep their places, in a
+/// row that only a reader knowing them decodes.
+#[test]
+fn storage_places_select_their_own_version() -> Result<(), String> {
+    use internal_models_native::namespace_nominal_records::{
+        CheckedOperandAccess, CheckedTextInput, NativeCallFacts, NativeOperandFacts,
+    };
+
+    let operand = |value| NativeOperandFacts {
+        parameter: 0,
+        value,
+        fields: Vec::new(),
+        access: CheckedOperandAccess::Direct,
+        indexed_field: Vec::new(),
+        payload_steps: Vec::new(),
+    };
+    let mut passes_static = base_nominal_frame();
+    passes_static.demands.native_calls.push(NativeCallFacts {
+        target: passes_static.canonical.clone(),
+        receiver: None,
+        operands: vec![operand(CheckedTextInput::Static)],
+        arguments: Vec::new(),
+        trait_arguments: None,
+        future_site: None,
+        result: Some(1),
+        defaults: Vec::new(),
+        native_constructor: false,
+        start: 17,
+    });
+    let mut changes_items = base_nominal_frame();
+    changes_items.demands.collection_calls.push(super::CollectionCallFacts {
+        kind: super::CollectionCallKind::ProjectedCursor {
+            source: operand(CheckedTextInput::Local { slot: 1, clone: false }),
+            item: 2,
+            writable: true,
+        },
+        local: 1,
+        start: 17,
+        text_literal: None,
+    });
+    changes_items.demands.external_order = vec![super::ExternalUseOrder::Collection];
+    for frame in [&passes_static, &changes_items] {
+        let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
+        assert!(matches!(
+            super::decode_nominal_frame_atoms(&encoded)?.1.demands(),
+            super::NominalFrameVersion::StoragePlaces
+        ));
+        assert_eq!(decode_nominal_frames(&encoded)?.as_slice(), std::slice::from_ref(frame));
+    }
+    // A shared poll of the same list is a borrowed cursor, so a cursor that only reads names no whole list.
+    let super::CollectionCallKind::ProjectedCursor { writable, .. } =
+        &mut changes_items.demands.collection_calls[0].kind
+    else {
+        return Err("test fixture lost its cursor".into());
+    };
+    *writable = false;
+    let encoded = encode_nominal_frames(std::slice::from_ref(&changes_items))?;
+    assert_eq!(
+        decode_nominal_frames(&encoded).err().as_deref(),
+        Some("invalid namespace projected cursor source")
+    );
+    Ok(())
+}
+
 /// Admit the receiver-only invocation's exact checked local without assigning a projected operand to a sibling slot.
 fn check_whole_method_receiver() -> Result<(), String> {
     use internal_models_native::namespace_nominal_records::{
