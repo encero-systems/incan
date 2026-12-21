@@ -101,7 +101,8 @@ impl TypeChecker {
     }
 
     /// Give a literal aggregate or `None` the selected declaration's expected owners while checking has its scope.
-    /// Aggregate elements keep their independently checked owners; contextual storage never substitutes their values.
+    /// Aggregate elements keep their independently checked owners; contextual storage never substitutes their values. A
+    /// callable value keeps its own checked type and settles only the destination it was checked against.
     pub(in crate::typechecker::check_expr) fn retain_contextual_literal_type(
         &mut self,
         expression: &Spanned<Expr>,
@@ -145,6 +146,7 @@ impl TypeChecker {
             Expr::List(_) | Expr::Dict(_) | Expr::Set(_) | Expr::Tuple(_)
         ) && !matches!(&expression.node, Expr::Literal(Literal::None) if expected.option_inner_type().is_some())
         {
+            self.settle_callable_destination(expression.span, expected);
             return;
         }
         let unbound = std::collections::BTreeMap::new();
@@ -158,6 +160,25 @@ impl TypeChecker {
             .expressions
             .body_ir_expr_types
             .insert(expression.span, ty);
+    }
+
+    /// Close the destination a callable value was checked against while its call's type arguments were still open.
+    ///
+    /// The value is built in the caller, where the callee's `T` names nothing, so Body IR takes the settled inputs and
+    /// result. A destination that is already closed stays as checking recorded it.
+    fn settle_callable_destination(&mut self, span: Span, expected: &ResolvedType) {
+        let signature = expected.stored_callable_signature().unwrap_or(expected);
+        let Some(recorded) = self.type_info.expressions.body_ir_expr_types.get_mut(&span) else {
+            return;
+        };
+        if !matches!(signature, ResolvedType::Function(..)) || Self::is_settled_type_argument(recorded) {
+            return;
+        }
+        if recorded.stored_callable_signature().is_some() {
+            recorded.clone_from(expected);
+        } else if let ResolvedType::Function(..) = recorded {
+            recorded.clone_from(signature);
+        }
     }
 
     /// Apply a selected aggregate's context only to its written members. Nonempty members retain their own checked
