@@ -135,7 +135,7 @@ fn capture_proof(body: &bir::ClosureBody, local: bir::LocalId, context: &ReadCon
     };
     Proof::from(
         !body.consumes_environment
-            && body.native_storage.is_none()
+            && body.native_storage.as_ref().is_none_or(|storage| !storage.move_capture)
             && (!uses(&body.result, &captured) || scalar_projection(&body.result, &captured)),
     )
     .and(|| read_rules::readonly_proof(&body.stmts, &captured, checks))
@@ -311,10 +311,19 @@ pub(super) fn retain(
     walk_mut(&mut Arc::make_mut(&mut body.block).stmts, &mut |statement| {
         if let bir::StatementKind::Assign {
             place,
-            rvalue: bir::Rvalue::Closure { captured_operands, .. },
+            rvalue:
+                bir::Rvalue::Closure {
+                    captured_operands,
+                    body: closure,
+                    ..
+                },
         } = &mut statement.kind
             && let Some(destination) = place.local_id()
         {
+            // An environment holding a loan never promises an auto trait, so the checked storage has nothing to add.
+            if loans.iter().any(|(lent, _)| *lent == destination) {
+                closure.native_storage = None;
+            }
             for (index, operand) in captured_operands.iter_mut().enumerate() {
                 if loans.contains(&(destination, index))
                     && let bir::Operand::Place(read) = operand

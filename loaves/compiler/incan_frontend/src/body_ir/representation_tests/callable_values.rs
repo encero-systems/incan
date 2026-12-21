@@ -1,5 +1,8 @@
 //! Retained call targets for checked function values.
 
+use incan_lang::interop::{RustItemKind, RustItemMetadata, RustTypeInfo, RustVisibility};
+use std::collections::BTreeMap;
+
 /// The same checked target kind invokes a local, a module static, a closure, an alias, and an indexed function value.
 #[test]
 fn function_values_select_an_indirect_call_target() -> Result<(), Box<dyn std::error::Error>> {
@@ -196,5 +199,103 @@ def below_three() -> Option[int]:
     return Countdown(n=3).find((value) => value < 3)
 "#,
     )?;
+    Ok(())
+}
+
+/// `demo::Shared`, a cloneable handle that rustc's facts keep off other threads.
+fn thread_bound_facts() -> BTreeMap<String, RustItemMetadata> {
+    let clone = incan_lang::interop::RustImplTemplate {
+        definition: None,
+        predicate_evidence: None,
+        path: "core::clone::Clone".into(),
+        mutable_reference: false,
+        self_type: "demo::Shared".into(),
+        type_params: Vec::new(),
+        const_params: Vec::new(),
+        type_arguments: Vec::new(),
+        bounds: Vec::new(),
+        associated_type_bindings: Vec::new(),
+    };
+    let item = |path: String, kind| RustItemMetadata {
+        canonical_path: path,
+        definition_path: None,
+        visibility: RustVisibility::Public,
+        kind,
+    };
+    let evidence = incan_lang::interop::rust_thread_safety_key("demo::Shared");
+    BTreeMap::from([
+        (
+            "demo::Shared".to_owned(),
+            item(
+                "demo::Shared".into(),
+                RustItemKind::Type(RustTypeInfo {
+                    implemented_traits: vec![clone.into()],
+                    ..RustTypeInfo::default()
+                }),
+            ),
+        ),
+        (
+            evidence.clone(),
+            item(
+                evidence,
+                RustItemKind::ThreadSafety(incan_lang::interop::RustThreadSafety {
+                    type_params: Vec::new(),
+                    type_param_defaults: Vec::new(),
+                    parts: None,
+                    implementations: Vec::new(),
+                }),
+            ),
+        ),
+    ])
+}
+
+/// A closure that owns a value which cannot cross threads is still called where it was built, so its environment
+/// promises no auto trait. A capture lent to an immediate callback needs no such mark, and neither does a closure
+/// whose captures can cross threads.
+#[test]
+fn a_closure_owning_a_thread_bound_value_promises_no_auto_trait() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+from rust::demo import Shared
+
+def read(shared: Shared, offset: int) -> int:
+    return offset
+
+def kept(shared: Shared) -> int:
+    apply: Callable[(int) -> int] = (offset) => read(shared, offset)
+    return apply(1) + apply(2)
+
+def lent(shared: Shared, step: Result[int, str]) -> Result[int, str]:
+    return step.map((offset) => read(shared, offset))
+
+def plain(base: int) -> int:
+    apply: Callable[(int) -> int] = (offset) => base + offset
+    return apply(1)
+"#;
+    let (_, _, mut module) = super::seed::checked_callable_seed_with_rust(source, thread_bound_facts())?;
+    super::shared_reads::retain_modules(
+        std::slice::from_mut(&mut module),
+        crate::body_ir::ContextModules::default(),
+    );
+    let promised = Some(incan_semantics_core::body_ir::NativeClosureStorage::default());
+    for (name, expected) in [("kept", promised), ("lent", None), ("plain", None)] {
+        let body = module
+            .bodies
+            .iter()
+            .find(|body| body.name == name)
+            .ok_or(format!("missing body {name}"))?;
+        let storage = body
+            .block
+            .stmts
+            .iter()
+            .find_map(|statement| match &statement.kind {
+                super::bir::StatementKind::Assign {
+                    rvalue: super::bir::Rvalue::Closure { body, .. },
+                    ..
+                } => Some(&body.native_storage),
+                _ => None,
+            })
+            .ok_or(format!("missing closure in {name}"))?;
+        assert_eq!(storage, &expected, "{name}");
+    }
     Ok(())
 }

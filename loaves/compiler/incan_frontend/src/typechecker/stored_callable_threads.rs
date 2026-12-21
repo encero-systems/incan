@@ -7,6 +7,16 @@ use crate::diagnostics::errors;
 use crate::symbols::ResolvedType;
 
 use super::TypeChecker;
+use super::capturing_callables::Capture;
+
+/// The auto traits that the values inside a stored view need: a shared view is also read from several threads.
+fn stored_view_markers(receiver: CallableReceiver) -> &'static [&'static str] {
+    if receiver == CallableReceiver::Shared {
+        &["Send", "Sync"]
+    } else {
+        &["Send"]
+    }
+}
 
 impl TypeChecker {
     /// Refuse a callable that becomes a stored view while what it owns is proven not to cross threads.
@@ -21,11 +31,7 @@ impl TypeChecker {
         actual: &ResolvedType,
         receiver: CallableReceiver,
     ) {
-        let markers: &[&'static str] = if receiver == CallableReceiver::Shared {
-            &["Send", "Sync"]
-        } else {
-            &["Send"]
-        };
+        let markers = stored_view_markers(receiver);
         for (name, ty) in self.stored_callable_owned_values(expression, actual) {
             for marker in markers {
                 if self.native_thread_safety(&ty, marker) == Some(false) {
@@ -42,6 +48,27 @@ impl TypeChecker {
         }
     }
 
+    /// Whether the closure at `origin` owns a value that a stored view of it could not hold.
+    ///
+    /// [`Self::refuse_unshareable_stored_callable`] refuses every flow of such a closure into a stored view. It can
+    /// still be called, so its environment must not be lowered as a stored view either.
+    pub(super) fn closure_stays_in_its_thread(&self, origin: crate::ast::Span) -> bool {
+        let markers = stored_view_markers(self.closure_receiver(origin));
+        self.owned_captures(origin).any(|capture| {
+            markers
+                .iter()
+                .any(|marker| self.native_thread_safety(&capture.ty, marker) == Some(false))
+        })
+    }
+
+    /// The locals the closure at `origin` holds as its own values rather than through a loan.
+    fn owned_captures(&self, origin: crate::ast::Span) -> impl Iterator<Item = &Capture> {
+        self.closure_captures(origin)
+            .unwrap_or_default()
+            .iter()
+            .filter(|capture| !matches!(capture.ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_)))
+    }
+
     /// The values a stored callable keeps alive: captured locals, the receiver of a bound method, or the adopter.
     fn stored_callable_owned_values(
         &self,
@@ -50,12 +77,7 @@ impl TypeChecker {
     ) -> Vec<(String, ResolvedType)> {
         if let Some(origin) = self.native_closure_origin(expression) {
             return self
-                .capturing_callables
-                .captures
-                .get(&origin)
-                .into_iter()
-                .flatten()
-                .filter(|capture| !matches!(capture.ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_)))
+                .owned_captures(origin)
                 .map(|capture| (capture.name.clone(), capture.ty.clone()))
                 .collect();
         }

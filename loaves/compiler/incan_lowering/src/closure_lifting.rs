@@ -253,6 +253,15 @@ pub struct ClosureExpression<'a> {
     pub native_storage: &'a Option<NativeClosureStorage>,
 }
 
+impl ClosureExpression<'_> {
+    /// Whether checking found a captured value that cannot cross threads, so the environment promises no auto trait.
+    fn stays_in_thread(&self) -> bool {
+        self.native_storage
+            .as_ref()
+            .is_some_and(|storage| !storage.move_capture)
+    }
+}
+
 /// Lift a closure expression's body into a planned function, then bind the value the source requires.
 ///
 /// A closure without captures is that function's item, so it reuses item storage, pointer reification, and calls. A
@@ -330,7 +339,7 @@ pub fn lower_closure(
     let boxed = !capture_types.is_empty() || is_owned_callable(&target_type);
     let constructor = boxed.then(|| {
         let (send, sync) = prepare_environment_storage(builder, &target, &capture_types, closure, &signature)?;
-        Ok::<_, String>(ClosureConstructor::new(
+        let mut constructor = ClosureConstructor::new(
             &format!("{name}_new"),
             &name,
             &capture_types,
@@ -340,7 +349,11 @@ pub fn lower_closure(
             send,
             sync,
             owned_receiver.is_some(),
-        ))
+        );
+        if closure.stays_in_thread() {
+            constructor.keep_in_thread();
+        }
+        Ok::<_, String>(constructor)
     });
     let evaluator_captures = owned_receiver
         .as_ref()
@@ -414,7 +427,7 @@ fn prepare_environment_storage(
             if borrowing && (storage.send || storage.sync) {
                 return Err("unsupported Body IR borrowed native callback requiring thread-safe storage".into());
             }
-            if !storage.move_capture {
+            if !storage.move_capture && (storage.send || storage.sync) {
                 return Err("invalid Body IR native callback without owned capture storage".into());
             }
             Ok((storage.send, storage.sync))
