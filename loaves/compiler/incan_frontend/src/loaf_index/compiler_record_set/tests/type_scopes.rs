@@ -28,8 +28,10 @@ fn catalog_with_a_model() -> Result<LibraryManifest, Box<dyn std::error::Error>>
 /// read from its own record.
 #[test]
 fn a_program_reads_the_type_scope_of_the_module_it_calls_into() -> Result<(), Box<dyn std::error::Error>> {
+    let catalog = catalog_with_a_model()?;
+    check_scope_record_projections(&catalog)?;
     let read = manifest_import_reads(
-        &catalog_with_a_model()?,
+        &catalog,
         "from pub::prices import money\n\ndef main() -> int:\n    return money.receipt(5).cents\n",
     )?;
     let scope = format!("/{}/", TYPE_SCOPE);
@@ -38,6 +40,57 @@ fn a_program_reads_the_type_scope_of_the_module_it_calls_into() -> Result<(), Bo
         read.iter().any(|key| key.contains(&scope) && key.ends_with(&named)),
         "checking reads the type scope of `money` by name; it read {read:?}"
     );
+    Ok(())
+}
+
+/// Keep the predecessor projection and absent-parent semantics for an independently addressed nominal scope.
+fn check_scope_record_projections(catalog: &LibraryManifest) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::library_manifest::{fact_value, type_scope::module_type_scopes};
+    use internal_models_native::library_fact_values::{encode_value, read_value};
+
+    const SOURCE_DIGEST: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    let contract = &catalog.contract_metadata;
+    let api = contract.api.as_ref().ok_or("missing checked API")?;
+    let unit = catalog.compiler_records(SOURCE_DIGEST)?;
+    let scope = module_type_scopes(api, &contract.identity_graph, &catalog.name)
+        .into_iter()
+        .find(|scope| scope.module == ["money"])
+        .ok_or("missing predecessor money scope")?;
+    let namespace = api
+        .public_namespaces
+        .iter()
+        .find(|namespace| namespace.path == ["money"])
+        .ok_or("missing predecessor money namespace")?;
+    let identities = contract
+        .identity_graph
+        .exports
+        .iter()
+        .filter(|identity| identity.public_path.len() == 3 && identity.public_path[1] == "money")
+        .collect::<Vec<_>>();
+    let namespace = serde_json::json!({
+        "path": namespace.path,
+        "members": namespace.members,
+        "child_modules": namespace.child_modules,
+        "identities": identities,
+    });
+    let cases = [
+        (RecordFamily::TypeScope, fact_value::encode(&scope)?),
+        (RecordFamily::PublicNamespace, fact_value::encode(&namespace)?),
+    ];
+    for (family, prior) in cases {
+        let current = unit
+            .records
+            .iter()
+            .find(|record| record.family == family && record.name == "money")
+            .ok_or_else(|| format!("missing current {} record", family.as_str()))?;
+        assert_eq!(encode_value(&read_value(&current.value)?)?, prior);
+        println!(
+            "{} logical bytes {} -> {}",
+            family.as_str(),
+            prior.len(),
+            current.value.len()
+        );
+    }
     Ok(())
 }
 

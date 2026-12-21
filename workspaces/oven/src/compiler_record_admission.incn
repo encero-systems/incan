@@ -58,7 +58,10 @@ pub def convert(
     mut converted = shipped.clone()
     if not shipped.joinpath("index.crumb").is_file() and not shipped.joinpath("index.json").is_file():
         converted = temporary.path().joinpath("converted")
-        export_records(driver, installed, converted, typed)?
+        pack_stage = match portable:
+            true => Some(installation)
+            false => None
+        export_records(driver, installed, converted, typed, pack_stage)?
     members = read_export(converted)?
     source = temporary.path().joinpath("source")
     mut source_records = begin(store_result(snapshot(source))?)
@@ -195,12 +198,18 @@ pub def shipped_pin(document: JsonValue) -> Result[Option[CompilerRecordPin], st
             return Ok(Some(CompilerRecordPin(root=required_text(value, "root")?, digest=required_text(value, "digest")?, directory=directory)))
 
 
-def export_records(driver: str, installed: Path, output: Path, typed: bool) -> Result[None, str]:
+def export_records(
+    driver: str, installed: Path, output: Path, typed: bool, pack_stage: Option[Path],
+) -> Result[None, str]:
     """Have the candidate compiler validate the installed manifests and export their compiler records into `output`."""
     mut arguments = ["--compiler-records", installed.0, output.0]
     if typed:
         arguments.append("--crumb-index")
-    result = Command.new(driver).args(arguments).output().map_err((error) => f"cannot convert installed compiler records: {error}")?
+    mut command = Command.new(driver)
+    command.args(arguments)
+    if let Some(stage) = pack_stage:
+        command.env("INCAN_PACKED_SIGNATURE_STAGE", stage.0)
+    result = command.output().map_err((error) => f"cannot convert installed compiler records: {error}")?
     if not result.status.success():
         return Err("cannot convert installed compiler records: " + decoded(result.stderr))
     return Ok(None)

@@ -8,6 +8,9 @@ use internal_models_native::library_declaration_rows::{
 use internal_models_native::library_fact_values::{
     Metadata, MetadataEntry, encode_embedded, project as project_metadata, read_embedded, restore, restore_projected,
 };
+use internal_models_native::library_native_trait;
+use internal_models_native::library_native_type::{self, NominalSignature, StructuralSignature};
+use internal_models_native::library_trait_implementation;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -48,21 +51,76 @@ impl Definition<'_> {
         references.extend_from_slice(&implementations.structural);
         references.sort_unstable();
         references.dedup();
+        if let RustItemKind::Function(signature) = &self.item.kind
+            && self.declaration.definition.kind == LibraryDeclarationKind::Function
+            && evidence.is_none()
+        {
+            let signature = internal_models_native::library_native_function::encode(
+                self.item.definition_path.as_deref(),
+                signature,
+                &self.signature_digest()?,
+            )
+            .map_err(invalid)?;
+            return Ok(self.stored_row(signature, self.stored_fields()?, references));
+        }
+        if let RustItemKind::Macro(signature) = &self.item.kind
+            && self.declaration.definition.kind == LibraryDeclarationKind::Function
+            && evidence.is_none()
+        {
+            let signature = internal_models_native::library_native_macro_signature::encode(
+                self.item.definition_path.as_deref(),
+                signature,
+                &self.signature_digest()?,
+            )
+            .map_err(invalid)?;
+            return Ok(self.stored_row(signature, self.stored_fields()?, references));
+        }
+        if let RustItemKind::Constant { type_display } = &self.item.kind
+            && matches!(
+                self.declaration.definition.kind,
+                LibraryDeclarationKind::Const | LibraryDeclarationKind::Static
+            )
+            && evidence.is_none()
+        {
+            let signature = internal_models_native::library_native_constant::encode(
+                self.item.definition_path.as_deref(),
+                type_display,
+                &self.signature_digest()?,
+            )
+            .map_err(invalid)?;
+            return Ok(self.stored_row(signature, self.stored_fields()?, references));
+        }
         let signature_slots = reference_slots(&references, &implementations.signature)?;
         let structural_slots = reference_slots(&references, &implementations.structural)?;
+        if let RustItemKind::Trait(info) = &self.item.kind
+            && self.declaration.definition.kind == LibraryDeclarationKind::Trait
+            && structural_slots.is_empty()
+            && evidence.is_none()
+        {
+            let signature = library_native_trait::encode(
+                self.item.definition_path.as_deref(),
+                info,
+                &self.signature_digest()?,
+                &signature_slots,
+            )
+            .map_err(invalid)?;
+            return Ok(self.stored_row(signature, self.stored_fields()?, references));
+        }
+        if matches!(self.item.kind, RustItemKind::Type(_) | RustItemKind::ThreadSafety(_))
+            && matches!(
+                self.declaration.definition.kind,
+                LibraryDeclarationKind::Class | LibraryDeclarationKind::Enum | LibraryDeclarationKind::TypeAlias
+            )
+        {
+            return self.nominal_row(evidence, references, &signature_slots, &structural_slots);
+        }
         let signature = NativeSignature {
             path: self.item.definition_path.as_deref(),
             kind: (!matches!(self.item.kind, RustItemKind::ThreadSafety(_))).then_some(&self.item.kind),
         };
         let mut signature = project_metadata(&signature).map_err(invalid)?;
         if !matches!(self.item.kind, RustItemKind::ThreadSafety(_)) {
-            let digest = match self.declaration.signature_digest {
-                Some(digest) => digest,
-                None => self
-                    .declaration
-                    .digest_signature(self.item.visibility == RustVisibility::Public, &self.item.kind)
-                    .map_err(|error| invalid(error.to_string()))?,
-            };
+            let digest = self.signature_digest()?;
             signature_fields(&mut signature)?.push(MetadataEntry {
                 key: SIGNATURE_DIGEST.into(),
                 value: Metadata::Text(hex::encode(digest)),
@@ -85,20 +143,98 @@ impl Definition<'_> {
             target.key = "target".into();
             Some(encode_embedded(&Metadata::Map(alias)).map_err(invalid)?)
         } else {
-            (!self.declaration.fields.is_empty())
-                .then(|| fact_value::encode_embedded(&self.declaration.fields))
-                .transpose()?
+            self.stored_fields()?
         };
-        Ok(LibraryDeclarationRow {
+        Ok(self.stored_row(encode_embedded(&signature).map_err(invalid)?, storage, references))
+    }
+
+    /// Store the nominal signature and any structural facts linked by this exact declaration's reference slots.
+    fn nominal_row(
+        &self,
+        evidence: Option<&RustItemMetadata>,
+        references: Vec<LibraryDeclarationKey>,
+        signature_slots: &[u32],
+        structural_slots: &[u32],
+    ) -> Result<LibraryDeclarationRow, LibraryManifestError> {
+        let info = match &self.item.kind {
+            RustItemKind::Type(info) => Some(info),
+            RustItemKind::ThreadSafety(_) => None,
+            _ => return Err(invalid("expected a nominal Rust declaration")),
+        };
+        let structural = evidence
+            .map(|item| {
+                let RustItemKind::ThreadSafety(evidence) = &item.kind else {
+                    return Err(invalid("expected native structural evidence"));
+                };
+                Ok(StructuralSignature {
+                    path: item.definition_path.as_deref(),
+                    evidence,
+                    implementations: structural_slots,
+                })
+            })
+            .transpose()?;
+        let digest = info.map(|_| self.signature_digest()).transpose()?;
+        let alias = self.declaration.definition.kind == LibraryDeclarationKind::TypeAlias;
+        let storage = if alias {
+            let info = info.ok_or_else(|| invalid("native type alias has no checked type signature"))?;
+            let target = info
+                .alias_target
+                .as_deref()
+                .ok_or_else(|| invalid("native type alias has no checked target"))?;
+            Some(fact_value::encode_embedded(&NativeAliasTarget {
+                type_params: &info.type_params,
+                target,
+            })?)
+        } else {
+            self.stored_fields()?
+        };
+        let signature = library_native_type::encode(NominalSignature {
+            path: self.item.definition_path.as_deref(),
+            info,
+            digest: digest.as_ref(),
+            alias,
+            implementations: signature_slots,
+            structural,
+        })
+        .map_err(invalid)?;
+        Ok(self.stored_row(signature, storage, references))
+    }
+
+    /// Reuse a producer-supplied digest or derive it from the original checked native declaration.
+    fn signature_digest(&self) -> Result<[u8; 32], LibraryManifestError> {
+        match self.declaration.signature_digest {
+            Some(digest) => Ok(digest),
+            None => self
+                .declaration
+                .digest_signature(self.item.visibility == RustVisibility::Public, &self.item.kind)
+                .map_err(|error| invalid(error.to_string())),
+        }
+    }
+
+    /// Keep selected storage fields separate from a callable's signature and body digest.
+    fn stored_fields(&self) -> Result<Option<Vec<u8>>, LibraryManifestError> {
+        (!self.declaration.fields.is_empty())
+            .then(|| fact_value::encode_embedded(&self.declaration.fields))
+            .transpose()
+    }
+
+    /// Apply the definition's exact authority and accessibility to the supplied signature representation.
+    fn stored_row(
+        &self,
+        signature: Vec<u8>,
+        storage: Option<Vec<u8>>,
+        references: Vec<LibraryDeclarationKey>,
+    ) -> LibraryDeclarationRow {
+        LibraryDeclarationRow {
             language: "rust".into(),
             library: self.declaration.defining_library.clone(),
             exported: self.item.visibility == RustVisibility::Public,
-            signature: encode_embedded(&signature).map_err(invalid)?,
+            signature,
             signature_positions: None,
             references,
             storage,
             body_digest: self.declaration.body_digest.clone(),
-        })
+        }
     }
 
     /// Preserve the source binding while naming its definition by key, including cross-library aliases.
@@ -112,13 +248,21 @@ impl Definition<'_> {
             language: "rust".into(),
             library: owner.clone(),
             exported: self.item.visibility == RustVisibility::Public,
-            signature: fact_value::encode_embedded(&self.item.definition_path)?,
+            signature: internal_models_native::library_native_binding::encode(self.item.definition_path.as_deref())
+                .map_err(invalid)?,
             signature_positions: None,
             references: vec![self.declaration.definition.clone()],
             storage: None,
             body_digest: None,
         })
     }
+}
+
+/// The independently selected native type alias target and positional binders.
+#[derive(Serialize)]
+struct NativeAliasTarget<'a> {
+    type_params: &'a [String],
+    target: &'a str,
 }
 
 /// Keep the checker order as ordinal references into the common declaration's sorted, distinct reference set.
@@ -220,7 +364,7 @@ pub(super) fn implementation_row(
         language: "rust".into(),
         library: defining_library(key)?.to_owned(),
         exported: false,
-        signature: fact_value::encode_embedded(template)?,
+        signature: library_trait_implementation::encode(template).map_err(invalid)?,
         signature_positions: None,
         references: Vec::new(),
         storage: None,
@@ -355,7 +499,20 @@ pub(super) fn restore_native(
         changed_text
     };
     let thread_lookup = rust_thread_safety_owner(path).is_some();
-    let mut metadata = read_embedded(row.signature).map_err(invalid)?;
+    let mut metadata = match key.kind {
+        LibraryDeclarationKind::Function => {
+            internal_models_native::library_native_function::read_metadata(row.signature)
+        }
+        LibraryDeclarationKind::Const | LibraryDeclarationKind::Static => {
+            internal_models_native::library_native_constant::read_metadata(row.signature)
+        }
+        LibraryDeclarationKind::Class | LibraryDeclarationKind::Enum | LibraryDeclarationKind::TypeAlias => {
+            library_native_type::read_metadata(row.signature, key.kind)
+        }
+        LibraryDeclarationKind::Trait => library_native_trait::read_metadata(row.signature),
+        _ => read_embedded(row.signature),
+    }
+    .map_err(invalid)?;
     let fields = signature_fields(&mut metadata)?;
     let signature_digest = fields
         .iter()

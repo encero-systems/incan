@@ -59,13 +59,35 @@ pub def drop_views(root: Path, names: set[str]) -> Result[None, StoreError]:
     ensure_directory(locks)?
     writer = locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
     latest = snapshot(root)?
+    _ = drop_selected_views(latest, names)?
+    return Ok(None)
+
+
+pub def drop_compared_views(root: Path, expected: dict[str, str]) -> Result[int, StoreError]:
+    """Unregister only the exact roots observed by external lifetime policy."""
+    if len(expected) == 0:
+        return Ok(0)
+    locks = root.joinpath("locks")
+    ensure_directory(locks)?
+    writer = locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
+    latest = snapshot(root)?
+    mut retire: set[str] = set()
+    for entry in latest.views.as_ref():
+        if expected.get(entry.view) == Some(entry.root) and entry.view not in latest.histories.as_ref():
+            retire.add(entry.view)
+    _ = drop_selected_views(latest, retire)?
+    return Ok(len(retire))
+
+
+def drop_selected_views(latest: Snapshot, names: set[str]) -> Result[Snapshot, StoreError]:
+    """Unregister names compared by the caller under the store's publication lock."""
     for name in names:
         if name in latest.histories.as_ref():
             return Err(failure(StoreFailure.Conflict, name, "cannot drop a view with history"))
     views = [entry for entry in latest.views.as_ref() if entry.view not in names]
     if len(views) < len(latest.views.as_ref()):
-        _ = switch(root, latest, views, "retire-views")?
-    return Ok(None)
+        return switch(latest.root, latest, views, "retire-views")
+    return Ok(latest)
 
 
 pub def inherited_index(view: Snapshot) -> str:

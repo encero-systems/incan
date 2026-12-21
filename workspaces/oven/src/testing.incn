@@ -32,6 +32,7 @@ from runner_reports import Outcome, Status, json_record, json_summary, junit, sl
 from runner_selection import keyword_matches, keyword_may_select, markers_match, shuffle_seed, shuffled
 from rust_target import decoded
 from rust_binaries import BuiltBinary
+from runner_executables import EXECUTABLE_STORE
 from toolchain import Toolchain
 from unit import UnitDescription
 from error_text import intake_result
@@ -325,6 +326,18 @@ pub model TestCase:
             return selected.program
         return self.binary
 
+    pub def runner_owner(self) -> str:
+        """The runner's owner of this case's executable; empty when the runner does not own it."""
+        if let Some(selected) = self.selected:
+            return selected.runner_owner()
+        return ""
+
+    pub def retire_runner(self) -> Result[None, str]:
+        """Retire this case's runner-owned executable with its view."""
+        if let Some(selected) = self.selected:
+            _ = selected.retire_runner()?
+        return Ok(None)
+
     pub def outcome(self, status: Status, reason: str, elapsed: int) -> Outcome:
         """An outcome for `self`, named as its reports name it."""
         return Outcome(
@@ -516,9 +529,13 @@ def listed_rust_cases(binary: Path, project: Path, selected: ProgramLaunch, rust
 
 
 def test_command(program: str, logical: str, rustc: Option[str]) -> Command:
-    """Keep the harness's logical name and give Rust tests the compiler that built them."""
+    """
+    Keep the harness's logical name and give Rust tests the compiler that built them. The runner's executable store
+    belongs to this invocation alone, so the commands a test starts keep the Bakery's reuse.
+    """
     mut command = Command.new(program)
     command.arg0(logical)
+    command.env_remove(str(EXECUTABLE_STORE))
     if let Some(compiler) = rustc:
         # RUSTC covers explicit lookup. PATH covers subprocesses that invoke rustc by name.
         mut search = OsString.from_vec(Path(compiler).parent().0.encode())
@@ -546,8 +563,10 @@ pub def run_session(cases: list[TestCase], runner: RunnerOptions, compiled: i32)
     3. Run the tests and write the requested reports; any failed test or unexpected pass fails the run.
     """
     started = Instant.now()
-    # 1. Selection reads only the compiler's report.
+    # 1. Selection reads only the compiler's report. A runner-owned executable none of whose tests is selected goes now.
     selected, seed = selection(cases, runner)?
+    mut owners = runner_owners(selected)
+    retire_unselected(cases, owners)?
     if runner.list:
         for test_case in selected:
             println(f"{test_case.file}::{test_case.name}")
@@ -573,7 +592,7 @@ pub def run_session(cases: list[TestCase], runner: RunnerOptions, compiled: i32)
     if let Some(value) = seed:
         if runner.format == ReportFormat.Console:
             println(f"shuffle seed: {value}")
-    outcomes = execute(selected, runner)?
+    outcomes = execute(selected, runner, owners)?
     elapsed = int(started.elapsed().as_millis())
     report_session(outcomes, runner, elapsed, seed)?
     for outcome in outcomes:
@@ -631,10 +650,11 @@ model Finished:
     note: str = ""
 
 
-def execute(selected: list[TestCase], runner: RunnerOptions) -> Result[list[Outcome], str]:
+def execute(selected: list[TestCase], runner: RunnerOptions, mut owners: Dict[str, int]) -> Result[list[Outcome], str]:
     """
     Run the selected tests, at most `--jobs` at once, each in a process of its own, and print each outcome in
-    selection order as soon as every earlier one has settled. `--exitfirst` starts no test after a failure.
+    selection order as soon as every earlier one has settled. `--exitfirst` starts no test after a failure. A
+    runner-owned executable is retired once its last test has settled, or here when the run stops before that.
     """
     scratch = scratch_directory()?
     mut settled: list[Option[Finished]] = [None for _ in selected]
@@ -669,6 +689,7 @@ def execute(selected: list[TestCase], runner: RunnerOptions) -> Result[list[Outc
                 Some(finished) =>
                     print_finished(finished, runner)
                     outcomes.append(finished.outcome)
+            retire_settled(selected[printed], owners)?
                     if finished.outcome.failed() and runner.exitfirst:
                         stopping = true
     _ = scratch.remove_tree()

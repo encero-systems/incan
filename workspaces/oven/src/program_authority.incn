@@ -101,13 +101,14 @@ pub def start_governed(
 ) -> Result[Child, str]:
     """
     Apply the selected policy through the shared native platform before any authored code can run. A test launch's
-    private `temporary` directory is its `TMPDIR` and its only write beyond the policy's, for its directory fixtures.
+    private `temporary` directory is its `TMPDIR`, which it may read and write beyond the policy, for its fixtures.
+    The command's own environment changes, such as a test runner's removed executable store, apply before the grant.
     """
     for path in loader_files:
         if not Path(path).is_file():
             return Err(f"governed launch loader dependency is not a regular file: {path}")
     mut environment: list[tuple[OsString, OsString]] = []
-    for key, value in vars_os():
+    for key, value in commanded_environment(command):
         if temporary is not None:
             if let Some(text) = key.to_str():
                 if str(text) == "TMPDIR":
@@ -122,11 +123,25 @@ pub def start_governed(
         environment.append((OsString.from("TMPDIR"), OsString.from(directory)))
         private = [directory]
     return start_contained_program(
-        command, program, authority.read + loader_files, authority.write + private, authority.execute,
+        command, program, authority.read + loader_files + private, authority.write + private, authority.execute,
         environment, stdin, stdout, stderr,
     ).map_err(
         (error) => f"cannot launch governed program: {error}",
     )
+
+
+def commanded_environment(command: Borrowed[Command]) -> list[tuple[OsString, OsString]]:
+    """The environment the command would carry: this process's, with the command's own settings and removals."""
+    mut changed: list[OsString] = []
+    mut environment: list[tuple[OsString, OsString]] = []
+    for key, value in command.get_envs():
+        changed.append(key.to_os_string())
+        if let Some(set) = value:
+            environment.append((key.to_os_string(), set.to_os_string()))
+    for key, value in vars_os():
+        if key not in changed:
+            environment.append((key, value))
+    return environment
 
 
 def admitted_key(key: Borrowed[OsString], keys: Option[list[str]]) -> bool:

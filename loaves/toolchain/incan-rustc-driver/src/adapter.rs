@@ -522,7 +522,7 @@ fn compilation_arguments(
 ) -> Vec<String> {
     let overflow = if overflow_checks { "yes" } else { "no" };
     let optimization = optimization_level(overflow_checks);
-    let debuginfo = debuginfo(overflow_checks);
+    let debuginfo = debuginfo(kind, overflow_checks);
     let mut args = vec![
         "incan-rustc-driver".into(),
         "--sysroot".into(),
@@ -550,6 +550,10 @@ fn compilation_arguments(
     }
     if kind == UnitKind::Test {
         args.push("--test".into());
+        if overflow_checks && identity.target.contains("-linux-") {
+            // Compress the debug metadata linked from dependencies as well as that emitted for this unit.
+            args.push("-Clink-arg=-Wl,--compress-debug-sections=zlib".into());
+        }
     }
     if let Some(split) = split_debuginfo(kind, debuginfo, &identity.target) {
         args.push(format!("-Csplit-debuginfo={split}"));
@@ -570,10 +574,13 @@ fn optimization_level(overflow_checks: bool) -> &'static str {
     if overflow_checks { "0" } else { "3" }
 }
 
-/// Select full debug metadata for the debug profile and none for the release profile. A release library's debug
-/// metadata reaches only release executables, which strip it, so emitting it only makes LLVM carry it.
-fn debuginfo(overflow_checks: bool) -> &'static str {
-    if overflow_checks { "2" } else { "0" }
+/// Keep source locations for debug tests, full debugger metadata for other debug units, and none for release.
+fn debuginfo(kind: UnitKind, overflow_checks: bool) -> &'static str {
+    match (kind, overflow_checks) {
+        (_, false) => "0",
+        (UnitKind::Test, true) => "line-tables-only",
+        (_, true) => "2",
+    }
 }
 
 /// The unstable features a unit's description declares, each a Rust identifier the crate root enables.

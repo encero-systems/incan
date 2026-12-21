@@ -405,14 +405,28 @@ fn read_fields<const N: usize>(fields: Vec<(u64, Cell)>, expected: [u64; N]) -> 
 /// }
 /// ```
 ///
-/// Naming every field in the destructuring makes adding a field to the model a compile error here, which a generic
-/// impl over field lists could not give.
-macro_rules! model { ($ty:ty { $($f:ident : $id:literal),* $(,)? }) => {impl Project for $ty {
-    /// Project the model as a record cell of its fields under their member identities.
-    fn project(&self) -> Cell { let Self{$($f),*}=self; Cell::Record(vec![$(($id,$f.project())),*]) }
-    /// Restore the model from a record cell carrying exactly its member identities, in any order.
-    fn restore(value: Cell) -> Result<Self,String> { let Cell::Record(fields)=value else{return Err(concat!("expected namespace model ",stringify!($ty)).into())}; let [$($f),*]=read_fields(fields,[$($id),*])?; Ok(Self{$($f:Project::restore($f)?),*}) }
-}}; }
+/// Project named fields under their member identities and default explicitly omitted invocation fields.
+macro_rules! model {
+    ($ty:ty { $($f:ident : $id:expr),* $(,)? } $(default [$($omitted:ident),+])?) => {
+        impl Project for $ty {
+            /// Project the persisted fields while checking that every model field is accounted for.
+            fn project(&self) -> Cell {
+                let Self { $($f),* $($(, $omitted: _)+)? } = self;
+                Cell::Record(vec![$(($id, $f.project())),*])
+            }
+
+            /// Restore the exact persisted fields and initialize the invocation-only fields to their defaults.
+            fn restore(value: Cell) -> Result<Self, String> {
+                let Cell::Record(fields) = value else {
+                    return Err(concat!("expected namespace model ", stringify!($ty)).into());
+                };
+                let [$($f),*] = read_fields(fields, [$($id),*])?;
+                Ok(Self { $($f: Project::restore($f)?),* $($(, $omitted: Default::default())+)? })
+            }
+        }
+    };
+}
+
 /// Project the required fields and emit the collection extension only when it has checked values.
 macro_rules! model_with_empty {
     ($ty:ty { $($f:ident : $id:literal),* $(,)? ; $extra:ident : $extra_id:literal $(,)? }) => {
@@ -480,10 +494,13 @@ macro_rules! sum { ($ty:ty { $($v:ident = $tag:literal $( ( $($p:ident : $pid:li
 
 mod atoms;
 pub(crate) mod callable_fields;
+pub(crate) mod contract_projection;
 mod declarations;
 mod executable;
 pub mod executable_frames;
+pub(crate) mod install_projection;
 pub use atoms::{to_atom, to_cell};
+pub(crate) use declarations::source_span_field_ids;
 #[cfg(test)]
 pub(super) use executable::verify_executable_codec;
 pub use executable::{

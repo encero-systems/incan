@@ -2,20 +2,25 @@
 
 from rust::std::env import current_exe
 from rust::std::process import Command
+from rust::std::mem import drop
 from std.datetime.runtime import Duration
 from std.primitives.environ import read
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.tempfile import TemporaryDirectory
-from loaf.error_text import io_result, store_result
-from loaf.store import Snapshot, begin, commit, get, lease, put, snapshot
+from loaf.error_text import io_result, store_io_result, store_result
+from loaf.store import Snapshot, begin, begin_compared, commit, commit_strict, get, lease, put, snapshot, manifest_path
 from loaf.store.disk import root as disk_root
+from loaf.store.executable_lifetime import (
+    ExecutablePayload, executable_payload, executable_revision, executable_view, retire_executable, stage_executable,
+)
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import observe_work
 from loaf.store.history import set_history
 from loaf.store.history_state import HistoryPolicy
 from loaf.store.path import StorePath
 from loaf.store.release_state import release_directory
+from loaf.store.collection import collect_layouts
 from loaf.store.view_layers import layered_view, register_layer
 from loaf.trace import Clock, Operation, WorkObserver, begin as begin_span
 
@@ -23,6 +28,64 @@ const CHILD_ROOT: str = "INCAN_TEST_CHANGED_LAYOUT_ROOT"
 const EXPIRE_HISTORY: str = "INCAN_TEST_EXPIRE_LAYOUT_HISTORY"
 static watched: str = ""
 static rewrites: int = 0
+static watched_manifest: str = ""
+static manifest_reads: int = 0
+
+
+pub def test_retiring_one_executable_preserves_the_other_owners_of_its_payloads() -> Result[None, str]:
+    """Release one executable's exact records and private bytes while a second owner keeps shared bytes."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    fixture = disk_root(scratch.path().0)
+    root = fixture.joinpath("store").managed()
+    shared = fixture.joinpath("shared")
+    first = fixture.joinpath("first")
+    let shared_bytes: bytes = b"shared payload"
+    let first_bytes: bytes = b"first only"
+    store_io_result(shared.store_write_bytes(shared_bytes))?
+    store_io_result(first.store_write_bytes(first_bytes))?
+    common = ExecutablePayload(name="shared", source=shared)
+    private = ExecutablePayload(name="binary", source=first)
+    first_revision = publish_executable(root, "first", [common, private])?
+    second_revision = publish_executable(root, "second", [common])?
+    assert retire_executable(root, "first", second_revision).is_err(), "another receipt retired first"
+    released = store_result(retire_executable(root, "first", first_revision))?
+    assert released.records == 3, f"first retired {released.records} records"
+    assert released.bytes == len(first_bytes), f"first released {released.bytes} bytes"
+    assert store_result(retire_executable(root, "first", first_revision))?.records == 0
+    released_shared = store_result(retire_executable(root, "second", second_revision))?
+    assert released_shared.records == 2 and released_shared.bytes == len(shared_bytes), (
+        f"second retired {released_shared.records} records and {released_shared.bytes} bytes"
+    )
+    println(f"single executable released {released.bytes} bytes, last shared owner released {released_shared.bytes}")
+    return Ok(None)
+
+
+pub def test_an_executable_payload_names_the_stored_file_of_its_bytes() -> Result[None, str]:
+    """A published payload is one stored file with exactly its bytes; a name the executable lacks has none."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    fixture = disk_root(scratch.path().0)
+    root = fixture.joinpath("store").managed()
+    source = fixture.joinpath("program")
+    let program: bytes = b"program bytes"
+    store_io_result(source.store_write_bytes(program))?
+    _ = publish_executable(root, "owner", [ExecutablePayload(name="bin/program", source=source)])?
+    selected = store_result(snapshot(root, executable_view("owner")))?
+    stored = match store_result(executable_payload(selected, "owner", "bin/program"))?:
+        Some(found) => found
+        None => return Err("the published payload has no stored file")
+    assert store_io_result(stored.store_read_bytes())? == program, "the stored file differs from the payload"
+    assert store_result(executable_payload(selected, "owner", "missing"))? is None, "an absent payload was found"
+    return Ok(None)
+
+
+def publish_executable(root: StorePath, owner: str, files: list[ExecutablePayload]) -> Result[str, str]:
+    """Publish a managed executable through the same receipt and payload transaction used for retirement."""
+    mut writes = begin_compared(store_result(snapshot(root, executable_view(owner)))?)
+    store_result(stage_executable(writes, owner, owner.encode(), files))?
+    selected = store_result(commit_strict(writes))?
+    match store_result(executable_revision(selected, owner))?:
+        Some(revision) => return Ok(revision)
+        None => return Err("the executable has no selected receipt")
 
 
 pub def test_release_delta_leaves_unchanged_physical_roots_alone() -> Result[None, str]:
@@ -73,7 +136,25 @@ pub def test_release_delta_leaves_unchanged_physical_roots_alone() -> Result[Non
         Err(error) => assert error.kind == StoreFailure.Expired, error.message()
         Ok(_) => return Err("a new lease bypassed a retirement already selected in CURRENT")
     assert store_result(get(held, "value"))? == Some(b"prior"), "an existing reader lost its old backing"
-    return verify_shared_parent(root)
+    verify_shared_parent(root)?
+    verify_unchanged_group_keeps_only_its_manifest(root.joinpath("unchanged-group").managed())?
+    return verify_obsolete_manifest_reads(root.joinpath("manifest-proof").managed())
+
+
+def verify_unchanged_group_keeps_only_its_manifest(root: StorePath) -> Result[None, str]:
+    """A reader of an unchanged view keeps its own manifest, not every later one that shares its backing group."""
+    _ = write_view(root, "steady", b"steady")?
+    reader = store_result(snapshot(root, "steady"))?
+    for number in range(12):
+        _ = write_view(root, "moving", str(number).encode("utf-8"))?
+    manifests = [
+        path for path in store_io_result(root.joinpath("snapshots").store_children())?
+        if path.name().endswith(".manifest")
+    ]
+    assert len(manifests) < 6, f"a reader of an unchanged view kept {len(manifests)} manifests"
+    assert root.at(manifest_path(root, reader.generation, reader.digest).value).is_file(), "the reader lost its manifest"
+    assert store_result(get(reader, "value"))? == Some(b"steady")
+    return Ok(None)
 
 
 def verify_shared_parent(root: StorePath) -> Result[None, str]:
@@ -118,3 +199,38 @@ def count_reference_write(operation: Operation, path: str, _clock: Option[Clock]
     """Count every write to the unaffected view's physical root reference."""
     if operation == Operation.StoreFileWrite and path == watched:
         rewrites += 1
+
+
+def verify_obsolete_manifest_reads(root: StorePath) -> Result[None, str]:
+    """An empty reader retains its manifest; a nonempty reader needs only its separately grouped backing."""
+    _ = write_view(root, "changing", b"old")?
+    held = store_result(snapshot(root, "changing"))?
+    empty = store_result(snapshot(root, "empty"))?
+    empty_pin = store_result(lease(empty))?
+    watched_manifest = manifest_path(root, held.generation, held.digest).value
+    _ = write_view(root, "changing", b"second")?
+    assert root.at(watched_manifest).is_file(), "an empty reader lost its manifest"
+    drop(empty_pin)
+    drop(empty)
+    manifest_reads = 0
+    observe_work(WorkObserver(start=Some(start_observation), finish=Some(count_manifest_read)))
+    third = write_view(root, "changing", b"third")
+    fourth = write_view(root, "changing", b"fourth")
+    observe_work(WorkObserver())
+    _ = third?
+    _ = fourth?
+    println(f"obsolete manifest reads across two later publications: {manifest_reads}")
+    assert manifest_reads == 0, "release maintenance reread an obsolete grouped manifest"
+    assert root.at(watched_manifest).is_file(), "a live reader lost the selection inventory collection needs"
+    _ = store_result(collect_layouts(root))?
+    assert store_result(get(held, "value"))? == Some(b"old"), "manifest retirement lost a live physical reader"
+    drop(held)
+    _ = write_view(root, "changing", b"last reader ended")?
+    assert not root.at(watched_manifest).exists(), "the last reader left its manifest behind"
+    return Ok(None)
+
+
+def count_manifest_read(operation: Operation, path: str, _clock: Option[Clock], _bytes: int) -> None:
+    """Count only actual admissions of the fixture's obsolete manifest."""
+    if operation == Operation.StoreManifestRead and path == watched_manifest:
+        manifest_reads += 1

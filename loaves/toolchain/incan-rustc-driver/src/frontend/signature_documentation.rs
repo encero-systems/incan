@@ -1,6 +1,7 @@
 //! Preserve the documentation selected by checked and retained signature queries.
 
 use internal_models_native::library_fact_archive::{SIGNATURE_DOCUMENTATION_FILE, SignatureDocumentation};
+use internal_models_native::signature_documentation_records;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -34,7 +35,7 @@ pub(super) fn encode(
     if reads.is_empty() {
         return Ok(None);
     }
-    serde_json::to_vec(&reads).map(Some).map_err(|error| error.to_string())
+    signature_documentation_records::encode(&reads).map(Some)
 }
 
 /// Read the graph-authenticated batch that accompanies offered namespace pages.
@@ -49,7 +50,7 @@ pub(super) fn selected(directory: &Path) -> Result<SignatureDocumentation, Strin
         return Err(format!("invalid signature documentation page {}", path.display()));
     }
     let bytes = std::fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    serde_json::from_slice(&bytes)
+    signature_documentation_records::decode(&bytes)
         .map_err(|error| format!("invalid signature documentation page {}: {error}", path.display()))
 }
 

@@ -114,7 +114,7 @@ fn shape_callable_read() -> Description {
 
 /// The `callable_products.FunctionExport` record description: a function's ownership contract, source and emitted
 /// names, type parameters, parameters, return type and async flag.
-fn shape_function_export(result_dependencies: bool) -> Description {
+pub(crate) fn shape_function_export(result_dependencies: bool) -> Description {
     callable_result_description(
         b"\xbc\x0a\xfd\xf0\xb3\xec\x00",
         "callable_products.FunctionExport",

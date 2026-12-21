@@ -5,6 +5,9 @@ from std.fs import Path
 from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.store import Snapshot, get, keys_with_prefix, select_manifest_root, view_snapshot
 from pub::incan_platform.store.segment_reads import begin_segment_reads, end_segment_reads
+from pub::incan_platform.store.view_layers import drop_compared_views
+from engine_capture import BuildEpoch, InputRole
+from engine_epoch_records import read_epoch, read_head
 from engine_program_records import (
     STANDALONE_PROGRAM_PREFIX, decode_program, program_key, selected_program_handle,
 )
@@ -43,6 +46,95 @@ def selected_roots(
         if let Some(handle) = selected_program_handle(selected)?:
             keep_descriptor(selected, program_key(handle), roots)?
     return Ok(sorted([identity for identity in roots]))
+
+
+pub def retire_missing_projects(current: Snapshot) -> Result[int, str]:
+    """Withdraw compared project views whose capture proves that all of their project owners disappeared."""
+    return store_result(drop_compared_views(current.root, missing_project_views(current)?))
+
+
+pub def missing_project_views(current: Snapshot) -> Result[dict[str, str], str]:
+    """Find the exact missing-project selections without changing the store."""
+    begin_segment_reads()
+    missing = missing_project_selections(current)
+    end_segment_reads()
+    return missing
+
+
+def missing_project_selections(current: Snapshot) -> Result[dict[str, str], str]:
+    """Compare each owner path once across the current physical and linked selections."""
+    mut missing: dict[str, str] = {}
+    mut exists: dict[str, bool] = {}
+    for entry in current.views.as_ref():
+        if entry.root == "" or not entry.view.startswith(PROJECT_PREFIX):
+            continue
+        if entry.view in current.histories.as_ref():
+            continue
+        selected = store_result(view_snapshot(current, entry.view))?
+        if missing_capture_owner(selected, exists)?:
+            missing[entry.view] = entry.root
+    return Ok(missing)
+
+
+def missing_capture_owner(selected: Snapshot, mut exists: dict[str, bool]) -> Result[bool, str]:
+    """Use exact capture heads for existing views, leaving a selection unclassified when its owner is unknown."""
+    heads = store_result(keys_with_prefix(selected, CAPTURE_HEAD_PREFIX))?
+    if len(heads) == 0:
+        return Ok(false)
+    for head in heads:
+        encoded = match store_result(get(selected, head))?:
+            Some(data) => data
+            None => return Ok(false)
+        revision, _ = read_head(encoded)?
+        epoch = match store_result(get(selected, EPOCH_PREFIX + revision))?:
+            Some(data) => read_epoch(data)?
+            None => return Ok(false)
+        owner = capture_owner(epoch)
+        if owner == "":
+            return Ok(false)
+        if owner not in exists:
+            exists[owner] = io_result(Path(owner).try_exists())?
+        if exists[owner]:
+            return Ok(false)
+    return Ok(true)
+
+
+def capture_owner(epoch: Borrowed[BuildEpoch]) -> str:
+    """Find the nearest witnessed project directory, or the physical entry of a standalone capture."""
+    if len(epoch.roots) != 1 or not RustPath.new(epoch.roots[0]).is_absolute():
+        return ""
+    source = epoch.roots[0]
+    mut directory = ""
+    for input in epoch.inputs:
+        if input.role != InputRole.Manifest or not RustPath.new(input.path).is_absolute():
+            continue
+        candidate = Path(input.path).parent().0
+        if len(candidate) > len(directory) and RustPath.new(source).starts_with(RustPath.new(candidate)):
+            directory = candidate
+    return match directory == "":
+        true => source
+        false => directory
+
+
+pub def stale_standalone_selectors(
+    current: Snapshot, live: Borrowed[set[str]], expired: Borrowed[dict[str, bool]],
+) -> Result[list[str], str]:
+    """
+    Keep up to the cache limit of standalone selectors whose primary unit is still reachable and whose warning unit,
+    when one was stored, is not expiring. A selector can name the warning unit a later request will look for before
+    any is stored.
+    """
+    mut retained = 0
+    mut stale: list[str] = []
+    for key in store_result(keys_with_prefix(current, STANDALONE_PROGRAM_PREFIX))?:
+        if retained < STANDALONE_CACHE_LIMIT:
+            if let Some(data) = store_result(get(current, key))?:
+                unit = decode_program(key, data)?
+                if unit.identity in live and unit.warnings not in expired:
+                    retained += 1
+                    continue
+        stale.append(key)
+    return Ok(stale)
 
 
 def keep_descriptor(selected: Snapshot, key: str, mut roots: set[str]) -> Result[None, str]:

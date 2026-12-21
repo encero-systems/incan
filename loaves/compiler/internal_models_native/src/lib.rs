@@ -29,15 +29,47 @@ mod hex_text;
 mod incan_debug;
 mod input_fields;
 pub mod library_authored_inputs;
+/// An independently selected checked Incan signature from the namespace declaration model.
+pub mod library_checked_signature;
+/// Typed published contract metadata and its selected registry field.
+pub mod library_contract_record;
 pub mod library_declaration_cells;
 pub mod library_declaration_index;
 pub mod library_declaration_rows;
 pub mod library_documentation;
+pub mod library_executable_facts;
 pub mod library_fact_archive;
 pub mod library_fact_families;
 pub mod library_fact_values;
+/// Typed install authority and checked declarations for a Loaf.
+pub mod library_install_record;
 pub mod library_metadata;
+pub mod library_name_facts;
+/// Typed storage for independently selected public Loaf namespaces.
+pub mod library_namespace_facts;
+/// Typed native source bindings selected through Rust aliases.
+pub mod library_native_binding;
+/// Typed native value types in independently selected Rust constants and statics.
+pub mod library_native_constant;
+/// Typed native callable fields in an independently selected Rust declaration.
+pub mod library_native_function;
+/// Typed Rust macro forms and their independently observed expansion evidence.
+pub mod library_native_macro_signature;
+/// Typed Rust trait signatures and their implementation references.
+pub mod library_native_trait;
+/// Typed nominal native signatures and their layout and structural evidence.
+pub mod library_native_type;
+/// Checked roots using the same callable, type and member descriptions as scoped publications.
+pub mod library_root_signature;
+pub mod library_runtime_facts;
 pub mod library_signature_positions;
+mod library_signature_wire;
+pub mod library_trait_implementation;
+/// Typed storage for independently selected Loaf module type scopes.
+pub mod library_type_scope;
+mod library_typed_row;
+/// Typed vocabulary registration and provider grammar records.
+pub mod library_vocabulary_facts;
 pub use internal_models_bindings::render_compiler_facts;
 pub mod manifest_cache;
 pub mod namespace_headers;
@@ -58,6 +90,10 @@ pub mod record_service;
 pub mod runtime_requirement_rows;
 pub mod selection_bindings;
 pub mod settled_call_reads;
+pub mod shared_signature_extents;
+pub mod signature_documentation_records;
+pub mod signature_reflection_records;
+pub mod source_position_records;
 pub mod source_value_records;
 pub mod store_record_source;
 pub mod toolchain_search;
