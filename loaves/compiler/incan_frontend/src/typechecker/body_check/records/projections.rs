@@ -58,19 +58,27 @@ pub(crate) fn produce_final(
     owner: Span,
     view: &CheckedBodyView,
 ) -> Result<Fields, NodeBindingError> {
-    let positions = Positions::for_local(checker, current.program(), owner, &view.local)
-        .map_err(|error| final_boundary_error("positions", error))?;
-    encode_final(checker, current, owner, view, &positions)
+    // The local rows are the only ones that name what this body reads, so its own names suffice beside the record.
+    let pending = checker.produced_local_record(owner);
+    let positions = match pending {
+        Some(_) => Positions::new(checker, current.program(), owner, false),
+        None => Positions::for_local(checker, current.program(), owner, &view.local),
+    }
+    .map_err(|error| final_boundary_error("positions", error))?;
+    encode_final(checker, current, owner, view, &positions, pending)
 }
 
 /// Encode one settled statement owner with activation-owned identity bindings. The caller must have produced the
-/// supplied view by settling exactly this owner's decoded local input.
+/// supplied view by settling exactly this owner's decoded local input. `pending` is the local record that this
+/// activation already projected from the same input: settling changes no fact of a body whose local record was
+/// accepted, so its rows are the final record's local rows.
 pub(super) fn encode_final(
     checker: &TypeChecker,
     current: &mut DiagnosticPositions<'_>,
     owner: Span,
     view: &CheckedBodyView,
     positions: &Positions,
+    pending: Option<&Fields>,
 ) -> Result<Fields, NodeBindingError> {
     if view.owner() != owner {
         return Err(NodeBindingError::WrongOwner);
@@ -79,7 +87,10 @@ pub(super) fn encode_final(
     let Fields {
         rows: mut fields,
         reflections,
-    } = local_fields(positions, &view.local).map_err(|error| final_boundary_error("local fields", error))?;
+    } = match pending {
+        Some(record) => settled_rows(record),
+        None => local_fields(positions, &view.local).map_err(|error| final_boundary_error("local fields", error))?,
+    };
     ownership::project(checker, owner, positions, &mut fields)
         .map_err(|error| final_boundary_error("ownership", error))?;
     project_diagnostics(current, positions, view, &mut fields)
@@ -105,6 +116,18 @@ pub(super) fn encode_final(
         rows: fields,
         reflections,
     })
+}
+
+/// The local facts of a pending record, without the header, status and diagnostics that each stage writes itself.
+fn settled_rows(record: &Fields) -> Fields {
+    let staged = |row: &&Vec<String>| {
+        !row.first()
+            .is_some_and(|family| matches!(family.as_str(), "header" | "status" | "diagnostic"))
+    };
+    Fields {
+        rows: record.rows.iter().filter(staged).cloned().collect(),
+        reflections: record.reflections.clone(),
+    }
 }
 
 /// Retain the failed final-family boundary when an authenticated owner lacks one required identity binding.

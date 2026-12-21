@@ -794,6 +794,27 @@ fn assert_canonical_node_bindings() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The records of one owner read one inventory of its syntax, whichever of them asks first. The header, whose records
+/// leave out the statements, has its own.
+#[test]
+fn records_of_one_owner_share_its_syntax_inventory() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def first(value: int) -> int:\n    return value\ndef second(value: int) -> int:\n    return value\n";
+    let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+    let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let mut checker = TypeChecker::new();
+    assert!(checker.check_test_program(&program).is_ok());
+    let [first, second] = [0, 1].map(|index| program.declarations[index].span);
+    let one = SemanticNodeBindings::new(&checker, &program, first)?;
+    let again = SemanticNodeBindings::new(&checker, &program, first)?;
+    let header = SemanticNodeBindings::declaration(&checker, &program, first)?;
+    let other = SemanticNodeBindings::new(&checker, &program, second)?;
+    assert!(std::ptr::eq(one.physical_nodes(), again.physical_nodes()));
+    assert!(header.physical_nodes().len() < one.physical_nodes().len());
+    assert!(!std::ptr::eq(one.physical_nodes(), other.physical_nodes()));
+    assert_eq!(&SemanticNodeBindings::identity(&checker, &program, first)?, one.owner());
+    Ok(())
+}
+
 /// Native reconstruction consumes primitive fields after the original checker is gone, retaining every field.
 fn assert_canonical_record_fields() -> Result<(), Box<dyn std::error::Error>> {
     let source = "def main() -> None:\n    println(\"hello\")\n";

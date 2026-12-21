@@ -10,6 +10,7 @@
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::fmt::Display;
+use std::sync::Arc;
 
 use serde::{Serialize, ser};
 use sha2::{Digest, Sha256};
@@ -157,10 +158,10 @@ pub(crate) struct CaptureCounts {
 /// One owner's normalized syntax root and the range of every syntax node, keyed both ways.
 pub(super) struct OwnerSyntax {
     pub(super) root: String,
-    pub(super) by_path: BTreeMap<String, Span>,
-    pub(super) by_span: BTreeMap<Span, String>,
-    starts: BTreeMap<(usize, Option<[u8; 32]>), String>,
-    ends: BTreeMap<(usize, Option<[u8; 32]>), String>,
+    pub(super) by_path: BTreeMap<Arc<str>, Span>,
+    pub(super) by_span: BTreeMap<Span, Arc<str>>,
+    starts: BTreeMap<(usize, Option<[u8; 32]>), Arc<str>>,
+    ends: BTreeMap<(usize, Option<[u8; 32]>), Arc<str>>,
 }
 
 impl<'program> DiagnosticPositions<'program> {
@@ -322,7 +323,7 @@ impl<'program> DiagnosticPositions<'program> {
                     node.expansion == span.expansion && node.start <= span.start && span.end <= node.end
                 })
                 .min_by_key(|(_, node)| node.end - node.start)
-                .map(|(path, node)| (path.clone(), *node));
+                .map(|(path, node)| (path.to_string(), *node));
             if let Some((path, node)) = enclosing {
                 self.within += 1;
                 return Ok(SourceAnchor::Within {
@@ -353,11 +354,11 @@ impl<'program> DiagnosticPositions<'program> {
                 .owner_syntax(index)?
                 .by_span
                 .get(&span)
-                .map(|path| (index, path.clone())));
+                .map(|path| (index, path.to_string())));
         }
         for index in candidates.ordered() {
             if let Some(path) = self.owner_syntax(index)?.by_span.get(&span) {
-                return Ok(Some((index, path.clone())));
+                return Ok(Some((index, path.to_string())));
             }
         }
         Ok(None)
@@ -411,7 +412,11 @@ impl<'program> DiagnosticPositions<'program> {
         if syntax.root != node.root {
             return Err(AnchorFault::ChangedOwner);
         }
-        syntax.by_path.get(&node.path).copied().ok_or(AnchorFault::MissingNode)
+        syntax
+            .by_path
+            .get(node.path.as_str())
+            .copied()
+            .ok_or(AnchorFault::MissingNode)
     }
 
     /// Build one owner's inventory on first use; owners without diagnostics are never serialized.
@@ -429,12 +434,12 @@ fn boundary(syntax: &OwnerSyntax, offset: usize, expansion: Option<[u8; 32]>) ->
     syntax
         .starts
         .get(&(offset, expansion))
-        .map(|path| (path.clone(), Edge::Start))
+        .map(|path| (path.to_string(), Edge::Start))
         .or_else(|| {
             syntax
                 .ends
                 .get(&(offset, expansion))
-                .map(|path| (path.clone(), Edge::End))
+                .map(|path| (path.to_string(), Edge::End))
         })
 }
 
@@ -463,16 +468,12 @@ fn owner_name(declaration: &Spanned<Declaration>) -> (&'static str, Option<Strin
 impl OwnerSyntax {
     /// Serialize one declaration once, recording each range with its structural path and hashing everything else.
     pub(super) fn of(declaration: &Spanned<Declaration>) -> Result<Self, AnchorFault> {
-        Self::with_profile(declaration, false)
+        Self::function(declaration, false)
     }
 
-    /// Inventory declaration/default inputs without visiting the selected function's statement body.
-    pub(super) fn of_header(declaration: &Spanned<Declaration>) -> Result<Self, AnchorFault> {
-        Self::with_profile(declaration, true)
-    }
-
-    /// Keep one serializer and path vocabulary for both declared-header and executable-owner projections.
-    fn with_profile(declaration: &Spanned<Declaration>, header_only: bool) -> Result<Self, AnchorFault> {
+    /// Inventory a declaration, or only its header and defaults without visiting the function's statement body. Both
+    /// use one serializer and path vocabulary.
+    pub(super) fn function(declaration: &Spanned<Declaration>, header_only: bool) -> Result<Self, AnchorFault> {
         Self::inventory(
             declaration,
             SyntaxInventory {
@@ -514,6 +515,7 @@ impl OwnerSyntax {
             ends: BTreeMap::new(),
         };
         for (path, span) in inventory.spans {
+            let path = Arc::<str>::from(path);
             syntax.by_span.entry(span).or_insert_with(|| path.clone());
             syntax
                 .starts

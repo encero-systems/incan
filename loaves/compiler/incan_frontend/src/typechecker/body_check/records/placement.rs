@@ -13,7 +13,7 @@ use incan_semantics_core::{
 
 /// Each historical range is paired with the same structured syntax path in this invocation.
 pub(super) struct Placement {
-    previous_nodes: BTreeMap<String, Span>,
+    previous_nodes: BTreeMap<Arc<str>, Span>,
     current: BTreeMap<Span, Span>,
     previous: BTreeMap<Span, Span>,
     historical_targets: BTreeMap<CanonicalSymbolId, CanonicalSymbolId>,
@@ -54,7 +54,7 @@ impl Placement {
     }
 
     /// Return the prior ranges keyed by the syntax path used in the original physical digest.
-    pub(super) fn nodes(&self) -> &BTreeMap<String, Span> {
+    pub(super) fn nodes(&self) -> &BTreeMap<Arc<str>, Span> {
         &self.previous_nodes
     }
 

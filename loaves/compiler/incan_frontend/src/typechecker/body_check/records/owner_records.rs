@@ -209,8 +209,8 @@ impl TypeChecker {
         }
         let identity = if self.graph_body_records.ranked_owner().is_some() {
             program
-                .and_then(|program| SemanticNodeBindings::declaration(self, program, owner).ok())
-                .map(|nodes| nodes.owner().render_compact())
+                .and_then(|program| SemanticNodeBindings::identity(self, program, owner).ok())
+                .map(|identity| identity.render_compact())
         } else {
             // The regular checker already entered the callable's declared signature. Its stable identity
             // names this statement entry without walking the owner's syntax a second time.
@@ -233,22 +233,19 @@ impl TypeChecker {
         owner: Span,
     ) -> Result<bool, NodeBindingError> {
         let program = current.program();
-        if self.graph_body_records.ranked_owner().is_some() {
-            let Ok(header) = SemanticNodeBindings::declaration(self, program, owner) else {
-                return Ok(false);
-            };
-            if !self
-                .graph_body_records
-                .allows_ranked_summary(&header.owner().render_compact())
-            {
-                return Ok(false);
-            }
+        let ranked = self.graph_body_records.ranked_owner().is_some();
+        let identity = match SemanticNodeBindings::identity(self, program, owner) {
+            Ok(identity) => identity.render_compact(),
+            Err(_) if ranked => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if ranked && !self.graph_body_records.allows_ranked_summary(&identity) {
+            return Ok(false);
         }
-        let nodes = SemanticNodeBindings::new(self, program, owner)?;
-        let identity = nodes.owner().render_compact();
         let Some(selected) = self.graph_body_records.get(&identity)? else {
             return Ok(false);
         };
+        let nodes = SemanticNodeBindings::new(self, program, owner)?;
         // The invocation and the checker share the same authenticated row fields without copying the selected facts.
         let local_fields = selected.local;
         let final_fields = selected.final_value;
