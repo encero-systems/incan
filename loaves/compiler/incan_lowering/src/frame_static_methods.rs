@@ -12,12 +12,22 @@ use crate::function_frames::FrameSelection;
 use crate::layout_types::native_source_type;
 use crate::owner_implementations::owner_implementation;
 use crate::static_projection_forwarder::StaticProjectionForwarder;
+use crate::static_sdk_forwarder::{SdkTables, StaticSdkCall, StaticSdkForwarder, static_sdk_delegation};
 
-/// The selected guard and source method, with a forwarder only when the guard lends a field.
+/// The selected guard and its callee: a source method, with a forwarder when the guard lends a field, or a standard
+/// library method behind its own forwarder.
 pub(crate) struct StaticMethodDeclaration {
     pub(crate) guard: CalleeKind,
-    pub(crate) position: usize,
-    pub(crate) helper: Option<StaticProjectionForwarder>,
+    pub(crate) callee: StaticMethodCallee,
+}
+
+/// What the guard calls.
+pub(crate) enum StaticMethodCallee {
+    Source {
+        position: usize,
+        helper: Option<StaticProjectionForwarder>,
+    },
+    Sdk(StaticSdkForwarder),
 }
 
 /// Retain a resolved non-virtual method and the exact cell that supplies its checked receiver.
@@ -114,6 +124,27 @@ pub(crate) fn declare_static_method(
             span,
         );
     }
+    if let Some(delegation) = static_sdk_delegation(frame.module, &owner, &call.target)? {
+        let tables = SdkTables {
+            program: frame.program,
+            unions: frame.unions,
+            intrinsics,
+            file: frame.file,
+        };
+        let sdk = StaticSdkCall {
+            frame: native_owner,
+            storage,
+            decorated: &frame.program.decorated_bindings,
+            owner: &owner,
+            member: &call.member,
+        };
+        let forwarder = StaticSdkForwarder::declare(tables, delegation, &sdk, span)?;
+        let guard = declared_static_guard(storage, slot, forwarder.name().to_owned(), call.mutable)?;
+        return Ok(Some(StaticMethodDeclaration {
+            guard,
+            callee: StaticMethodCallee::Sdk(forwarder),
+        }));
+    }
     let selected = owner_implementation(frame.module, Some(&call.target), Some(&call.member), None, &owner)?;
     if selected.adoption.is_some() {
         return Ok(None);
@@ -146,8 +177,10 @@ pub(crate) fn declare_static_method(
     let guard = declared_static_guard(storage, slot, name, call.mutable)?;
     Ok(Some(StaticMethodDeclaration {
         guard,
-        position: index,
-        helper: None,
+        callee: StaticMethodCallee::Source {
+            position: index,
+            helper: None,
+        },
     }))
 }
 

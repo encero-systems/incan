@@ -253,6 +253,7 @@ mod static_methods;
 mod static_observations;
 mod static_projection_forwarder;
 mod static_projections;
+mod static_sdk_forwarder;
 mod static_storage;
 mod stored_collection_abi;
 mod stored_decimals;

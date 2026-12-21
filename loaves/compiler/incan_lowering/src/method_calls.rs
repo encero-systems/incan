@@ -49,15 +49,13 @@ use crate::reflection::lower_reflection;
 use crate::result_carriers::lower_carrier_method;
 use crate::result_combinators::{lower_result_combinator, result_combinator};
 use crate::sequence_builtins::argument_type;
-use crate::static_methods::{StaticCall, lower_static_method_body, lower_static_sdk_method};
+use crate::static_methods::{StaticCall, lower_static_method_body, lower_static_sdk_method, static_sdk_call};
 use crate::static_storage::computed_static_type;
 use crate::traits::{instantiated_for_adoption, is_lazy_method_body};
 use crate::type_parameters::{instantiate_declaration, request_instance};
 use crate::value_enum_methods::{lower_enum_message, lower_value_enum_getter_from, lower_value_enum_method};
 use crate::value_enums::{enum_message_layout, value_getter_owner, value_method_owner};
-use iterator_defaults::{
-    concrete_iterator_collect, receiver_fills_retained_slot, retained_iterator_default, sdk_forwarded_type_arguments,
-};
+use iterator_defaults::{concrete_iterator_collect, retained_iterator_default, sdk_forwarded_type_arguments};
 
 /// Close retained source trait arguments in the caller's checked frame before choosing an implementation.
 pub fn lower_method_call(
@@ -1113,12 +1111,7 @@ fn lower_global_method(
         arguments,
         destination,
     };
-    if !receiver_fills_retained_slot(module, target, builder, &arguments[0], span)?
-        && let Some(callable) = module
-            .loaf_callables
-            .iter()
-            .find(|callable| Some(&callable.canonical) == target.canonical.as_ref())
-    {
+    if let Some(callable) = static_sdk_call(module, builder, target, global)? {
         lower_static_sdk_method(module, builder, callable, &call, span)?;
         return Ok(true);
     }

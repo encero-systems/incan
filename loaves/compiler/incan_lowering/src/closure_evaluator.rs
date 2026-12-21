@@ -32,6 +32,8 @@ pub(crate) enum LiftedDeclaration {
     BorrowedArgument(BorrowedCallableForwarder),
     PointerForwarder(PointerForwarder),
     StaticProjection(StaticProjectionForwarder),
+    /// The forwarder that calls a standard library method on a computed static under its guard.
+    StaticSdk(crate::static_sdk_forwarder::StaticSdkForwarder),
     StaticFieldWriter(StaticFieldWriter),
     StaticCollectionRead(GuardedReadSignature),
     /// A keyed lookup callback chosen by its checked probe ABI.
@@ -119,6 +121,7 @@ impl LiftedDeclaration {
             Self::BorrowedArgument(value) => value.signature(),
             Self::PointerForwarder(value) => value.signature(),
             Self::StaticProjection(value) => value.signature(),
+            Self::StaticSdk(value) => value.signature(),
             Self::StaticFieldWriter(value) => value.signature(),
             Self::StaticCollectionRead(value) => value.signature(),
             Self::DictionaryKey(value) => value.signature(),

@@ -1203,20 +1203,30 @@ impl FrameSelection<'_> {
                 else {
                     return Ok(None);
                 };
-                if crate::traits::is_lazy_method_body(self.module, &self.module.bodies[method.position]) {
-                    dependencies
-                        .required_callables
-                        .push(crate::frame_method_arguments::CheckedCallableRequest {
-                            position: method.position,
-                            arguments: Vec::new(),
-                            owned_callable_slots: Vec::new(),
-                            callable_defaults: Vec::new(),
-                            invocation_issued: false,
-                        });
+                match method.callee {
+                    crate::frame_static_methods::StaticMethodCallee::Source { position, helper } => {
+                        if crate::traits::is_lazy_method_body(self.module, &self.module.bodies[position]) {
+                            dependencies.required_callables.push(
+                                crate::frame_method_arguments::CheckedCallableRequest {
+                                    position,
+                                    arguments: Vec::new(),
+                                    owned_callable_slots: Vec::new(),
+                                    callable_defaults: Vec::new(),
+                                    invocation_issued: false,
+                                },
+                            );
+                        }
+                        dependencies
+                            .guarded_helpers
+                            .extend(helper.map(LiftedDeclaration::StaticProjection));
+                    }
+                    crate::frame_static_methods::StaticMethodCallee::Sdk(forwarder) => {
+                        dependencies.externals.push(forwarder.external());
+                        dependencies
+                            .guarded_helpers
+                            .push(LiftedDeclaration::StaticSdk(forwarder));
+                    }
                 }
-                dependencies
-                    .guarded_helpers
-                    .extend(method.helper.map(LiftedDeclaration::StaticProjection));
                 Ok(Some(method.guard))
             }
         }

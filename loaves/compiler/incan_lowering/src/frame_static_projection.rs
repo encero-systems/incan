@@ -8,7 +8,7 @@ use crate::call_arguments::declare_call_parameter_type;
 use crate::classes::frame_type;
 use crate::closures::return_representation;
 use crate::computed_statics::declared_static_guard;
-use crate::frame_static_methods::StaticMethodDeclaration;
+use crate::frame_static_methods::{StaticMethodCallee, StaticMethodDeclaration};
 use crate::function_frames::FrameSelection;
 use crate::helper_sites::HelperSite;
 use crate::layout_types::{native_source_type, shared_receiver_type};
@@ -97,7 +97,9 @@ pub(crate) fn declare(
     let helper = StaticProjectionForwarder::new(name, shared_receiver_type(root)?, arguments, result, span);
     Ok(Some(StaticMethodDeclaration {
         guard,
-        position,
-        helper: Some(helper),
+        callee: StaticMethodCallee::Source {
+            position,
+            helper: Some(helper),
+        },
     }))
 }
