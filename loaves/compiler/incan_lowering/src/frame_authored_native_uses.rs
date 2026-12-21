@@ -243,7 +243,13 @@ impl FrameSelection<'_> {
                 )
             }
             DeclaredFrameInput::StaticMethod(call) => self.retain_native_use(
-                FrameNativeUse::StaticMethod(&call),
+                FrameNativeUse::StaticMethod(
+                    &call,
+                    dependencies.operations.fact_address(
+                        None,
+                        lexical.map(|(branches, statement)| (branches, statement, OperationInput::Primary)),
+                    ),
+                ),
                 intrinsics,
                 location(call.start),
                 native_owner,

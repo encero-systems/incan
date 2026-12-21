@@ -103,6 +103,23 @@ impl OperationClosure {
         );
     }
 
+    /// Close a call through the compiler-issued helper declared at `helper` in the frame's helper inventory. The
+    /// helper's own header holds its ABI, so the executable reads it from the declaration instead of selecting it.
+    pub(crate) fn declared_helper_call(&mut self, address: OperationAddress, helper: usize) {
+        use incan_mir_plan_native::operation_recipe::CallOperation;
+        let effect = self.table.effects.len();
+        self.table.effects.push(OperationEffect::Helper {
+            position: helper,
+            evaluator: None,
+        });
+        self.table.operations.push(OperationRecipe {
+            address,
+            route: OperationRoute::Call(CallOperation::Declared(effect)),
+            operands: Vec::new(),
+            result: OperationResult::None,
+        });
+    }
+
     /// Close a compiler-selected source root with the same written operand rule as a declared native call.
     pub(crate) fn planned_root_call(
         &mut self,

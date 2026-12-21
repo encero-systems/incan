@@ -1,7 +1,7 @@
 //! Select and declare the forwarder that calls a standard library method on a computed static under its guard.
 //!
-//! Declaration preparation and executable lowering both read the selection and the forwarder header from here, so
-//! the roster declares exactly the helper the executable produces.
+//! Declaration preparation selects the forwarder here and places it in the frame's helper roster at the call's
+//! operation address. Executable lowering claims that declared forwarder and emits it; it never selects one itself.
 
 use incan_mir_plan_native::{
     Callee, CalleeKind, EnumDeclaration, ExternalFunction, Function, Local, Parameter, PlanType, SourceSpan,

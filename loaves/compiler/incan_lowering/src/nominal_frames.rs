@@ -234,8 +234,11 @@ pub(crate) enum FrameNativeUse<'a> {
     Clone(&'a CloneCallFacts),
     /// An implicit nominal copy selected by a value boundary or pattern binding.
     OwnedClone(&'a OwnedCloneFacts),
-    /// An actual native guard needed by a checked static method.
-    StaticMethod(&'a StaticMethodFacts),
+    /// An actual native guard needed by a checked static method, at its operation address when it has one.
+    StaticMethod(
+        &'a StaticMethodFacts,
+        Option<internal_models_native::namespace_operation_sites::OperationAddress>,
+    ),
 }
 
 /// Select foreign declarations and metadata only from their exact checked operations.

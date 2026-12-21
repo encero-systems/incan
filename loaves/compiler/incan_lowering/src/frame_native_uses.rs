@@ -454,9 +454,13 @@ impl FrameSelection<'_> {
                 dependencies,
             )?;
         }
-        for call in &facts.static_methods {
+        for (position, call) in facts.static_methods.iter().enumerate() {
+            use internal_models_native::namespace_operation_sites::OperationFactKind;
+            let address = dependencies
+                .operations
+                .fact_address(Some((OperationFactKind::StaticMethod, position)), None);
             self.retain_native_use(
-                FrameNativeUse::StaticMethod(call),
+                FrameNativeUse::StaticMethod(call, address),
                 intrinsics,
                 location(call.start),
                 native_owner,
@@ -1197,7 +1201,7 @@ impl FrameSelection<'_> {
             FrameNativeUse::OwnedClone(clone) => {
                 crate::frame_clone_uses::declare_owned_clone(self, clone, intrinsics, span, &mut dependencies.externals)
             }
-            FrameNativeUse::StaticMethod(call) => {
+            FrameNativeUse::StaticMethod(call, address) => {
                 let Some(method) =
                     crate::frame_static_methods::declare_static_method(self, call, intrinsics, native_owner, span)?
                 else {
@@ -1222,6 +1226,11 @@ impl FrameSelection<'_> {
                     }
                     crate::frame_static_methods::StaticMethodCallee::Sdk(forwarder) => {
                         dependencies.externals.push(forwarder.external());
+                        if let Some(address) = address {
+                            dependencies
+                                .operations
+                                .declared_helper_call(address, dependencies.guarded_helpers.len());
+                        }
                         dependencies
                             .guarded_helpers
                             .push(LiftedDeclaration::StaticSdk(forwarder));

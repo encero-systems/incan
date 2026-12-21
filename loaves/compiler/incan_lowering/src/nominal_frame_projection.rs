@@ -537,7 +537,17 @@ impl DemandProjection {
                 self.ordered(ExternalUseOrder::OwnedClone, start);
                 self.facts.owned_clones.push(clone);
             }
-            DeclaredFrameInput::StaticMethod(call) => self.facts.static_methods.push(call),
+            DeclaredFrameInput::StaticMethod(call) => {
+                if let Some(site) = site {
+                    self.record_operation(
+                        site,
+                        OperationInput::Primary,
+                        OperationFactKind::StaticMethod,
+                        self.facts.static_methods.len(),
+                    );
+                }
+                self.facts.static_methods.push(call);
+            }
             DeclaredFrameInput::StaticAccess(access, input) => {
                 if let Some((site, input)) = site.zip(input) {
                     self.record_operation(
@@ -597,7 +607,7 @@ impl DemandProjection {
                     }
                     Some(FrameNativeUse::FieldTable(target)) => self.facts.field_tables.push((target.clone(), start)),
                     Some(
-                        FrameNativeUse::Clone(_) | FrameNativeUse::OwnedClone(_) | FrameNativeUse::StaticMethod(_),
+                        FrameNativeUse::Clone(_) | FrameNativeUse::OwnedClone(_) | FrameNativeUse::StaticMethod(..),
                     )
                     | None => {}
                 }
