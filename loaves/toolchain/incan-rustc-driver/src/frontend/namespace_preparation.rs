@@ -10,7 +10,7 @@ use incan_frontend::typechecker::executable_frames::{
     ExecutableScopeRecords, encode_namespace_plan_roster, has_deferred_declaration,
 };
 use incan_lowering::{
-    CheckedExecutableIdentity, NamespaceBodyDemand, NamespaceExecutableSource, namespace_nominal_frames,
+    BodyReaders, CheckedExecutableIdentity, NamespaceBodyDemand, NamespaceExecutableSource, namespace_nominal_frames,
 };
 use incan_semantics_core::body_ir::{
     Body, BodyIrModule, CallableParamDefault, CallableTarget, Callee, DefaultComputation, Rvalue, Statement,
@@ -54,6 +54,11 @@ impl NamespaceExecutableSource for SelectedExecutable {
             .frames
             .witness(frame, role)?
             .map(CheckedExecutableIdentity::Namespace))
+    }
+
+    /// Count the readers of the body's address in the namespace directory.
+    fn count_readers(&self, frame: &Body, role: CheckedBodyRole, readers: BodyReaders) -> Result<(), String> {
+        self.frames.count_readers(frame, role, readers)
     }
 
     /// Rejoin the executable statements, panic sites and lexical scope tree to the prepared frame.

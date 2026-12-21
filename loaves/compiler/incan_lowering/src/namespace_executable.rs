@@ -1,14 +1,16 @@
 //! The execution boundary of an admitted namespace's declaration projection.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use incan_semantics_core::body_ir::{
-    Block, Body, CallableParamDefault, DefaultComputation, PanicFact, ScopeInfo, SharedIdentities,
+    Block, Body, BodyIrModule, CallableParamDefault, DefaultComputation, PanicFact, ScopeInfo, SharedIdentities,
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use serde::Serialize;
 
+use crate::body_index::BodyIndex;
 use crate::classes::body_module_identity;
 use crate::nominal_records::RecordedLayouts;
 
@@ -51,17 +53,35 @@ impl NamespaceBodyDemand {
             Self::DecoratorInitializer => CheckedBodyRole::DecoratorInitializer,
         }
     }
+}
 
-    /// Keep the original executable for independent callable or owner instantiations that share its checked role.
-    pub fn shares_template(self, frame: &Body) -> bool {
-        match self {
-            Self::GenericInstance | Self::DecoratorInitializer => true,
-            Self::DecoratorOriginal => !frame.type_parameters.is_empty(),
-            Self::OrdinaryFrame { .. } => {
-                frame.trait_default_instantiation.is_some() || !frame.nominal_instantiation.is_empty()
-            }
-            Self::StaticInitializer => false,
+/// Who can still read one body. The unit counts its frames before the first of them reads a body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BodyReaders {
+    /// The unit's own frames that have still to read it: its declaration's, and one for each class that inherits it.
+    pub frames: usize,
+    /// Whether an instance can still read it.
+    pub instances: bool,
+}
+
+impl Default for BodyReaders {
+    /// Expect any number of readers, until the unit counts them.
+    fn default() -> Self {
+        Self {
+            frames: 0,
+            instances: true,
         }
+    }
+}
+
+impl BodyReaders {
+    /// Count one read, and tell whether another reader still needs the body.
+    pub fn read(&mut self, demand: NamespaceBodyDemand) -> bool {
+        use NamespaceBodyDemand::{DecoratorInitializer, GenericInstance};
+        if !matches!(demand, GenericInstance | DecoratorInitializer) {
+            self.frames = self.frames.saturating_sub(1);
+        }
+        self.instances || self.frames > 0
     }
 }
 
@@ -88,10 +108,15 @@ pub trait NamespaceExecutableSource: std::fmt::Debug + Send + Sync {
         }
     }
 
+    /// Learn who reads a body in this unit, before the first of them does. A source that keeps its bodies ignores it.
+    fn count_readers(&self, _frame: &Body, _role: CheckedBodyRole, _readers: BodyReaders) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Materialize a selected callable while keeping its current prepared signature and specialization.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String>;
 
-    /// Drop the templates that generic instances share, once the unit declared every instance. A source whose templates
+    /// Drop the bodies that only instances still held, once the unit declared every instance. A source whose bodies
     /// have a later reader keeps them.
     fn release_templates(&self) -> Result<(), String> {
         Ok(())
@@ -236,7 +261,37 @@ impl RecordedLayouts {
         }
     }
 
-    /// Drop every selected source's shared templates once no undeclared instance is left.
+    /// Tell the source of each body how many of the unit's own `frames` read it. Instances can also read a body that
+    /// closes a receiver, a trait default or a type parameter in any of its declarations in `context`.
+    pub(crate) fn count_readers<'a>(
+        &self,
+        context: &BodyIrModule,
+        positions: &BodyIndex,
+        frames: impl IntoIterator<Item = (&'a Body, CheckedBodyRole)>,
+    ) -> Result<(), String> {
+        let mut counted = BTreeMap::<_, (&Body, usize)>::new();
+        for (frame, role) in frames {
+            if let Some(identity) = &frame.canonical {
+                counted.entry((identity, role)).or_insert((frame, 0)).1 += 1;
+            }
+        }
+        for ((identity, role), (frame, frames)) in counted {
+            let Some(source) = self.executable_source(frame, role)? else {
+                continue;
+            };
+            let declared = positions.positions(identity);
+            let closes = |&position: &usize| {
+                let body = &context.bodies[position];
+                body.trait_default_instantiation.is_some() || !body.nominal_instantiation.is_empty()
+            };
+            let instances =
+                role == CheckedBodyRole::Callable && (declared.len() > frames || declared.iter().any(closes));
+            source.count_readers(frame, role, BodyReaders { frames, instances })?;
+        }
+        Ok(())
+    }
+
+    /// Drop every selected source's instance templates once no undeclared instance is left.
     pub(crate) fn release_templates(&self) -> Result<(), String> {
         self.executables
             .values()

@@ -1,6 +1,6 @@
 //! Lower each checked frame of a unit once, before the native session, and declare it from its product.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -271,6 +271,7 @@ impl SettledFrames {
         let statics = computed_statics(&prepared.context, &prepared.owners)?;
         if self.callables.is_empty() {
             self.callables = ordinary_callables(prepared, &prepared.owners[..selection.owners], selection.kind)?;
+            count_readers(prepared, &self.callables, &statics)?;
         }
         let mut unit = UnitScope::lend(prepared, sources);
         for (position, source) in self.callables.clone() {
@@ -492,6 +493,30 @@ impl SettledFrames {
         });
         Ok(())
     }
+}
+
+/// Tell the unit's sources how many of its own frames read each body: every ordinary callable, computed static and
+/// decorated original.
+fn count_readers(
+    unit: &PreparedLowering,
+    callables: &[(usize, usize)],
+    statics: &[(usize, usize, Vec<usize>)],
+) -> Result<(), String> {
+    let mut addresses: BTreeSet<_> = callables
+        .iter()
+        .map(|&(position, _)| FrameAddress::Callable(position))
+        .collect();
+    for (slot, _, originals) in statics {
+        addresses.insert(FrameAddress::StaticInitializer(*slot));
+        addresses.extend(originals.iter().map(|&binding| FrameAddress::ModuleOriginal(binding)));
+    }
+    let frames = addresses
+        .into_iter()
+        .map(|address| Ok((address.body(&unit.context)?, address.role())))
+        .collect::<Result<Vec<_>, String>>()?;
+    unit.program
+        .recorded
+        .count_readers(&unit.context, &unit.program.body_indices, frames)
 }
 
 /// List the authored callables this unit declares, each with its source, in owner and body order.

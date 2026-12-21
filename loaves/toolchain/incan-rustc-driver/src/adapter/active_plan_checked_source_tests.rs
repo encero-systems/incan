@@ -12,7 +12,7 @@ use incan_frontend::body_ir::{BodyIrContext, ContextModules, ProviderOperationCa
 use incan_frontend::typechecker::executable_frames::nominal_planning::encode_nominal_frames;
 use incan_frontend::{lexer, parser, typechecker::TypeChecker};
 use incan_lowering::{
-    AuthoredModule, BodyCustody, CheckedDeclarationAttempt, CheckedExecutableIdentity, ClosureConstructor,
+    AuthoredModule, BodyCustody, BodyReaders, CheckedDeclarationAttempt, CheckedExecutableIdentity, ClosureConstructor,
     NamespaceBodyDemand, NamespaceExecutableSource, NativeBodies, NativeFrameStores, PlanAdmissions,
     PreparedOrdinaryFrames, RecordedLayouts, ResidentExecutables, SourceInputs, UnitPlanning, namespace_nominal_frames,
     reference_contract, unit_plan,
@@ -101,16 +101,21 @@ impl NamespaceExecutableSource for ObservedBodies {
         self.source.identity_for_role(body, role)
     }
 
-    /// Register the statements of the demanded frame while its executable is still owned. Each owner is opened once: a
-    /// repeated demand is admitted only for an instance of a shared template, and only when the source lends the
-    /// statements that it lent for the first instance.
+    /// Count the readers where the unit does.
+    fn count_readers(&self, frame: &Body, role: CheckedBodyRole, readers: BodyReaders) -> Result<(), String> {
+        self.source.count_readers(frame, role, readers)
+    }
+
+    /// Register the statements of the demanded frame while its executable is still owned. Each owner is opened once:
+    /// the source refuses a demand past the readers that the unit counted, and lends every earlier one the statements
+    /// that it lent for the first.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
         let body = self.source.demand(frame, demand)?;
         let owner = (demand.role(), body.direct_call_id.clone());
         let mut opened = self.opened.lock().map_err(|why| why.to_string())?;
         if let Some(first) = opened.get(&owner) {
             let lent = first.upgrade().is_some_and(|block| Arc::ptr_eq(&block, &body.block));
-            if !demand.shares_template(frame) || !lent {
+            if !lent {
                 return Err("fixture opened a checked owner twice".into());
             }
             return Ok(body);

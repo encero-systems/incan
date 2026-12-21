@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use incan_frontend::executable_resolution::{PublishedCallableLease, PublishedCallableRanges};
 use incan_lowering::{
-    BodyCustody, CheckedExecutableIdentity, NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts,
-    ResidentExecutables,
+    BodyCustody, BodyReaders, CheckedExecutableIdentity, NamespaceBodyDemand, NamespaceExecutableSource,
+    RecordedLayouts, ResidentExecutables,
 };
 use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation};
@@ -96,6 +96,11 @@ impl NamespaceExecutableSource for PublishedExecutables {
                 implementation,
             }
         }))
+    }
+
+    /// Count the readers of the range that published the implementation.
+    fn count_readers(&self, frame: &Body, role: CheckedBodyRole, readers: BodyReaders) -> Result<(), String> {
+        self.bodies.count_readers(frame, role, readers)
     }
 
     /// Use the original Loaf implementation for the demanded frame while preserving prepared signatures.

@@ -6,9 +6,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use incan_lowering::{
-    BodyCustody, CheckedDeclarationAttempt, CheckedExecutableIdentity, NamespaceBodyDemand, NamespaceExecutableSource,
-    NativeFrameStores, OrdinaryDeclarationTables, PreparedOrdinaryFrames, RecordedLayouts, ResidentExecutables,
-    SourceInputs,
+    BodyCustody, BodyReaders, CheckedDeclarationAttempt, CheckedExecutableIdentity, NamespaceBodyDemand,
+    NamespaceExecutableSource, NativeFrameStores, OrdinaryDeclarationTables, PreparedOrdinaryFrames, RecordedLayouts,
+    ResidentExecutables, SourceInputs,
 };
 use incan_mir_plan_native::PositionedFunction;
 use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation, LoafCallable, RuntimeCallableBinding};
@@ -67,6 +67,11 @@ impl NamespaceExecutableSource for ReadLog {
         role: CheckedBodyRole,
     ) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
         self.source.identity_for_role(body, role)
+    }
+
+    /// Count the readers where the unit does.
+    fn count_readers(&self, frame: &Body, role: CheckedBodyRole, readers: BodyReaders) -> Result<(), String> {
+        self.source.count_readers(frame, role, readers)
     }
 
     /// Record the frame whose executable lowering reads now.

@@ -14,12 +14,13 @@ use incan_semantics_core::{
 };
 
 use super::bodies::empty_body;
+use crate::body_index::body_index;
 use crate::decorator_caches::DecoratorFrame;
 use crate::function_frames::FrameSelection;
 use crate::program_context::synthetic_program_context;
 use crate::{
-    AuthoredModule, BodyCustody, NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts, ResidentExecutables,
-    namespace_nominal_frames,
+    AuthoredModule, BodyCustody, BodyReaders, NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts,
+    ResidentExecutables, namespace_nominal_frames,
 };
 
 /// Observe the opened body's statements without retaining them.
@@ -36,6 +37,11 @@ impl NamespaceExecutableSource for CheckedReader {
     /// Route through the source that supplies the test's checked reader.
     fn includes(&self, frame: &Body, role: CheckedBodyRole) -> Result<bool, String> {
         self.checked.includes(frame, role)
+    }
+
+    /// Count the readers where the unit does.
+    fn count_readers(&self, frame: &Body, role: CheckedBodyRole, readers: BodyReaders) -> Result<(), String> {
+        self.checked.count_readers(frame, role, readers)
     }
 
     /// Open the requested declaration's body and reject a second demand for it.
@@ -95,6 +101,11 @@ fn admit(
     recorded.admit_authored_modules([authored], custody)
 }
 
+/// Count one reader for each body, as a unit without inheritance or instances does.
+fn count_frames(recorded: &RecordedLayouts, module: &BodyIrModule) -> Result<(), String> {
+    recorded.count_readers(module, &body_index(module), module.executable_roles())
+}
+
 /// Close prepared frames in reverse order and observe each executable only during its own lowering.
 #[test]
 fn prepared_frames_open_and_release_only_the_demanded_body() -> Result<(), String> {
@@ -111,6 +122,7 @@ fn prepared_frames_open_and_release_only_the_demanded_body() -> Result<(), Strin
         observed: Mutex::default(),
     });
     recorded.select_executable("app".into(), reader.clone())?;
+    count_frames(&recorded, &module)?;
     let mut program = synthetic_program_context(&module, Arc::default());
     program.recorded = Arc::new(recorded);
     let select = |body| FrameSelection {
@@ -240,6 +252,13 @@ fn resident_bodies_separate_the_roles_of_one_owner() -> Result<(), String> {
             .demand(declared, NamespaceBodyDemand::DecoratorInitializer)
             .is_err()
     );
+    for role in roles {
+        let readers = BodyReaders {
+            frames: 1,
+            instances: false,
+        };
+        resident.count_readers(declared, role, readers)?;
+    }
     for (body, demand) in expected.iter().zip(demands).rev() {
         assert_eq!(&resident.demand(declared, demand)?, body);
         let again = resident.demand(declared, demand);
@@ -299,5 +318,49 @@ fn a_library_keeps_the_bodies_that_a_program_gives_away() -> Result<(), String> 
             }
         }
     }
+    Ok(())
+}
+
+/// The unit counts who reads a body before the first frame does. Every reader gets the body, whatever kind of frame
+/// asks first, and only the last one takes it.
+#[test]
+fn every_counted_reader_gets_the_body() -> Result<(), String> {
+    let ordinary = NamespaceBodyDemand::OrdinaryFrame { page_miss: "test" };
+    let instance = NamespaceBodyDemand::GenericInstance;
+    let mut checked = BodyIrModule::declarations_only("app".into());
+    checked.bodies = vec![declaration("feed", 0, 7)];
+    let admitted = |frames: usize, roster: &BodyIrModule| -> Result<_, String> {
+        let (mut module, mut recorded) = (checked.clone(), RecordedLayouts::default());
+        admit(&mut recorded, &mut module, BodyCustody::Lowering)?.ok_or("the unit had no body to admit")?;
+        let planned = roster.executable_roles().take(frames);
+        recorded.count_readers(roster, &body_index(roster), planned)?;
+        Ok((module, recorded))
+    };
+    let taken = |refused: Result<_, String>| refused.is_err_and(|why: String| why.contains("was already taken"));
+
+    // A base class's own frame, and the frames of two classes that inherit its method.
+    let mut inherited = checked.clone();
+    inherited.bodies = vec![checked.bodies[0].clone(); 3];
+    let (module, recorded) = admitted(3, &inherited)?;
+    for _ in 0..3 {
+        let body = recorded.executable(&module.bodies[0], ordinary)?;
+        assert_eq!(*body, checked.bodies[0]);
+    }
+    assert!(taken(recorded.executable(&module.bodies[0], ordinary).map(drop)));
+
+    // Another declaration of the body is no frame of the unit, so an instance can ask for it after every frame did.
+    let (module, recorded) = admitted(1, &inherited)?;
+    for demand in [ordinary, instance, instance] {
+        assert_eq!(*recorded.executable(&module.bodies[0], demand)?, checked.bodies[0]);
+    }
+    recorded.release_templates()?;
+    assert!(taken(recorded.executable(&module.bodies[0], instance).map(drop)));
+
+    // A frame that was declared from its stored header reads its body after the unit declared every instance.
+    let (module, recorded) = admitted(1, &inherited)?;
+    recorded.executable(&module.bodies[0], instance)?;
+    recorded.release_templates()?;
+    assert_eq!(*recorded.executable(&module.bodies[0], ordinary)?, checked.bodies[0]);
+    assert!(taken(recorded.executable(&module.bodies[0], ordinary).map(drop)));
     Ok(())
 }

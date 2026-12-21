@@ -12,7 +12,7 @@ use internal_models_native::namespace_layout_records::PlanFrameWitness;
 
 use crate::checked_values::line_starts;
 use crate::classes::body_module_identity;
-use crate::namespace_executable::{BodyExecution, NamespaceBodyDemand, NamespaceExecutableSource};
+use crate::namespace_executable::{BodyExecution, BodyReaders, NamespaceBodyDemand, NamespaceExecutableSource};
 use crate::nominal_records::RecordedLayouts;
 use crate::plan_product_inputs::plan_frame;
 
@@ -26,28 +26,20 @@ pub enum BodyCustody {
     Publication,
 }
 
-/// What a body's address still holds.
+/// One body and who still reads it.
 #[derive(Debug)]
-enum Held {
-    /// No frame has read it.
-    Unread(BodyExecution),
-    /// Generic instances have read copies of it.
-    Template(BodyExecution),
-    /// Its frame or the Loaf's archive has it.
-    Taken,
+struct Held {
+    /// Absent once the last reader or the Loaf's archive took it.
+    execution: Option<BodyExecution>,
+    readers: BodyReaders,
 }
 
 impl Held {
-    /// Give a frame the body, or a copy while another reader still needs it.
-    fn lend(&mut self, shares: bool, custody: BodyCustody) -> Option<BodyExecution> {
-        let execution = match std::mem::replace(self, Self::Taken) {
-            Self::Unread(execution) | Self::Template(execution) => execution,
-            Self::Taken => return None,
-        };
-        if shares {
-            *self = Self::Template(execution.clone());
-        } else if custody == BodyCustody::Publication {
-            *self = Self::Unread(execution.clone());
+    /// Give the last reader the body, and every earlier one a copy that shares its statements.
+    fn lend(&mut self, demand: NamespaceBodyDemand, custody: BodyCustody) -> Option<BodyExecution> {
+        let execution = self.execution.take()?;
+        if self.readers.read(demand) || custody == BodyCustody::Publication {
+            self.execution = Some(execution.clone());
         }
         Some(execution)
     }
@@ -96,7 +88,10 @@ impl ResidentExecutables {
             Entry::Vacant(slot) => {
                 slot.insert(ResidentExecutable {
                     owner: frame.direct_call_id.clone(),
-                    held: Mutex::new(Held::Unread(execution)),
+                    held: Mutex::new(Held {
+                        execution: Some(execution),
+                        readers: BodyReaders::default(),
+                    }),
                 });
                 Ok(())
             }
@@ -131,10 +126,8 @@ impl ResidentExecutables {
                 continue;
             };
             let mut held = selected.held.lock().map_err(|why| why.to_string())?;
-            match std::mem::replace(&mut *held, Held::Taken) {
-                Held::Unread(execution) | Held::Template(execution) => execution.reattach(frame),
-                Held::Taken => return Err(taken(frame, role)),
-            }
+            let execution = held.execution.take().ok_or_else(|| taken(frame, role))?;
+            execution.reattach(frame);
         }
         Ok(())
     }
@@ -146,7 +139,15 @@ impl NamespaceExecutableSource for ResidentExecutables {
         self.select(frame, role).map(|selected| selected.is_some())
     }
 
-    /// Join the body to the prepared frame. A frame that shares no template is its body's only reader.
+    /// Keep the count with the body. A body that another authority holds has none here.
+    fn count_readers(&self, frame: &Body, role: CheckedBodyRole, readers: BodyReaders) -> Result<(), String> {
+        if let Some(selected) = self.select(frame, role)? {
+            selected.held.lock().map_err(|why| why.to_string())?.readers = readers;
+        }
+        Ok(())
+    }
+
+    /// Join the body to the prepared frame.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
         let role = demand.role();
         let selected = self
@@ -156,20 +157,21 @@ impl NamespaceExecutableSource for ResidentExecutables {
             .held
             .lock()
             .map_err(|why| why.to_string())?
-            .lend(demand.shares_template(frame), self.custody)
+            .lend(demand, self.custody)
             .ok_or_else(|| taken(frame, role))?;
         Ok(execution.rejoin(frame, false))
     }
 
-    /// Drop the bodies that instances read copies of, unless the Loaf's archive still encodes them.
+    /// Drop the bodies that no frame of the unit has still to read, unless the Loaf's archive encodes them.
     fn release_templates(&self) -> Result<(), String> {
         if self.custody == BodyCustody::Publication {
             return Ok(());
         }
         for resident in self.bodies.values().flat_map(BTreeMap::values) {
             let mut held = resident.held.lock().map_err(|why| why.to_string())?;
-            if matches!(*held, Held::Template(_)) {
-                *held = Held::Taken;
+            held.readers.instances = false;
+            if held.readers.frames == 0 {
+                held.execution = None;
             }
         }
         Ok(())
