@@ -507,6 +507,7 @@ impl TypeChecker {
                 self.component_layout_writes = (index + 1 < modules.len()).then(LayoutWrites::default);
                 self.public_library_type_identities.clear();
                 self.cached_pub_libraries.clear();
+                self.registered_libraries.forget();
                 self.foreign_pub_type_remappings.clear();
                 self.pub_library_declaration_scopes.clear();
                 if public_only {
@@ -745,6 +746,7 @@ impl TypeChecker {
         self.transitive_pub_traits.clear();
         self.public_library_type_identities.clear();
         self.cached_pub_libraries.clear();
+        self.registered_libraries.forget();
     }
 
     /// Install one sealed provider while preserving the selected closure's stable order.

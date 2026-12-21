@@ -91,8 +91,13 @@ impl TypeChecker {
     ) -> ImportRemapping {
         let prepared = self.prepared_canonical_type_remapping(library, record);
         for entry in &prepared.entries {
-            self.public_library_type_identities
-                .insert(entry.canonical_name.clone(), entry.identity.clone());
+            // Every member lookup replays these rows, and an insertion makes each reader of the table read the name
+            // again, so only a row that differs is written.
+            let current = self.public_library_type_identities.get(&entry.canonical_name);
+            if !current.is_some_and(|current| current.is_same_row(&entry.identity)) {
+                self.public_library_type_identities
+                    .insert(entry.canonical_name.clone(), entry.identity.clone());
+            }
         }
         let foreign = self.public_library_foreign_type_remapping(library, record);
         ImportRemapping::compiled(Arc::clone(&prepared.spellings), foreign)

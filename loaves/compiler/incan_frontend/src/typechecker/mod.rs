@@ -457,6 +457,14 @@ impl std::hash::Hash for PublicLibraryTypeIdentity {
 }
 
 impl PublicLibraryTypeIdentity {
+    /// Whether every field is equal, including the consumer route and source path that equality leaves out.
+    fn is_same_row(&self, other: &Self) -> bool {
+        self.dependency_key == other.dependency_key
+            && self.source_path == other.source_path
+            && self.canonical == other.canonical
+            && self.selected_provider == other.selected_provider
+    }
+
     /// Build one provider-qualified identity from the active dependency key and manifest source path.
     pub fn new(dependency_key: &str, source_path: &[String]) -> Self {
         Self {
@@ -1067,6 +1075,8 @@ pub struct TypeChecker {
     /// that names another declaration.
     pub(in crate::typechecker) pub_library_declaration_scopes:
         HashMap<String, HashMap<Vec<String>, HashMap<String, String>>>,
+    /// The compiled libraries whose declarations a member lookup needn't register again.
+    pub(in crate::typechecker) registered_libraries: collect::declaration_scopes::RegisteredLibraries,
     /// Whether a manual [`Self::import_module`] call prepared dependency-only semantics for the next program check.
     dependency_semantics_pending: bool,
     /// Header-only ownership facts from imported source modules. Replayed into a fresh program check separately

@@ -329,6 +329,7 @@ impl TypeChecker {
             self.public_library_type_identities.clear();
             self.transitive_pub_traits.clear();
             self.cached_pub_libraries.clear();
+            self.registered_libraries.forget();
             self.foreign_pub_type_remappings.clear();
             self.pub_library_declaration_scopes.clear();
         }

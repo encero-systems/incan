@@ -179,6 +179,7 @@ impl TypeChecker {
         let Some(previous) = self.dependency_import_type_alias_transaction.take() else {
             return;
         };
+        self.registered_libraries.forget();
         for (name, target) in previous {
             if let Some(target) = target {
                 self.type_aliases.insert(name, target);
@@ -419,6 +420,7 @@ impl TypeChecker {
         self.public_library_type_identities.clear();
         self.transitive_pub_traits.clear();
         self.cached_pub_libraries.clear();
+        self.registered_libraries.forget();
         self.foreign_pub_type_remappings.clear();
         self.pub_library_declaration_scopes.clear();
         self.dependency_exports = dependency_exports;
@@ -532,6 +534,7 @@ impl TypeChecker {
         self.public_library_type_identities.clear();
         self.transitive_pub_traits.clear();
         self.cached_pub_libraries.clear();
+        self.registered_libraries.forget();
         self.foreign_pub_type_remappings.clear();
         self.pub_library_declaration_scopes.clear();
         self.dependency_exports = dependency_exports;

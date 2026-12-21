@@ -265,19 +265,17 @@ pub fn checked_api_modules_for_public_namespace<'a>(
     api: &'a CheckedApiMetadataPackage,
     module_path: &[String],
 ) -> Vec<&'a CheckedApiMetadata> {
-    let source_modules = checked_api_public_namespace(api, module_path)
-        .map(|namespace| {
-            namespace
-                .members
-                .iter()
-                .filter_map(|member| member.source_path.get(..member.source_path.len().saturating_sub(1)))
-                .map(<[String]>::to_vec)
-                .collect::<HashSet<_>>()
-        })
-        .unwrap_or_default();
+    let namespaces = checked_api_public_namespaces(api);
+    let source_modules = namespaces
+        .iter()
+        .find(|namespace| namespace.path == module_path)
+        .into_iter()
+        .flat_map(|namespace| &namespace.members)
+        .filter_map(|member| member.source_path.split_last().map(|(_, module)| module))
+        .collect::<HashSet<_>>();
     api.modules
         .iter()
-        .filter(|module| source_modules.contains(&module.module_path))
+        .filter(|module| source_modules.contains(module.module_path.as_slice()))
         .collect()
 }
 

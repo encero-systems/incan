@@ -160,6 +160,7 @@ pub(super) struct LayoutWrites {
 impl LayoutWrites {
     /// Restore the exact table occupants that preceded the provider, releasing its appended layouts.
     pub(super) fn restore(self, checker: &mut TypeChecker) {
+        checker.registered_libraries.forget();
         restore_layouts(self.types, &mut checker.transitive_pub_types);
         restore_layouts(self.traits, &mut checker.transitive_pub_traits);
     }

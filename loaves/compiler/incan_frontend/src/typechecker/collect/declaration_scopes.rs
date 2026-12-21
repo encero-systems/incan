@@ -23,6 +23,23 @@ use crate::typechecker::transitive_layouts::{LayoutDeclaration, LayoutRecipe};
 use crate::typechecker::{TypeChecker, canonical_public_library_type_name};
 use incan_semantics_core::CanonicalSymbolId;
 
+/// The compiled libraries whose recorded declarations are all in the checker's identity, layout and alias tables.
+/// Whatever clears or rolls back one of those tables forgets them, so the next lookup registers the library again.
+#[derive(Debug, Default)]
+pub(in crate::typechecker) struct RegisteredLibraries {
+    names: HashSet<String>,
+    /// How many recorded declarations registration has read.
+    #[cfg(test)]
+    pub(in crate::typechecker) declarations_read: usize,
+}
+
+impl RegisteredLibraries {
+    /// Register every library again at its next lookup.
+    pub(in crate::typechecker) fn forget(&mut self) {
+        self.names.clear();
+    }
+}
+
 impl TypeChecker {
     /// The provider-qualified key a consumer uses for the nominal declaration `name` of `module_path` in `library`.
     ///
@@ -302,9 +319,8 @@ impl TypeChecker {
     /// These keys are what the declaration scopes map spellings to, so a field whose type only a submodule publishes
     /// resolves to that declaration's fields and methods. A key another path registered first keeps its entry.
     ///
-    /// Every member lookup through a public module calls this for the whole library. A registered key is therefore
-    /// skipped before its identity is read: that read scans the library's identity graph several times, and repeating
-    /// it per lookup made this most of a large unit's typecheck.
+    /// Every member lookup through a public module calls this for the whole library, so a library that is already
+    /// registered is skipped.
     pub(super) fn register_pub_library_declarations(
         &mut self,
         library: &str,
@@ -315,9 +331,52 @@ impl TypeChecker {
         }
     }
 
+    /// Replay the library's recorded declarations once for as long as the tables keep them.
+    pub(super) fn register_recorded_declarations(
+        &mut self,
+        library: &str,
+        record: &LoafInstallRecord,
+        root_remapping: &super::loaf_imports::import_aliases::ImportRemapping,
+    ) {
+        if self.registered_libraries.names.contains(library) {
+            #[cfg(test)]
+            self.assert_recorded_declarations_kept(library, record, root_remapping);
+            return;
+        }
+        #[cfg(test)]
+        {
+            let declarations = record.modules.iter().map(|module| module.declarations.len());
+            self.registered_libraries.declarations_read += declarations.sum::<usize>();
+        }
+        self.replay_recorded_declarations(library, record, root_remapping);
+        self.registered_libraries.names.insert(library.to_owned());
+    }
+
+    /// Panic when a table lost a declaration of a library that still counts as registered: a second replay adds
+    /// nothing to complete tables.
+    #[cfg(test)]
+    fn assert_recorded_declarations_kept(
+        &mut self,
+        library: &str,
+        record: &LoafInstallRecord,
+        root_remapping: &super::loaf_imports::import_aliases::ImportRemapping,
+    ) {
+        let sizes = |checker: &Self| {
+            [
+                checker.public_library_type_identities.len(),
+                checker.transitive_pub_types.len(),
+                checker.transitive_pub_traits.len(),
+                checker.type_aliases.len(),
+            ]
+        };
+        let before = sizes(self);
+        self.replay_recorded_declarations(library, record, root_remapping);
+        assert_eq!(before, sizes(self), "`{library}` lost a registered declaration");
+    }
+
     /// Replay the declaration identities, alias targets and deferred layouts from the admitted install record.
     /// A root trait's enclosing identity comes from the root export, whose public path omits the physical module.
-    pub(super) fn register_recorded_declarations(
+    fn replay_recorded_declarations(
         &mut self,
         library: &str,
         record: &LoafInstallRecord,
