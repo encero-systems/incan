@@ -118,3 +118,40 @@ fn an_untyped_or_pattern_binding_is_refused_once() -> Result<(), Box<dyn std::er
     assert_eq!(source.find("item"), Some(error.span.start));
     Ok(())
 }
+
+/// A match arm takes its nested Option carrier from the join in either source order.
+#[test]
+fn match_carrier_inference_reaches_the_arm_expression() -> Result<(), Box<dyn std::error::Error>> {
+    for (first, second) in [("None", "Some(2)"), ("Some(2)", "None")] {
+        let source = format!(
+            "def finish(flag: bool) -> Result[tuple[int, Option[int]], str]:\n    value = match flag:\n        True => Ok((1, {first}))\n        False => Ok((1, {second}))\n    return value\n"
+        );
+        let mut checker = TypeChecker::new();
+        checker
+            .check_test_program(&parse(&source)?)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let start = source.rfind("None").ok_or("missing Option literal")?;
+        assert_eq!(
+            checker
+                .body_ir_checked_value_type(Span::new(start, start + "None".len()))
+                .and_then(ResolvedType::option_inner_type),
+            Some(&ResolvedType::Int)
+        );
+    }
+    Ok(())
+}
+
+/// A checked match with no evidence for its carrier is refused at the match expression.
+#[test]
+fn match_carrier_inference_refuses_an_undetermined_match() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def main() -> None:\n    value = match True:\n        True => None\n        False => None\n    println(value)\n";
+    let errors = TypeChecker::new()
+        .check_test_program(&parse(source)?)
+        .err()
+        .ok_or("the checker accepted an undetermined match")?;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let error = &errors[0];
+    assert_eq!(error.stable_code(), Some("INCAN-T0139"));
+    assert_eq!(Some(error.span.start), source.find("match True"));
+    Ok(())
+}

@@ -1,6 +1,6 @@
 //! Retain authenticated implementation rows while their selected cache or publication remains open.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -19,7 +19,55 @@ pub(crate) struct CheckedImplementations {
 
 /// Implementation projections of one admitted reader under one unit's fixed native type bindings.
 #[derive(Debug, Default)]
-pub(crate) struct CheckedImplementationRows(RefCell<BTreeMap<LibraryDeclarationKey, RustImplementedTrait>>);
+pub(crate) struct CheckedImplementationRows(RefCell<BTreeMap<LibraryDeclarationKey, CheckedImplementation>>);
+
+/// A projected template and the name change its cached reuse must report to each declaration.
+#[derive(Debug)]
+struct CheckedImplementation {
+    template: RustImplementedTrait,
+    projected: bool,
+}
+
+/// Track name changes through one declaration or implementation restoration.
+pub(crate) struct NameProjection<'a> {
+    select: Option<&'a (dyn Fn(&str) -> Option<String> + 'a)>,
+    changed: Cell<bool>,
+}
+
+impl<'a> NameProjection<'a> {
+    /// Start tracking with the consumer's fixed name selection, if it projects names.
+    pub(crate) fn new(select: Option<&'a (dyn Fn(&str) -> Option<String> + 'a)>) -> Self {
+        Self {
+            select,
+            changed: Cell::new(false),
+        }
+    }
+
+    /// The displayed name, recording a change for the containing signature.
+    pub(crate) fn name(&self, name: &str) -> Option<String> {
+        let projected = self.select.and_then(|select| select(name));
+        self.observe(projected.is_some());
+        projected
+    }
+
+    /// Whether a local name or an implementation spelling changed.
+    pub(crate) fn changed(&self) -> bool {
+        self.changed.get()
+    }
+
+    /// Borrow the tracking resolver only for reads with a projection.
+    pub(crate) fn read<T>(&self, read: impl FnOnce(Option<&dyn Fn(&str) -> Option<String>>) -> T) -> T {
+        let resolve = |name: &str| self.name(name);
+        read(self.select.map(|_| &resolve as &dyn Fn(&str) -> Option<String>))
+    }
+
+    /// Carry name changes through the memo without another name resolution.
+    fn observe(&self, changed: bool) {
+        if changed {
+            self.changed.set(true);
+        }
+    }
+}
 
 impl CheckedImplementations {
     /// Keep a reader alive while it supplies memo entries, so a new reader cannot reuse its key.
@@ -41,29 +89,42 @@ pub(crate) enum RustSignatureView<'a> {
     Publication,
     /// Share checked implementation payloads across all lookups with this exact projection.
     Checking(&'a CheckedImplementationRows),
+    /// Capture the defining signature while sharing checked implementation projections.
+    Witness(&'a CheckedImplementationRows),
 }
 
 impl RustSignatureView<'_> {
-    /// Only publication needs both the defining and the projected values.
+    /// Publication and graph witnesses retain both the defining and the projected values.
     pub(crate) fn keeps_definition(self) -> bool {
-        matches!(self, Self::Publication)
+        matches!(self, Self::Publication | Self::Witness(_))
     }
 
-    /// Reuse an authenticated, projected template by its original key, before resolving a spelling alias.
+    /// Reuse an authenticated template and its name changes under the same reader and selection.
     pub(crate) fn implementation<E>(
         self,
         key: &LibraryDeclarationKey,
-        read: impl FnOnce() -> Result<RustImplementedTrait, E>,
+        names: &NameProjection<'_>,
+        read: impl FnOnce(&NameProjection<'_>) -> Result<RustImplementedTrait, E>,
     ) -> Result<RustImplementedTrait, E> {
-        let Self::Checking(rows) = self else {
-            return read();
+        let (Self::Checking(rows) | Self::Witness(rows)) = self else {
+            return read(names);
         };
         let mut rows = rows.0.borrow_mut();
-        if let Some(template) = rows.get(key) {
-            return Ok(template.clone());
+        if let Some(retained) = rows.get(key) {
+            names.observe(retained.projected);
+            return Ok(retained.template.clone());
         }
-        let template = read()?;
-        rows.insert(key.clone(), template.clone());
+        let projection = NameProjection::new(names.select);
+        let template = read(&projection)?;
+        let projected = projection.changed();
+        names.observe(projected);
+        rows.insert(
+            key.clone(),
+            CheckedImplementation {
+                template: template.clone(),
+                projected,
+            },
+        );
         Ok(template)
     }
 }

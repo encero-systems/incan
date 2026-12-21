@@ -423,6 +423,11 @@ impl CompilationSession {
         self.graph_body_records = Arc::new(records);
     }
 
+    /// Give the checking attempt access to this invocation's native lookup evidence, including work saved on retry.
+    pub fn capture_rust_lookup_witnesses(&mut self, capture: &incan_frontend::loaf_index::RustLookupCapture) {
+        Arc::make_mut(&mut self.loaves).capture_rust_lookup_witnesses(capture);
+    }
+
     /// The compiled Loaves the program imports from.
     pub fn loaves(&self) -> &Arc<LoafIndex> {
         &self.loaves

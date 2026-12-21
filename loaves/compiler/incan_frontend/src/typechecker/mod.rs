@@ -578,6 +578,8 @@ pub struct TypeChecker {
     checked_bodies: Vec<std::sync::Arc<body_check::CheckedBodyView>>,
     /// Locally settled open-value diagnostics rendered at the legacy final stage.
     body_open_diagnostics: Vec<CompileError>,
+    /// Match results with provisional carrier types, checked again after contextual constraints settle.
+    open_match_values: HashSet<Span>,
     /// Completed declaration/default/initializer outputs, separate from callable statement outputs.
     checked_declarations: Vec<std::sync::Arc<body_check::CheckedBodyView>>,
     /// Declaration-family records emitted at their settlement boundary, before any module product observes them.
@@ -859,6 +861,8 @@ pub struct TypeChecker {
     /// RFC 113 admits `Registry.entry(...)` only in this declaration context. Keeping the context explicit prevents a
     /// runtime call from masquerading as a complete compiler-checked catalog entry.
     pub checking_registry_entry_static_initializer: bool,
+    /// Whether expression checking is retaining the types selected by const evaluation for an initializer.
+    checking_const_initializer: bool,
     /// Const evaluation state machine.
     pub const_eval_state: HashMap<String, const_eval::ConstEvalState>,
     /// Cached const evaluation results.

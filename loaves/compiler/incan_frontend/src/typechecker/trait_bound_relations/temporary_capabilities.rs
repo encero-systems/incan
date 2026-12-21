@@ -132,6 +132,16 @@ impl TypeChecker {
             return Some((module_path, trait_name));
         }
         if !bound.contains('.') {
+            // A standard supertrait loaded through its published adopter retains the provider's module even
+            // when the consumer has no lexical binding for that name.
+            if self.symbols.lookup(bound).is_none()
+                && let Some(module) = self
+                    .standard_traits
+                    .get(bound)
+                    .and_then(|info| self.standard_trait_declaring_module(info))
+            {
+                return Some((module, bound.to_owned()));
+            }
             let module_path = self.current_module_path.clone()?;
             return Some((module_path, bound.to_string()));
         }

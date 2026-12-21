@@ -362,7 +362,7 @@ def produce_program(
     Announce the selected epoch before using its exact handle, prepared unit and deferred receipt metadata. A request
     that runs again has announced its epoch already.
     """
-    prepared = prepare_captured_program(pending, console)?
+    prepared = prepare_captured_program(store, pending, console)?
     pending.handle = program_handle(pending.capture.identity, pending.producer, pending.view)?
     if announce:
         announce_capture(pending, channel)?
@@ -375,17 +375,19 @@ def produce_program(
     )
 
 
-def prepare_captured_program(mut pending: BorrowedMut[Pending], console: str) -> Result[Option[PreparedProgram], str]:
+def prepare_captured_program(
+    store: Path, mut pending: BorrowedMut[Pending], console: str,
+) -> Result[Option[PreparedProgram], str]:
     """Prepare a changed Rust reach before it can name a replayable result."""
     if not pending.capture.refresh_compiler_inputs:
-        return prepare_initial_program(pending, console)
+        return prepare_initial_program(store, pending, console)
     let captured: Borrowed[CapturedRequest] = pending.capture
     begin_compiler_observations({
         item.path: FileDigest(metadata=item.metadata, digest=item.digest, settled=item.settled)
         for item in captured.epoch.inputs
     })
     prepared = prepare_program(
-        captured.epoch, pending.view, console, Some(captured.selected), pending.unit_options, pending.origin,
+        store, captured.epoch, pending.view, console, Some(captured.selected), pending.unit_options, pending.origin,
         captured.readings, count_providers=pending.proofs,
     )
     mut observations = finish_compiler_observations()
@@ -394,7 +396,9 @@ def prepare_captured_program(mut pending: BorrowedMut[Pending], console: str) ->
     return Ok(Some(ready))
 
 
-def prepare_initial_program(mut pending: BorrowedMut[Pending], console: str) -> Result[Option[PreparedProgram], str]:
+def prepare_initial_program(
+    store: Path, mut pending: BorrowedMut[Pending], console: str,
+) -> Result[Option[PreparedProgram], str]:
     """Answer a new source-only named project's reach before acknowledging its capture."""
     let captured: Borrowed[CapturedRequest] = pending.capture
     if not captured.first or captured.reach is not None or len(captured.epoch.declarations) == 0:
@@ -412,7 +416,7 @@ def prepare_initial_program(mut pending: BorrowedMut[Pending], console: str) -> 
         if item.role == InputRole.ProjectMember or (item.role == InputRole.Member and not item.path.endswith(".incn")):
             return Ok(None)
     mut prepared = prepare_program(
-        captured.epoch, pending.view, console, Some(captured.selected), pending.unit_options, pending.origin,
+        store, captured.epoch, pending.view, console, Some(captured.selected), pending.unit_options, pending.origin,
         captured.readings,
     )?
     if prepared.toolchain.captured_source_inputs and prepared.unit.project_library is None and prepared.unit.package != "":

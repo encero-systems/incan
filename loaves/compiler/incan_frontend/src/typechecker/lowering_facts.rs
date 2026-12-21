@@ -175,8 +175,23 @@ impl TypeChecker {
                 _ => {}
             }
         }
+        for adoption in &adopted_traits {
+            if let Some(info) = self.lookup_trait_adoption_info(adoption).cloned() {
+                self.load_supertrait_sources(Some(&info), &info.supertraits);
+            }
+        }
         self.record_standard_trait_metadata_for_lowering();
         for (qualified_trait_name, info) in &self.dependency_module_traits {
+            if qualified_trait_name.starts_with("pub::") {
+                self.type_info
+                    .traits
+                    .direct_supertraits
+                    .insert(qualified_trait_name.clone(), info.supertraits.clone());
+                self.type_info
+                    .traits
+                    .type_params
+                    .insert(qualified_trait_name.clone(), info.type_params.clone());
+            }
             for (method_name, method) in &info.methods {
                 self.type_info
                     .traits

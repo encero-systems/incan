@@ -495,8 +495,27 @@ fn check_shared_native_templates(
     alias: &str,
     carrier_path: &str,
 ) -> Result<(), String> {
+    use super::{CheckedImplementations, RustSignatureView};
+
+    let library = Arc::new(library);
+    let select = |name: &str| (name == "std::os::fd::AsFd").then(|| "facade::AsFd".to_owned());
+    let mut implementations = CheckedImplementations::default();
+    let view = RustSignatureView::Witness(implementations.for_reader(&library));
+    for spelling in [path, alias] {
+        let lookup = library
+            .get_projected(spelling, Some(&select), view)?
+            .ok_or("missing projected type")?;
+        let (RustItemKind::Type(projected), Some(RustItemKind::Type(defining))) =
+            (lookup.item.kind, lookup.defining_kind)
+        else {
+            return Err("a projected template must retain its defining type".into());
+        };
+        assert_eq!(projected.implemented_traits[0].path, "facade::AsFd");
+        assert_eq!(defining.implemented_traits[0].path, "std::os::fd::AsFd");
+    }
+
     let mut index = LoafIndex::default();
-    index.add_rust_abi_cache(Arc::new(library));
+    index.add_rust_abi_cache(library);
     let shape = checked_implementation(&index, path)?;
     let reexport = checked_implementation(&index, alias)?;
     let carrier = checked_implementation(&index, carrier_path)?;
@@ -521,6 +540,63 @@ fn checked_implementation(index: &LoafIndex, path: &str) -> Result<RustImplement
         .first()
         .cloned()
         .ok_or("missing implementation".into())
+}
+
+/// A template warmed by a different selector must still report its projected names.
+#[test]
+fn rust_witness_projection_survives_a_shared_template_hit() -> Result<(), Box<dyn std::error::Error>> {
+    use super::{CheckedImplementations, RustSignatureView};
+
+    let paths = ["demo::First", "demo::Second"];
+    let mut facts = NativeFacts::new();
+    for path in paths {
+        let mut item = type_item(path, None, 1);
+        let RustItemKind::Type(info) = &mut item.kind else {
+            return Err("expected a class fixture".into());
+        };
+        let template = info.implemented_traits.first_mut().ok_or("missing fixture template")?;
+        let signature = template.make_mut();
+        signature.definition = Some("demo::shared_implementation".into());
+        signature.path = "demo::Original".into();
+        signature.self_type = "&T".into();
+        facts.items.insert(path.to_owned(), item);
+        facts.declarations.insert(
+            path.to_owned(),
+            NativeDeclaration {
+                definition: LibraryDeclarationKey {
+                    kind: LibraryDeclarationKind::Class,
+                    identity: path.to_owned(),
+                },
+                defining_library: "demo".into(),
+                exporting_library: None,
+                alias: None,
+                references: Vec::new(),
+                signature_digest: None,
+                body_digest: None,
+                fields: Vec::new(),
+            },
+        );
+    }
+
+    let cache = Arc::new(RustAbiCache::decode_owned(encode_native_facts(&facts)?)?);
+    let select = |name: &str| (name == "demo::Original").then(|| "facade::Public".to_owned());
+    let mut implementations = CheckedImplementations::default();
+    let view = RustSignatureView::Witness(implementations.for_reader(&cache));
+    for path in paths {
+        let found = cache
+            .get_projected(path, Some(&select), view)?
+            .ok_or("the declared test selector is missing")?;
+        assert_eq!(
+            found.defining_kind,
+            facts.items.get(path).map(|item| item.kind.clone()),
+            "{path} must retain the defining form alongside the projected implementation"
+        );
+        let RustItemKind::Type(info) = found.item.kind else {
+            return Err("expected a checked class".into());
+        };
+        assert_eq!(info.implemented_traits[0].path, "facade::Public");
+    }
+    Ok(())
 }
 
 /// A re-export names the same declaration as its defining library without restoring the full metadata item.

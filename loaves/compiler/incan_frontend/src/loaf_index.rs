@@ -31,6 +31,8 @@ mod published_artifact;
 pub(crate) use published_artifact::read_fact_manifest;
 mod retained;
 mod rust_facts;
+mod rust_witnesses;
+pub use rust_witnesses::{RustLookupCapture, RustLookupError, RustLookupWitness, RustWitnessError};
 
 use lazy_entry::IndexedLoaf;
 pub use lazy_entry::{CHECKED_BODY_ARCHIVE_EXTENSION, EXECUTABLE_REPRESENTATION_EXTENSION};
@@ -246,6 +248,8 @@ pub struct LoafIndex {
     /// Items already resolved through the lookup order, decoded once and shared: the checker asks for the same
     /// items many times, and a trait's metadata carries every implementation it has.
     resolved_rust_items: Arc<Mutex<rust_facts::ResolvedRustItems>>,
+    /// Witnesses belong to one explicitly requested checking or validation activation.
+    rust_witnesses: Option<RustLookupCapture>,
     /// The first Rust ABI cache read that failed during a lookup, which `validate_demands` reports: a cache that
     /// cannot answer refuses the compilation instead of looking like a missing item.
     rust_abi_failure: Arc<OnceLock<LoafIndexError>>,
@@ -296,6 +300,7 @@ impl LoafIndex {
             absent_rust_paths: BTreeSet::new(),
             unadmitted_rust: BTreeMap::new(),
             resolved_rust_items: Arc::default(),
+            rust_witnesses: None,
             rust_abi_failure: Arc::default(),
         })
     }
@@ -936,11 +941,20 @@ impl LoafIndex {
     /// A full item already resolved for another purpose remains the authority. Otherwise, encoded caches project the
     /// two alias fields directly and create no parallel memo or second metadata table.
     pub(crate) fn rust_type_alias(&self, canonical_path: &str) -> Option<RustTypeAliasLookup> {
+        self.rust_type_alias_with(canonical_path, |path, id| self.preferred_rust_type(path, id))
+    }
+
+    /// Read an alias through the same memo and lookup order using a caller-owned type projection.
+    fn rust_type_alias_with(
+        &self,
+        canonical_path: &str,
+        select: impl for<'a> Fn(&'a str, crate::rust_abi_cache::RustTypeIdentity) -> Option<std::borrow::Cow<'a, str>>,
+    ) -> Option<RustTypeAliasLookup> {
         if let Some(resolved) = self.resolved_rust_items.lock().ok()?.projected.get(canonical_path) {
             return Some(RustTypeAliasLookup::from_item(&resolved.item));
         }
         self.resolve_rust_fact(canonical_path, RustTypeAliasLookup::from_item, |cache, path| {
-            cache.get_type_alias_with_type_projection(path, |path, id| self.select_rust_type(path, id))
+            cache.get_type_alias_with_type_projection(path, &select)
         })
     }
 

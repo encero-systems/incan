@@ -13,7 +13,7 @@ use incan_lang::interop::{RustImplementedTrait, RustItemKind, RustItemMetadata, 
 use internal_models_native::library_declaration_rows::{
     LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, decode_library_declaration,
 };
-use internal_models_native::library_fact_values::{Metadata, read_embedded, restore_projected};
+use internal_models_native::library_fact_values::{Metadata, decode_projected, read_embedded, restore_projected};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -598,9 +598,13 @@ impl NativeLibraryReader {
                 .lock()
                 .map_err(|_| invalid("native record set is unavailable"))?;
             let value = self.read_native_value(&mut records, &metadata_address(path, SYNTHETIC_ORDINAL))?;
-            return Ok(Some(NativeLookup::from(fact_value::decode::<RustItemMetadata>(
-                &value,
-            )?)));
+            let mut item: RustItemMetadata = match project {
+                Some(project) => decode_projected(&value, &project).map_err(invalid)?,
+                None => fact_value::decode(&value)?,
+            };
+            // Metadata-only selectors (including enum constructors) still name the path the consumer looked up.
+            item.canonical_path = path.to_owned();
+            return Ok(Some(NativeLookup::from(item)));
         };
         let binding = if key.kind == LibraryDeclarationKind::Alias {
             self.read_alias(key)?
@@ -620,21 +624,9 @@ impl NativeLibraryReader {
         } else {
             (key.clone(), binding, None)
         };
-        let templates = |keys: &[LibraryDeclarationKey], project: &dyn Fn(&str) -> Option<String>| {
-            keys.iter()
-                .map(|key| view.implementation(key, || self.read_implementation(key, project)))
-                .collect::<Result<Vec<_>, _>>()
-        };
-        restore_native(
-            path,
-            key,
-            row,
-            exported,
-            alias,
-            project,
-            view.keeps_definition(),
-            templates,
-        )
+        restore_native(path, key, row, exported, alias, project, view, |key, project| {
+            self.read_implementation(key, project)
+        })
         .map(Some)
     }
 
@@ -742,7 +734,7 @@ impl NativeLibraryReader {
     fn read_implementation(
         &self,
         key: &LibraryDeclarationKey,
-        project: &dyn Fn(&str) -> Option<String>,
+        project: Option<&dyn Fn(&str) -> Option<String>>,
     ) -> Result<RustImplementedTrait, LibraryManifestError> {
         let alias = implementation_spellings::is_alias(key)
             .then(|| self.implementation_alias(key))
@@ -765,7 +757,11 @@ impl NativeLibraryReader {
         if let Some(alias) = alias.as_ref() {
             implementation_spellings::restore(&mut metadata, &alias.spellings)?;
         }
-        let template = restore_projected(metadata, &project).map_err(invalid)?;
+        let template = match project {
+            Some(project) => restore_projected(metadata, &project),
+            None => restore(metadata),
+        }
+        .map_err(invalid)?;
         Ok(address_implementation(template, key))
     }
 
