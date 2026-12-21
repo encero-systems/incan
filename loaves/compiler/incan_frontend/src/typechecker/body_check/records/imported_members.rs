@@ -326,7 +326,8 @@ pub(super) fn bind_generated(
 
 /// Bind the members of each requested sibling-module nominal that the checker reaches only transitively, as a
 /// call's return type, to the declarations its current layout carries. A layout counts only when its members carry
-/// the owner's own module origin, so a same-named nominal of another module never stands in for it.
+/// the owner's own module origin, so a same-named nominal of another module never stands in for it. The modules of
+/// the library this unit checks are siblings too: their declarations carry the library's package origin.
 fn bind_sibling_members(
     checker: &TypeChecker,
     bindings: &mut TransitiveMemberBindings,
@@ -336,7 +337,11 @@ fn bind_sibling_members(
     let mut siblings = requested
         .0
         .iter()
-        .filter(|(owner, _)| matches!(owner.origin, SymbolOrigin::Module(_)))
+        .filter(|(owner, _)| match &owner.origin {
+            SymbolOrigin::Module(_) => true,
+            SymbolOrigin::Package { library, .. } => checker.symbols.package_identity() == Some(library.as_str()),
+            _ => false,
+        })
         .peekable();
     if siblings.peek().is_none() {
         return;

@@ -419,6 +419,55 @@ fn check_sibling_owner_reads(checker: &TypeChecker) -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+/// A module of a project library copies a field of a sibling module's model, which it never imports, out of the value
+/// another function returns. The field binds through its sibling layout, as a program module's does, so the body gets
+/// a record of its own instead of falling back to its whole source.
+#[test]
+fn library_bodies_bind_fields_of_an_unimported_sibling_model() -> Result<(), Box<dyn std::error::Error>> {
+    let library = "app_project_library";
+    let provider = program(
+        "pub model Observation:\n    pub stamp: str\n\npub def observe(path: str) -> Result[Observation, str]:\n    return Ok(Observation(stamp=path))\n",
+    )?;
+    let provider_path = vec!["obs".to_owned()];
+    let mut provider_checker = TypeChecker::new();
+    provider_checker.set_current_package_identity(Some(library.into()));
+    provider_checker.set_current_module_path(Some(provider_path.clone()));
+    provider_checker
+        .check_test_program(&provider)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let interface = provider_checker.seal_current_module_dependency_interface(
+        "obs",
+        &provider,
+        Arc::from(crate::module::exported_symbols(&provider)),
+        true,
+    );
+
+    let consumer = program(
+        "from obs import observe\n\ndef admit(path: str) -> Result[str, str]:\n    observed = observe(path)?\n    stamp = observed.stamp\n    return Ok(stamp)\n",
+    )?;
+    let mut checker = TypeChecker::new();
+    checker.set_current_package_identity(Some(library.into()));
+    checker.set_current_module_path(Some(vec!["facts".into()]));
+    checker.register_dependency_module_path_segments("obs", provider_path);
+    checker.select_dependency_interfaces(vec![interface]);
+    checker
+        .check_test_program_with_imports(&consumer, &[("obs", &provider)])
+        .map_err(|errors| format!("{errors:?}"))?;
+
+    let owner = consumer
+        .declarations
+        .iter()
+        .find(|declaration| matches!(declaration.node, crate::ast::Declaration::Function(_)))
+        .ok_or("missing reader")?
+        .span;
+    assert!(
+        checker.available_local_record(owner).is_some(),
+        "the reader has no local record: {:?}",
+        checker.local_record_refusal(owner)
+    );
+    Ok(())
+}
+
 /// A generated field identity retains its checked enclosing declaration when same-spelled defaults coexist.
 #[test]
 fn local_field_reads_keep_their_stable_declaration_owner() -> Result<(), Box<dyn std::error::Error>> {
