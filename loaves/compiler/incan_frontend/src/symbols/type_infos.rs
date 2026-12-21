@@ -4,6 +4,7 @@ use super::{
     CallableParam, CanonicalSymbolId, Hash, HashMap, Receiver, ResolvedType, Span, Type, TypeConstraintKey,
     canonical_incan_type_name, resolved_type_contains_rust_path,
 };
+use crate::ownership_metadata::StoredBorrows;
 
 /// Class information
 #[derive(Debug, Clone, serde::Serialize)]
@@ -13,6 +14,8 @@ pub struct ClassInfo {
     pub traits: Vec<String>,
     pub trait_adoptions: Vec<TypeBoundInfo>,
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, as its declaring module answered it. `None` while the fields still answer.
+    pub stored_borrows: Option<StoredBorrows>,
     pub fields: HashMap<String, FieldInfo>,
     /// Constructor defaults keyed by field name, including inherited fields.
     ///
@@ -47,6 +50,8 @@ pub struct ModelInfo {
     pub traits: Vec<String>,
     pub trait_adoptions: Vec<TypeBoundInfo>,
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, as its declaring module answered it. `None` while the fields still answer.
+    pub stored_borrows: Option<StoredBorrows>,
     pub fields: HashMap<String, FieldInfo>,
     pub field_order: Vec<String>,
     pub properties: HashMap<String, PropertyInfo>,
@@ -77,6 +82,8 @@ pub struct NewtypeInfo {
     pub trait_adoptions: Vec<TypeBoundInfo>,
     /// Source-level `@derive(...)` names declared by this newtype.
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, as its declaring module answered it. `None` while the fields still answer.
+    pub stored_borrows: Option<StoredBorrows>,
     /// Canonical builtin names selected by `@rust.derive(...)`.
     pub rust_builtin_derives: Vec<String>,
     /// Whether the producer classified every native derive and can prove that an omitted derive is absent.
@@ -153,6 +160,8 @@ pub struct EnumInfo {
     pub value_enum: Option<ValueEnumInfo>,
     /// Names from `@derive(...)` (same vocabulary as models/classes).
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, as its declaring module answered it. `None` while the fields still answer.
+    pub stored_borrows: Option<StoredBorrows>,
     /// Inherent methods and associated functions declared in the enum body.
     pub methods: HashMap<String, MethodInfo>,
     /// All enum method declarations grouped by name for trait-backed overload resolution.

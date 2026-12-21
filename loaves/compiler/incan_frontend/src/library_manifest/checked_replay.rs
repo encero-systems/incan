@@ -30,7 +30,7 @@ use incan_semantics_core::CanonicalSymbolId;
 /// A reconstructed export shape paired with the manifest kind that must match its exact root identity.
 type ReplayShape = (ExportIdentityKind, CheckedExportKind);
 
-const REPLAY_SCHEMA_VERSION: u32 = 2;
+const REPLAY_SCHEMA_VERSION: u32 = 3;
 
 /// Versioned checked export replay, binding each exact public shape to its original checked identity.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,6 +188,7 @@ fn append_nominal_replay_shapes(
                 traits: value.traits.clone(),
                 trait_adoptions: bounds(&value.trait_adoptions),
                 derives: value.derives.clone(),
+                stored_borrows: value.stored_borrows.clone(),
                 fields: fields(&value.fields)?,
                 properties: properties(&value.properties),
                 methods: methods(&value.methods)?,
@@ -204,6 +205,7 @@ fn append_nominal_replay_shapes(
                 traits: value.traits.clone(),
                 trait_adoptions: bounds(&value.trait_adoptions),
                 derives: value.derives.clone(),
+                stored_borrows: value.stored_borrows.clone(),
                 fields: fields(&value.fields)?,
                 properties: properties(&value.properties),
                 methods: methods(&value.methods)?,
@@ -266,6 +268,7 @@ fn append_nominal_replay_shapes(
                     .collect(),
                 methods: methods(&value.methods)?,
                 derives: value.derives.clone(),
+                stored_borrows: value.stored_borrows.clone(),
             }),
         ));
     }
@@ -287,6 +290,7 @@ fn append_remaining_replay_shapes(
                 traits: value.traits.clone(),
                 trait_adoptions: bounds(&value.trait_adoptions),
                 derives: value.derives.clone(),
+                stored_borrows: value.stored_borrows.clone(),
                 rust_builtin_derives: value.rust_builtin_derives.clone(),
                 derive_list_complete: value.derive_list_complete,
                 is_rusttype: value.is_rusttype,

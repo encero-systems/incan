@@ -125,6 +125,7 @@ pub(super) fn checked_model_export(model: &ModelDecl, checker: &TypeChecker) -> 
         traits,
         trait_adoptions,
         derives,
+        stored_borrows,
         fields,
         field_order,
         properties,
@@ -152,6 +153,7 @@ pub(super) fn checked_model_export(model: &ModelDecl, checker: &TypeChecker) -> 
         traits: sorted_vec(traits.to_vec()),
         trait_adoptions: checked_trait_adoption_closure(trait_adoptions, owner_type_params, checker),
         derives: sorted_vec(derives.to_vec()),
+        stored_borrows: stored_borrows.clone(),
         fields: map_fields(fields, field_order, &defaults, None, None, &[], checker)?,
         properties: map_public_properties(properties, checker),
         methods: map_method_overloads_with_defaults(method_overloads, &model.methods, checker),
@@ -167,6 +169,7 @@ pub(super) fn checked_class_export(class: &ClassDecl, checker: &TypeChecker) -> 
         traits,
         trait_adoptions,
         derives,
+        stored_borrows,
         fields,
         field_defaults,
         field_default_metadata,
@@ -192,6 +195,7 @@ pub(super) fn checked_class_export(class: &ClassDecl, checker: &TypeChecker) -> 
         traits: sorted_vec(traits.to_vec()),
         trait_adoptions: checked_trait_adoption_closure(trait_adoptions, owner_type_params, checker),
         derives: sorted_vec(derives.to_vec()),
+        stored_borrows: stored_borrows.clone(),
         fields: map_fields(
             fields,
             field_order,
@@ -285,6 +289,7 @@ pub(super) fn checked_enum_export(enum_decl: &EnumDecl, checker: &TypeChecker) -
             .collect(),
         methods: map_method_overloads_with_defaults(&enum_info.method_overloads, &enum_decl.methods, checker),
         derives: sorted_vec(enum_info.derives.clone()),
+        stored_borrows: enum_info.stored_borrows.clone(),
     })
 }
 
@@ -315,6 +320,7 @@ pub(super) fn checked_newtype_export(
         traits: sorted_vec(traits.clone()),
         trait_adoptions: checked_trait_adoption_closure(trait_adoptions, &info.type_params, checker),
         derives: sorted_vec(derives.clone()),
+        stored_borrows: info.stored_borrows.clone(),
         rust_builtin_derives: sorted_vec(info.rust_builtin_derives.clone()),
         derive_list_complete: info.derive_list_complete,
         is_rusttype: *is_rusttype,

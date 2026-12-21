@@ -32,6 +32,7 @@ impl TypeChecker {
         self.surface_context = SurfaceContext::from_program(module_ast);
         self.symbols.begin_dependency_interface_bindings();
         self.seed_dependency_interface_bindings(module_ast, true);
+        self.seed_private_nominal_names(module_ast);
 
         // Imports are lexical rather than exported, but public declaration signatures may depend on their exact type
         // metadata. Collect them temporarily, then restore only the names they introduced after the public surface has
@@ -43,10 +44,15 @@ impl TypeChecker {
             }
         }
         let imported_symbol_bindings = self.symbols.finish_current_scope_binding_transaction();
-        // Collect only public declarations from the imported module.
+        // Collect only public declarations from the imported module, and the targets of the private type aliases that
+        // their signatures and fields can name.
         for decl in &module_ast.declarations {
             if is_public_decl(decl) && !matches!(decl.node, Declaration::Alias(_) | Declaration::Partial(_)) {
                 self.collect_declaration(decl);
+            } else if matches!(decl.node, Declaration::TypeAlias(_)) {
+                let start = self.symbols.all_symbols().len();
+                self.collect_declaration(decl);
+                self.symbols.withhold_dependency_interface_symbols(start);
             }
         }
         for decl in &module_ast.declarations {
@@ -64,6 +70,7 @@ impl TypeChecker {
         self.resolve_pending_trait_supertraits();
         self.settle_method_scopes(&module_ast.declarations);
         self.infer_hash_key_type_params(&module_ast.declarations, false);
+        self.collect_private_layouts(module_name, module_ast);
         self.collect_imported_ownership_headers(module_ast);
         self.register_dependency_derivable_metadata(module_name, module_ast);
         self.cache_dependency_direct_member_symbols(module_name, module_ast, true);
@@ -211,6 +218,8 @@ impl TypeChecker {
         for (name, dep_ast) in dependencies {
             self.cache_dependency_member_symbols(name, dep_ast, public_only);
         }
+        self.settle_collected_private_layouts();
+        self.settle_imported_view_results();
         self.cache_dependency_adoption_traits();
     }
 
@@ -262,6 +271,7 @@ impl TypeChecker {
                     traits: Vec::new(),
                     trait_adoptions: Vec::new(),
                     derives: Vec::new(),
+                    stored_borrows: None,
                     fields: HashMap::new(),
                     field_order: Vec::new(),
                     properties: HashMap::new(),
@@ -280,6 +290,7 @@ impl TypeChecker {
                     traits: Vec::new(),
                     trait_adoptions: Vec::new(),
                     derives: Vec::new(),
+                    stored_borrows: None,
                     fields: HashMap::new(),
                     field_defaults: Box::new(HashMap::new()),
                     field_default_metadata: Box::new(HashMap::new()),
@@ -325,6 +336,7 @@ impl TypeChecker {
                     traits: nt.traits.iter().map(|trait_ref| trait_ref.node.name.clone()).collect(),
                     trait_adoptions: Vec::new(),
                     derives: Vec::new(),
+                    stored_borrows: None,
                     rust_builtin_derives: Vec::new(),
                     derive_list_complete: false,
                     method_aliases: HashMap::new(),
@@ -350,6 +362,7 @@ impl TypeChecker {
                         .collect(),
                     value_enum: None,
                     derives: Vec::new(),
+                    stored_borrows: None,
                     methods: HashMap::new(),
                     method_overloads: HashMap::new(),
                 })),
@@ -414,6 +427,7 @@ impl TypeChecker {
         .entered();
         self.dependency_semantics_pending = false;
         self.constructor_defaults.clear();
+        self.private_storage.clear_dependencies();
         self.dependency_input_contracts.clear();
         self.hash_key_inference.type_params.clear();
         self.transitive_pub_types.clear();
@@ -528,6 +542,7 @@ impl TypeChecker {
         .entered();
         self.dependency_semantics_pending = false;
         self.constructor_defaults.clear();
+        self.private_storage.clear_dependencies();
         self.dependency_input_contracts.clear();
         self.hash_key_inference.type_params.clear();
         self.transitive_pub_types.clear();

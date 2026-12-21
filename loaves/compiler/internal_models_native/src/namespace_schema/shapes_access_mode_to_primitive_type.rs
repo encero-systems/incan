@@ -85,6 +85,11 @@ fn shape_api_class() -> Description {
                 "list<record@520b906148ca>",
             ),
             ModelField::new(b"\xa8\x8f\xe6\xec\x61\x15", "derives", "list<string>"),
+            ModelField::new(
+                b"\x2b\x59\x65\xbf\x72\x73",
+                "stored_borrows",
+                "option<record@468af221f671>",
+            ),
             ModelField::new(b"\xbf\xe5\xd6\x97\x16\x2d", "fields", "list<record@54738c6fe61a>"),
             ModelField::new(b"\x96\xad\xb9\x24\x52\x86", "properties", "list<record@65a8153729b5>"),
             ModelField::new(b"\x3f\x38\x67\x31\x3a\x9d", "methods", "list<record@24cedfeea4a7>"),
@@ -290,6 +295,11 @@ fn shape_api_enum() -> Description {
             ),
             ModelField::new(b"\x3f\x38\x67\x31\x3a\x9d", "methods", "list<record@24cedfeea4a7>"),
             ModelField::new(b"\xa8\x8f\xe6\xec\x61\x15", "derives", "list<string>"),
+            ModelField::new(
+                b"\x2b\x59\x65\xbf\x72\x73",
+                "stored_borrows",
+                "option<record@468af221f671>",
+            ),
         ],
     )
 }
@@ -437,6 +447,11 @@ fn shape_api_model() -> Description {
                 "list<record@520b906148ca>",
             ),
             ModelField::new(b"\xa8\x8f\xe6\xec\x61\x15", "derives", "list<string>"),
+            ModelField::new(
+                b"\x2b\x59\x65\xbf\x72\x73",
+                "stored_borrows",
+                "option<record@468af221f671>",
+            ),
             ModelField::new(b"\xbf\xe5\xd6\x97\x16\x2d", "fields", "list<record@54738c6fe61a>"),
             ModelField::new(b"\x96\xad\xb9\x24\x52\x86", "properties", "list<record@65a8153729b5>"),
             ModelField::new(b"\x3f\x38\x67\x31\x3a\x9d", "methods", "list<record@24cedfeea4a7>"),
@@ -468,6 +483,11 @@ fn shape_api_newtype() -> Description {
                 "list<record@520b906148ca>",
             ),
             ModelField::new(b"\xa8\x8f\xe6\xec\x61\x15", "derives", "list<string>"),
+            ModelField::new(
+                b"\x2b\x59\x65\xbf\x72\x73",
+                "stored_borrows",
+                "option<record@468af221f671>",
+            ),
             ModelField::new(b"\x20\xa5\xde\xab\x29\xa0", "rust_builtin_derives", "list<string>"),
             ModelField::new(b"\xe2\x6e\x78\xf2\x9e\xae", "derive_list_complete", "boolean"),
             ModelField::new(b"\x46\xc9\x03\x9d\x0e\x71", "is_rusttype", "boolean"),
@@ -708,6 +728,11 @@ pub(crate) fn checked_namespace_interface_description(registries: bool) -> Descr
             b"\x6d\x7c\x78\x90\xae\xf6",
             "constructor_defaults",
             "list<tuple<record@28cdd429f7ec,list<option<enum@154e90b7aa31>>>>",
+        ),
+        ModelField::new(
+            b"\xad\xa3\x6c\x1b\xf6\x64",
+            "private_borrows",
+            "map<string,record@468af221f671>",
         ),
         ModelField::new(
             b"\x04\x3a\x98\x79\x96\x75",

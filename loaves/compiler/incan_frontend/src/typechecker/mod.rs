@@ -816,6 +816,8 @@ pub struct TypeChecker {
     /// The graph is immutable after declaration collection. Caching its transitive view-type result prevents every
     /// callable, field and constructor from recursively rescanning the same cyclic declaration closure.
     view_type_cache: RefCell<ownership_contracts::borrow_layouts::BorrowLayoutCache>,
+    /// What the private nominal declarations of this module and its dependencies store.
+    private_storage: ownership_contracts::stored_borrows::PrivateStorage,
     /// Answers about value types, kept while one body's ownership graph is built and absent at any other time.
     graph_type_answers: RefCell<Option<ownership_contracts::type_answers::TypeAnswers>>,
     /// Mutation witness for the current nominal module's declaration binding context.

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use super::canonical_remapping_tests::{body_ir, checker, parse};
 use super::rust_reexport_chain_tests::{TestResult, installed, published_root};
 use crate::loaf_index::LoafIndex;
+use crate::symbols::ResolvedType;
 use crate::test_rows::{MutRow, run_rows};
 use crate::typechecker::{CheckedNamespaceInterface, DependencyInterfacePreparationCache};
 
@@ -944,3 +945,76 @@ const LAZY_LAYOUT_TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::
         },
     },
 ];
+
+/// A compiled Loaf publishes what each type's values store, so a private field decides the loan of a caller there as it
+/// does for a caller in the Loaf itself. The consumer's own type of the private type's name changes nothing.
+#[test]
+fn a_loaf_publishes_the_loans_of_its_private_fields() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let source = r#"enum Source:
+    Of(str)
+    Empty
+
+enum View:
+    Of(Borrowed[Reader])
+    Empty
+
+pub class Reader:
+    pub text: str
+
+pub model Backing:
+    pub length: int
+    source: Source
+
+    @staticmethod
+    pub def of(reader: Borrowed[Reader]) -> Backing:
+        return Backing(length=1, source=Source.Of(reader.text))
+
+pub model Viewing:
+    pub length: int
+    view: View
+
+pub model Box[T, U]:
+    kept: T
+
+    @staticmethod
+    pub def of(value: T, other: U) -> Box[T, U]:
+        return Box(kept=value)
+
+pub def opened(reader: Borrowed[Reader]) -> Backing:
+    return Backing.of(reader)
+
+pub def size(value: Borrowed[Backing]) -> int:
+    return value.length
+
+pub def consume(reader: Owned[Reader]) -> int:
+    return len(reader.text)
+"#;
+    let manifest = published_root("base", source, LoafIndex::default())?;
+    // The checker reads the answer from typed records; the source tool's JSON keeps its published shape.
+    assert!(!String::from_utf8(manifest.source_metadata_json()?)?.contains("stored_borrows"));
+    let base = installed(root.path(), &manifest)?;
+    let loaves = Arc::new(LoafIndex::new([base])?);
+    let consumer = parse(
+        "from pub::base import Backing, Box, Reader, Viewing, consume, opened, size\n\nenum Source:\n    Mine(Borrowed[Reader])\n\nenum View:\n    Mine(int)\n\ndef main() -> int:\n    reader = Reader(text=\"a\")\n    kept = opened(reader)\n    gone = consume(reader)\n    return gone + size(kept)\n",
+    )?;
+    let cache = DependencyInterfacePreparationCache::default();
+    let mut checker = checker("consumer", &loaves, &cache);
+    checker
+        .check_test_program(&consumer)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let named = |name: &str| ResolvedType::Named(name.into());
+    let boxed = |kept, other| ResolvedType::Generic("Box".into(), vec![named(kept), named(other)]);
+    for (ty, stored, holds) in [
+        (named("Backing"), false, false),
+        (named("Viewing"), true, true),
+        (boxed("Viewing", "Backing"), true, true),
+        // A type argument that the values don't store is no part of their layout.
+        (boxed("Backing", "Viewing"), false, true),
+        (boxed("Backing", "Reader"), false, false),
+    ] {
+        assert_eq!(checker.direct_nominal_view_type(&ty), stored, "{ty:?}");
+        assert_eq!(checker.type_holds_borrow(&ty), holds, "{ty:?}");
+    }
+    Ok(())
+}

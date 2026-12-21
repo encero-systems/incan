@@ -392,6 +392,8 @@ pub struct SymbolTable {
     /// The symbols remain inspectable after the temporary view closes, but they must not be exported as declarations
     /// owned by the consumer module even when older collection paths minted a consumer-shaped identity for them.
     dependency_interface_symbol_ids: HashSet<SymbolId>,
+    /// Those of them that name a private declaration while its module is collected, and that no interface retains.
+    withheld_interface_symbol_ids: HashSet<SymbolId>,
     /// Symbols defined through [`Self::define_import_binding`], marked so a later-arriving import-resolution proof
     /// can be attached to exactly the binding it proves (see [`Self::backfill_import_identity`]) and never to an
     /// unrelated same-spelled definition.

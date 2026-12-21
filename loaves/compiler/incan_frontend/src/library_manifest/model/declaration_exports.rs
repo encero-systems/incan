@@ -4,6 +4,7 @@ use super::{
     CanonicalIdentityExport, CanonicalSymbolId, Deserialize, FieldExport, MadePrivateExport, MemberVisibilityExport,
     NewtypePrimitiveConstraint, PropertyExport, ReceiverExport, Serialize, TypeBoundExport, TypeParamExport, TypeRef,
 };
+use crate::ownership_metadata::StoredBorrows;
 
 /// Exported method signature metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,6 +277,9 @@ pub struct ModelExport {
     /// `@derive(...)` names (empty for manifests predating this field).
     #[serde(default)]
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_borrows: Option<StoredBorrows>,
     pub fields: Vec<FieldExport>,
     /// Public computed properties (empty for manifests predating this field).
     #[serde(default)]
@@ -298,6 +302,9 @@ pub struct ClassExport {
     /// `@derive(...)` names (empty for manifests predating this field).
     #[serde(default)]
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_borrows: Option<StoredBorrows>,
     pub fields: Vec<FieldExport>,
     /// Public computed properties (empty for manifests predating this field).
     #[serde(default)]
@@ -355,6 +362,9 @@ pub struct EnumExport {
     /// `@derive(...)` names (empty for manifests predating this field).
     #[serde(default)]
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_borrows: Option<StoredBorrows>,
 }
 
 /// Exported backing type for a value enum.
@@ -408,6 +418,9 @@ pub struct NewtypeExport {
     /// Source-level `@derive(...)` names declared by this newtype.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_borrows: Option<StoredBorrows>,
     /// Builtin derives selected by the declaring module's Rust derive checker.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rust_builtin_derives: Vec<String>,

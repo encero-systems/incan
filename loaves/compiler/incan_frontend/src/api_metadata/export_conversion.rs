@@ -85,6 +85,7 @@ pub fn model_export_from_api(model: &ApiModel) -> ModelExport {
         traits: model.traits.clone(),
         trait_adoptions: model.trait_adoptions.clone(),
         derives: model.derives.clone(),
+        stored_borrows: model.stored_borrows.clone(),
         fields: model.fields.clone(),
         properties: model.properties.iter().map(property_export_from_api).collect(),
         methods: model.methods.iter().map(method_export_from_api).collect(),
@@ -100,6 +101,7 @@ pub fn class_export_from_api(class: &ApiClass) -> ClassExport {
         traits: class.traits.clone(),
         trait_adoptions: class.trait_adoptions.clone(),
         derives: class.derives.clone(),
+        stored_borrows: class.stored_borrows.clone(),
         fields: class.fields.clone(),
         properties: class.properties.iter().map(property_export_from_api).collect(),
         methods: class.methods.iter().map(method_export_from_api).collect(),
@@ -154,6 +156,7 @@ pub fn enum_export_from_api(enum_decl: &ApiEnum) -> EnumExport {
             .collect(),
         methods: enum_decl.methods.iter().map(method_export_from_api).collect(),
         derives: enum_decl.derives.clone(),
+        stored_borrows: enum_decl.stored_borrows.clone(),
     }
 }
 
@@ -165,6 +168,7 @@ pub fn newtype_export_from_api(newtype: &ApiNewtype) -> NewtypeExport {
         traits: newtype.traits.clone(),
         trait_adoptions: newtype.trait_adoptions.clone(),
         derives: newtype.derives.clone(),
+        stored_borrows: newtype.stored_borrows.clone(),
         rust_builtin_derives: newtype.rust_builtin_derives.clone(),
         derive_list_complete: newtype.derive_list_complete,
         is_rusttype: newtype.is_rusttype,

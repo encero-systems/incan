@@ -47,6 +47,7 @@ mod partial_defaults;
 mod public_namespaces;
 mod type_names;
 
+use crate::ownership_metadata::StoredBorrows;
 pub(crate) use checked_collection::collect_checked_namespace_api;
 pub use checked_collection::{collect_checked_api_alias_metadata, collect_checked_api_metadata};
 use declaration_builders::{
@@ -200,6 +201,17 @@ impl ApiDeclaration {
             Self::Partial(item) => &item.name,
         }
     }
+
+    /// The slot of what a nominal declaration's values store; `None` for every other declaration.
+    pub(crate) fn stored_borrows_mut(&mut self) -> Option<&mut Option<StoredBorrows>> {
+        match self {
+            Self::Model(item) => Some(&mut item.stored_borrows),
+            Self::Class(item) => Some(&mut item.stored_borrows),
+            Self::Enum(item) => Some(&mut item.stored_borrows),
+            Self::Newtype(item) => Some(&mut item.stored_borrows),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -241,6 +253,9 @@ pub struct ApiModel {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trait_adoptions: Vec<TypeBoundExport>,
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_borrows: Option<StoredBorrows>,
     pub fields: Vec<FieldExport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub properties: Vec<ApiProperty>,
@@ -261,6 +276,9 @@ pub struct ApiClass {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trait_adoptions: Vec<TypeBoundExport>,
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_borrows: Option<StoredBorrows>,
     pub fields: Vec<FieldExport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub properties: Vec<ApiProperty>,
@@ -310,6 +328,9 @@ pub struct ApiEnum {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<ApiMethod>,
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_borrows: Option<StoredBorrows>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -344,6 +365,9 @@ pub struct ApiNewtype {
     /// Source-level `@derive(...)` names declared by this newtype.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, private storage included. `None` before the declaring module is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_borrows: Option<StoredBorrows>,
     /// Builtin derives selected by the declaring module's Rust derive checker.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rust_builtin_derives: Vec<String>,

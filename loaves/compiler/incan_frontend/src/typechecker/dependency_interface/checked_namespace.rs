@@ -66,6 +66,8 @@ pub struct CheckedNamespaceInterface {
         CanonicalSymbolId,
         Vec<Option<ownership_contracts::defaults::DefaultValue>>,
     )>,
+    /// What its private nominal declarations store, by carrier key.
+    private_borrows: Arc<std::collections::BTreeMap<String, crate::ownership_metadata::StoredBorrows>>,
     nominal_scope: Arc<std::collections::BTreeMap<String, CanonicalSymbolId>>,
     /// Keys in the lexical scope the completed provider actually admitted for consumer Body IR.
     provider_carriers: Option<Vec<String>>,
@@ -90,7 +92,7 @@ struct NamespaceCompiledType {
 
 impl CheckedNamespaceInterface {
     /// Schema of the compiler-owned checked declaration root and its identity projection.
-    pub const SCHEMA: u32 = 12;
+    pub const SCHEMA: u32 = 13;
 
     /// Capture one complete installable public namespace from an accepted editable module.
     ///
@@ -190,6 +192,7 @@ impl CheckedNamespaceInterface {
         let retained = Self {
             schema: Self::SCHEMA,
             constructor_defaults,
+            private_borrows: Arc::clone(&checker.private_storage.own),
             module_name: module_name.to_owned(),
             module_path: module_path.to_vec(),
             api,
@@ -447,6 +450,7 @@ impl CheckedNamespaceInterface {
             // This branch already recovered the same facts in each projected API method.
             method_read_decorators: None,
             constructor_defaults: Arc::new(self.constructor_defaults.iter().cloned().collect()),
+            private_borrows: Arc::clone(&self.private_borrows),
             member_reexports: Arc::new(reexports),
             body_ir_pub_reexports: Arc::default(),
             direct_member_partial_projections: Arc::default(),

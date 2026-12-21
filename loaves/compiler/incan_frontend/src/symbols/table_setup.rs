@@ -28,6 +28,7 @@ impl SymbolTable {
             minting_builtins: false,
             dependency_interface_bindings: None,
             dependency_interface_symbol_ids: HashSet::new(),
+            withheld_interface_symbol_ids: HashSet::new(),
             import_bindings: HashSet::new(),
             import_binding_paths: HashMap::new(),
             binding_keys: HashMap::new(),

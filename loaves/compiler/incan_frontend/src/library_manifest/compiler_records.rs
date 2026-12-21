@@ -231,11 +231,20 @@ impl LibraryManifest {
     }
 
     /// Project the checked source tool's metadata and parser registration without writing a library type manifest.
+    ///
+    /// What a type's values store is a fact for the checker, which reads it from the typed records only.
     pub fn source_metadata_json(&self) -> Result<Vec<u8>, LibraryManifestError> {
+        let mut contract_metadata = self.contract_metadata.clone();
+        let modules = contract_metadata.api.iter_mut().flat_map(|api| &mut api.modules);
+        for declaration in modules.flat_map(|module| &mut module.declarations) {
+            if let Some(stored) = declaration.stored_borrows_mut() {
+                *stored = None;
+            }
+        }
         let mut data = Map::new();
         data.insert(
             "contract_metadata".into(),
-            serde_json::to_value(&self.contract_metadata)
+            serde_json::to_value(&contract_metadata)
                 .map_err(|error| LibraryManifestError::Serialize(error.to_string()))?,
         );
         if let Some(vocab) = &self.vocab {
