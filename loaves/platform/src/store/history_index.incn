@@ -47,6 +47,59 @@ pub class HistoryCursor:
         return Ok(None)
 
 
+pub model RetainedGeneration:
+    """One retained generation and every view whose history selects it."""
+
+    pub generation: int
+    pub digest: str
+    pub views: list[str]
+
+
+pub class RetainedGenerations:
+    """
+    Merge the ordered histories of all views by generation, holding one revision of each view. A commit of several views
+    retains one generation for all of them, so its manifest is decoded once for the whole group.
+    """
+
+    names: list[str] = []
+    histories: list[HistoryCursor] = []
+    waiting: list[Option[HistoricalRevision]] = []
+
+    @staticmethod
+    pub def open(
+        root: StorePath, histories: Borrowed[dict[str, ViewHistory]],
+    ) -> Result[RetainedGenerations, StoreError]:
+        """Read the oldest retained revision of every view."""
+        mut merged = RetainedGenerations()
+        for name in sorted([name for name in histories.keys()]):
+            state = histories[name].clone()
+            mut cursor = HistoryCursor.open(root, state.index_root, state.previous)
+            merged.waiting.append(cursor.next()?)
+            merged.histories.append(cursor)
+            merged.names.append(name)
+        return Ok(merged)
+
+    pub def next(mut self) -> Result[Option[RetainedGeneration], StoreError]:
+        """Return the oldest waiting generation, and advance only the views that select it."""
+        mut oldest: Option[HistoricalRevision] = None
+        for position in range(len(self.waiting)):
+            if let Some(revision) = self.waiting[position].clone():
+                earlier = match oldest:
+                    None => true
+                    Some(found) => revision.generation < found.generation
+                if earlier:
+                    oldest = Some(revision)
+        if let Some(selected) = oldest:
+            mut views: list[str] = []
+            for position in range(len(self.names)):
+                if let Some(revision) = self.waiting[position].clone():
+                    if revision.generation == selected.generation and revision.digest == selected.digest:
+                        views.append(self.names[position])
+                        self.waiting[position] = self.histories[position].next()?
+            return Ok(Some(RetainedGeneration(generation=selected.generation, digest=selected.digest, views=views)))
+        return Ok(None)
+
+
 pub def historical_revision(
     root: StorePath, index_root: str, legacy: list[HistoricalRevision], revision: int,
 ) -> Result[Option[HistoricalRevision], StoreError]:

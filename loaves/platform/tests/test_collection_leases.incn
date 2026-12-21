@@ -18,7 +18,7 @@ from loaf.store.disk import root as disk_root
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, observe_work
 from loaf.store.historical_views import historical_view
-from loaf.store.history import set_history
+from loaf.store.history import acquire_revision, current_revision, set_history
 from loaf.store.history_policy import HistoryPolicy
 from loaf.store.index import Location
 from loaf.store.memory import root as memory_root
@@ -252,6 +252,37 @@ pub def test_collection_reads_one_manifest_for_its_live_views() -> Result[None, 
     renewed = store_result(claim(root, "active producer"))?
     assert entry.is_file(), "the next claimant could not register again"
     drop(renewed)
+    return Ok(None)
+
+
+pub def test_collection_decodes_a_generation_once_for_all_views_that_retain_it() -> Result[None, str]:
+    """Collect a store whose views keep the same earlier generations, and read each of those generations afterwards."""
+    root = memory_root().managed()
+    names = ["first", "second", "third"]
+    policy = HistoryPolicy(expire_after=Some(Duration.seconds(0)), keep_last=8)
+    for name in names:
+        _ = store_result(commit(put(begin(store_result(snapshot(root, name))?), "key", b"initial")))?
+        store_result(set_history(root, name, policy))?
+    for edition in range(4):
+        group = [
+            put(begin(store_result(snapshot(root, name))?), "key", str(edition).encode("utf-8")) for name in names
+        ]
+        _ = store_result(commit_group(group))?
+
+    reads = {}
+    observe_work(WorkObserver(start=Some(start_observation), finish=Some(count_manifest)))
+    collected = collect_layouts(root)
+    observe_work(WorkObserver())
+    _ = store_result(collected)?
+    # Collection also reads the manifests that it removes, to name the revisions that leave with them.
+    retained = [path for path in reads.keys() if root.at(path).is_file()]
+    repeated = [path for path in retained if reads[path] != 1]
+    assert repeated == [], f"collection decoded a retained generation again: {repeated}"
+    assert len(retained) == 5, f"the store keeps its current and four earlier generations, not {retained}"
+    for name in names:
+        latest = current_revision(store_result(snapshot(root, name))?)
+        prior = store_result(acquire_revision(root, name, latest - 1, policy))?
+        assert store_result(get(prior, "key"))? == Some(b"2"), f"collection lost the history of {name}"
     return Ok(None)
 
 
