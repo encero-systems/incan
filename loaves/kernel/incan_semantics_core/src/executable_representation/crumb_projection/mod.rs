@@ -38,9 +38,9 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-    /// Body records share their nested checked values within the same independently readable range.
+    /// Body records and their catalog share nested checked values within the same independently readable range.
     fn shares_values(self) -> bool {
-        matches!(self, Self::Declaration | Self::CheckedBody)
+        matches!(self, Self::Declaration | Self::CheckedBody | Self::BodyCatalog)
     }
 
     /// Register the selector and model path for each compiler-owned executable value.
@@ -48,8 +48,8 @@ impl Kind {
         match self {
             Self::Index => (b"exindx\0", "compiler.library.executable-index/1"),
             Self::Declaration => (b"exdecl\0", "compiler.library.executable-declaration/2"),
-            Self::CheckedBody => (b"exbody\0", "compiler.library.checked-body/2"),
-            Self::BodyCatalog => (b"excat_\0", "compiler.library.checked-body-catalog/1"),
+            Self::CheckedBody => (b"exbody\0", "compiler.library.checked-body/3"),
+            Self::BodyCatalog => (b"excat_\0", "compiler.library.checked-body-catalog/2"),
             Self::Module => (b"exmodu\0", "compiler.library.checked-module/1"),
             Self::NativeDeclarations => (b"exnatd\0", "compiler.native-receipt.checked-declarations/1"),
         }

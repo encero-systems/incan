@@ -1,13 +1,15 @@
 //! Wire addresses for checked callables behind the independently readable declaration surface.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io::Write;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::CompilerNodeId;
-use crate::body_ir::{BodyIrModule, StaticInitializer};
+use crate::body_ir::{BodyIrModule, IdentityScope, SharedIdentities, StaticInitializer};
 
 use super::crumb_projection::{self, Kind};
 use super::{BTreeMap, Body, CanonicalSymbolId, ExecutableRepresentationError, malformed, surface_build::owned_by};
@@ -183,18 +185,154 @@ impl<'a> CheckedBodies<'a> {
         if bodies.is_empty() && self.projected.is_empty() {
             return Ok(0);
         }
-        let mut catalog = BTreeMap::new();
+        let mut scopes = NameScopes::default();
+        let mut frames = BTreeMap::new();
         for (identity, body) in bodies {
-            let entry = match self.projected.remove(identity) {
-                Some(range) => (range, true),
+            let frame = match self.projected.remove(identity) {
+                Some(range) => CatalogFrame { range, scope: None },
                 None => {
-                    let encoded = crumb_projection::write(Kind::CheckedBody, body)?;
-                    (self.archive.append(&encoded)?, false)
+                    let scope = scopes.position(&body.named_type_identities)?;
+                    let unscoped = Body {
+                        named_type_identities: SharedIdentities::default(),
+                        ..body.clone()
+                    };
+                    let encoded = crumb_projection::write(Kind::CheckedBody, &unscoped)?;
+                    let range = self.archive.append(&encoded)?;
+                    CatalogFrame {
+                        range,
+                        scope: Some(scope),
+                    }
                 }
             };
-            catalog.insert(identity, entry);
+            frames.insert(Cow::Borrowed(identity), frame);
         }
-        self.archive.finish(catalog)
+        self.archive.finish(&BodyCatalog {
+            names: scopes.names,
+            scopes: scopes.scopes,
+            frames,
+        })
+    }
+}
+
+/// A name that a checked scope binds, with the type it names.
+type ScopeName<'a> = (Cow<'a, str>, Cow<'a, CanonicalSymbolId>);
+
+/// The archive's footer. The bodies of a module share its checked name scope, so the footer holds each distinct name
+/// and each distinct scope once, and a frame refers to its scope by position.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct BodyCatalog<'a> {
+    /// Every name that a scope of the archive binds.
+    names: Vec<ScopeName<'a>>,
+    /// Every scope, as the subset of `names` it binds.
+    scopes: Vec<NameSubset>,
+    /// Every checked callable.
+    pub(super) frames: BTreeMap<Cow<'a, CanonicalSymbolId>, CatalogFrame>,
+}
+
+#[cfg(test)]
+impl BodyCatalog<'_> {
+    /// The bindings of the scope at a position.
+    pub(super) fn scope(&self, position: u32) -> Option<BTreeMap<String, CanonicalSymbolId>> {
+        let NameSubset(members) = self.scopes.get(usize::try_from(position).ok()?)?;
+        let selected = |row: &usize| members.get(row / 8).is_some_and(|byte| byte & (1 << (row % 8)) != 0);
+        let names = (0..self.names.len()).filter(selected).map(|row| &self.names[row]);
+        Some(
+            names
+                .map(|(name, identity)| (name.clone().into_owned(), identity.clone().into_owned()))
+                .collect(),
+        )
+    }
+}
+
+/// One checked callable's address, and the position of its name scope unless an audited projection carries its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct CatalogFrame {
+    pub(super) range: PublishedBodyRange,
+    pub(super) scope: Option<u32>,
+}
+
+/// The catalog names that one scope binds: a bit for each position up to the last one it binds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+struct NameSubset(Vec<u8>);
+
+impl NameSubset {
+    /// Add the name at a position.
+    fn insert(&mut self, position: usize) {
+        let byte = position / 8;
+        if self.0.len() <= byte {
+            self.0.resize(byte + 1, 0);
+        }
+        self.0[byte] |= 1 << (position % 8);
+    }
+}
+
+impl Serialize for NameSubset {
+    /// Write the bits as one binary value.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for NameSubset {
+    /// Read the binary value back.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Bits;
+        impl serde::de::Visitor<'_> for Bits {
+            type Value = NameSubset;
+
+            /// Name the value a refusal expected.
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("the binary subset of a checked name scope")
+            }
+
+            /// Keep the bits as written.
+            fn visit_bytes<E: serde::de::Error>(self, bits: &[u8]) -> Result<NameSubset, E> {
+                Ok(NameSubset(bits.to_vec()))
+            }
+        }
+        deserializer.deserialize_bytes(Bits)
+    }
+}
+
+/// The name scopes of an archive, placed in the order its frames first refer to them.
+#[derive(Default)]
+struct NameScopes<'a> {
+    names: Vec<ScopeName<'a>>,
+    scopes: Vec<NameSubset>,
+    placed_names: HashMap<(&'a str, &'a CanonicalSymbolId), usize>,
+    placed_scopes: HashMap<NameSubset, u32>,
+    /// The scopes that several frames hold by one shared handle, which are read once.
+    shared: HashMap<*const IdentityScope, u32>,
+}
+
+impl<'a> NameScopes<'a> {
+    /// The position of a frame's scope. A scope or name that no earlier frame has is placed.
+    fn position(&mut self, scope: &'a SharedIdentities) -> Result<u32, ExecutableRepresentationError> {
+        let handle = Arc::as_ptr(scope);
+        if let Some(&position) = self.shared.get(&handle) {
+            return Ok(position);
+        }
+        let mut subset = NameSubset::default();
+        for (name, identity) in scope.iter() {
+            let next = self.names.len();
+            let position = *self.placed_names.entry((name, identity)).or_insert(next);
+            if position == next {
+                self.names.push((Cow::Borrowed(name), Cow::Borrowed(identity)));
+            }
+            subset.insert(position);
+        }
+        let position = match self.placed_scopes.get(&subset) {
+            Some(&position) => position,
+            None => {
+                let position =
+                    u32::try_from(self.scopes.len()).map_err(|_| malformed("too many checked name scopes"))?;
+                self.scopes.push(subset.clone());
+                self.placed_scopes.insert(subset, position);
+                position
+            }
+        };
+        self.shared.insert(handle, position);
+        Ok(position)
     }
 }
 
@@ -234,11 +372,8 @@ impl<'a> BodyArchive<'a> {
     }
 
     /// Write the trailing catalog, flush the completed archive and return how many bodies it holds.
-    fn finish(
-        self,
-        catalog: BTreeMap<&CanonicalSymbolId, (PublishedBodyRange, bool)>,
-    ) -> Result<usize, ExecutableRepresentationError> {
-        let catalog = crumb_projection::write(Kind::BodyCatalog, &catalog)?;
+    fn finish(self, catalog: &BodyCatalog<'_>) -> Result<usize, ExecutableRepresentationError> {
+        let catalog = crumb_projection::write(Kind::BodyCatalog, catalog)?;
         self.writer.write_all(&catalog).map_err(archive_io)?;
         self.writer
             .write_all(&wire_length(catalog.len())?.to_le_bytes())

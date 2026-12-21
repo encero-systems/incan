@@ -2,13 +2,15 @@
 
 use std::sync::Arc;
 
+use super::super::checked_bodies::{BodyCatalog, CatalogFrame};
 use super::super::crumb_projection::{self, Kind};
 use super::{
-    BTreeSet, Body, CallableParam, CallableParamDefault, CanonicalSymbolId, CompilerNodeId, CoverageReason,
+    BTreeMap, BTreeSet, Body, CallableParam, CallableParamDefault, CanonicalSymbolId, CompilerNodeId, CoverageReason,
     DeclarationCoverage, EXECUTABLE_REPRESENTATION_VERSION, ExecutableDeclaration, ExecutableRepresentationError,
     HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind, Statement, StatementKind, SurfaceReader,
     SymbolOrigin, body, call, decode_module, identity, module, publication, publish, require_supported_version,
 };
+use crate::body_ir::IdentityScope;
 use crate::test_rows::{SourceMutRow, run_source_mut_rows};
 
 /// Methods and getters retain their checked receiver identities and erase ordinary local identities.
@@ -258,15 +260,19 @@ fn only_reached_statics_expose_native_accessors() -> Result<(), Box<dyn std::err
     Ok(())
 }
 
-/// An implementation catalog includes private and ordinary compiled callables, sharing equal values within each frame.
+/// An implementation catalog includes private and ordinary compiled callables. Equal values are shared within each
+/// frame, and the frames of a module refer to one name scope in the catalog.
 #[test]
 fn publishes_every_owned_body() -> Result<(), Box<dyn std::error::Error>> {
     use sha2::{Digest, Sha256};
 
     let mut compiled = body("compiled", 1);
     compiled.type_parameters.clear();
-    let private = body("private", 2);
-    let module = module(vec![compiled, private]);
+    let mut private = body("private", 2);
+    let names = BTreeMap::from([("Provider".to_owned(), identity("Provider", 17))]);
+    compiled.named_type_identities = IdentityScope::share(names.clone());
+    private.named_type_identities = IdentityScope::share(names);
+    let module = module(vec![compiled, private, body("nameless", 3)]);
     let public = std::collections::BTreeSet::from([identity("compiled", 1)]);
     let prepared = super::super::prepare_surface(
         std::slice::from_ref(&module),
@@ -281,20 +287,23 @@ fn publishes_every_owned_body() -> Result<(), Box<dyn std::error::Error>> {
     let catalog_end = contents.len();
     let catalog_footer: [u8; 8] = contents[catalog_end - 8..catalog_end].try_into()?;
     let catalog_start = catalog_end - 8 - usize::try_from(u64::from_le_bytes(catalog_footer))?;
-    let catalog: std::collections::BTreeMap<CanonicalSymbolId, (super::super::PublishedBodyRange, bool)> =
+    let catalog: BodyCatalog<'_> =
         crumb_projection::read(Kind::BodyCatalog, &contents[catalog_start..catalog_end - 8])?;
-    assert_eq!(catalog.len(), module.bodies.len());
+    assert_eq!(catalog.frames.len(), module.bodies.len());
+    assert_eq!(contents.windows(8).filter(|text| text == b"Provider").count(), 1);
     for expected in &module.bodies {
         let identity = expected.canonical.as_ref().ok_or("test body has no checked identity")?;
-        let (range, projected) = catalog.get(identity).ok_or("checked body missing")?;
-        assert!(!projected);
+        let CatalogFrame { range, scope } = catalog.frames.get(identity).ok_or("checked body missing")?;
         let start = usize::try_from(range.offset)?;
         let end = start + usize::try_from(range.length)?;
         assert_eq!(expected.name, identity.declaration_name);
         assert_eq!(expected.span, identity.declaration_span);
         crumb_projection::assert_distinct_body_slots(&contents[start..end], &expected.name)?;
         assert_eq!(range.digest, <[u8; 32]>::from(Sha256::digest(&contents[start..end])));
-        let actual: Body = crumb_projection::read(Kind::CheckedBody, &contents[start..end])?;
+        let mut actual: Body = crumb_projection::read(Kind::CheckedBody, &contents[start..end])?;
+        assert!(actual.named_type_identities.is_empty());
+        let scope = scope.ok_or("checked body has no name scope")?;
+        actual.named_type_identities = IdentityScope::share(catalog.scope(scope).ok_or("name scope missing")?);
         assert_eq!(&actual, expected);
     }
     assert_eq!(prepared.encoded_bodies, module.bodies.len());
