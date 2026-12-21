@@ -17,6 +17,7 @@ from engine_channel import Channel, Envelope
 from engine_faults import FaultBoundary, fault_at
 from engine_endpoint import (
     HANDSHAKE_SECONDS,
+    STARTUP_SECONDS,
     endpoint,
     owner_uid,
     record_endpoint,
@@ -126,14 +127,14 @@ pub def serve(arguments: list[str]) -> Result[None, Refusal]:
         compiler_generation=arguments[COMPILER_GENERATION_ARGUMENT],
         uid=uid,
     )
-    if not positive_seconds(arguments[IDLE_SECONDS_ARGUMENT]):
-        return Err(transport("engine idle timeout must be positive seconds"))
+    if not whole_seconds(arguments[IDLE_SECONDS_ARGUMENT]):
+        return Err(transport("engine idle timeout must be whole seconds"))
     return serve_at(root, identity, int(arguments[IDLE_SECONDS_ARGUMENT]))
 
 
-def positive_seconds(text: str) -> bool:
-    """Whether `text` spells a positive whole number of seconds in at most nine digits."""
-    return text != "" and len(text) <= 9 and digits_only(text) and int(text) >= 1
+def whole_seconds(text: str) -> bool:
+    """Whether `text` spells seconds in at most nine digits. An engine given zero ends with its last client."""
+    return text != "" and len(text) <= 9 and digits_only(text)
 
 
 pub def serve_at(root: Path, identity: Identity, idle: int = 600) -> Result[None, Refusal]:
@@ -258,6 +259,8 @@ class Coordinator:
     now: int = 0
     # While set, the listener is left out of the wait set until this time.
     accept_after: Option[int] = None
+    # Whether a client has reached this engine. Until then its starter is still connecting.
+    reached: bool = false
 
     @staticmethod
     pub def run(mut listener: Listener, state: ServiceState, records: str, idle: int) -> Result[None, Refusal]:
@@ -289,6 +292,7 @@ class Coordinator:
             now = self.now.clone()
             self.poll_listener(listener, greetings)?
             greetings = greet_ready(greetings, self.clients, self.sessions, self.state, entropy, now)
+            self.reached = self.reached or len(self.clients) > 0
             self.poll_clients()
             # 2. A completed request releases its scheduling key, independently of its scoped reader lease.
             self.poll_slots()
@@ -301,7 +305,8 @@ class Coordinator:
             self.state.workers = len([slot for slot in self.slots if slot.active is not None or slot.closed])
             if self.state.stopping and self.state.workers == 0:
                 return Ok(None)
-            if self.state.exits(now, idle * 1000):
+            idle_ms = self.idle_ms(idle)
+            if self.state.exits(now, idle_ms):
                 if self.state.draining:
                     state = self.state
                     trace(
@@ -309,7 +314,16 @@ class Coordinator:
                         f"readers={len(state.pins)} requests={len(state.interests)}",
                     )
                 return Ok(None)
-            self.wait_for_work(listener, greetings, idle * 1000)?
+            self.wait_for_work(listener, greetings, idle_ms)?
+
+    def idle_ms(self, idle: int) -> int:
+        """
+        How long this engine waits without work: `idle` seconds, or the time its starter may take to connect when that
+        is longer and no client has reached it yet.
+        """
+        if self.reached:
+            return idle * 1000
+        return max([idle, STARTUP_SECONDS]) * 1000
 
     def tick(mut self) -> None:
         """Advance the turn's clock."""
