@@ -4,6 +4,8 @@ version = "0.6.0-dev.16"
 
 [project.scripts]
 main = "src/main.incn"
+# The native support helper, built beside the Oven so both programs link this project's shared library.
+toolchain-native = "src/toolchain_native.incn"
 
 [dependencies]
 incan_loaf_names = { loaf = "incan_loaf_names", path = "../../loaves/kernel/incan_loaf_names" }

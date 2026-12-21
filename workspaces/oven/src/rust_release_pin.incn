@@ -1,0 +1,11 @@
+"""The Rust release and components used to build, install, and qualify Incan."""
+
+# The CI bootstrap reads these declarations before an Incan command is available.
+pub const RUST_RELEASE: str = "1.98.0"
+pub const RUST_DRIVER_COMPONENT: str = "rustc-dev"
+pub const RUST_LINT_COMPONENT: str = "clippy"
+
+
+pub def rust_install_command() -> str:
+    """Provision the component required by every installed compiler."""
+    return f"rustup toolchain install {RUST_RELEASE} --profile minimal --component {RUST_DRIVER_COMPONENT}"

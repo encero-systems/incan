@@ -1,7 +1,9 @@
 """A home relink owns its transient registry publisher directories."""
 
+from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from check_support import io_result, make_directory, read, write
+from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
+from release_registry_index import RegistryIndexPins
 from release_registry_supply import clear_relink_registry_scratch
 
 
@@ -25,3 +27,28 @@ def test_relink_clears_its_registry_scratch_before_staging_and_after_use() -> Re
     assert not scratch.exists()
     assert read(archives.joinpath("archive"))? == "authenticated source archive"
     return clear_relink_registry_scratch(lane)
+
+
+def test_staged_registry_rows_supply_alternatives_and_exact_archive_revisions() -> Result[None, str]:
+    """Both staged-index consumers use the admitted versions and preserve their own selection rules."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    make_directory(root.joinpath("index/example"))?
+    write(root.joinpath("index/example/app"), """{"vers":"1.0.0","cksum":"app","yanked":false,
+"adopted":{"revision":2},"deps":[{"loaf":"example/lib","req":"^1"}]}""".replace("\n", ""))?
+    write(root.joinpath("index/example/lib"), """{"vers":"1.1.0","cksum":"first","yanked":false,"deps":[]}
+{"vers":"1.2.0","cksum":"second","yanked":false,"adopted":{"revision":3},"deps":[]}
+{"vers":"1.3.0","cksum":"withdrawn","yanked":true,"adopted":{"revision":1},"deps":[]}
+""")?
+    pins = RegistryIndexPins.read(json_result(JsonValue.parse("""{
+"source_archives":{"example/app":{"1.0.0":{"revision":"1"}},
+                   "example/lib":{"1.2.0":{"revision":"3"},"1.3.0":{"revision":"1"}}},
+"checksums":{"example/app":{"1.0.0":"app"},"example/lib":{"1.1.0":"first","1.2.0":"second","1.3.0":"withdrawn"}}
+}"""))?)?
+    selected, sources = pins.select(root, "fixture-issuer")?
+    assert len(selected.alternatives["example/app@1.0.0"]) == 1
+    candidates = required_items(sources, "candidates")?
+    assert len(candidates) == 1
+    assert required_text(candidates[0], "version")? == "1.2.0"
+    assert required_text(candidates[0], "checksum")? == "second"
+    return Ok(None)

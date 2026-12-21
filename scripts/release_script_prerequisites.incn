@@ -1,5 +1,6 @@
 """Check the installed tools, checkout inputs and host capabilities named by the release-script inventory."""
 
+from rust_release_pin import RUST_RELEASE
 from rust::std::env::consts import OS
 from rust::std::fs import metadata
 from rust::std::os::unix::fs import PermissionsExt
@@ -9,13 +10,9 @@ from std.fs import Path
 from pub::incan_platform.probes import process_table
 from pub::incan_platform.rust_std_dispatch import darwin_std_member
 from release_helpers import command_text, manifest_string, read_json
-from release_support import process_identities
+from release_processes import process_identities
 from release_support import verification_toolchain
 from rust_std_dispatch import require_rust_std_dispatch
-
-# The same stock Rust that the Darwin dispatcher fixture uses to build its independent comparison.
-pub const DISPATCH_FIXTURE_RUST: str = "1.98.0"
-
 
 pub model PrerequisiteCheck:
     """Resolve declarations against the exact checkout, candidate launcher and PATH the gate gives its children."""
@@ -97,7 +94,7 @@ def require_gnu_timeout(search: str) -> Result[str, str]:
 def require_rustup_sysroot(search: str) -> Result[str, str]:
     """Check the pinned stock Rust compiler and dylib used by the independent Darwin fixture."""
     rustup = require_executable("rustup", search)?
-    sysroot = Path(command_text(rustup, ["run", DISPATCH_FIXTURE_RUST, "rustc", "--print", "sysroot"])?.strip())
+    sysroot = Path(command_text(rustup, ["run", RUST_RELEASE, "rustc", "--print", "sysroot"])?.strip())
     _ = require_executable(sysroot.joinpath("bin/rustc").0, search)?
     _ = darwin_std_member(sysroot.0)?
     return Ok(sysroot.0)

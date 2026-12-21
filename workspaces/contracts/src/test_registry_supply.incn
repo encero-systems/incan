@@ -181,4 +181,6 @@ def optional_dependencies(fields: Dict[str, TomlValue]) -> Result[set[str], str]
 
 def toml[T](result: Result[T, TomlError]) -> Result[T, str]:
     """Preserve the TOML parser's diagnostic for the manifest owner."""
-    return result.map_err((error) => error.message())
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

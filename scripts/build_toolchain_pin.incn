@@ -12,6 +12,7 @@ from std.primitives.crumb import read_comic_text
 from std.primitives.crumb.identity import member_identity
 from std.primitives.crumb.types import AbsentPolicy, FieldShape, NominalKind, ScalarKind, TypeNode
 from std.primitives.crumb.values import Metadata, Value, ValueField
+from check_support import crumb_result
 
 pub const PIN_FILE: str = "build-toolchain.comic"
 pub const PIN_TYPE: str = "incan.BuildToolchain"
@@ -56,9 +57,7 @@ pub def target_field(target: str) -> str:
 
 def budget() -> Result[Budget, str]:
     """A fresh budget for one read or print of the pin."""
-    return Budget
-        .create(bytes=BUDGET_BYTES, elements=BUDGET_ELEMENTS, depth=BUDGET_DEPTH)
-        .map_err((error) => error.message())
+    return crumb_result(Budget.create(bytes=BUDGET_BYTES, elements=BUDGET_ELEMENTS, depth=BUDGET_DEPTH))
 
 
 def pin_fields(pin: BuildToolchainPin) -> Result[list[tuple[str, str]], str]:
@@ -83,7 +82,7 @@ def pin_description(names: list[str], mut work: Budget) -> Result[TextDescriptio
     """Describe the exact typed fields present in this pin."""
     mut fields: list[FieldShape] = []
     for name in names:
-        identity = member_identity(name, work).map_err((error) => error.message())?
+        identity = crumb_result(member_identity(name, work))?
         fields.append(
             FieldShape(
                 identity=identity,
@@ -124,7 +123,7 @@ pub def pin_text(pin: BuildToolchainPin) -> Result[str, str]:
         value=Value.Record(values),
     )
     document = TextDocument(descriptions=[description], values=[root])
-    context = TextContext.core(work).map_err((error) => error.message())?
+    context = crumb_result(TextContext.core(work))?
     printed = print_comic(document, context, work).map_err((error) => f"cannot print {PIN_FILE}: {error.message()}")?
     return printed.decode("utf-8").map_err((error) => str(error))
 
@@ -139,7 +138,7 @@ pub def read_pin(text: str) -> Result[BuildToolchainPin, str]:
     """
     # 1. One description, one value.
     mut work = budget()?
-    context = TextContext.core(work).map_err((error) => error.message())?
+    context = crumb_result(TextContext.core(work))?
     document = read_comic_text(text, context, work).map_err((error) => f"cannot read {PIN_FILE}: {error.message()}")?
     if len(document.descriptions) != 1 or document.descriptions[0].path != PIN_TYPE or len(document.values) != 1:
         return Err(f"{PIN_FILE} must hold exactly one {PIN_TYPE} description and one value")

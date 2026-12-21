@@ -1,16 +1,21 @@
 """Own the release's overlapping reference census and the final handoff from the seed home."""
 
 from rust::std::env import current_exe
+from rust::std::time import Instant
 from std.fs import Path
 from check_support import io_result, write
-from reference_cache import reference_cache_root
+from reference_cache import (
+    CensusOrigin, CensusSnapshot, census_entry, census_inputs, reference_cache_root, store_census,
+)
 from relink_seed_standard import SEED_STANDARD_SOURCE
 from release_helpers import reclaim_release_scratch
-from release_receipts import phase
+from release_receipts import REFERENCE_ORIGIN, phase
 from release_residents import ReleaseResidents
 from release_run import ReleasePaths, ReleaseRun, release_step
 from release_support import (
     BackgroundStep,
+    BaselineReport,
+    seed_toolchain_directory,
     append_timing,
     append_timing_file,
     cancel_background_step,
@@ -24,6 +29,13 @@ pub const SEED_BRIDGE_SOURCE: str = "seed-bridge-source"
 pub const SEED_TOOL_SOURCE: str = "seed-tool-source"
 
 
+pub model ReferenceWorker:
+    """The background census child and the cache entry selected by its parent."""
+
+    pub child: BackgroundStep
+    pub entry: Path
+
+
 pub def seed_projection_scratch(paths: ReleasePaths, keep_trees: bool) -> list[Path]:
     """The seed-projected checkouts the release can retire after the qualified compiler and registry are ready."""
     if keep_trees:
@@ -35,7 +47,8 @@ pub def seed_projection_scratch(paths: ReleasePaths, keep_trees: bool) -> list[P
     ]
 
 
-pub def finish_seed[T](run: ReleaseRun, worker: BackgroundStep, outcome: Result[T, str]) -> Result[tuple[T, Path], str]:
+pub def finish_seed[T](run: ReleaseRun, worker: Option[ReferenceWorker], outcome: Result[T, str],
+) -> Result[tuple[T, Option[BaselineReport]], str]:
     """
     1. Join the seed census once the last seed-home build has completed, or cancel it after a refusal.
     2. Retire the seed home's residents before any subsequent build can begin.
@@ -45,9 +58,11 @@ pub def finish_seed[T](run: ReleaseRun, worker: BackgroundStep, outcome: Result[
     scratch = run.paths.output.joinpath("reference-contracts-scratch")
     residents.scratch = Some(scratch)
     # 1. The reference census is the only seed-home client that could still submit work.
-    result = match outcome:
-        Ok(value) => joined_reference(run, worker, value)
-        Err(message) => Err(cancelled_reference(worker, message))
+    result: Result[tuple[T, Option[BaselineReport]], str] = match (worker, outcome):
+        (Some(child), Ok(value)) => joined_reference(run, child, value)
+        (Some(child), Err(message)) => Err(cancelled_reference(child.child, message))
+        (None, Ok(value)) => Ok((value, None))
+        (None, Err(message)) => Err(message)
     # 2. A successful handoff requires both the census and retirement.
     conductor = seed_conductor_bakery(run)
     mut bakeries: list[Path] = []
@@ -64,12 +79,12 @@ pub def seed_conductor_bakery(run: ReleaseRun) -> Path:
     return run.paths.output.joinpath("seed-conductor-bakery")
 
 
-def joined_reference[T](run: ReleaseRun, worker: BackgroundStep, value: T) -> Result[tuple[T, Path], str]:
+def joined_reference[T](run: ReleaseRun, worker: ReferenceWorker, value: T) -> Result[tuple[T, Option[BaselineReport]], str]:
     """Announce the census, joining its worker even if the phase receipt cannot be written."""
     announced = phase(run, "reference-verification")
     outcome = finish_reference_census(run, worker)
     announced?
-    return Ok((value, outcome?))
+    return Ok((value, Some(outcome?)))
 
 
 def cancelled_reference(worker: BackgroundStep, message: str) -> str:
@@ -79,8 +94,11 @@ def cancelled_reference(worker: BackgroundStep, message: str) -> str:
         Err(cancel_message) => return f"{message}; release cancellation failed: {cancel_message}"
 
 
-pub def start_reference_census(run: ReleaseRun, environment: Dict[str, str]) -> Result[BackgroundStep, str]:
-    """Start the census through the same seed-built executable with phase-private output and bounded case concurrency."""
+pub def start_reference_census(run: ReleaseRun, environment: Dict[str, str]) -> Result[ReferenceWorker, str]:
+    """Select the input identity and start the same seed-built executable with private output and bounded cases."""
+    manifest = run.seed_home.joinpath(seed_toolchain_directory(run.seed_home)?).joinpath("toolchain.json")
+    inputs = census_inputs(run.seed_oven, run.seed_lsp, manifest, run.paths.source, run.options.timeout_seconds)?
+    entry = io_result(census_entry(reference_cache(run), inputs).absolute())?
     write(run.paths.output.joinpath("reference-timings.tsv"), "")?
     executable = current_exe().map_err((error) => f"cannot locate the seed-built release command: {error}")?
     worker = release_step(
@@ -94,14 +112,14 @@ pub def start_reference_census(run: ReleaseRun, environment: Dict[str, str]) -> 
             run.seed_lsp,
             run.options.jobs,
             run.options.timeout_seconds,
-            reference_cache(run),
+            entry,
             run.options.verified_bundle == "",
         ),
         run.paths.source,
         environment,
         20,
     )
-    return start_background_step(worker)
+    return Ok(ReferenceWorker(child=start_background_step(worker)?, entry=entry))
 
 
 pub def reference_cache(run: ReleaseRun) -> Path:
@@ -111,9 +129,9 @@ pub def reference_cache(run: ReleaseRun) -> Path:
     return reference_cache_root(run.seed_home)
 
 
-def finish_reference_census(run: ReleaseRun, worker: BackgroundStep) -> Result[Path, str]:
-    """Join the seed census, merge its complete timings and preserve its original refusal text."""
-    outcome = finish_background_step(worker, run.options.timeout_seconds * 20)
+def finish_reference_census(run: ReleaseRun, worker: ReferenceWorker) -> Result[BaselineReport, str]:
+    """Join, admit the exact retained results once, and store them for future releases on a cache miss."""
+    outcome = finish_background_step(worker.child, run.options.timeout_seconds * 20)
     append_timing_file(run.paths.output.joinpath("timings.tsv"), run.paths.output.joinpath("reference-timings.tsv"))?
     status, elapsed = outcome?
     append_timing(run.paths.output.joinpath("timings.tsv"), "reference-overlap", elapsed)?
@@ -123,4 +141,12 @@ def finish_reference_census(run: ReleaseRun, worker: BackgroundStep) -> Result[P
         if message != "":
             return Err(message)
         return Err(f"reference worker failed with status {status}; log: {log.0}")
-    return Ok(run.paths.output.joinpath("reference-contracts.log"))
+    census = CensusSnapshot.read(run.paths.output.joinpath("reference-contracts.log"))?
+    if not run.paths.output.joinpath(REFERENCE_ORIGIN).is_file():
+        store_started = Instant.now()
+        origin = CensusOrigin(release=run.paths.output.name(), source_sha=run.options.source_sha, census="reference")
+        _ = store_census(worker.entry, census, origin)?
+        append_timing(
+            run.paths.output.joinpath("timings.tsv"), "reference-cache-store", store_started.elapsed().as_secs_f64(),
+        )?
+    return Ok(census.report)

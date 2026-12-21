@@ -1,5 +1,6 @@
 """The source inventory and digest format shared by native reuse and installed seed selection."""
 
+from bootstrap_io import json_result
 from std.encoding.hex import hexlify
 from std.hash import sha256
 from std.json import JsonValue
@@ -55,7 +56,7 @@ def dependency_paths(text: str) -> Result[list[str], str]:
 
 pub def fingerprint(inputs: list[str]) -> Result[str, str]:
     """Frame every input independently before hashing so paths and contents cannot alias each other."""
-    text = JsonValue.array([JsonValue.string(value) for value in inputs]).to_json().map_err((error) => error.message())?
+    text = json_result(JsonValue.array([JsonValue.string(value) for value in inputs]).to_json())?
     return Ok(hexlify(sha256.digest(text.encode("utf-8"))))
 
 

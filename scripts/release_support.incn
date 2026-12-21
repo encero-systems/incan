@@ -1,7 +1,6 @@
 """Shared release and installed-verification contracts, evidence models, and process execution."""
 
 from rust::std::cell import RefCell
-from rust::std::env::consts import OS
 from rust::std::fs import File, symlink_metadata
 from rust::std::io import ErrorKind
 from rust::std::os::unix::process import CommandExt
@@ -9,23 +8,26 @@ from rust::std::ops import Deref, DerefMut
 from rust::std::path import Path as RustPath
 from rust::std::process import Child, Command, ExitStatus, Stdio, id
 from rust::std::rc import Rc
-from rust::std::string import String as RustString
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant, SystemTime, UNIX_EPOCH
 from std.encoding.hex import hexlify
-from std.fs import Path
+from std.fs import IoError, Path
 from std.hash import file_digest
 from std.json import JsonValue
 from std.regex import Regex
-from pub::incan_platform.probes import ProcessResource, process_table
 from pub::incan_platform.directory_retention import portable_tree_digest, remove_retained_tree
 from pub::incan_platform.toolchain_location import selected_generation
 from check_support import compile_pattern, io_result, json_result, make_directory, read, write
-from proc_identities import linux_identity_rows
 from release_census_fields import parse_baseline_keys, positive_or_zero, reference_census_jobs
+from release_processes import (
+    decimal, observe_release_processes, require_release_termination, stop_child_process_tree,
+    terminate_release_process_tree,
+)
 
 pub const TOOLCHAIN_VERSION: str = "0.6.0-dev.16"
 pub const TOOLCHAIN_DIRECTORY: str = "toolchains/" + TOOLCHAIN_VERSION
+pub const TREE_SAMPLES: str = "tree-samples.tsv"
+pub const TREE_PEAK: str = "tree-peak.txt"
 pub const FAMILIES: FrozenList[str] = [
     "behavior",
     "check",
@@ -94,6 +96,7 @@ pub model ReleaseOptions:
     pub fixed_point_only: bool = false
     pub seed_source: str = ""
     pub seed_bridge: str = ""
+    pub build_stage: bool = false
     pub stage_seed_release: str = ""  # Directory with the stage release receipt and bundle.
     pub stamp_signer: bool = false
     pub verified_bundle: str = ""
@@ -103,42 +106,6 @@ pub model ReleaseOptions:
     pub retain_verified_home: bool = false
     # Where reusable seed censuses are stored and read; empty selects the seed home's own cache.
     pub reference_cache: str = ""
-
-
-pub model ProcessIdentity:
-    """A live process's group and the kernel's record of when it started, which a later process reusing its pid lacks."""
-
-    pub group: int
-    pub started: str
-
-
-@derive(Clone, Eq)
-pub model ReleaseMember:
-    """One observed release process: its pid and the start time that tells it apart from a later process with that pid."""
-
-    pub pid: int
-    pub started: str
-
-
-pub model ReleaseTermination:
-    """
-    The release root, the confirmable identities of the processes observed under it, and any degraded census evidence.
-
-    Until the root is reaped, its pid and group stay the release's. Other processes are signaled only while the
-    kernel still reports the recorded identity of a member.
-    """
-
-    pub root: int
-    pub members: list[ReleaseMember]
-    pub census_error: Option[str]
-
-
-model ReleaseSignal:
-    """One confirmed signal target and whether it also leads a process group to signal."""
-
-    pid: int
-    group: bool
-    group_only: bool = false
 
 
 @derive(Clone, Eq)
@@ -363,163 +330,172 @@ pub model BackgroundStep:
 
 
 pub def parse_release_options(arguments: list[str]) -> Result[ReleaseOptions, str]:
-    """Parse release identity, retention, proof, and process budgets without reading process state."""
+    """Decode and admit release options without reading process state."""
+    mut options, positional = decode_release_options(arguments)?
+    if len(positional) != 2:
+        return Err(
+            "usage: release.incn SHA OUT [--keep-trees] [--retain-verified-home] [--prove-fixed-point] "
+            + "[--seed-source SHA] [--seed-bridge SHA] [--stage-seed-release DIR] [--jobs N] [--timeout SECONDS] "
+            + "[--reference-cache DIR] [--stamp-signer | --verify-installed BUNDLE | --verify-pinned BUNDLE "
+            + "| --fixed-point-only | --build-stage]",
+        )
+    require_release_mode(options, positional[0])?
+    options.source_sha = positional[0]
+    options.output = Path(positional[1])
+    options.prove_fixed_point = options.prove_fixed_point or options.stage_seed_release != ""
+    return Ok(options)
+
+
+def decode_release_options(arguments: list[str]) -> Result[tuple[ReleaseOptions, list[str]], str]:
+    """Decode flags and operands into their common options model, retaining token-local errors."""
+    mut options = ReleaseOptions(
+        source_sha="", output=Path(""), keep_trees=false, prove_fixed_point=false, jobs=4, timeout_seconds=600,
+    )
     mut positional: list[str] = []
-    mut keep_trees = false
-    mut retain_verified_home = false
-    mut prove = false
-    mut fixed_point_only = false
-    mut jobs = 4
-    mut timeout = 600
-    mut seed_source = ""
-    mut seed_bridge = ""
-    mut stage_seed_release = ""
-    mut stamp_signer = false
-    mut verified_bundle = ""
-    mut pinned = false
-    mut reference_cache = ""
     mut index = 0
     while index < len(arguments):
         argument = str(arguments[index])
         if argument == "--keep-trees":
-            keep_trees = true
+            options.keep_trees = true
             index += 1
         elif argument == "--retain-verified-home":
-            retain_verified_home = true
+            options.retain_verified_home = true
             index += 1
         elif argument == "--prove-fixed-point":
-            prove = true
+            options.prove_fixed_point = true
             index += 1
         elif argument == "--fixed-point-only":
-            fixed_point_only = true
+            options.fixed_point_only = true
             index += 1
         elif argument == "--seed-source":
             if index + 1 >= len(arguments) or not full_sha(arguments[index + 1]):
                 return Err("--seed-source needs a full lowercase source commit")
-            seed_source = str(arguments[index + 1])
+            options.seed_source = str(arguments[index + 1])
             index += 2
         elif argument == "--seed-bridge":
             if index + 1 >= len(arguments) or not full_sha(arguments[index + 1]):
                 return Err("--seed-bridge needs a full lowercase source commit")
-            seed_bridge = str(arguments[index + 1])
+            options.seed_bridge = str(arguments[index + 1])
             index += 2
         elif argument == "--stamp-signer":
-            stamp_signer = true
+            options.stamp_signer = true
             index += 1
         elif argument == "--verify-installed" or argument == "--verify-pinned":
             if index + 1 >= len(arguments) or arguments[index + 1] == "":
                 if argument == "--verify-pinned":
                     return Err("--verify-pinned needs the directory of the pinned bundle")
                 return Err("--verify-installed needs the directory of the signed bundle")
-            if verified_bundle != "":
+            if options.verified_bundle != "":
                 return Err("--verify-installed and --verify-pinned each name the bundle to verify: pass one")
-            verified_bundle = str(arguments[index + 1])
-            pinned = argument == "--verify-pinned"
+            options.verified_bundle = str(arguments[index + 1])
+            options.pinned = argument == "--verify-pinned"
             index += 2
+        elif argument == "--build-stage":
+            options.build_stage = true
+            index += 1
         elif argument == "--stage-seed-release":
             if index + 1 >= len(arguments) or arguments[index + 1] == "":
-                return Err("--stage-seed-release needs a qualified stage release directory")
-            stage_seed_release = str(arguments[index + 1])
+                return Err("--stage-seed-release needs a stage release directory")
+            options.stage_seed_release = str(arguments[index + 1])
             index += 2
         elif argument == "--reference-cache":
             if index + 1 >= len(arguments) or arguments[index + 1] == "":
                 return Err("--reference-cache needs the directory of reusable seed censuses")
-            reference_cache = str(arguments[index + 1])
+            options.reference_cache = str(arguments[index + 1])
             index += 2
         elif argument == "--jobs" or argument == "--timeout":
             if index + 1 >= len(arguments):
                 return Err(f"{argument} needs a positive integer")
             value = positive(arguments[index + 1], argument)?
             if argument == "--jobs":
-                jobs = value
+                options.jobs = value
             else:
-                timeout = value
+                options.timeout_seconds = value
             index += 2
         elif argument.startswith("-"):
             return Err(f"unknown option `{argument}`")
         else:
             positional.append(argument)
             index += 1
-    if len(positional) != 2:
-        return Err(
-            "usage: release.incn SHA OUT [--keep-trees] [--retain-verified-home] [--prove-fixed-point] "
-            + "[--seed-source SHA] [--seed-bridge SHA] [--stage-seed-release DIR] [--jobs N] [--timeout SECONDS] "
-            + "[--reference-cache DIR] [--stamp-signer | --verify-installed BUNDLE | --verify-pinned BUNDLE "
-            + "| --fixed-point-only]",
-        )
-    if fixed_point_only and stamp_signer:
+    return Ok((options, positional))
+
+
+def require_release_mode(options: Borrowed[ReleaseOptions], source_sha: str) -> Result[None, str]:
+    """Admit one compatible phase selection and a full source commit."""
+    if options.build_stage and (
+        options.fixed_point_only or options.prove_fixed_point or options.stamp_signer or options.verified_bundle != ""
+    ):
+        return Err("--build-stage requires a source build without qualification or signing options")
+    if options.build_stage and (
+        options.stage_seed_release != "" or options.seed_bridge != "" or options.reference_cache != ""
+    ):
+        return Err("--build-stage uses the published seed directly and runs no reference census")
+    if options.fixed_point_only and options.stamp_signer:
         return Err("--fixed-point-only cannot be combined with --stamp-signer")
-    if fixed_point_only and verified_bundle != "":
-        verification = match pinned:
+    if options.fixed_point_only and options.verified_bundle != "":
+        verification = match options.pinned:
             true => "--verify-pinned"
             false => "--verify-installed"
         return Err(f"--fixed-point-only cannot be combined with {verification}")
-    if stamp_signer and pinned:
+    if options.stamp_signer and options.pinned:
         return Err("--stamp-signer packs a release to sign; --verify-pinned verifies the pinned one: pass one")
-    if stamp_signer and verified_bundle != "":
+    if options.stamp_signer and options.verified_bundle != "":
         return Err("--stamp-signer packs a release to sign; --verify-installed verifies the signed one: pass one")
-    if stamp_signer and retain_verified_home:
+    if options.stamp_signer and options.retain_verified_home:
         return Err("--retain-verified-home requires installed verification")
-    if not full_sha(positional[0]):
+    if not full_sha(source_sha):
         return Err("SHA must be a full lowercase source commit")
-    if stage_seed_release != "" and (verified_bundle != "" or fixed_point_only):
-        return Err("--stage-seed-release requires a full source build")
-    if seed_bridge != "" and seed_source == "":
+    if options.stage_seed_release != "" and (
+        options.verified_bundle != "" or options.fixed_point_only or options.stamp_signer
+    ):
+        return Err("--stage-seed-release requires a source build with full qualification")
+    if options.seed_bridge != "" and options.seed_source == "":
         return Err("--seed-bridge requires --seed-source")
-    return Ok(
-        ReleaseOptions(
-            source_sha=positional[0],
-            output=Path(positional[1]),
-            keep_trees=keep_trees,
-            prove_fixed_point=prove,
-            jobs=jobs,
-            timeout_seconds=timeout,
-            fixed_point_only=fixed_point_only,
-            seed_source=seed_source,
-            seed_bridge=seed_bridge,
-            stage_seed_release=stage_seed_release,
-            stamp_signer=stamp_signer,
-            verified_bundle=verified_bundle,
-            pinned=pinned,
-            retain_verified_home=retain_verified_home,
-            reference_cache=reference_cache,
-        ),
-    )
+    return Ok(None)
 
 
 pub def check_baseline(baseline: str, log: str) -> Result[BaselineReport, str]:
     """Require a complete eight-family census and every committed baseline key to remain `PASS`."""
-    valid = compile_pattern(
-        "^(behavior|check|library|interop|testing|project|format|graph)/[a-z_][a-z0-9_]*/[a-z_][a-z0-9_]*$",
-    )?
+    valid = census_key_pattern()?
     baseline_keys = parse_baseline_keys(baseline, valid)?
+    mut report = checked_census(log, valid)?
+    mut lost: list[str] = []
+    for key in baseline_keys:
+        status = report.result_statuses.get(key, "MISSING")
+        if status != "PASS":
+            lost.append(f"{key} -> {status}")
+    if len(lost) > 0:
+        return Err("lost PASS " + "; lost PASS ".join(lost))
+    report.baseline_keys = len(baseline_keys)
+    return Ok(report)
+
+
+pub def complete_census(log: str) -> Result[BaselineReport, str]:
+    """Admit one complete census without comparing its results to an independent baseline."""
+    return checked_census(log, census_key_pattern()?)
+
+
+def census_key_pattern() -> Result[Regex, str]:
+    """Use one grammar for both committed baseline keys and runner verdicts."""
+    return compile_pattern(
+        "^(behavior|check|library|interop|testing|project|format|graph)/[a-z_][a-z0-9_]*/[a-z_][a-z0-9_]*$",
+    )
+
+
+def checked_census(log: str, valid: Regex) -> Result[BaselineReport, str]:
+    """Parse verdicts once, admitting only exact totals and coverage of every family."""
     results, families, counts, totals = parse_results(log, valid)?
     if totals is None:
         return Err("expected one final total; runner log is incomplete")
-    expected = totals.unwrap_or(Counts(passed=-1, failed=-1, pending=-1))
-    if expected != counts:
+    if totals != Some(counts):
         return Err("final total disagrees with case results")
     for family in FAMILIES:
         if family not in families:
             return Err(f"family absent: {family}")
-    mut lost: list[str] = []
-    for key in baseline_keys:
-        if key not in results or results[key] != "PASS":
-            mut status = "MISSING"
-            if key in results:
-                status = results[key]
-            lost.append(f"{key} -> {status}")
-    if len(lost) > 0:
-        return Err("lost PASS " + "; lost PASS ".join(lost))
-    return Ok(
-        BaselineReport(
-            counts=counts,
-            baseline_keys=len(baseline_keys),
-            lost_passes=lost,
-            result_keys=sorted([key for key in results.keys()]),
-            result_statuses=results,
-        ),
-    )
+    return Ok(BaselineReport(
+        counts=counts, baseline_keys=counts.passed, lost_passes=[],
+        result_keys=sorted([key for key in results.keys()]), result_statuses=results,
+    ))
 
 
 pub def baseline_summary(report: BaselineReport) -> str:
@@ -579,23 +555,6 @@ pub def builder_bakery(configured: str, builder_home: Path) -> str:
     if configured != "":
         return configured
     return builder_home.joinpath("bakery").0
-
-
-pub def installed_builder_bakery(
-    configured: str, builder_home: Path, installed_home: Path, carried: list[str],
-) -> Result[str, str]:
-    """
-    The bakery installed verification may reuse the build's units from. A unit names the native generations of the
-    home it linked, and a release's build home links its seed's support generations while its archive carries newly
-    identified ones; a unit reused across that difference names natives the installation lacks. So the builder's
-    bakery serves only while the installed toolchain carries every native generation the build home holds, and the
-    installation's own bakery otherwise. The selected generation is the one read for the installed census.
-    """
-    built = native_generations(builder_home.joinpath(TOOLCHAIN_DIRECTORY))?
-    for generation in built:
-        if generation not in carried:
-            return Ok(installed_home.joinpath("bakery").0)
-    return Ok(builder_bakery(configured, builder_home))
 
 
 pub def native_generations(toolchain: Path) -> Result[list[str], str]:
@@ -672,7 +631,7 @@ pub def record_tree_sample(root: Path, evidence: Path, label: str) -> Result[int
         samples = read(evidence)?
     samples += f"{label}\t{measured}\n"
     write(evidence, samples)?
-    peak = evidence.parent().joinpath("tree-peak.txt")
+    peak = evidence.parent().joinpath(TREE_PEAK)
     mut largest = 0
     if peak.is_file():
         largest = int(read(peak)?.strip())
@@ -687,16 +646,24 @@ pub def tree_digest(root: Path) -> Result[str, str]:
 
 
 
+const FAILURE_TAIL_BYTES: int = 65536
+
+
 pub def log_tail(path: Path, limit: int = 30) -> str:
-    """Return the final lines of one UTF-8 phase log, or a diagnostic when the log cannot be read."""
-    match path.read_text("utf-8", "replace"):
+    """Return up to `limit` final lines from at most 64 KiB of a phase log."""
+    match read_log_suffix(path):
         Ok(text) =>
             lines = text.split("\n")
-            mut start = 0
-            if len(lines) > limit:
-                start = len(lines) - limit
-            return "\n".join(lines[start:])
+            return "\n".join(lines[max([len(lines) - limit, 0]):])
         Err(error) => return f"cannot read failing log {path.0}: {error.message()}"
+
+
+def read_log_suffix(path: Path) -> Result[str, IoError]:
+    """Seek and decode one bounded window from the same open log."""
+    log = path.open(errors=Some("replace"))?
+    end = log.seek(0, 2)?
+    _ = log.seek(max([end - FAILURE_TAIL_BYTES, 0]), 0)?
+    return log.read(FAILURE_TAIL_BYTES)
 
 
 pub def run_step(step: Step) -> Result[int, str]:
@@ -787,17 +754,17 @@ pub def run_reserved_steps(
     jobs: int,
     memory: int,
     timings: Path,
-) -> Result[list[int], str]:
+) -> Result[list[str], str]:
     """
-    Run every child within count and memory budgets, retain each wall duration, and return failed positions.
+    Run every child within count and memory budgets and retain each wall duration and any failure.
 
     A reservation larger than the available memory still runs when it is the only active child. Unknown memory, encoded
-    as zero, leaves the positive job count as the bound. Every child keeps its own file-backed output through `Step`.
+    as zero, leaves the positive job count as the bound. Failures name each cause and log in the original plan order.
     """
     reservations = [item.reservation for item in planned]
     mut waiting = [index for index in range(len(planned))]
     mut active: list[RunningStep] = []
-    mut failed: list[int] = []
+    mut failed: Dict[int, str] = {}
     while len(waiting) > 0 or len(active) > 0:
         chosen = reserved_admitted(reservations, waiting, [item.reservation for item in active], jobs, memory)
         for index in chosen:
@@ -824,7 +791,9 @@ pub def run_reserved_steps(
                     finish_step_trace(item.trace, item.span)?
                     append_timing(timings, item.name, item.started.elapsed().as_secs_f64())?
                     if not status.success():
-                        failed.append(item.position)
+                        failed[item.position] = reserved_failure(
+                            f"{item.name} failed with status {status_code(status)}", planned[item.position].child.log,
+                        )
                 None =>
                     if item.timeout_seconds > 0 and item.started.elapsed().as_secs() >= item.timeout_seconds:
                         termination = terminate_release_process_tree(int(item.child.borrow().id()))
@@ -835,13 +804,23 @@ pub def run_reserved_steps(
                         require_release_termination(termination, reap_error)?
                         finish_step_trace(item.trace, item.span)?
                         append_timing(timings, item.name, item.started.elapsed().as_secs_f64())?
-                        failed.append(item.position)
+                        failed[item.position] = reserved_failure(
+                            f"{item.name} timed out after {item.timeout_seconds}s", planned[item.position].child.log,
+                        )
                     else:
                         running.append(item)
         if len(running) == len(active):
             sleep(Duration.from_millis(20))
         active = running
-    return Ok(sorted(failed))
+    return Ok([failed[position] for position in sorted([position for position in failed.keys()])])
+
+
+def reserved_failure(reason: str, log: Path) -> str:
+    """Keep the observed reason even if the child produced no output."""
+    tail = log_tail(log)
+    if tail == "":
+        return f"{reason}; log: {log.0}"
+    return f"{reason}; log: {log.0}\n{tail}"
 
 
 pub def reserved_admitted(
@@ -883,237 +862,6 @@ def start_step(step: Step) -> Result[Child, str]:
         command.current_dir(directory.0)
     command.stdin(Stdio.null()).stdout(log).stderr(errors).process_group(0)
     return command.spawn().map_err((error) => f"cannot start {step.name}: {error}")
-
-
-pub def release_process_tree(rows: list[ProcessResource], root: int) -> list[int]:
-    """Return one release root and every currently observed descendant, independent of process-group boundaries."""
-    return release_descendant_pids([(row.pid, row.parent) for row in rows], [root])
-
-
-pub def release_descendant_pids(parents: list[tuple[int, int]], roots: list[int]) -> list[int]:
-    """Follow the parent relations in one process sample from the supplied owned roots."""
-    mut members = set(roots)
-    mut changed = true
-    while changed:
-        changed = false
-        for pid, parent in parents:
-            if parent in members and pid not in members:
-                members.add(pid)
-                changed = true
-    return sorted([pid for pid in members])
-
-
-def decimal(text: str) -> bool:
-    """Whether a `ps` column is a nonempty run of decimal digits."""
-    if text == "":
-        return false
-    for character in text:
-        if character not in "0123456789":
-            return false
-    return true
-
-
-pub def parse_process_identities(text: str) -> Dict[int, ProcessIdentity]:
-    """Parse `ps -o pid=,pgid=,lstart=` rows into each pid's group and start time, skipping any incomplete row."""
-    mut identities: Dict[int, ProcessIdentity] = {}
-    for line in text.split("\n"):
-        fields = [part for part in line.strip().split(" ") if part != ""]
-        if len(fields) < 3 or not decimal(fields[0]) or not decimal(fields[1]):
-            continue
-        identities[int(fields[0])] = ProcessIdentity(group=int(fields[1]), started=" ".join(fields[2:]))
-    return identities
-
-
-pub def process_identities() -> Result[Dict[int, ProcessIdentity], str]:
-    """Every live process's group and start time: from `/proc` on Linux, elsewhere as `ps` reports them."""
-    if OS == "linux":
-        return Ok(parse_process_identities(linux_identity_rows()?))
-    mut command = Command.new("/bin/ps")
-    command.arg("-A").arg("-o").arg("pid=,pgid=,lstart=").env("LC_ALL", "C").stdin(Stdio.null())
-    output = command.output().map_err((error) => f"cannot run /bin/ps: {error}")?
-    if not output.status.success():
-        return Err("/bin/ps could not read the process table")
-    return Ok(parse_process_identities(RustString.from_utf8_lossy(output.stdout).into_owned()))
-
-
-pub def release_process_census(
-    census: Result[list[ProcessResource], str],
-    identities: Result[Dict[int, ProcessIdentity], str],
-    root: int,
-    include_group: bool = false,
-) -> ReleaseTermination:
-    """
-    Record the root's observed tree with each member's start time. A descendant whose identity could not be read is not
-    recorded, and a failed probe keeps only the unreaped root's custody. Include the root's process group when the
-    caller owns it and needs to find live members reparented after the root's exit.
-    """
-    match census:
-        Err(message) => return ReleaseTermination(root=root, members=[], census_error=Some(message))
-        Ok(rows) =>
-            match identities:
-                Err(message) => return ReleaseTermination(root=root, members=[], census_error=Some(message))
-                Ok(known) =>
-                    mut members: list[ReleaseMember] = []
-                    mut roots = [root]
-                    if include_group:
-                        roots += [row.pid for row in rows if row.pid in known and known[row.pid].group == root]
-                    for pid in release_descendant_pids([(row.pid, row.parent) for row in rows], roots):
-                        if pid in known:
-                            members.append(ReleaseMember(pid=pid, started=known[pid].started))
-                    return ReleaseTermination(root=root, members=members, census_error=None)
-
-
-pub def observe_release_processes(root: int, include_group: bool = false) -> ReleaseTermination:
-    """Read both process probes and record the root's tree and any requested process-group members."""
-    return release_process_census(process_table(), process_identities(), root, include_group)
-
-
-pub def merge_release_terminations(known: ReleaseTermination, observed: ReleaseTermination) -> ReleaseTermination:
-    """Union observed custody by identity, so a reused pid is another member, and retain every degraded-census diagnostic."""
-    mut members = known.members.clone()
-    for member in observed.members:
-        if member not in members:
-            members.append(member)
-    mut census_error = known.census_error.clone()
-    if let Some(message) = observed.census_error:
-        match census_error:
-            Some(prior) => census_error = Some(prior + "; " + message)
-            None => census_error = Some(message)
-    return ReleaseTermination(root=known.root, members=members, census_error=census_error)
-
-
-def terminate_release_process_tree(root: int) -> ReleaseTermination:
-    """Signal the unreaped root, its group and every observed member the kernel still confirms."""
-    termination = observe_release_processes(root)
-    signal_release_termination(termination)
-    return termination
-
-
-def confirmed_signals(
-    termination: Borrowed[ReleaseTermination],
-    identities: Result[Dict[int, ProcessIdentity], str],
-    root_reaped: bool,
-) -> list[ReleaseSignal]:
-    """
-    Signal the unreaped root by pid and group. After reap, only a confirmed member can establish ownership of its old
-    group. Signal other members by their recorded identity and their groups when they lead them.
-    """
-    mut signals: list[ReleaseSignal] = []
-    if not root_reaped:
-        signals.append(ReleaseSignal(pid=termination.root, group=true))
-    match identities:
-        # Without the process table no member is confirmed, and an unconfirmed pid may name another process by now.
-        Err(_) => return signals
-        Ok(known) =>
-            mut owns_group = false
-            for member in termination.members:
-                if member.pid == termination.root or member.pid not in known:
-                    continue
-                if known[member.pid].started == member.started:
-                    owns_group = owns_group or known[member.pid].group == termination.root
-                    signals.append(ReleaseSignal(pid=member.pid, group=known[member.pid].group == member.pid))
-            if root_reaped and owns_group:
-                signals = [ReleaseSignal(pid=termination.root, group=true, group_only=true)] + signals
-    return signals
-
-
-pub def signal_release_termination(termination: Borrowed[ReleaseTermination], root_reaped: bool = false) -> None:
-    """Signal the root and every confirmed member, then escalate those the kernel still confirms."""
-    for target in confirmed_signals(termination, process_identities(), root_reaped):
-        signal_release_process(target, "TERM")
-    sleep(Duration.from_millis(100))
-    for target in confirmed_signals(termination, process_identities(), root_reaped):
-        signal_release_process(target, "KILL")
-
-
-pub def stop_child_process_tree(
-    child: Rc[RefCell[Child]],
-    observed: ReleaseTermination,
-    name: str,
-    spared: Result[list[int], str],
-    root_reaped: bool,
-) -> Result[None, str]:
-    """Reap the child and stop confirmed descendants outside `spared`. An unknown exclusion leaves descendants alone."""
-    root = int(child.borrow().id())
-    termination = match spared:
-        Ok(protected) => unprotected_termination(observed, root, protected, root_reaped)
-        Err(message) => ReleaseTermination(root=root, members=[], census_error=Some(message))
-    signal_release_termination(termination, root_reaped)
-    reap_error = match child.borrow_mut().wait():
-        Ok(_) => None
-        Err(error) => Some(f"cannot reap {name}: {error}")
-
-    require_release_termination(termination, reap_error)?
-    return Ok(None)
-
-
-def unprotected_termination(
-    observed: ReleaseTermination, root: int, spared: list[int], root_reaped: bool,
-) -> ReleaseTermination:
-    """Refresh custody before reap and exclude known protected processes and their descendants."""
-    if root_reaped:
-        return exclude_residents(observed, spared)
-    return exclude_residents(merge_release_terminations(observed, observe_release_processes(root)), spared)
-
-
-def exclude_residents(observed: ReleaseTermination, spared: list[int]) -> ReleaseTermination:
-    """Keep confirmable member identities outside the resident scopes."""
-    kept = [member for member in observed.members if member.pid not in spared]
-    return ReleaseTermination(root=observed.root, members=kept, census_error=observed.census_error.clone())
-
-
-def signal_release_process(target: ReleaseSignal, signal: str) -> None:
-    """Signal one confirmed process, and the group it leads; a process that exited since is harmless."""
-    if target.group:
-        mut group = Command.new("/bin/kill")
-        group.arg(f"-{signal}").arg("--").arg(f"-{target.pid}")
-        _ = group.status()
-    if not target.group_only:
-        mut process = Command.new("/bin/kill")
-        process.arg(f"-{signal}").arg("--").arg(str(target.pid))
-        _ = process.status()
-
-
-def surviving_members(termination: Borrowed[ReleaseTermination], known: Dict[int, ProcessIdentity]) -> list[int]:
-    """Members other than the reaped root whose pid still names the recorded process."""
-    mut remaining: list[int] = []
-    for member in termination.members:
-        if member.pid != termination.root and member.pid in known and known[member.pid].started == member.started:
-            remaining.append(member.pid)
-    return remaining
-
-
-pub def live_invocation_children(termination: ReleaseTermination, spared: list[int]) -> Result[list[str], str]:
-    """Name currently live, identity-confirmed children outside the release's resident scopes."""
-    remaining = surviving_members(termination, process_identities()?)
-    rows = process_table()?
-    return Ok([f"PID {row.pid} {row.name}" for row in rows if row.pid in remaining and row.pid not in spared])
-
-
-def require_release_processes_stopped(termination: Borrowed[ReleaseTermination]) -> Result[None, str]:
-    """Refuse completion while any confirmed release descendant remains after its root was reaped."""
-    for _attempt in range(50):
-        remaining = surviving_members(termination, process_identities()?)
-        if len(remaining) == 0:
-            return Ok(None)
-        sleep(Duration.from_millis(20))
-    remaining = surviving_members(termination, process_identities()?)
-    return Err(f"release cancellation left processes alive: {remaining}")
-
-
-def require_release_termination(termination: ReleaseTermination, reap_error: Option[str]) -> Result[None, str]:
-    """Report every custody-proof failure only after signaling, reaping, and survivor checks have all run."""
-    mut failures: list[str] = []
-    match require_release_processes_stopped(termination):
-        Ok(_) => None
-        Err(message) => failures.append(message)
-    if let Some(message) = reap_error:
-        failures.append(message)
-    if let Some(message) = termination.census_error:
-        failures.append(f"process census failed before root and process-group termination: {message}")
-    if len(failures) > 0:
-        return Err("; ".join(failures))
-    return Ok(None)
 
 
 pub def begin_step_trace(trace: Option[ReleaseTrace], name: str) -> Result[Option[ReleaseSpan], str]:
@@ -1234,6 +982,8 @@ def parse_results(text: str, valid: Regex) -> Result[tuple[Dict[str, str], set[s
     mut total: Option[Counts] = None
     for raw in text.split("\n"):
         fields = raw.split(" ")
+        if total is not None and len(fields) >= 2 and fields[0] in ["PASS", "FAIL", "PEND", "SKIP"]:
+            return Err(f"case result follows the final total: {fields[1]}")
         if len(fields) >= 2 and fields[0] in ["PASS", "FAIL", "PEND"]:
             status, key = fields[0], fields[1]
             if not valid.is_match(key):

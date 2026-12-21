@@ -53,6 +53,7 @@ from column_read_data import case_budget, category
 from corpus import CorpusCase
 from encoding_test_support import backing
 from fixture_adapter import integer, logical, logical_items, metadata, record
+from row_read_data import row_budget
 from text_cases import case_context, corpus_document
 from error_text import binary_result, column_result, comic_text_result, crumb_result, json_result
 
@@ -77,13 +78,33 @@ pub def twin_encode(item: CorpusCase) -> Result[Option[bytes], str]:
         _ => return Ok(None)
 
 
-pub def twin_decode(item: CorpusCase, encoded: bytes) -> Result[bytes, str]:
-    """Decode one twin result back to its comparison bytes; semantic results without a wire form are copied."""
+pub enum TwinDecodeRoute(str):
+    """Source of the bytes used for each twin's decode evidence."""
+
+    Fixture = "fixture"
+    RoundTrip = "round-trip"
+    SemanticResult = "semantic-result"
+
+
+pub def twin_decode_route(operation: CaseOperation) -> TwinDecodeRoute:
+    """Classify the decode evidence before selecting or timing the operation."""
+    match operation:
+        CaseOperation.ColumnCodec | CaseOperation.BinaryDecode => return TwinDecodeRoute.Fixture
+        CaseOperation.HashPreimage => return TwinDecodeRoute.RoundTrip
+        _ => return TwinDecodeRoute.SemanticResult
+
+
+pub def twin_decode_fixture(item: CorpusCase) -> Result[bytes, str]:
+    """Decode the pinned row or column wire fixture from the corpus case."""
     match item.operation:
-        CaseOperation.HashPreimage => return hash_decode(encoded)
         CaseOperation.ColumnCodec => return column_twin_decode(item.document)
         CaseOperation.BinaryDecode => return row_twin_decode(item.document)
-        _ => return Ok(encoded)
+        _ => return Err(f"{item.id}: operation has no wire fixture")
+
+
+pub def twin_decode_round_trip(encoded: bytes) -> Result[bytes, str]:
+    """Decode the wire frame produced by the hash preimage twin."""
+    return hash_decode(encoded)
 
 
 def twin_budget() -> Result[Budget, str]:
@@ -571,21 +592,6 @@ def row_require_sealed(document: JsonValue) -> Result[bool, str]:
     if let Some(value) = document.get("require_sealed"):
         return json_result(value.expect_bool())
     return Ok(false)
-
-
-def row_budget(document: JsonValue) -> Result[Budget, str]:
-    """The row decoder's one allowance, tightened by the case's byte, element and depth limits."""
-    mut bytes = 16777216
-    mut elements = 1048576
-    mut depth = 128
-    if let Some(limits) = document.get("limits"):
-        if let Some(value) = limits.get("bytes"):
-            bytes = json_result(value.expect_int())?
-        if let Some(value) = limits.get("elements"):
-            elements = json_result(value.expect_int())?
-        if let Some(value) = limits.get("depth"):
-            depth = json_result(value.expect_int())?
-    return crumb_result(Budget.create(bytes=bytes, elements=elements, depth=depth))
 
 
 def envelope_twin_encode(document: JsonValue) -> Result[Option[bytes], str]:

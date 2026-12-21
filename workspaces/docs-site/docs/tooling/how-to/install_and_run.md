@@ -2,6 +2,35 @@
 
 Use an Incan 0.6 executable with a toolchain archive from the same build for your host.
 
+## Install a published release
+
+```bash
+--8<-- "_snippets/commands/direct_install.sh"
+export PATH="$HOME/.local/bin:$PATH"
+incan --version
+```
+
+The script at `incan.io` pins the selected release's GitHub downloads by digest. It checks the digests before running the downloaded launcher, which verifies the archive signature before installation. If you want to verify the launcher itself before running it, use an independently installed copy of Cosign.
+
+### Verify the release before running the launcher
+
+Incan releases are signed with Sigstore by the GitHub Actions identity `https://github.com/encero-systems/incan/.github/workflows/release.yml@refs/tags/<tag>`, with issuer `https://token.actions.githubusercontent.com`.
+
+Choose a tag from [Incan releases](https://github.com/encero-systems/incan/releases) and download the launcher, archive, and their matching `.sigstore.json` files. Set `tag` to the exact tag and `target` to `aarch64-apple-darwin` on Apple silicon or `x86_64-unknown-linux-gnu` on Linux x86-64. From the download directory, run the following with [Cosign](https://docs.sigstore.dev/cosign/system_config/installation/).
+
+```bash
+signer="https://github.com/encero-systems/incan/.github/workflows/release.yml@refs/tags/$tag"
+verify_release_asset() {
+  cosign verify-blob --bundle "$1.sigstore.json" \
+    --certificate-identity "$signer" \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    "$1"
+}
+verify_release_asset "incan-$target" && verify_release_asset "toolchain-$target.tar.zst"
+```
+
+Proceed after both commands report successful verification. For the archive installation below, rename the verified launcher to `incan`, make it executable, and rename the archive and its bundle to `toolchain.tar.zst` and `toolchain.tar.zst.sigstore.json`.
+
 ## Install a toolchain archive
 
 --8<-- "_snippets/learning/install_toolchain.md"

@@ -6,7 +6,7 @@ Repository checks, release production, and development utilities are Incan progr
 
 - `release.incn` builds and qualifies the complete native release closure from an installed seed. The contributor how-to "Build and verify a release locally" (`workspaces/docs-site/docs/contributing/how-to/build-a-release-locally.md`) walks through a local run. Run `incan run scripts/release.incn -- SHA OUT [--keep-trees] [--prove-fixed-point] [--seed-source SHA] [--jobs N] [--timeout SECONDS]`. For a source build, the selected release commit's `build-toolchain.comic` names the seed's source for this host. An explicit `--seed-source` must match that commit. The seed-built conductor and support helper link the seed's own `incan_lang`. Passing runs remove their reproducible work trees after measuring them; use `--keep-trees` to retain those trees. Release production passes the fixed-point flag to rebuild and compare DD-0010's six named artifacts; ordinary stage qualification omits it because the proof builds two additional generations.
 
-For a two-step local release, qualify the stage with `--retain-verified-home` so its receipt includes the installed toolchain's identity. In the top commit's canonical `build-toolchain.comic`, add `stage_source` with that stage's full commit and `stage_<target>` with each qualified host's `sha256:` archive digest, spelling the target as in the published pin fields. Select the installed stage through `INCAN_HOME` and pass `--stage-seed-release DIR` with the stage release output directory. The stage must have completed installed verification with the published seed pinned by the top for this host.
+For a two-step local release, build the first commit with `--build-stage` and the published seed pinned for the host. This builds the release closure, installs the archive in `OUT/verification-home`, and records the source, host, published seed, archive digest, and installed identity. In the top commit's canonical `build-toolchain.comic`, add `stage_source` with that stage's full commit and `stage_<target>` with each host's `sha256:` archive digest, spelling the target as in the published pin fields. Select the installed stage through `INCAN_HOME` and run the top with `--stage-seed-release DIR --prove-fixed-point`, passing the stage output directory as `DIR`. The top runs the three-generation fixed point and installed verification. Stage admission also accepts an earlier qualifying receipt from `--retain-verified-home`.
 
   If the seed-built conductor needs a new standard-library namespace, first qualify a release containing the namespace implementation and compiler registration, then install its bundle as the next seed. Add the conductor imports in the following release and run the normal release checks with that seed. The conductor must resolve its imports before the candidate compiler is built, including when the release uses `--seed-source`.
 - `native_build.incn` owns the typed native-build units used by release production and fixed-point verification.
@@ -29,6 +29,10 @@ The release reuses the candidate Oven observation from the build that produces t
 
 The release writes `receipt.json`, `timings.tsv`, `memory.tsv`, memory timelines and summaries, per-phase logs, `bundle/{incan,incan-lsp,toolchain.tar.zst}`, and installed-verification evidence below `ci/run.*/`. While a phase works the receipt says `running`; a failed phase leaves a refused receipt and its complete log.
 
+The receipt's `tree_peak` field identifies the largest sampled logical size of regular files under the output directory. Its samples come from phase entry, scratch reclaim completion, and installed verification completion. The peak and its samples are written to `tree-peak.txt` and `tree-samples.tsv`.
+
+Release reference censuses remain reusable until you run `incan run scripts/reference_cache_maintenance -- CACHE_DIR KEEP_SECONDS`. The command retires completed entries whose publication is older than the supplied age, skipping entries an active release is reading.
+
 The release stops the seed home's resident workers after its source-tool builds and reference census finish, and stops the candidate build workers before starting installed verification. It also retires the installed verifier and each fixed-point build at their handoff. These stops use `oven owner stop` and preserve compiled Bakery records. A resident that survives retirement refuses the release with its home and process in the diagnostic.
 
 ## Rebuild the installed driver
@@ -48,7 +52,7 @@ incan run scripts/relink_driver.incn --profile release -- --seed-scripts check s
 incan run scripts/relink_driver.incn --profile release -- --seed-scripts check scripts/oven_tests.incn
 ```
 
-Set `INCAN_DRIVER_INSTALL=0` for a build-only measurement, which may leave `--standard` out. `INCAN_RELINK_TRACE=1` prints phase durations; `INCAN_RELINK_LOG` selects the retained build log.
+Set `INCAN_DRIVER_INSTALL=0` for a build-only measurement, which may leave `--standard` out. Every relink, build-only too, ends by printing its phase durations as `relink timing PHASE: SECONDS` lines; `INCAN_RELINK_LOG` selects the retained build log.
 
 A relink builds the home's next generation in a candidate home beside the installation, as a release builds its own from its seed, and commits it last. It leaves the home's Oven and compiler of one generation:
 

@@ -2,7 +2,7 @@
 
 from std.fs import Path
 from std.json import JsonValue
-from files import items, json_text, optional_text, parse_json, read, required, required_text
+from files import io_result, items, json_text, optional_text, parse_json, read, required, required_text
 from graph_native_commands import mixed_fixture_run
 from run import invoke
 
@@ -77,7 +77,7 @@ def unit_receipt(project: Path, publication: JsonValue) -> Result[None, str]:
     artifact = required_text(publication, "artifact")?
     unit = required_text(publication, "unit")?
     graph = required_text(publication, "crate")? + ".incngraph"
-    for directory in output.iterdir().map_err((error) => error.message())?:
+    for directory in io_result(output.iterdir())?:
         receipt = directory.joinpath(artifact + ".oven-unit")
         if receipt.is_file():
             native = parse_json(read(receipt)?)?

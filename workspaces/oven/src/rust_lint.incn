@@ -20,14 +20,11 @@ from rust_activation import DependencyDomain
 from rust_build import BuiltUnit, RustBuild, prepared_build, rust_output
 from rust_caller_plan import plan_callers
 from rust_manifest import RustFacet, package_environment, rust_facet
+from rust_release_pin import RUST_LINT_COMPONENT, RUST_RELEASE
 from rust_target import decoded, target_configuration
 from rust_units import build_rust, caller_graph, library_compile_arguments
 from rust_unit_receipts import read_receipt
 from error_text import intake_result
-
-# How to install the clippy the pinned toolchain needs, named when it is missing.
-const CLIPPY_INSTALL: str = "rustup component add --toolchain 1.98.0 clippy"
-
 
 pub def missing_clippy(clippy: Path) -> str:
     """
@@ -37,7 +34,8 @@ pub def missing_clippy(clippy: Path) -> str:
     """
     missing = f"no clippy in the pinned Rust toolchain: {clippy.0} does not exist"
     note = "  = note: an installed toolchain uses the copy of the pinned Rust toolchain it took when it was installed"
-    hint = f"  = hint: run `{CLIPPY_INSTALL}`, then install the toolchain again with `incan toolchain install ARCHIVE`"
+    install = f"rustup component add --toolchain {RUST_RELEASE} {RUST_LINT_COMPONENT}"
+    hint = f"  = hint: run `{install}`, then install the toolchain again with `incan toolchain install ARCHIVE`"
     return f"{missing}\n{note}\n{hint}"
 
 

@@ -49,6 +49,7 @@ from rust_macro_files import macro_receipt_name, macro_sdk_receipt, verify_macro
 from target_selection import cross_target
 from toolchain_target_pack import target_installation
 from rust_target import decoded
+from rust_release_pin import RUST_DRIVER_COMPONENT, RUST_RELEASE, rust_install_command
 from registry_units import RegistryUnit
 from registry_shipping import packed_checkout, ships, ships_search, shipped_entries
 from archive_graph_refresh import ArchiveGraphRefresh, RefreshedGraph
@@ -85,8 +86,6 @@ const RESTATED_RECORD_SUFFIX: str = "native.json.oven-unit"
 pub const PACK_USAGE: str = "incan toolchain pack OUT"
 pub const INSTALL_USAGE: str = "incan toolchain install ARCHIVE"
 pub const VERIFY_USAGE: str = "incan toolchain verify ASSET"
-const RUST_TOOLCHAIN: str = "1.98.0"
-const RUST_INSTALL_COMMAND: str = "rustup toolchain install 1.98.0 --profile minimal --component rustc-dev"
 
 
 pub def help_text(command: str) -> str:
@@ -1156,12 +1155,12 @@ def local_sysroot() -> Result[Path, str]:
             .map_err((error) => f"INCAN_SYSROOT: cannot {error.message()}")?
         require_rust_components(sysroot)?
         return Ok(sysroot)
-    output = command_text("rustup", ["run", RUST_TOOLCHAIN, "rustc", "--print", "sysroot"]).map_err(
-        (_) => f"Rust {RUST_TOOLCHAIN} with rustc-dev is required; run: {RUST_INSTALL_COMMAND}",
+    output = command_text("rustup", ["run", RUST_RELEASE, "rustc", "--print", "sysroot"]).map_err(
+        (_) => f"Rust {RUST_RELEASE} with {RUST_DRIVER_COMPONENT} is required; run: {rust_install_command()}",
     )?
     sysroot = Path(output.strip())
         .resolve()
-        .map_err((error) => f"the Rust {RUST_TOOLCHAIN} sysroot: cannot {error.message()}")?
+        .map_err((error) => f"the Rust {RUST_RELEASE} sysroot: cannot {error.message()}")?
     require_rust_components(sysroot)?
     return Ok(sysroot)
 
@@ -1170,11 +1169,12 @@ pub def require_rust_components(sysroot: Path) -> Result[None, str]:
     """Require the compiler libraries the installed driver links against, before verifying that driver."""
     manifest = sysroot.joinpath("lib/rustlib/components")
     components = read(manifest).map_err(
-        (_) => f"Rust {RUST_TOOLCHAIN} has no component manifest at {manifest.0}; run: {RUST_INSTALL_COMMAND}",
+        (_) => f"Rust {RUST_RELEASE} has no component manifest at {manifest.0}; run: {rust_install_command()}",
     )?
-    if not has_component(components, "rustc-dev"):
+    if not has_component(components, RUST_DRIVER_COMPONENT):
         return Err(
-            f"Rust {RUST_TOOLCHAIN} is missing required component rustc-dev; run: rustup component add --toolchain {RUST_TOOLCHAIN} rustc-dev",
+            f"Rust {RUST_RELEASE} is missing required component {RUST_DRIVER_COMPONENT}; "
+            + f"run: rustup component add --toolchain {RUST_RELEASE} {RUST_DRIVER_COMPONENT}",
         )
     return Ok(None)
 
