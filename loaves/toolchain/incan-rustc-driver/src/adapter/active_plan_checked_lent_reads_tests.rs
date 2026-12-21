@@ -96,6 +96,46 @@ def main() -> int:
     return 0
 "#;
 
+/// Names for a borrowed set or dictionary: one no loop polls, one a loop walks, and both in the same frame.
+const NAMED_COLLECTIONS: &str = r#"
+def held(items: Borrowed[Set[str]], name: str) -> int:
+    view: Borrowed[Set[str]] = items
+    if name in view:
+        return 1
+    return 0
+
+def entries(table: Borrowed[Dict[str, int]], name: str) -> int:
+    view: Borrowed[Dict[str, int]] = table
+    return view[name]
+
+def generic[K with (Eq, Hash, Clone)](items: Borrowed[Set[K]], table: Borrowed[Dict[K, int]], key: K) -> int:
+    view: Borrowed[Set[K]] = items
+    other: Borrowed[Dict[K, int]] = table
+    if key in view:
+        return other[key]
+    return 0
+
+def widths(items: Borrowed[Set[str]], table: Borrowed[Dict[str, int]]) -> int:
+    view: Borrowed[Set[str]] = items
+    other: Borrowed[Dict[str, int]] = table
+    mut total = 0
+    total += other["a"]
+    for item in view:
+        total += len(item)
+    for key in table:
+        total += len(key)
+    return total
+
+def main() -> int:
+    items = {"a", "bb"}
+    table = {"a": 1}
+    assert held(items, "bb") == 1
+    assert entries(table, "a") == 1
+    assert generic(items, table, "a") == 1
+    assert widths(items, table) == 5
+    return 0
+"#;
+
 /// Option and Result methods on an item, a payload, an input and a field, with a control that keeps the answer.
 const CARRIER_METHODS: &str = r#"
 model Held:
@@ -276,6 +316,85 @@ def main() -> int:
     return 0
 "#;
 
+/// Loops that match on their item and only read what it holds, with controls that keep a payload.
+const MATCHED_ITEMS: &str = r#"
+model Held:
+    pub name: str
+
+    def __str__(self) -> str:
+        return "held"
+
+enum Shape:
+    One(Held)
+    Many(list[str])
+    Empty
+
+def reads(held: Held) -> int:
+    return len(held.name)
+
+def seen[K](value: K) -> int:
+    return 1
+
+def options(slots: list[Option[Held]]) -> int:
+    mut found = 0
+    for slot in slots:
+        if let Some(held) = slot:
+            run = () => reads(held)
+            found += reads(held) + run() + len(f"{held}")
+    return found
+
+def shapes(all: list[Shape]) -> int:
+    mut found = 0
+    for shape in all:
+        match shape:
+            Shape.One(held) => found += len(held.name)
+            Shape.Many(names) => found += len(names)
+            Shape.Empty => pass
+    return found
+
+def nested(slots: list[Result[Option[Held], str]], table: dict[str, Option[Held]]) -> int:
+    mut found = 0
+    for slot in slots:
+        match slot:
+            Ok(value) =>
+                match value:
+                    Some(held) => found += reads(held)
+                    None => pass
+            Err(why) => found += len(why)
+    for value in table.values():
+        match value:
+            Some(held) => found += reads(held)
+            None => pass
+    return found
+
+def generic[T](slots: list[Option[T]]) -> int:
+    mut found = 0
+    for slot in slots:
+        match slot:
+            Some(value) => found += seen(value)
+            None => pass
+    return found
+
+def kept(slots: list[Option[Held]]) -> list[Held]:
+    mut found: list[Held] = []
+    for slot in slots:
+        match slot:
+            Some(held) => found.append(held)
+            None => pass
+    return found
+
+def main() -> int:
+    slots = [Some(Held(name="a")), None, Some(Held(name="bb"))]
+    assert options(slots) == 3 + 3 + 8
+    assert shapes([Shape.One(Held(name="a")), Shape.Many(["b", "c"]), Shape.Empty]) == 3
+    assert nested([Ok(Some(Held(name="a"))), Ok(None), Err("why")], {"k": Some(Held(name="bb")), "n": None}) == 6
+    assert generic(slots) == 2
+    assert generic([Some("a"), None]) == 1
+    assert len(kept(slots)) == 2
+    assert len(slots) == 3
+    return 0
+"#;
+
 /// A text item, payload, input or field handed to a reader by a frame without type parameters.
 const TEXT_READERS: &str = r#"
 model Held:
@@ -374,6 +493,7 @@ def main() -> int:
 /// A membership test, a count, a lookup and an entry read borrow the item or the field they look for.
 #[test]
 fn a_lookup_borrows_the_value_it_looks_for() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(LOOKUPS, "lent-lookups")?;
     assert_owned_answers(
         LOOKUPS,
         &[("closed", 1, 0), ("generic", 2, 0), ("fields", 1, 0), ("kept", 1, 2)],
@@ -385,6 +505,16 @@ fn a_lookup_borrows_the_value_it_looks_for() -> Result<(), Box<dyn std::error::E
 fn a_hashed_loop_lends_its_items() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(HASHED_LOOPS, "lent-hashed-loops")?;
     assert_owned_answers(HASHED_LOOPS, &[("closed", 1, 0), ("generic", 2, 0), ("kept", 1, 2)])
+}
+
+/// A name for a borrowed set or dictionary starts no walk: only a loop polls one, and only its frame has a carrier for
+/// the polled item. The loop next to such a name still copies no item.
+#[test]
+fn a_name_for_a_borrowed_collection_starts_no_walk() -> Result<(), Box<dyn std::error::Error>> {
+    assert_owned_answers(
+        NAMED_COLLECTIONS,
+        &[("held", 1, 0), ("entries", 1, 0), ("generic", 1, 0), ("widths", 1, 0)],
+    )
 }
 
 /// An Option or Result method reads its receiver in place and lends the payload or the default it answers with.
@@ -434,6 +564,22 @@ fn a_closure_that_ends_with_its_frame_copies_no_capture() -> Result<(), Box<dyn 
             ("inputs", 1, 0),
             ("owned", 1, 1),
             ("places", 1, 0),
+        ],
+    )
+}
+
+/// A loop that matches on its item reads the payload in place. Keeping a payload copies its item, and only that.
+#[test]
+fn a_match_on_a_loop_item_copies_no_element() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(MATCHED_ITEMS, "lent-matched-items")?;
+    assert_owned_answers(
+        MATCHED_ITEMS,
+        &[
+            ("options", 1, 2),
+            ("shapes", 1, 0),
+            ("nested", 1, 0),
+            ("generic", 2, 0),
+            ("kept", 1, 2),
         ],
     )
 }

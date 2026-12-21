@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use super::call_proofs::{Checks, Proof};
+use super::loop_reads;
 use super::read_rules::readonly_proof;
 use super::{
     Candidate, FieldTypes, HashSet, IncanType, ReadContext, Signatures, bir, borrowed, retain_shared_temporaries,
@@ -10,7 +11,7 @@ use super::{
 };
 use crate::body_ir::SemanticSourceTargetKind;
 use crate::body_ir::match_::visit_pattern_bindings;
-use incan_semantics_core::SymbolOrigin;
+use incan_semantics_core::{HirSourceSpan, SymbolOrigin};
 
 /// A match borrows its scrutinee only when every binding also copies or borrows its selected payload. Move, clone,
 /// exclusive and unknown bindings can escape or change storage and therefore retain the owned frame.
@@ -89,7 +90,8 @@ pub(super) fn borrowed_pattern_bindings(pattern: &bir::Pattern, bindings: &mut V
 }
 
 /// Lend a whole enum or a supported payload when its arm only reads the binding and the scrutinee. Nested payloads use
-/// the same proof. The binding becomes a reference after callable signatures have settled.
+/// the same proof. The binding becomes a reference after callable signatures have settled. A payload that a loop item
+/// gives away follows [`lend_item_payloads`].
 pub(super) fn retain_borrowed_payload_bindings(
     body: &mut bir::Body,
     signatures: &Signatures,
@@ -145,11 +147,17 @@ pub(super) fn retain_borrowed_payload_bindings(
             }
         }
     });
-    if lent.is_empty() && snapshots.is_empty() {
-        return;
+    if !lent.is_empty() || !snapshots.is_empty() {
+        lend_locals(body, &lent, signatures, field_types, candidates);
+        lend_bindings(body, &lent.into_iter().collect(), &snapshots);
     }
-    lend_locals(body, &lent, signatures, field_types, candidates);
-    let lent_set = lent.into_iter().collect();
+    if lend_payloads {
+        lend_item_payloads(body, signatures, field_types, candidates, closures);
+    }
+}
+
+/// Bind each lent payload by reference, and give each match in `snapshots` its own copy of the element it selects.
+fn lend_bindings(body: &mut bir::Body, lent: &HashSet<bir::LocalId>, snapshots: &HashSet<HirSourceSpan>) {
     walk_mut(&mut Arc::make_mut(&mut body.block).stmts, &mut |statement| {
         if let bir::StatementKind::Assign {
             rvalue: bir::Rvalue::Match { scrutinee, arms },
@@ -162,10 +170,99 @@ pub(super) fn retain_borrowed_payload_bindings(
                 read.fact = bir::OwnershipFact::Clone;
             }
             for arm in arms {
-                lend_payload_bindings(&mut arm.pattern, &lent_set);
+                lend_payload_bindings(&mut arm.pattern, lent);
             }
         }
     });
+}
+
+/// Lend the payloads that a match takes out of a loop item, when every arm only reads what it takes. The loop can then
+/// lend the item itself ([`loop_reads`]) instead of copying each element to give its payload away. A match on such a
+/// payload is settled first, because the outer arm only reads the payload once that match does. A payload taken from
+/// any other owner stays a transfer, which copies nothing and ends the value with its arm.
+fn lend_item_payloads(
+    body: &mut bir::Body,
+    signatures: &Signatures,
+    field_types: &FieldTypes,
+    candidates: &HashSet<Candidate>,
+    closures: &HashSet<bir::LocalId>,
+) {
+    let mut owners = loop_reads::polled_items(body, field_types);
+    if owners.is_empty() {
+        return;
+    }
+    // The walk reaches a match before the matches in its arms, so each payload is known before its own match.
+    walk(&body.block.stmts, &mut |statement| {
+        if let Some((owner, arms)) = whole_match(statement)
+            && owners.contains(&owner)
+        {
+            owners.extend(arms.iter().flat_map(moved_payloads));
+        }
+    });
+    loop {
+        let mut lent = Vec::new();
+        walk(&body.block.stmts, &mut |statement| {
+            let Some((_, arms)) = whole_match(statement).filter(|(owner, _)| owners.contains(owner)) else {
+                return;
+            };
+            let read = arms.iter().all(|arm| {
+                moved_payloads(arm).into_iter().all(|local| {
+                    pattern_selects_shared_carrier(&arm.pattern)
+                        && body
+                            .locals
+                            .get(local.index())
+                            .is_some_and(|local| lendable_value(&local.ty, &body.named_type_identities))
+                        && arm_only_reads(
+                            arm,
+                            &ReadContext {
+                                locals: &body.locals,
+                                signatures,
+                                field_types,
+                                candidates,
+                                closures,
+                                local,
+                                cursor: false,
+                                derived: false,
+                            },
+                        )
+                })
+            });
+            if read {
+                lent.extend(arms.iter().flat_map(moved_payloads));
+            }
+        });
+        if lent.is_empty() {
+            return;
+        }
+        lend_locals(body, &lent, signatures, field_types, candidates);
+        lend_bindings(body, &lent.into_iter().collect(), &HashSet::new());
+    }
+}
+
+/// The whole local a match reads and its arms.
+fn whole_match(statement: &bir::Statement) -> Option<(bir::LocalId, &[bir::MatchArm])> {
+    let bir::StatementKind::Assign {
+        rvalue: bir::Rvalue::Match {
+            scrutinee: bir::Operand::Place(read),
+            arms,
+        },
+        ..
+    } = &statement.kind
+    else {
+        return None;
+    };
+    (read.place.projection.is_empty()).then_some((read.place.local_id()?, arms.as_slice()))
+}
+
+/// The payloads an arm's pattern takes out of its subject.
+fn moved_payloads(arm: &bir::MatchArm) -> Vec<bir::LocalId> {
+    let mut moved = Vec::new();
+    visit_pattern_bindings(&arm.pattern, &mut |binding| {
+        if binding.fact == bir::OwnershipFact::Move {
+            moved.push(binding.local);
+        }
+    });
+    moved
 }
 
 /// A guard that changes an indexed subject's storage must leave the evaluated element available to later arms.

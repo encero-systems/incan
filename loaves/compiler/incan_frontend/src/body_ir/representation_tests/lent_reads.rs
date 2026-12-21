@@ -923,3 +923,160 @@ pub def reads_twice(detail: str) -> int:
     }
     Ok(())
 }
+
+/// A loop reads what a match takes out of its item in place, also when a second match takes that apart. The item is
+/// then lent, so no element is copied to give its payload away. One arm that keeps its payload keeps the owned item.
+#[test]
+fn a_match_on_a_loop_item_lends_what_its_arms_only_read() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+model Slot:
+    name: str
+
+enum Shape:
+    Named(Slot)
+    Many(list[str])
+    Empty
+
+def reads(slot: Slot) -> int:
+    return len(slot.name)
+
+def direct(slots: list[Option[Slot]]) -> int:
+    mut total = 0
+    for slot in slots:
+        match slot:
+            Some(value) => total += len(value.name)
+            None => total += 1
+    return total
+
+def called(slots: list[Option[Slot]]) -> int:
+    mut total = 0
+    for slot in slots:
+        if let Some(value) = slot:
+            total += reads(value)
+    return total
+
+def formatted(slots: list[Option[list[int]]]) -> int:
+    mut total = 0
+    for slot in slots:
+        match slot:
+            Some(value) => total += len(f"{value}")
+            None => pass
+    return total
+
+def closed(slots: list[Option[Slot]]) -> int:
+    mut total = 0
+    for slot in slots:
+        match slot:
+            Some(value) =>
+                run = () => len(value.name)
+                total += run() + run()
+            None => pass
+    return total
+
+def shapes(all: list[Shape]) -> int:
+    mut total = 0
+    for shape in all:
+        match shape:
+            Shape.Named(slot) => total += len(slot.name)
+            Shape.Many(names) => total += len(names)
+            Shape.Empty => pass
+    return total
+
+def entries(table: dict[str, Option[Slot]]) -> int:
+    mut total = 0
+    for value in table.values():
+        match value:
+            Some(slot) => total += len(slot.name)
+            None => pass
+    return total
+
+def nested(slots: list[Result[Option[Slot], str]]) -> int:
+    mut total = 0
+    for slot in slots:
+        match slot:
+            Ok(found) =>
+                match found:
+                    Some(value) => total += len(value.name)
+                    None => pass
+            Err(why) => total += len(why)
+    return total
+
+def keeps(slots: list[Option[Slot]]) -> list[Slot]:
+    mut kept: list[Slot] = []
+    for slot in slots:
+        match slot:
+            Some(value) => kept.append(value)
+            None => pass
+    return kept
+
+def keeps_one(all: list[Shape]) -> list[str]:
+    mut kept: list[str] = []
+    for shape in all:
+        match shape:
+            Shape.Named(slot) => kept.append(str(len(slot.name)))
+            Shape.Many(names) => kept.extend(names)
+            Shape.Empty => pass
+    return kept
+
+def keeps_nested(slots: list[Option[Option[Slot]]]) -> list[Slot]:
+    mut kept: list[Slot] = []
+    for slot in slots:
+        match slot:
+            Some(found) =>
+                match found:
+                    Some(value) => kept.append(value)
+                    None => pass
+            None => pass
+    return kept
+"#;
+    assert_copies(
+        source,
+        &[
+            ("direct", 0),
+            ("called", 0),
+            ("formatted", 0),
+            ("closed", 0),
+            ("shapes", 0),
+            ("entries", 0),
+            ("nested", 0),
+            // The item is this loop's own copy, and its payload moves on.
+            ("keeps", 1),
+            ("keeps_nested", 1),
+        ],
+    )
+}
+
+/// A frame that owns the value it matches still takes the payload out of it: lending it would copy nothing less and
+/// keep the whole value until the frame ends.
+#[test]
+fn a_match_on_an_owned_value_still_takes_its_payload() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+model Slot:
+    name: str
+
+def built() -> Option[Slot]:
+    return Some(Slot(name="a"))
+
+def run() -> int:
+    slot = built()
+    match slot:
+        Some(value) => return len(value.name)
+        None => return 0
+"#;
+    let module = settled(source)?;
+    let run = body(&module, "run")?;
+    let mut facts = Vec::new();
+    shared_reads::walk(&run.block.stmts, &mut |statement| {
+        if let bir::StatementKind::Assign {
+            rvalue: bir::Rvalue::Match { arms, .. },
+            ..
+        } = &statement.kind
+        {
+            for arm in arms {
+                crate::body_ir::match_::visit_pattern_bindings(&arm.pattern, &mut |binding| facts.push(binding.fact));
+            }
+        }
+    });
+    assert_eq!(facts, [bir::OwnershipFact::Move], "{}", run.render_snapshot());
+    Ok(())
+}
