@@ -29,6 +29,7 @@ test_release_support.incn	tool:/bin/sh,tool:/bin/ps,tool:/bin/kill,tool:/bin/sle
 test_release_verifier_teardown.incn	tool:/bin/sh,tool:/bin/ps,tool:/bin/sleep,tool:awk,tool:touch	-	-
 test_relink_candidate_manifest.incn	-	-	-
 test_relink_driver.incn	tool:/bin/sh,tool:/bin/ps,tool:cat,tool:chmod,tool:dirname,tool:git,tool:mkdir	-	-
+test_relink_home_registry.incn	tool:chmod,tool:/bin/sh	-	-
 test_relink_registry_scratch.incn	-	-	-
 test_relink_support_helper.incn	installed-incan,tool:/usr/bin/env,tool:/bin/sh,tool:cat,tool:chmod,tool:git,tool:mkdir,tool:tar	-	-
 test_rewrite_message_plumbing.incn	directory:scripts/fixtures/rewrite_message_plumbing	-	-

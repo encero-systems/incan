@@ -5,6 +5,9 @@ from std.fs import Path
 from std.json import JsonValue
 from check_support import json_result, read, required_text, write
 
+# The fields of an installed manifest every compiler home needs, before its registry fields.
+pub const MANIFEST_HEAD: str = "{\"driver\":\"bin/incan-rustc-driver-a\",\"sysroot\":\"sysroot\",\"externs\":[],"
+
 
 pub def write_manifest(toolchain: Path, text: str) -> Result[None, str]:
     """Write an installed toolchain's `toolchain.json`."""
