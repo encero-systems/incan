@@ -487,10 +487,13 @@ pub def position_only_frame_read(key: Borrowed[RecordKey], output: Borrowed[Reco
     )
 
 
-pub def compiler_generation_record(origin: str, compiler: str) -> SourceProjectionRecord:
-    """The compiler generation used across checked owners in this origin."""
+pub def compiler_generation_record(origin: str, compiler: str, registries: list[str] = []) -> SourceProjectionRecord:
+    """
+    What every checked owner in this origin was checked under: the compiler generation, and the package registries
+    that the stored selectors in its records name.
+    """
     key = source_key(SourceFamily.CompilerGeneration, origin, "toolchain", "compiler")
-    return SourceProjectionRecord(key=key, text=compiler, start=0, end=0)
+    return SourceProjectionRecord(key=key, text="\n".join([compiler] + registries), start=0, end=0)
 
 
 pub def project_source(

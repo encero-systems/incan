@@ -83,6 +83,15 @@ pub def test_a_checked_record_is_withdrawn_once_under_another_compiler() -> Resu
     )?
     assert generation not in edited.keys, "a changed Rust archive changed the compiler's generation"
     assert body_owners_reading(published.snapshot, edited.keys, CHECKER_PROFILE)? == []
+    # Stored selectors name the registry of the package that declares each type, so a registry that this package or a
+    # dependency starts to declare withdraws them.
+    unit.registry_id = Some("own registry")
+    own = prepare_captured_source_inputs(published.snapshot, begin(published.snapshot), unit, inputs, "compiler-a")?
+    assert body_owners_reading(published.snapshot, own.keys, CHECKER_PROFILE)? == [identity]
+    unit.registry_id = None
+    unit.loaves = [UnitLoaf(key="data", name="data", dir="", standard=false, registry_id=Some("its registry"))]
+    provider = prepare_captured_source_inputs(published.snapshot, begin(published.snapshot), unit, inputs, "compiler-a")?
+    assert generation in provider.keys, "a dependency's new registry kept the selectors that were checked without it"
     return Ok(None)
 
 

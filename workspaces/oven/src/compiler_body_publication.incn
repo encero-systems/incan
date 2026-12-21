@@ -733,7 +733,7 @@ def stage_compiled_body_sources(
     scope = ReadScope(snapshot=transaction.id, profile=CHECKER_PROFILE)
     mut source = PreparedBodyRecordSource.open(scope)
     mut prepared, _ = transaction, 0
-    generation = compiler_generation_record(origin, compiler)
+    generation = compiler_generation_record(origin, compiler, unit.declared_registries())
     stage_source_record(prepared, source, generation)?
     source.bind_compiler(generation.key)
     projecting = begin_work()

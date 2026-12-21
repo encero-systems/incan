@@ -217,6 +217,17 @@ pub model UnitDescription:
             return None
         return Some(self.library_publication)
 
+    pub def declared_registries(self) -> list[str]:
+        """The registry that this package and each authored dependency declares, for those that declare one."""
+        mut declared: list[str] = []
+        if let Some(registry) = self.registry_id:
+            declared.append(f"{self.package}\t{registry}")
+        for loaf in self.loaves:
+            if loaf.is_dependency():
+                if let Some(registry) = loaf.registry_id:
+                    declared.append(f"{loaf.name}\t{registry}")
+        return sorted(declared)
+
     pub def source_text(self, path: Path) -> Result[str, str]:
         """Read an already captured source from its request, or open a source that has no captured reading."""
         if let Some(readings) = self.source_readings:

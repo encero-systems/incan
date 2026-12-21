@@ -205,7 +205,7 @@ model SourceStaging:
 
     def generation(mut self, compiler: str) -> Result[None, str]:
         """Stage the compiler generation every checked record reads."""
-        generation = compiler_generation_record(self.origin, compiler)
+        generation = compiler_generation_record(self.origin, compiler, self.unit.declared_registries())
         slot = encode_record_key(generation.key)?
         if stage_changed_projection(self.selected, self.prepared, slot, generation, self.positioned)?:
             self.changed.append(generation.key)
