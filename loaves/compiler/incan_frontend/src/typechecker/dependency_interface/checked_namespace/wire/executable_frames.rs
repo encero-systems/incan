@@ -819,7 +819,6 @@ fn verify_positioned_planning(source: &str, planning: &[u8], native: &BodyIrModu
         NamespaceDeclarationUse, NamespacePlanningError, NamespaceReceiverDemand, NamespaceReceiverRow,
     };
     use internal_models_native::checker_records::{decode_owned_namespace_view, encode_graph_namespace_value};
-    use internal_models_native::namespace_layout_records::DeclarationIndex;
 
     let record = encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
         module: source.into(),
@@ -842,10 +841,7 @@ fn verify_positioned_planning(source: &str, planning: &[u8], native: &BodyIrModu
         .find_map(|(index, body)| body.canonical.as_ref().map(|identity| (index, identity)))
         .ok_or("missing selected callable test declaration")?;
     assert!(native.bodies.len() > 1);
-    let mut selected = roster.positioned(DeclarationIndex {
-        bodies: vec![(target.clone(), position)],
-        ..DeclarationIndex::default()
-    })?;
+    let mut selected = roster.positioned()?.ok_or("typed roster has no positioned rows")?;
     let demand = NamespaceReceiverDemand::Parameter(target, 0);
     let first = selected.read(demand)?.ok_or("missing positioned declaration")?;
     let again = selected.read(demand)?.ok_or("missing reopened declaration")?;

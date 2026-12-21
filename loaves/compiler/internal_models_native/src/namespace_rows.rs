@@ -591,6 +591,7 @@ pub struct IndexedCheckedList {
     count: usize,
     field: Box<dyn Fn(bool, &[u8]) -> Result<NamespaceAtom, String> + Send + Sync>,
     item: Box<dyn Fn(usize) -> Result<NamespaceAtom, String> + Send + Sync>,
+    item_field: Box<dyn Fn(usize, &[u8]) -> Result<NamespaceAtom, String> + Send + Sync>,
     sibling: Box<dyn Fn(&[u8]) -> Result<IndexedCheckedItems, String> + Send + Sync>,
 }
 
@@ -638,20 +639,29 @@ impl IndexedCheckedList {
         );
         let fields = Arc::clone(&rows);
         let items = Arc::clone(&rows);
+        let item_fields = Arc::clone(&rows);
         Ok(Self {
             count: rows.len(),
             field: Box::new(move |nested, name| {
                 restore_indexed_cell(fields.read_field(nested, name, bytes, elements, depth))
             }),
             item: Box::new(move |position| restore_indexed_cell(items.read_item(position, bytes, elements, depth))),
+            item_field: Box::new(move |position, field| {
+                restore_indexed_cell(item_fields.read_item_field(position, field, bytes, elements, depth))
+            }),
             sibling: Box::new(move |name| {
-                let index = rows
-                    .index_sibling(name, bytes, elements, depth)
-                    .map_err(indexed_row_error)?;
+                let index = Arc::new(
+                    rows.index_sibling(name, bytes, elements, depth)
+                        .map_err(indexed_row_error)?,
+                );
+                let fields = Arc::clone(&index);
                 Ok(IndexedCheckedItems {
                     count: index.len(),
                     item: Box::new(move |position| {
                         restore_indexed_cell(index.read_item(position, bytes, elements, depth))
+                    }),
+                    item_field: Box::new(move |position, field| {
+                        restore_indexed_cell(fields.read_item_field(position, field, bytes, elements, depth))
                     }),
                 })
             }),
@@ -678,6 +688,11 @@ impl IndexedCheckedList {
         (self.item)(position)
     }
 
+    /// Restore one field of the selected record element without decoding its other fields.
+    pub fn item_field(&self, position: usize, field: &[u8]) -> Result<NamespaceAtom, String> {
+        (self.item_field)(position, field)
+    }
+
     /// Open an independently indexed list from the record that owns this list.
     pub fn sibling(&self, field: &[u8]) -> Result<IndexedCheckedItems, String> {
         (self.sibling)(field)
@@ -688,6 +703,7 @@ impl IndexedCheckedList {
 pub struct IndexedCheckedItems {
     count: usize,
     item: Box<dyn Fn(usize) -> Result<NamespaceAtom, String> + Send + Sync>,
+    item_field: Box<dyn Fn(usize, &[u8]) -> Result<NamespaceAtom, String> + Send + Sync>,
 }
 
 impl IndexedCheckedItems {
@@ -704,6 +720,11 @@ impl IndexedCheckedItems {
     /// Restore the selected sibling item under the existing checked projection's limits.
     pub fn item(&self, position: usize) -> Result<NamespaceAtom, String> {
         (self.item)(position)
+    }
+
+    /// Restore one field of the selected record item without decoding its other fields.
+    pub fn item_field(&self, position: usize, field: &[u8]) -> Result<NamespaceAtom, String> {
+        (self.item_field)(position, field)
     }
 }
 
