@@ -125,6 +125,14 @@ const FORMS: &[Form] = &[
         source: "from shapes import Row\n\nmodel Reference:\n    path: str\n\ndef use(row: Borrowed[Row], proof: Owned[int] = 0) -> int:\n    return row.point.x\n",
     },
     Form {
+        name: "a signature with `Rc` of an imported model",
+        source: "from rust::std::rc import Rc\nfrom shapes import Label\n\ndef take(label: Option[Rc[Label]]) -> int:\n    return 1\n\ndef use(label: Option[Rc[Label]] = None) -> int:\n    return take(label)\n",
+    },
+    Form {
+        name: "a signature with a renamed `Arc` of the module's own model",
+        source: "from rust::std::sync import Arc as Shared\n\nmodel Worker:\n    name: str\n\ndef take(workers: list[Shared[Worker]]) -> int:\n    return len(workers)\n\ndef use(workers: list[Shared[Worker]]) -> int:\n    return take(workers)\n",
+    },
+    Form {
         name: "a guarded match on a borrowed value",
         source: "from shapes import Shape\n\ndef use(shape: Borrowed[Shape], limit: int) -> int:\n    match shape:\n        Shape.Sized(label, size) if size > limit => return len(label.text)\n        _ => return 0\n",
     },

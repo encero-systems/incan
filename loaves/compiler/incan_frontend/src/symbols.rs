@@ -57,7 +57,7 @@ pub use type_infos::{
     field_surface_type_name, made_private_from_decorators, members_are_type_private,
 };
 pub(crate) use type_resolution::{
-    is_callable_view_annotation, render_rust_arg_with_nominal_names, render_rust_signature_argument,
+    is_callable_view_annotation, render_rust_arg_with_nominal_names, render_rust_signature_argument, rust_generic_base,
     source_nominal_argument,
 };
 pub use type_resolution::{render_resolved_type_as_rust_arg, resolve_type, resolve_type_with_rust_arg_renderer};

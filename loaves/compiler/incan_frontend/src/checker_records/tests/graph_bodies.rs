@@ -932,16 +932,19 @@ fn loan_free_match_owner_publishes_reusable_value() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-/// A checked owner whose signature cannot produce a stable identity remains an explicit source fallback. The Rust
-/// carrier `Rc` has no source identity, so the signature publishes no portable key.
+/// A checked owner whose signature cannot produce a stable identity remains an explicit source fallback. Its module
+/// imports an alias of an `Rc` but not `Rc` itself, so nothing in the module identifies that Rust item.
 #[test]
 fn identityless_checked_owner_publishes_fallback_reason() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "from rust::std::rc import Rc\n\nmodel Guard:\n    held: int\n\ndef required_pin(pin: Option[Rc[Guard]]) -> Result[Rc[Guard], str]:\n    return Err(\"missing\")\n";
+    let guards =
+        program("from rust::std::rc import Rc\n\npub model Guard:\n    pub held: int\n\npub type Pin = Rc[Guard]\n")?;
+    let source = "from guards import Pin\n\ndef required_pin(pin: Option[Pin]) -> Result[Pin, str]:\n    return Err(\"missing\")\n";
     let program = program(source)?;
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["main".into()]));
+    checker.register_dependency_module_path_segments("guards", vec!["guards".into()]);
     checker
-        .check_test_program(&program)
+        .check_test_program_with_imports(&program, &[("guards", &guards)])
         .map_err(|errors| format!("{errors:?}"))?;
 
     let outputs = checked_owner_record_outputs(&program, &checker, &["main".into()])?;

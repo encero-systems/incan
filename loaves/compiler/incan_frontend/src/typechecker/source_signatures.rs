@@ -3,13 +3,13 @@
 use std::collections::{BTreeMap, HashMap};
 
 use incan_semantics_core::CanonicalSymbolId;
-use incan_semantics_core::body_ir::ImplementedTrait;
+use incan_semantics_core::body_ir::{IdentityBindings, ImplementedTrait, NominalLookup};
 use incan_semantics_core::stable_identity::source_signature::SourceSignatureContext;
 use incan_semantics_core::stable_identity::{StableDeclarationContext, StableDeclarationId};
 
 use crate::ast::{Declaration, EnumDecl, FieldDecl, MethodDecl, Program, Receiver, Span, Spanned, TypeParam};
 use crate::ownership_metadata::{CheckedOwnershipContract, source_input_access};
-use crate::symbols::{CallableParam, MethodInfo, ResolvedType, SymbolKind, TypeInfo};
+use crate::symbols::{CallableParam, MethodInfo, ResolvedType, SymbolKind, TypeInfo, rust_generic_base};
 
 use super::type_info::semantic_callable_param_from_resolved;
 use super::{TypeChecker, semantic_type_from_resolved};
@@ -25,6 +25,7 @@ impl TypeChecker {
     ) -> Option<StableDeclarationId> {
         let canonical = binding.identity.as_ref()?;
         let nominals = self.checked_nominal_type_identities();
+        let rust_items = self.imported_rust_items();
         source_callable_identity(
             canonical,
             SourceInputs {
@@ -32,6 +33,7 @@ impl TypeChecker {
                 ownership: self.type_info.declarations.ownership_contracts.get(canonical),
                 receiver_offset: 0,
                 implements: &[],
+                rust_items: &rust_items,
             },
             &binding.return_type,
             binding.is_async,
@@ -39,6 +41,21 @@ impl TypeChecker {
             nominals.as_ref(),
             None,
         )
+    }
+
+    /// The Rust items this module imports, by the base their structured applications keep in a checked type. Such an
+    /// item is no source nominal, but a signature that applies one to a source type names it by the item's identity.
+    fn imported_rust_items(&self) -> BTreeMap<String, CanonicalSymbolId> {
+        self.symbols
+            .active_module_symbols()
+            .filter_map(|(id, symbol)| match &symbol.kind {
+                SymbolKind::RustItem(info) => {
+                    let base = rust_generic_base(&symbol.name, info).to_owned();
+                    self.symbols.identity_of(id).map(|identity| (base, identity.clone()))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// The type binders of a function declaration, or of the checked function a partial declaration names. Other
@@ -76,6 +93,7 @@ impl TypeChecker {
     pub(super) fn record_source_declaration_identities(&mut self, program: &Program) {
         self.record_implemented_traits(program);
         let nominals = self.checked_nominal_type_identities();
+        let rust_items = self.imported_rust_items();
         let mut identities = BTreeMap::new();
         for declaration in &program.declarations {
             if let Some(binding) = self
@@ -95,6 +113,7 @@ impl TypeChecker {
                         ownership: self.type_info.declarations.ownership_contracts.get(canonical),
                         receiver_offset: 0,
                         implements: &[],
+                        rust_items: &rust_items,
                     },
                     &binding.return_type,
                     binding.is_async,
@@ -108,7 +127,7 @@ impl TypeChecker {
                 }
                 continue;
             }
-            self.record_nominal_source_identities(declaration, nominals.as_ref(), &mut identities);
+            self.record_nominal_source_identities(declaration, nominals.as_ref(), &rust_items, &mut identities);
         }
         let declarations = &mut self.type_info.declarations;
         self.record_positions.source = identities
@@ -123,6 +142,7 @@ impl TypeChecker {
         &self,
         declaration: &Spanned<Declaration>,
         nominals: &BTreeMap<String, CanonicalSymbolId>,
+        rust_items: &BTreeMap<String, CanonicalSymbolId>,
         identities: &mut BTreeMap<CanonicalSymbolId, StableDeclarationId>,
     ) {
         let Some((name, binders, methods)) = nominal_methods(&declaration.node) else {
@@ -196,6 +216,7 @@ impl TypeChecker {
                         .implemented_traits
                         .get(canonical)
                         .map_or(&[], Vec::as_slice),
+                    rust_items,
                 },
                 &candidate.return_type,
                 candidate.is_async,
@@ -263,6 +284,25 @@ struct SourceInputs<'a> {
     ownership: Option<&'a CheckedOwnershipContract>,
     receiver_offset: usize,
     implements: &'a [ImplementedTrait],
+    rust_items: &'a BTreeMap<String, CanonicalSymbolId>,
+}
+
+/// The names a source signature can use: the declaration's nominals first, then the Rust items its module imports.
+struct SignatureNames<'a> {
+    nominals: &'a BTreeMap<String, CanonicalSymbolId>,
+    rust_items: &'a BTreeMap<String, CanonicalSymbolId>,
+}
+
+impl NominalLookup for SignatureNames<'_> {
+    /// Borrow the nominal or the Rust item this exact name selects.
+    fn binding(&self, name: &str) -> Option<&CanonicalSymbolId> {
+        self.nominals.get(name).or_else(|| self.rust_items.get(name))
+    }
+
+    /// Borrow the declaration's nominals; a Rust item is only looked up by name.
+    fn entries(&self) -> IdentityBindings<'_> {
+        self.nominals.entries()
+    }
 }
 
 /// Project one checked callable with explicit binder and owner context; unresolved types publish no portable key.
@@ -297,7 +337,15 @@ fn source_callable_identity(
             parameter.ty = semantic_type_from_resolved(&mode.underlying);
         }
     }
-    let signature = SourceSignatureContext { nominals, binders }.method(
+    let names = SignatureNames {
+        nominals,
+        rust_items: inputs.rust_items,
+    };
+    let signature = SourceSignatureContext {
+        nominals: &names,
+        binders,
+    }
+    .method(
         &parameters,
         &semantic_type_from_resolved(return_type),
         is_async,

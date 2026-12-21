@@ -238,9 +238,7 @@ where
             })
         {
             // Source facades keep their wrapped-field contract; other native containers keep their canonical path.
-            let source_surface =
-                surface_types::from_str(name).is_some_and(surface_types::field_access_reads_wrapped_value);
-            if source_surface {
+            if is_wrapped_field_surface(name) {
                 return ResolvedType::Generic(name.to_owned(), resolved_args);
             }
             for arg in &mut resolved_args {
@@ -257,12 +255,7 @@ where
                     });
                 }
             }
-            let base = if rust_generic_preserves_nominal_ir(info) {
-                name.to_owned()
-            } else {
-                info.path.clone()
-            };
-            return ResolvedType::Generic(base, resolved_args);
+            return ResolvedType::Generic(rust_generic_base(name, info).to_owned(), resolved_args);
         }
         let rendered_args = resolved_args.iter().map(render_rust_arg).collect::<Vec<_>>().join(", ");
         return ResolvedType::RustPath(format!("{}<{rendered_args}>", info.path));
@@ -314,6 +307,21 @@ fn resolve_simple_type(name: &str, symbols: &SymbolTable) -> ResolvedType {
         Some(SymbolKind::Type(_) | SymbolKind::Trait(_)) => ResolvedType::Named(name.to_owned()),
         _ => ResolvedType::TypeVar(name.to_owned()),
     }
+}
+
+/// The base a structured application of the Rust item `info` keeps: the name its import bound for a `Box` or a source
+/// facade, else the item's canonical path.
+pub(crate) fn rust_generic_base<'a>(name: &'a str, info: &'a RustItemInfo) -> &'a str {
+    if rust_generic_preserves_nominal_ir(info) || is_wrapped_field_surface(name) {
+        name
+    } else {
+        &info.path
+    }
+}
+
+/// Whether `name` spells a source facade whose field access reads the value it wraps.
+fn is_wrapped_field_surface(name: &str) -> bool {
+    surface_types::from_str(name).is_some_and(surface_types::field_access_reads_wrapped_value)
 }
 
 /// Return whether one compiler-owned Rust generic keeps its structured semantic IR representation.
