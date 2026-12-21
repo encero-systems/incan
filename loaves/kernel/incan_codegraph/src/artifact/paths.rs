@@ -29,33 +29,56 @@ pub(super) fn identities(
         })
         .unwrap_or_default();
     let physical_root = root.is_absolute().then(|| root.to_string_lossy());
+    // A stable identity names one declaration, except overloads whose source signature cannot be projected, such as
+    // one naming a `rusttype`: they share every field. Each such overload adds its collision-local ordinal in export
+    // order, which stays put while the overloads keep their order.
+    let stable = records.iter().map(stable_declaration).collect::<Result<Vec<_>, _>>()?;
+    let mut shared = BTreeMap::<&[u8], usize>::new();
+    for identity in stable.iter().flatten() {
+        *shared.entry(identity).or_default() += 1;
+    }
+    let mut ordinals = BTreeMap::<&[u8], usize>::new();
     let mut result = BTreeMap::new();
-    for record in records {
+    for (record, stable) in records.iter().zip(&stable) {
         let value = serde_json::to_value(record)?;
         let Some(id) = value.get("id").and_then(Value::as_str) else {
             continue;
         };
-        let identity = match record {
-            CodegraphRecord::Declaration(declaration)
-                if declaration.language == crate::CodegraphLanguage::Incan && declaration.stable_identity.is_some() =>
-            {
-                serde_json::to_vec(&declaration.stable_identity)?
+        let mut digest = Sha256::new();
+        digest.update(scope.as_bytes());
+        digest.update([0]);
+        match stable {
+            Some(stable) => {
+                digest.update(stable);
+                if shared.get(stable.as_slice()).is_some_and(|count| *count > 1) {
+                    let ordinal = ordinals.entry(stable.as_slice()).or_default();
+                    digest.update(format!("\0overload:{ordinal}"));
+                    *ordinal += 1;
+                }
             }
-            _ => {
+            None => {
                 let Some(root) = physical_root.as_deref().filter(|root| id.contains(*root)) else {
                     result.insert(id.to_owned(), id.to_owned());
                     continue;
                 };
-                id.replace(root, "@loaf").into_bytes()
+                digest.update(id.replace(root, "@loaf"));
             }
-        };
-        let mut digest = Sha256::new();
-        digest.update(scope.as_bytes());
-        digest.update([0]);
-        digest.update(identity);
+        }
         result.insert(id.to_owned(), format!("graph:{:x}", digest.finalize()));
     }
     Ok(result)
+}
+
+/// The serialized stable identity of an Incan declaration: the edit-stable basis of its graph ID.
+fn stable_declaration(record: &CodegraphRecord) -> Result<Option<Vec<u8>>, GraphArtifactError> {
+    Ok(match record {
+        CodegraphRecord::Declaration(declaration)
+            if declaration.language == crate::CodegraphLanguage::Incan && declaration.stable_identity.is_some() =>
+        {
+            Some(serde_json::to_vec(&declaration.stable_identity)?)
+        }
+        _ => None,
+    })
 }
 
 /// Relativize a source anchor lexically, including legitimate shared sources outside a Loaf's own directory.

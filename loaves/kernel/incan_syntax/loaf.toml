@@ -21,3 +21,6 @@ type = "lib"
 # The parser harness checks the repository's example sources at test time.
 [tool.incan.authority.environments.test]
 allow = ["host.fs.read"]
+
+[envs.test.dependencies]
+incan_test_rows = { path = "../incan_test_rows" }

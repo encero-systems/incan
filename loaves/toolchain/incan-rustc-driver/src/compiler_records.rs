@@ -12,6 +12,7 @@ use incan_frontend::library_manifest::{
     compiler_records::{RecordContentVerification, RecordFamily},
     fact_set::{LibraryPublicationHeader, PublishedFactSet},
 };
+use internal_models_native::library_fact_archive::FactExport;
 use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -208,29 +209,27 @@ fn export_manifest(
     sharing: Option<&mut SignaturePack>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let prefix = format!("loaf/{profile}/{name}");
-    let (baked, receipt) = PublishedFactSet::open_for_admission(path, manifest_digest)?;
+    let export = FactExport::open(path, manifest_digest)?;
     let mut verification = RecordContentVerification::default();
     let destination = sharing
         .as_ref()
         .and_then(|sharing| sharing.destination(path))
-        .filter(|_| {
-            baked.keys().any(|key| {
-                key.split('/')
-                    .next()
-                    .and_then(internal_models_native::library_declaration_rows::LibraryDeclarationKind::from_name)
-                    .is_some()
-            })
-        });
+        .filter(|_| export.has_declarations());
     let mut packed = Vec::new();
-    for pair in baked.into_records() {
-        let (key, value) = pair?;
+    let receipt = export.stage_records(|key, value, revision| -> Result<(), Box<dyn std::error::Error>> {
         verification.record(&key, &value)?;
         if key.split('/').next() == Some(RecordFamily::Metadata.as_str())
             && let Some(catalog) = catalog.as_deref_mut()
         {
             catalog.insert(name, &value)?;
         }
-        write_object(output, format!("{prefix}/{key}"), &value, records)?;
+        write_verified_object(
+            output,
+            format!("{prefix}/{key}"),
+            &value,
+            hex::encode(revision),
+            records,
+        )?;
         if destination.is_some() {
             let kind = key.split('/').next().ok_or("missing shared signature record kind")?;
             let family = RecordFamily::ALL
@@ -239,7 +238,8 @@ fn export_manifest(
                 .ok_or("unregistered packed compiler record kind")?;
             packed.push((key, family, value));
         }
-    }
+        Ok(())
+    })?;
     verification.verify(&receipt.record_content)?;
     if let (Some(sharing), Some(destination)) = (sharing, destination) {
         sharing.publish(&destination, packed, receipt)?;
@@ -254,7 +254,17 @@ fn write_object(
     bytes: &[u8],
     records: &mut Vec<ExportedRecord>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let revision = format!("{:x}", Sha256::digest(bytes));
+    write_verified_object(output, key, bytes, hex::encode(Sha256::digest(bytes)), records)
+}
+
+/// Write bytes whose revision the archive reader has already verified.
+fn write_verified_object(
+    output: &Path,
+    key: String,
+    bytes: &[u8],
+    revision: String,
+    records: &mut Vec<ExportedRecord>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let object = format!("objects/{revision}");
     let path = output.join(&object);
     if path.exists() {

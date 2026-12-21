@@ -558,6 +558,11 @@ fn standard_callable_origin(origin: &crate::SymbolOrigin) -> bool {
 }
 
 impl MethodTarget {
+    /// Identify the typed Clone selection recorded while checking the declaring standard Loaf's source.
+    pub fn has_source_owned_clone_selection(&self) -> bool {
+        self.builtin_clone().is_some() && self.canonical.as_ref().is_some_and(is_local_standard_clone_slot)
+    }
+
     /// Return the standard trait declaration behind a compiler-derived callable method slot.
     ///
     /// The slot takes its origin and complete declaration span from its owner. The dependency is the trait's
@@ -748,7 +753,7 @@ impl MethodTarget {
     }
 
     /// Validate that the checker-selected builtin operation and canonical provenance name the same registry member.
-    /// Standard Iterator source defaults retain their declaration provenance while carrying the same typed operation.
+    /// Standard source methods can retain their declarations alongside the typed Iterator or Clone operation.
     pub fn has_valid_builtin_selection(&self) -> bool {
         let Some(operation) = self.builtin_operation() else {
             return true;
@@ -756,6 +761,9 @@ impl MethodTarget {
         let Some(canonical) = &self.canonical else {
             return false;
         };
+        if self.has_source_owned_clone_selection() {
+            return true;
+        }
         if let BuiltinMethodId::Iterator(_) = operation
             && canonical.namespace == crate::SymbolNamespace::Member
             && canonical.kind == crate::SemanticSourceTargetKind::Method
@@ -848,6 +856,26 @@ impl MethodTarget {
             self.binding.render_snapshot()
         )
     }
+}
+
+/// Match the registry's Clone slot at its physical path inside the owning standard Loaf.
+///
+/// The physical name conveys no package authority on its own. The checker verifies the package before issuing a
+/// typed Clone selection, and this predicate checks that the retained method agrees with that selection.
+pub fn is_local_standard_clone_slot(identity: &CanonicalSymbolId) -> bool {
+    use incan_lang::lang::surface::clone_methods::{CloneMethodId, as_str};
+    use incan_lang::lang::traits::{TraitId, source_module};
+
+    let crate::SymbolOrigin::Module(path) = &identity.origin else {
+        return false;
+    };
+    identity.kind == crate::SemanticSourceTargetKind::Method
+        && identity.namespace == crate::SymbolNamespace::Member
+        && identity.scope_discriminant.is_none()
+        && identity.declaration_name == as_str(CloneMethodId::Clone)
+        && identity.declaration_span != crate::HirSourceSpan::new(0, 0)
+        && source_module(TraitId::Clone)
+            .is_some_and(|module| path.iter().map(String::as_str).eq(module.split('.').skip(1)))
 }
 
 /// Authenticate the module or primitive-package origin of the standard Iterator declaration.

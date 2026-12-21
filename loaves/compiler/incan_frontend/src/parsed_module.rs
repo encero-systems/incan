@@ -30,6 +30,8 @@ pub struct ParsedModule {
     pub native_trivia: Vec<crate::ast::Span>,
     /// The source text, retained so a diagnostic can quote the span it points at.
     pub source: String,
+    /// Original lexer tokens retained only for an explicitly requested editor document.
+    pub document_tokens: Option<std::sync::Arc<Vec<crate::lexer::Token>>>,
     /// The parsed program.
     pub ast: Program,
     /// Public feature-gated names from the unprojected module, retained only for missing-feature diagnostics.

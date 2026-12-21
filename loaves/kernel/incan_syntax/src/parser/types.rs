@@ -229,9 +229,11 @@ impl<'a> Parser<'a> {
             return Ok(Spanned::new(Type::IntLiteral(value), Span::new(start, end)));
         }
 
-        // Named type. Rust backing paths use `::` (`proto_mod::Binary`), while normal Incan
-        // namespace types use `.` (`c.i32`). Preserve that distinction so formatters and
-        // vocabulary desugarers never have to guess the source spelling.
+        self.named_type_atom(start)
+    }
+
+    /// Preserve the source distinction between Incan namespace types and Rust backing paths.
+    fn named_type_atom(&mut self, start: usize) -> Result<Spanned<Type>, CompileError> {
         let name = self.identifier()?;
 
         // Check for Self type (refers to the implementing type in traits)

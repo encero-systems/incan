@@ -1,6 +1,5 @@
 //! Indexed transport for compiler records prepared during a Loaf bake (RFC 179).
 
-use std::io;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
 
@@ -42,18 +41,6 @@ impl PublishedFactSet {
         archive::PublishedFactSet::open_for_read(manifest, digest)
             .map(|(set, receipt)| (Self(set), receipt))
             .map_err(LibraryManifestError::Invalid)
-    }
-
-    /// Verify the selected archive's complete transport at admission.
-    pub fn open_for_admission(manifest: &Path, digest: &str) -> Result<(Self, FactSetReceipt), LibraryManifestError> {
-        archive::PublishedFactSet::open_for_admission(manifest, digest)
-            .map(|(set, receipt)| (Self(set), receipt))
-            .map_err(LibraryManifestError::Invalid)
-    }
-
-    /// Stream every admitted record at the installation boundary.
-    pub fn into_records(self) -> impl Iterator<Item = io::Result<(String, Vec<u8>)>> {
-        self.0.into_records()
     }
 }
 

@@ -107,7 +107,25 @@ impl TypeChecker {
             ResolvedType::Named(owner) | ResolvedType::Generic(owner, _) => Some(owner.as_str()),
             _ => None,
         });
-        if let Some(owner) = owner.map(str::to_owned) {
+        let owner = owner.map(str::to_owned);
+        let standard_clone = method.owner.is_none()
+            && !method.has_body
+            && declaring_trait
+                == Some(incan_lang::lang::traits::as_str(
+                    incan_lang::lang::traits::TraitId::Clone,
+                ))
+            && self
+                .own_standard_package
+                .is_some_and(|policy| policy.package_name == incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF)
+            && incan_semantics_core::body_ir::is_local_standard_clone_slot(&identity);
+        if standard_clone {
+            use incan_lang::lang::builtins::BuiltinMethodId;
+            use incan_lang::lang::surface::clone_methods::CloneMethodId;
+
+            self.type_info
+                .record_resolved_builtin_method_call(span, BuiltinMethodId::Clone(CloneMethodId::Clone));
+        }
+        if let Some(owner) = owner {
             self.record_nominal_member_identity(&owner, span, identity);
         } else {
             self.type_info.record_resolved_identity(span, identity);

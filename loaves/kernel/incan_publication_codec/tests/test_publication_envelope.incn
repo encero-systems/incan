@@ -1,0 +1,42 @@
+"""The executable envelope keeps its model and decode operation at the admission boundary."""
+
+from std.primitives.crumb import Budget
+from std.primitives.crumb.values import Metadata
+from std.primitives.views import MappedView
+from loaf.lib import (
+    decode_executable_publication, encode_executable_publication, open_publication_taking, publication_allowance,
+    read_value, encode_value, PublicationAllowance,
+)
+
+
+pub def test_executable_publication_admits_only_the_selected_model() -> Result[None, str]:
+    """Restore a valid record and retain model and stage when another model is selected."""
+    match Budget.create(-1, 0, 0):
+        Ok(_) => return Err("a negative allowance was accepted")
+        Err(expected) =>
+            match encode_value(Metadata.Text("refused"), PublicationAllowance(bytes=-1, elements=0, depth=0)):
+                Ok(_) => return Err("a publication used a negative allowance")
+                Err(actual) => assert actual == expected.message()
+    selector = b"exbody\x00"
+    body_model = "compiler.library.checked-body/3"
+    encoded = encode_executable_publication(selector, body_model, Metadata.Text("checked body"))?
+    match decode_executable_publication(selector, body_model, encoded)?:
+        Metadata.Text(value) => assert value == "checked body"
+        _ => assert false, "publication did not preserve its value"
+
+    mut owned = encode_executable_publication(selector, body_model, Metadata.Text("owned body"))?
+    opened = open_publication_taking(selector, body_model, owned)?
+    assert len(owned) == 0
+    assert 0 < opened.allowance.bytes and opened.allowance.bytes < publication_allowance().bytes
+    taken, _ = read_value(body_model, MappedView(opened.value).to_bytes(), opened.allowance)?
+    match taken:
+        Metadata.Text(value) => assert value == "owned body"
+        _ => assert false, "taken publication did not preserve its value"
+
+    selected = "compiler.library.checked-module/1"
+    match decode_executable_publication(selector, selected, encoded):
+        Err(message) =>
+            assert message.startswith(selected)
+            assert "admit envelope" in message
+        _ => assert false, "publication admitted another model"
+    return Ok(None)

@@ -603,21 +603,17 @@ impl ColumnView {
         let mut cursor = Cursor::new(raw);
         let presence = cursor.take(if range.absent == 'r' { 0 } else { logical.div_ceil(8) }, budget)?;
         let encoding = cursor.length(budget)?;
-        if encoding == 4 {
+        if matches!(encoding, 4 | 5) {
             let keys = range.keys.as_ref().ok_or("missing_dictionary")?;
-            return packed_codes(presence, logical, &mut cursor, keys.count, budget).map(PointBlock::Codes);
+            return dictionary_codes(presence, logical, &mut cursor, keys.count, encoding, budget)
+                .map(PointBlock::Codes);
         }
-        let keys = if encoding == 5 {
-            Some(whole_keys(data, range, budget)?)
-        } else {
-            None
-        };
         let (_, values) = blocks::read_block(
             &range.node,
             range.absent,
             logical_rows(logical)?,
             raw,
-            keys.as_deref(),
+            None,
             &self.dictionary,
             budget,
         )?
@@ -687,12 +683,13 @@ impl PointRead {
     }
 }
 
-/// Admit presence and packed codes without constructing unrequested dictionary values.
-fn packed_codes(
+/// Admit a dictionary block without constructing unrequested dictionary values.
+fn dictionary_codes(
     presence: &[u8],
     rows: usize,
     cursor: &mut Cursor<'_>,
     count: usize,
+    encoding: usize,
     budget: &mut Budget,
 ) -> Result<Vec<Option<usize>>, Refused> {
     if !presence.is_empty() && !rows.is_multiple_of(8) && presence[presence.len() - 1] >> (rows % 8) != 0 {
@@ -703,6 +700,30 @@ fn packed_codes(
     if used == 0 {
         return Err("empty_encoding");
     }
+    if encoding == 4 {
+        return packed_codes(presence, rows, cursor, count, used, budget);
+    }
+    budget.elements(rows)?;
+    let mut codes = vec![None; rows];
+    let mut present_slots = codes.iter_mut().enumerate().filter(|(row, _)| present(*row));
+    blocks::visit_code_runs(used, cursor, count, budget, |code, length, _| {
+        for (_, slot) in present_slots.by_ref().take(length) {
+            *slot = Some(code);
+        }
+        Ok(())
+    })?;
+    Ok(codes)
+}
+
+/// Check the packed framing and admit every stored code within the dictionary's bounds.
+fn packed_codes(
+    presence: &[u8],
+    rows: usize,
+    cursor: &mut Cursor<'_>,
+    count: usize,
+    used: usize,
+    budget: &mut Budget,
+) -> Result<Vec<Option<usize>>, Refused> {
     let width = cursor.length(budget)?;
     if width != bit_length(count - 1) {
         return Err("nonminimal_bits");
@@ -713,7 +734,7 @@ fn packed_codes(
     let mut rank = 0;
     (0..rows)
         .map(|row| {
-            if !present(row) {
+            if !presence.is_empty() && !blocks::bit(presence, row) {
                 return Ok(None);
             }
             let code = blocks::packed_value(packed, width, rank)
@@ -761,14 +782,6 @@ fn block_bytes<'a>(
     let left = columns::offset_at(table, block, range.width, budget)?;
     let right = columns::offset_at(table, block + 1, range.width, budget)?;
     blocks.get(left..right).ok_or("invalid_offsets")
-}
-
-/// Read and validate a column's complete dictionary, for a run-coded block whose codes are not directly addressed.
-fn whole_keys(data: &[u8], range: &ColumnRange, budget: &mut Budget) -> Result<Vec<Value>, Refused> {
-    let keys = range.keys.as_ref().ok_or("missing_dictionary")?;
-    let mut cursor = Cursor::new(data.get(range.whole.clone()).ok_or("invalid_offsets")?);
-    cursor.byte(budget)?;
-    columns::read_keys(Some(keys.key_type), cursor.frame(budget)?, budget)
 }
 
 impl KeyRestarts {
@@ -919,16 +932,68 @@ fn within(data: &[u8], part: &[u8]) -> Result<Range<usize>, Refused> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Budget, Cursor, Value, blocks, packed_codes};
+    use super::{
+        BLOCK_ROWS, Budget, ColumnView, Cursor, GroupView, PointRead, Value, blocks, columns, dictionary,
+        dictionary_codes, hash, open_column,
+    };
+
+    /// A valid mixed-format column with two run blocks sharing one restart and packed blocks holding its other keys.
+    #[test]
+    fn run_coded_points_use_only_the_selected_restart() -> Result<(), String> {
+        let keys: Vec<_> = (0..1024)
+            .map(|code| (format!("key-{code:04}").into_bytes().into_boxed_slice(), code))
+            .collect();
+        let mut data = vec![1];
+        hash::frame(&mut data, &dictionary(&keys));
+        let mut runs = vec![5, 1];
+        hash::unsigned(&mut runs, super::super::wide_count(BLOCK_ROWS));
+        runs.push(0);
+        let mut blocks = vec![runs.clone(), runs];
+        for block in (0..keys.len()).step_by(BLOCK_ROWS) {
+            let mut packed = vec![4, 10];
+            packed.extend(
+                super::pack(
+                    10,
+                    u64::try_from(block).map_err(|_| "fixture code out of range")?
+                        ..u64::try_from(block + BLOCK_ROWS).map_err(|_| "fixture code out of range")?,
+                )
+                .ok_or("could not pack the fixture codes")?,
+            );
+            blocks.push(packed);
+        }
+        let rows = blocks.len() * BLOCK_ROWS;
+        data.extend(columns::indexed(&blocks));
+        let mut budget = Budget::new(1_048_576, 65536, 16);
+        let range = open_column(&data, &data, blocks::CellType::Text, 'r', rows, &mut budget)?;
+        let view = ColumnView {
+            dictionary: Vec::new(),
+            groups: vec![GroupView {
+                slot: 0,
+                rows,
+                columns: vec![range],
+            }],
+        };
+        let scan = view.column(&data, 0, 0, &mut budget)?;
+        assert!(matches!(&scan[BLOCK_ROWS], Value::Text(key) if key == "key-0000"));
+        let mut points = PointRead::default();
+        let mut budget = Budget::new(4096, 1536, 16);
+        assert!(matches!(points.cell(&view, &data, 0, 0, 0, &mut budget)?, Value::Text(key) if key == "key-0000"));
+        assert!(matches!(
+            points.cell(&view, &data, 0, 0, BLOCK_ROWS, &mut budget)?,
+            Value::Text(key) if key == "key-0000"
+        ));
+        assert_eq!(points.keys.len(), 1);
+        Ok(())
+    }
 
     /// The point decoder must refuse malformed payloads even when the selected row itself is representable.
     #[test]
-    fn point_and_scan_refuse_packed_padding_and_an_empty_coded_block() {
+    fn point_and_scan_refuse_malformed_dictionary_blocks() {
         let keys = [Value::Text("first".into()), Value::Text("second".into())];
         let mut budget = Budget::new(4096, 4096, 16);
         let mut packed = Cursor::new(&[1, 0x80]);
         assert_eq!(
-            packed_codes(&[], 1, &mut packed, keys.len(), &mut budget).err(),
+            dictionary_codes(&[], 1, &mut packed, keys.len(), 4, &mut budget).err(),
             Some("nonzero_padding")
         );
         assert_eq!(
@@ -946,7 +1011,7 @@ mod tests {
         );
         let mut empty = Cursor::new(&[1]);
         assert_eq!(
-            packed_codes(&[0], 1, &mut empty, keys.len(), &mut budget).err(),
+            dictionary_codes(&[0], 1, &mut empty, keys.len(), 4, &mut budget).err(),
             Some("empty_encoding")
         );
         assert_eq!(
@@ -962,5 +1027,26 @@ mod tests {
             .err(),
             Some("empty_encoding")
         );
+
+        let optional_text = blocks::CellType::Option(Box::new(blocks::CellType::Text));
+        let runs = [2, 1, 1, 1, 0];
+        let codes = dictionary_codes(&[0b101], 3, &mut Cursor::new(&runs), keys.len(), 5, &mut budget);
+        assert!(matches!(codes.as_deref(), Ok([Some(1), None, Some(0)])));
+
+        for (runs, reason) in [
+            ([2, 1, 1, 1, 1], "adjacent_runs"),
+            ([2, 1, 1, 1, 2], "dictionary_code"),
+            ([2, 1, 1, 0, 0], "run_length"),
+        ] {
+            let block = [0b101, 5, runs[0], runs[1], runs[2], runs[3], runs[4]];
+            assert_eq!(
+                dictionary_codes(&[0b101], 3, &mut Cursor::new(&runs), keys.len(), 5, &mut budget).err(),
+                Some(reason),
+            );
+            assert_eq!(
+                blocks::read_block(&optional_text, 'n', 3, &block, Some(&keys), &[], &mut budget).err(),
+                Some(reason),
+            );
+        }
     }
 }

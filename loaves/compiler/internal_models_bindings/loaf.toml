@@ -6,3 +6,4 @@ private = true
 
 [dependencies]
 incan_platform = { path = "../../platform" }
+incan_publication_codec = { path = "../../kernel/incan_publication_codec" }

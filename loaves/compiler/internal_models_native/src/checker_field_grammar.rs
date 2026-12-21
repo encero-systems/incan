@@ -1,10 +1,10 @@
 //! The grammar each checker record field's values follow, family by family; native objects never enter it.
 
-use crate::call_artifact_codecs::{CallArtifactCodec, call_artifact_codec};
+use crate::call_artifact_codecs::call_artifact_codec;
 pub use crate::checker_record_models::{CanonicalField, CodecFault};
 use crate::checker_record_rust_calls::rust_artifact_end;
 pub(crate) use crate::checker_record_types::{checked_type_end as type_end, parameters_end};
-use crate::input_fields::{input_field_end, method_call_end};
+use crate::input_fields::{call_artifact_end, input_field_end};
 use CodecFault::Malformed;
 
 /// The complete checked identifier classification shared with native record restoration.
@@ -107,11 +107,11 @@ fn ownership_end(v: &[String]) -> Result<usize, CodecFault> {
     match at(v, end)? {
         "none" if count == 0 => return Err(Malformed),
         "none" => return Ok(end + 1),
-        "parameter" => {
+        "parameter" | "aggregate_parameter" => {
             decimal(at(v, end + 1)?)?;
             end += 2;
         }
-        "receiver" => end += 1,
+        "receiver" | "aggregate_receiver" => end += 1,
         _ => return Err(Malformed),
     }
     let size = number(at(v, end)?)?;
@@ -193,7 +193,7 @@ fn field_end(field: &CanonicalField) -> Result<usize, CodecFault> {
         "type" => {
             match selector {
                 "expr" | "body-expr" | "assignment" | "destination" => {}
-                "vocabulary-expr" if node => {}
+                "vocabulary-expr" | "nominal-callable" if node => {}
                 _ => return unsupported(selector),
             }
             type_end(values, 0, 0)
@@ -266,10 +266,29 @@ fn field_end(field: &CanonicalField) -> Result<usize, CodecFault> {
             }
             Ok(1)
         }
+        "native-call" | "native-read" | "native-value" => native_field_end(field),
+        "final-type" => match selector {
+            "empty" if values == ["true"] => Ok(1),
+            "expression" => type_end(values, 0, 0),
+            "binding" if node => type_end(values, 0, 0),
+            _ => Err(Malformed),
+        },
+        "diagnostic" => diagnostic_end(values),
+        "artifact-rust" => rust_artifact_end(field),
+        family => unsupported(family),
+    }
+}
+
+/// Validate the native call, read, and value variants of the checker field profile.
+fn native_field_end(field: &CanonicalField) -> Result<usize, CodecFault> {
+    let values = field.values.as_slice();
+    let selector = field.selector.as_str();
+    let node = !field.node.is_empty();
+    match field.family.as_str() {
         "native-call" => match selector {
             "argument-type" | "result-type" if node => type_end(values, 0, 0),
             "empty" if !node && values == ["true"] => Ok(1),
-            _ => unsupported("native-call"),
+            _ => Err(CodecFault::Unsupported("native-call".to_owned())),
         },
         "native-read" if !node && !selector.is_empty() => match values {
             [outcome] if matches!(outcome.as_str(), "absent" | "projection") => Ok(1),
@@ -290,15 +309,7 @@ fn field_end(field: &CanonicalField) -> Result<usize, CodecFault> {
             }
             type_end(values, 1, 0)
         }
-        "final-type" => match selector {
-            "empty" if values == ["true"] => Ok(1),
-            "expression" => type_end(values, 0, 0),
-            "binding" if node => type_end(values, 0, 0),
-            _ => Err(Malformed),
-        },
-        "diagnostic" => diagnostic_end(values),
-        "artifact-rust" => rust_artifact_end(field),
-        family => unsupported(family),
+        family => Err(CodecFault::Unsupported(family.to_owned())),
     }
 }
 
@@ -349,10 +360,7 @@ fn call_artifact_field_end(field: &CanonicalField) -> Result<usize, CodecFault> 
         return Err(Malformed);
     }
     match call_artifact_codec(selector) {
-        Some(CallArtifactCodec::SpanType) => type_end(values, 0, 0),
-        Some(CallArtifactCodec::Method) => method_call_end(values),
-        Some(codec) if codec.admits_plain_values(values) => Ok(values.len()),
-        Some(_) => Err(Malformed),
+        Some(codec) => call_artifact_end(codec, values),
         None => Err(CodecFault::Unsupported(selector.to_owned())),
     }
 }
@@ -383,7 +391,7 @@ fn signature_end(values: &[String], selector: &str) -> Result<usize, CodecFault>
             type_end(values, end, 0)
         }
         "call" | "body-call" => parameters_end(values, 0, 0),
-        "monomorphs" | "type-arguments" => {
+        "monomorphs" | "type-arguments" | "membership-operands" => {
             if values.is_empty() {
                 return Err(Malformed);
             }

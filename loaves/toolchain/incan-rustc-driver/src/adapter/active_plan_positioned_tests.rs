@@ -14,6 +14,7 @@ use incan_mir_plan_native::{
     encode_record_plan, native_interface_filename, plan_function_digest, source_span,
 };
 use incan_mir_plan_native::{Constant, Operand, OperandKind, RvalueKind, assign, block, place};
+use internal_models_native::scalar_definition_roster::{SCALAR_DEFINITION_ROSTER, encode_scalar_definition_roster};
 use rustc_driver::{Callbacks as RustcCallbacks, Compilation};
 use rustc_hir::def::DefKind;
 use rustc_interface::interface;
@@ -365,6 +366,7 @@ fn definitions(names: &[&str]) -> Result<Vec<u8>, String> {
 #[test]
 fn native_definitions_give_every_function_an_input_without_an_interface() -> Result<(), Box<dyn std::error::Error>> {
     let report = tempfile::tempdir()?;
+    std::fs::write(report.path().join("unselected.event"), b"unrelated report data")?;
     let names = ["main", "__incan_closure_main_0"];
     std::fs::write(report.path().join(NATIVE_DEFINITIONS), definitions(&names)?)?;
     ACTIVE_FUNCTION_PROBES.set(0);
@@ -524,6 +526,11 @@ fn compact_members_and_helpers_cover_the_plan_with_both_report_forms() -> Result
             Err(reason) if reason.contains("repeats compact function")
         ));
         std::fs::write(report.path().join(format!("{}.event", compact.key)), &member.event)?;
+        let roster = report.path().join(SCALAR_DEFINITION_ROSTER);
+        std::fs::write(
+            &roster,
+            encode_scalar_definition_roster([(compact.function.as_str(), compact.key.as_str())])?,
+        )?;
         let legacy = read(Vec::new())?;
         let input = legacy
             .function_input("probe_run")
@@ -535,6 +542,14 @@ fn compact_members_and_helpers_cover_the_plan_with_both_report_forms() -> Result
             matches!(read(vec![compact.clone()]), Err(reason) if reason.contains("as a changed event")),
             "a changed event superseded an authenticated compact definition"
         );
+        std::fs::write(
+            &roster,
+            encode_scalar_definition_roster([("incorrect-function", compact.key.as_str())])?,
+        )?;
+        assert!(matches!(
+            read(vec![compact.clone()]),
+            Err(reason) if reason.contains("does not match the event")
+        ));
     }
     Ok(())
 }

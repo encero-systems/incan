@@ -6,6 +6,7 @@
 use crate::ast::Span;
 
 use crate::diagnostics::CompileError;
+use crate::diagnostics::stable::BIDIRECTIONAL_CONTROL_IN_SOURCE_CODE;
 use crate::source_security::{bidirectional_control_name, unicode_scalar_escape};
 
 /// Lexical context containing a refused bidirectional control.
@@ -38,7 +39,12 @@ pub fn bidirectional_control_in_source(
     )
     .with_primary_label(format!("{escape} ({name})"))
     .with_hint(hint)
-    .with_stable_code("INCAN-P0101")
+    .with_stable_code(BIDIRECTIONAL_CONTROL_IN_SOURCE_CODE)
+}
+
+/// Whether a lexer refusal applies to all authored source, including claimed foreign fragments.
+pub(crate) fn applies_in_embedded_fragments(error: &CompileError) -> bool {
+    error.stable_code() == Some(BIDIRECTIONAL_CONTROL_IN_SOURCE_CODE)
 }
 
 /// Refuse one malformed `\u{...}` scalar escape at its complete authored spelling.

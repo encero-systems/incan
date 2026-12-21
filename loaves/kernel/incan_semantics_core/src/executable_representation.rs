@@ -27,10 +27,7 @@ mod source_locations;
 mod surface_build;
 mod surface_reading;
 
-pub use checked_bodies::{
-    CheckedBodyRole, CheckedBodySpool, CheckedBodySpoolLease, PublishedBodyRange, SpooledBody,
-    write_checked_body_roles, write_checked_body_spool,
-};
+pub use checked_bodies::{CheckedBodyRole, PublishedBodyRange};
 pub use class_receivers::{ClassReceiverBodies, ClassReceiverMembers};
 pub use linked_layout_codec::{LINKED_LAYOUT_DIGEST_BYTES, LINKED_LAYOUT_WITNESS_BYTES};
 pub use module_codec::{
@@ -44,8 +41,8 @@ pub use namespace_codec::{executable_owner_scopes, executable_scope_directory, v
 pub use source_locations::{ExecutableDiagnosticFacts, PublicationSource, PublishedSource};
 use surface_build::malformed;
 pub use surface_build::{
-    CompiledSurfaceBodies, ExecutableDeclarationFacts, LinkedLayoutProducer, PreparedSurface, PublicationRefusal,
-    SurfaceFragments, build_surface, prepare_surface, prepare_surface_fragments,
+    ExecutableDeclarationFacts, LinkedLayoutProducer, PreparedSurface, PublicationRefusal, SurfaceFragments,
+    build_surface, prepare_surface, prepare_surface_fragments,
 };
 pub use surface_reading::read_surface_index;
 

@@ -4,10 +4,14 @@
 #   i32:4
 #   bool:bool:u8
 #   decimal:17:decimal128:coefficient-i128-le:scale-u8
+#   bytes:bytes:raw
+#   widths:1:2:16:1:2:4:8:16
+#   unsigned:uint:u32:le
+#   bytes map:3
 #   status:4:value-enum:str:main.Status:4:paid;4:open;:v1
 #   http:8
 
-from std.collections import OrdinalKey, OrdinalMapError
+from std.collections import OrdinalKey, OrdinalMap, OrdinalMapError
 
 
 enum Status(str):
@@ -45,6 +49,10 @@ pub def decimal_bytes(value: decimal[5, 2]) -> bytes:
 
 
 pub def decimal_encoding(value: decimal[5, 2]) -> str:
+    return key_encoding(value)
+
+
+pub def bytes_encoding(value: bytes) -> str:
     return key_encoding(value)
 
 
@@ -96,16 +104,28 @@ def check_primitive_decoding() -> None:
     match decoded_key[decimal[5, 2]](b""):
         Ok(_value) => assert false
         Err(_error) => pass
+    match decoded_key[bytes](b"ab"):
+        Ok(value) => assert value == b"ab"
+        Err(_error) => assert false
+    match decoded_key[i8](b"\xfe"):
+        Ok(value) => assert value == -2i8
+        Err(_error) => assert false
+    match decoded_key[u16](b"\x02\x01"):
+        Ok(value) => assert value == 258u16
+        Err(_error) => assert false
+    match decoded_key[u64](b"\x01"):
+        Ok(_value) => assert false
+        Err(_error) => pass
 
 
 def main() -> None:
     """Observe primitive and value-enum ordinal keys through the public generic contract.
 
-    1. Check primitive encodings and exact integer and decimal bytes.
+    1. Check primitive encodings and exact integer, decimal and bytes keys.
     2. Check value-enum bytes and ordered encoding schemas.
     3. Check primitive decoders and their malformed-record errors.
     """
-    # 1. Check primitive encodings and exact integer and decimal bytes.
+    # 1. Check primitive encodings and exact integer, decimal and bytes keys.
     println(f"str:{len(str_bytes("paid"))}")
     narrow: i32 = 7
     assert i32_bytes(narrow) == b"\x07\x00\x00\x00"
@@ -122,6 +142,16 @@ def main() -> None:
     for index in range(2, 16):
         assert encoded_price[index] == 0u8
     println(f"decimal:{len(decimal_bytes(price))}:{decimal_encoding(price)}")
+    assert key_bytes(b"ab") == b"ab"
+    println(f"bytes:{bytes_encoding(b"ab")}")
+    assert key_bytes(-2i8) == b"\xfe"
+    assert key_bytes(258u16) == b"\x02\x01"
+    assert key_bytes(1u64) == b"\x01\x00\x00\x00\x00\x00\x00\x00"
+    println(f"widths:{len(key_bytes(1i8))}:{len(key_bytes(1i16))}:{len(key_bytes(1i128))}:{len(key_bytes(1u8))}:{len(key_bytes(1u16))}:{len(key_bytes(1u32))}:{len(key_bytes(1u64))}:{len(key_bytes(1u128))}")
+    println(f"unsigned:{key_encoding(1u32)}")
+    match OrdinalMap[bytes].from_keys([b"b", b"a", b"c"]):
+        Ok(ordinals) => println(f"bytes map:{len(ordinals.keys())}")
+        Err(_error) => assert false
     # 2. Check value-enum bytes and ordered encoding schemas.
     println(f"status:{len(status_bytes(Status.Paid))}:{status_encoding(Status.Open)}")
     println(f"http:{len(http_status_bytes(HttpStatus.NotFound))}")

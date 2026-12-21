@@ -64,7 +64,8 @@ pub fn read_wire(encoded: &[u8], key: &[u8], supplied: &Vec<Description>) -> Res
 
 /// Admit the complete envelope and require exactly the supplied referenced schema closure.
 pub fn admit_wire(encoded: &[u8], supplied: &Vec<Description>, budget: &mut Budget) -> Result<RowSet, String> {
-    let rows = admit_rows(encoded, supplied, MAX_WIRE_BYTES, budget)?;
+    // The admitted row set keeps its own descriptions; `supplied` still bounds the closure below.
+    let rows = admit_rows(encoded, supplied.clone(), MAX_WIRE_BYTES, budget)?;
     let dictionary = row_descriptions(&rows, budget).map_err(|error| binary_message(&error))?;
     if row_count(&rows) != 1 || dictionary.len() != supplied.len() {
         return Err("native plan wire requires one row and its exact declaration closure".into());

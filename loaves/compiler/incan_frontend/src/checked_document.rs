@@ -28,8 +28,13 @@ use crate::typechecker::{TypeCheckInfo, TypeChecker};
 ///
 /// The caller makes it the authored one ([`EditorDocument::into_authored`]) once the module's own check reports an
 /// error, which the checker it observes does not yet know, and adds the active features, the parse context and the
-/// declaration sources, which belong to the compilation session rather than to the checker.
-pub fn editor_document(module: &ParsedModule, checker: &TypeChecker) -> EditorDocument {
+/// declaration sources, which belong to the compilation session rather than to the checker. The supplied lexer
+/// tokens must be from the same authored source the module was parsed from.
+pub fn editor_document(
+    module: &ParsedModule,
+    checker: &TypeChecker,
+    tokens: &[incan_syntax::lexer::Token],
+) -> EditorDocument {
     let type_info = checker.type_info();
     let (consts, rusttypes) = declared_types(module, checker);
     EditorDocument {
@@ -41,7 +46,7 @@ pub fn editor_document(module: &ParsedModule, checker: &TypeChecker) -> EditorDo
         parse_context: ParseContext::default(),
         sources: Vec::new(),
         loaves_digest: String::new(),
-        occurrences: occurrences::occurrences(module, type_info),
+        occurrences: occurrences::occurrences(module, type_info, tokens),
         values: values(checker),
         consts,
         rusttypes,
