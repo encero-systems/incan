@@ -83,7 +83,7 @@ impl FrameAuthority {
         }
     }
 
-    /// Rejoin only declaration metadata. The executable stays under its independently issued lease.
+    /// Give the frame back the declaration metadata that the codec omits.
     fn restore(self, frame: &mut Body) {
         frame.nominal_instantiation = self.nominal_bindings;
         frame.trait_default_instantiation =
