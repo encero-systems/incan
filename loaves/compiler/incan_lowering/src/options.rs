@@ -41,6 +41,7 @@ use crate::nominal_records::RecordedLayouts;
 use crate::numerics::numeric_carrier;
 use crate::plan_indices::{plan_index, table_position};
 use crate::program_entries::frame_label;
+use crate::slice_inputs::shared_list_view;
 use crate::static_matches::binding_carrier;
 use crate::static_observations::borrow_observed_place;
 use crate::trace_channel::{emit, tracing_products};
@@ -1215,7 +1216,10 @@ fn lower_carrier_default(
     builder.finish(TerminatorKind::SwitchBool(condition, missing, selected), span);
     builder.select(selected);
     let projected = carrier_payload_place(&source.place, present, payload_type.clone(), span)?;
-    let payload = selected_payload(builder, &source, projected, span)?;
+    let payload = match place_type(&builder.locals, &target) {
+        PlanType::SliceRef(_) => shared_list_view(builder, projected, span)?.0,
+        _ => selected_payload(builder, &source, projected, span)?,
+    };
     let value = RvalueKind::Use(payload);
     track_rvalue_moves(builder, &value);
     builder.emit(plan_assign(target.clone(), value, span));

@@ -13,7 +13,7 @@ use super::call_proofs::{Checks, Conjunction, Proof};
 use super::derived_reads::{derived_temporaries_proof, lend_temporaries, observing_temporaries};
 use super::{
     Candidate, FieldTypes, HashSet, IncanType, ReadContext, Signatures, argument_uses, bir, closure_reads, place_type,
-    place_uses, projection_uses, uses, walk, walk_neighbors,
+    place_uses, projection_uses, uses, walk, walk_calls_mut, walk_neighbors,
 };
 
 /// What a carrier method hands on from its receiver.
@@ -58,6 +58,24 @@ pub(super) fn is_carrier(ty: &IncanType) -> bool {
         ty.collection(),
         Some((CollectionTypeId::Option | CollectionTypeId::Result, _))
     )
+}
+
+/// Whether a read takes a whole collection out of a compiler temporary, as a loop over a method's answer does. When the
+/// loop only reads its items, its iterator can borrow the answer instead.
+pub(super) fn takes_answer(read: &bir::PlaceOperand, ty: &IncanType, locals: &[bir::LocalDecl]) -> bool {
+    read.place.projection.is_empty()
+        && read
+            .place
+            .local_id()
+            .and_then(|local| locals.get(local.index()))
+            .is_some_and(|local| matches!(local.origin, bir::LocalOrigin::Temporary))
+        && matches!(
+            ty.collection(),
+            Some((
+                CollectionTypeId::List | CollectionTypeId::Set | CollectionTypeId::Dict,
+                _
+            ))
+        )
 }
 
 /// The method a statement calls with the whole local of `context` as its receiver, or as the default it hands on in
@@ -129,8 +147,48 @@ fn lendable_result<'a>(place: &bir::Place, context: &ReadContext<'a>) -> Option<
     })
 }
 
+/// Whether every loop over a method's answer leaves the items in it. A loop that keeps its items takes them out of an
+/// answer it owns, where a borrowed one would have to copy each.
+fn loops_keep_items(statements: &[bir::Statement], result: &ReadContext<'_>) -> bool {
+    let mut iterators = HashSet::new();
+    let mut items = HashSet::new();
+    walk(statements, &mut |statement| match &statement.kind {
+        bir::StatementKind::Assign {
+            place,
+            rvalue: bir::Rvalue::Use(source),
+        } if uses(source, result) => iterators.extend(place.local_id()),
+        bir::StatementKind::IterNext {
+            destination,
+            iterator: bir::Operand::Place(cursor),
+            ..
+        } if cursor.place.local_id().is_some_and(|local| iterators.contains(&local)) => {
+            items.extend(destination.local_id());
+        }
+        _ => {}
+    });
+    items.into_iter().all(|local| {
+        let item = ReadContext { local, ..*result };
+        let lent = observing_temporaries(
+            statements,
+            item.locals,
+            local,
+            item.signatures,
+            item.field_types,
+            item.candidates,
+        );
+        let mut kept = true;
+        walk(statements, &mut |statement| {
+            kept &= closure_reads::keeps_owner(&statement.kind, &item, &lent);
+        });
+        kept
+    })
+}
+
 /// Prove that a method's result is only read, exempting the one call that produces it and its own drop.
 fn result_proof(statements: &[bir::Statement], result: &ReadContext<'_>, checks: Checks<'_>) -> Proof {
+    if !loops_keep_items(statements, result) {
+        return false.into();
+    }
     derived_temporaries_proof(statements, result, checks).and(|| {
         let whole = bir::Place::from_local(result.local);
         let mut conditions = Conjunction::default();
@@ -195,8 +253,8 @@ pub(super) fn receiver_proof(statements: &[bir::Statement], receiver: &ReadConte
     conditions.finish()
 }
 
-/// The temporaries that take a carrier out of the lent `source` only to call its methods, and the values those methods
-/// hand on, with the text such a value is read through. Each becomes a loan of what it now copies.
+/// The temporaries that take a carrier out of the lent `source` only to call its methods. Each becomes a loan of what
+/// it now copies; [`lend_results`] lends what those methods hand on.
 pub(super) fn observing_carriers(statements: &[bir::Statement], source: &ReadContext<'_>) -> HashSet<bir::LocalId> {
     let mut receivers = Vec::new();
     walk(statements, &mut |statement| {
@@ -228,35 +286,12 @@ pub(super) fn observing_carriers(statements: &[bir::Statement], source: &ReadCon
     receivers.retain(|receiver| {
         receiver_proof(statements, receiver, Checks::current(source.candidates)).holds(source.candidates)
     });
-    let mut lent = HashSet::new();
-    for receiver in &receivers {
-        lent.insert(receiver.local);
-        walk(statements, &mut |statement| {
-            if let Some((CarrierMethod::Payload, Some(place))) = method_call(statement, receiver)
-                && let Some(result) = place.local_id()
-                && !source.locals[result.index()]
-                    .ty
-                    .abi_v0_facts()
-                    .ownership
-                    .is_trivially_copy()
-            {
-                lent.insert(result);
-                lent.extend(observing_temporaries(
-                    statements,
-                    source.locals,
-                    result,
-                    source.signatures,
-                    source.field_types,
-                    source.candidates,
-                ));
-            }
-        });
-    }
-    lent
+    receivers.into_iter().map(|receiver| receiver.local).collect()
 }
 
-/// Lend the payload or the default that each remaining method hands on when nothing keeps it: the frame owns the
-/// receiver, which stays in its temporary until the frame drops it. A frame that can suspend holds no such loan.
+/// Lend the payload or the default that each method hands on when nothing keeps it, with the text it is read through. A
+/// receiver the frame owns stays in its temporary until the frame drops it. A frame that can suspend holds no such
+/// loan.
 pub(super) fn lend_results(
     body: &mut bir::Body,
     signatures: &Signatures,
@@ -306,7 +341,22 @@ pub(super) fn lend_results(
             _ => {}
         });
     }
-    if !lent.is_empty() {
-        lend_temporaries(&mut Arc::make_mut(&mut body.block).stmts, &mut body.locals, &lent);
+    if lent.is_empty() {
+        return;
     }
+    let statements = &mut Arc::make_mut(&mut body.block).stmts;
+    lend_temporaries(statements, &mut body.locals, &lent);
+    walk_calls_mut(statements, &mut |statement| {
+        if let bir::StatementKind::Assign {
+            rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),
+            ..
+        } = &mut statement.kind
+            && read.fact == bir::OwnershipFact::Move
+            && read.place.projection.is_empty()
+            && read.place.local_id().is_some_and(|local| lent.contains(&local))
+        {
+            read.fact = bir::OwnershipFact::Borrow;
+            read.last_use = false;
+        }
+    });
 }

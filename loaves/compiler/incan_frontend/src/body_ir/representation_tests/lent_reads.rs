@@ -350,6 +350,27 @@ def built() -> Option[str]:
 def owned(other: str) -> int:
     return len(built().unwrap_or(other)) + len(other)
 
+def looped(slots: list[Option[list[str]]], other: list[str]) -> int:
+    mut found = 0
+    for slot in slots:
+        for name in slot.unwrap_or(other):
+            found += len(name)
+        found += len(slot.unwrap_or(other)[0])
+    return found
+
+def deferred(slot: Option[str], other: str) -> int:
+    run = () => len(slot.unwrap_or(other))
+    return run()
+
+def names() -> Option[list[str]]:
+    return Some(["a"])
+
+def collected(other: list[str]) -> list[str]:
+    mut found: list[str] = []
+    for name in names().unwrap_or(other):
+        found.append(name)
+    return found
+
 def stored(slots: list[Option[str]]) -> list[str]:
     mut found: list[str] = []
     for slot in slots:
@@ -366,11 +387,23 @@ def stored(slots: list[Option[str]]) -> list[str]:
             ("refused", 0),
             ("input", 0),
             ("owned", 0),
+            ("looped", 0),
+            ("deferred", 0),
             ("stored", 1),
         ],
     )?;
     let module = settled(source)?;
-    for name in ["input", "owned"] {
+    // A loop that keeps its items takes them out of the answer it owns.
+    let collected = body(&module, "collected")?;
+    assert!(
+        !collected
+            .locals
+            .iter()
+            .any(|local| matches!(local.ty, super::IncanType::Ref(_))),
+        "{}",
+        collected.render_snapshot()
+    );
+    for name in ["input", "owned", "deferred"] {
         assert_eq!(
             body(&module, name)?.params[0].input_access,
             IncanInputAccess::InferredShared,

@@ -355,6 +355,7 @@ pub(super) fn retain_modules_with_namespaces(
             if let Some(receiver) = shared_receiver(body) {
                 retain_shared_temporaries(body, receiver, &signatures, &field_types, &candidates);
             }
+            carrier_reads::lend_results(body, &signatures, &field_types, &candidates);
             match_reads::retain_borrowed_payload_bindings(body, &signatures, &field_types, &candidates, closures);
             loop_reads::retain_borrowed_loop_items(body, &signatures, &field_types, &candidates, closures);
             retain_body_calls(
@@ -372,6 +373,7 @@ pub(super) fn retain_modules_with_namespaces(
                 && let bir::StaticInitializer::Computed(body) = &mut storage.initial
             {
                 let closures = closure_reads::frame_closures(body, &signatures);
+                carrier_reads::lend_results(body, &signatures, &field_types, &candidates);
                 retain_body_calls(
                     body,
                     &signatures,
@@ -670,7 +672,6 @@ fn retain_body_calls(
     closures: &HashSet<bir::LocalId>,
     facts: Option<&TypeCheckInfo>,
 ) {
-    carrier_reads::lend_results(body, signatures, field_types, candidates);
     closure_reads::retain(body, signatures, field_types, candidates, closures);
     retain_shared_call_temporaries(body, signatures, field_types, candidates, facts);
     let locals = &mut body.locals;
@@ -994,7 +995,9 @@ fn borrowed_temporary(
     matches!(value, bir::Operand::Place(read)
         if matches!(read.fact, bir::OwnershipFact::Borrow | bir::OwnershipFact::Clone)
             || (read.fact == bir::OwnershipFact::Move
-                && (*source == IncanType::Primitive(IncanPrimitiveType::Str) || carrier_reads::is_carrier(source))))
+                && (*source == IncanType::Primitive(IncanPrimitiveType::Str)
+                    || carrier_reads::is_carrier(source)
+                    || carrier_reads::takes_answer(read, source, locals))))
         && whole_type(destination, locals) == Some(source)
         && destination
             .local_id()

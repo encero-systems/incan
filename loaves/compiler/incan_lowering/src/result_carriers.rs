@@ -36,6 +36,7 @@ use crate::options::{
     replace_owned_destination,
 };
 use crate::plan_indices::{plan_index, table_position};
+use crate::slice_inputs::{read_only_list_slot, slice_argument};
 use crate::statements::{carrier_payload, is_nominal_type};
 use crate::static_observations::StaticObservation;
 
@@ -420,7 +421,7 @@ pub fn lower_carrier_method(
         return Err("unsupported Body IR intrinsic carrier method arity".into());
     }
     let lent = match destination {
-        Some(place) if unwrap => lent_payload(builder, place, &ty, span)?,
+        Some(place) if unwrap => lent_payload(builder, place, arguments, &ty, span)?,
         _ => None,
     };
     if arity == 2 {
@@ -447,19 +448,30 @@ pub fn lower_carrier_method(
     lower_carrier_method_plan(builder, option_method, result_method, source, target, fallback, span)
 }
 
-/// The shared reference a method's destination holds when the checked body only reads the payload it asks for.
+/// The shared reference a method's destination holds when the checked body only reads the payload it asks for. A
+/// default that is a lent slice has no vector to refer to, so the destination then views either list as a slice.
 fn lent_payload(
     builder: &mut Builder,
     destination: &SourcePlace,
+    arguments: &[ArgumentElement],
     payload: &PlanType,
     span: &SourceSpan,
 ) -> Result<Option<PlanType>, String> {
     let place = list_root_place(builder, destination, span)?;
     let held = place_type(&builder.locals, &place);
-    Ok(
-        (held != *payload && shared_receiver_type(payload.clone()).is_ok_and(|reference| reference == held))
-            .then_some(held),
-    )
+    if held == *payload || !shared_receiver_type(payload.clone()).is_ok_and(|reference| reference == held) {
+        return Ok(None);
+    }
+    if slice_argument(builder, arguments, 1, span)?.is_none() {
+        return Ok(Some(held));
+    }
+    let view = read_only_list_slot(held);
+    builder
+        .locals
+        .get_mut(table_position(place.local))
+        .ok_or("invalid Body IR carrier destination")?
+        .ty = view.clone();
+    Ok(Some(view))
 }
 
 /// Whether the checked body reads a whole carrier this frame owns for the last time, so the read may consume it.

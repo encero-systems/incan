@@ -429,7 +429,7 @@ fn transfers(operand: &bir::Operand, owner: &ReadContext<'_>) -> bool {
 /// Whether a statement leaves the owner where it is, counting a call that only borrows its last read. A call that lends
 /// or observes the argument keeps the owner, and so does a temporary in `lent`, whatever the provisional read says;
 /// every other last read takes it.
-fn keeps_owner(kind: &bir::StatementKind, owner: &ReadContext<'_>, lent: &HashSet<bir::LocalId>) -> bool {
+pub(super) fn keeps_owner(kind: &bir::StatementKind, owner: &ReadContext<'_>, lent: &HashSet<bir::LocalId>) -> bool {
     let mut kept = true;
     match kind {
         bir::StatementKind::Assign {
