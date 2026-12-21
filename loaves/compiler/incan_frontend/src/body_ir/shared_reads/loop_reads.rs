@@ -1,6 +1,6 @@
 //! Loop items lent to their loop: a builtin list loop whose body only reads its item binds a reference to each element.
 
-use super::match_reads::{formats_reference, lend_locals, lendable_value};
+use super::match_reads::{lend_locals, lendable_value};
 use super::{
     Candidate, CollectionTypeId, FieldTypes, HashMap, HashSet, IncanType, ReadContext, Signatures, argument_uses, bir,
     closure_reads, derived_temporaries_are_read_only, operand_type, place_type, read_only_callee, readonly,
@@ -79,11 +79,7 @@ pub(super) fn retain_borrowed_loop_items(
                 readonly(rest, &context(local))
             }
         };
-        if lendable
-            && reads(item, body.returned_view.is_none().then_some(&body.return_type))
-            && reads(*root, None)
-            && !formats_reference(rest, item, &body.locals)
-        {
+        if lendable && reads(item, body.returned_view.is_none().then_some(&body.return_type)) && reads(*root, None) {
             lent.push(item);
         }
     });
