@@ -103,6 +103,7 @@ fn test_format_source_eof_has_single_trailing_newline_only() -> Result<(), Forma
     Ok(())
 }
 
+/// Describe every line-only change, including an empty deleted line and a changed line terminator.
 #[test]
 fn test_format_diff_trailing_newline_only_is_actionable() -> Result<(), FormatError> {
     let source = "def foo() -> int:\n    return 42";
@@ -113,6 +114,13 @@ fn test_format_diff_trailing_newline_only_is_actionable() -> Result<(), FormatEr
         diff.contains("trailing-newline"),
         "expected trailing newline hint in diff, got: {diff}"
     );
+    let blank = format_diff("def foo() -> int:\n    return 42\n\n")?
+        .ok_or_else(|| FormatError::SyntaxError("expected a blank-line deletion".to_string()))?;
+    assert!(blank.contains("-   3 | \n"), "{blank}");
+    let endings = format_diff("def foo() -> int:\r\n    return 42\r\n")?
+        .ok_or_else(|| FormatError::SyntaxError("expected a line-ending change".to_string()))?;
+    assert!(endings.contains("-   1 | def foo() -> int: [CRLF]\n"), "{endings}");
+    assert!(endings.contains("+   1 | def foo() -> int:\n"), "{endings}");
     Ok(())
 }
 
@@ -232,6 +240,46 @@ fn test_format_import_no_trailing_comma_when_disabled() -> Result<(), FormatErro
         result.contains("OtherId\n"),
         "expected last item without comma; got: {result}"
     );
+    Ok(())
+}
+
+/// The library quote policy applies to source spans without changing decoded strings or multiline spelling.
+#[test]
+fn test_format_quote_policy() -> Result<(), FormatError> {
+    use crate::QuoteStyle;
+
+    let source = r#"def choose(value: str) -> str:
+    match value:
+        'left' => return "right"
+        _ => return 'a"b\u{1b}'
+"#;
+    let double = r#"def choose(value: str) -> str:
+    match value:
+        "left" => return "right"
+        _ => return "a\"b\u{1b}"
+"#;
+    let single = r#"def choose(value: str) -> str:
+    match value:
+        'left' => return 'right'
+        _ => return 'a"b\u{1b}'
+"#;
+    for (style, expected) in [
+        (QuoteStyle::Double, double),
+        (QuoteStyle::Single, single),
+        (QuoteStyle::Preserve, source),
+    ] {
+        let config = FormatConfig::new().with_quote_style(style);
+        let formatted = format_source_with_config(source, config.clone())?;
+        assert_eq!(formatted, expected, "{style:?}");
+        assert_eq!(format_source_with_config(&formatted, config)?, expected, "{style:?}");
+    }
+
+    let opaque = r#"def opaque() -> None:
+    ordinary = 'a\"b'
+    multiline = """one
+two"""
+"#;
+    assert_eq!(format_source(opaque)?, opaque);
     Ok(())
 }
 
@@ -391,9 +439,9 @@ pub def always() -> str:
 const ENTRY_POINT_OUTCOME_CASES: &[(&str, fn(&str) -> bool, &str, bool)] = &[
     (
         "test_format_source_invalid_syntax",
-        |source| format_source(source).is_ok(),
+        |source| matches!(format_source(source), Err(FormatError::SyntaxError(_))),
         "def foo(",
-        false,
+        true,
     ),
     (
         "test_format_source_with_custom_config",
@@ -413,7 +461,7 @@ const ENTRY_POINT_OUTCOME_CASES: &[(&str, fn(&str) -> bool, &str, bool)] = &[
     ),
     (
         "test_check_formatted_simple",
-        |source| check_formatted(source).is_ok(),
+        |source| matches!(check_formatted(source), Ok(true)),
         r#"def foo() -> int:
     return 42
 "#,
@@ -421,14 +469,13 @@ const ENTRY_POINT_OUTCOME_CASES: &[(&str, fn(&str) -> bool, &str, bool)] = &[
     ),
     (
         "test_check_formatted_invalid_syntax",
-        |source| check_formatted(source).is_ok(),
+        |source| matches!(check_formatted(source), Err(FormatError::SyntaxError(_))),
         "def foo(",
-        false,
+        true,
     ),
-    // Already formatted: the diff may be empty.
     (
         "test_format_diff_no_changes",
-        |source| format_diff(source).is_ok(),
+        |source| matches!(format_diff(source), Ok(None)),
         r#"def foo() -> int:
     return 42
 "#,
@@ -436,14 +483,16 @@ const ENTRY_POINT_OUTCOME_CASES: &[(&str, fn(&str) -> bool, &str, bool)] = &[
     ),
     (
         "test_format_diff_invalid_syntax",
-        |source| format_diff(source).is_ok(),
+        |source| matches!(format_diff(source), Err(FormatError::SyntaxError(_))),
         "def foo(",
-        false,
+        true,
     ),
-    // Improperly indented: the diff may or may not be Some.
     (
         "test_format_diff_returns_diff",
-        |source| format_diff(source).is_ok(),
+        |source| {
+            matches!(format_diff(source), Ok(Some(diff))
+            if diff.contains("-   2 |  return 42\n") && diff.contains("+   2 |     return 42\n"))
+        },
         r#"def foo() -> int:
  return 42
 "#,

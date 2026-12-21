@@ -351,6 +351,7 @@ def trace_staged_namespace_references(
             "offset": JsonValue.int(reference.offset),
             "length": JsonValue.int(reference.length),
             "frame_digest": JsonValue.string(hexlify(reference.frame_digest)),
+            "inline_value": JsonValue.bool(reference.inline_value),
             "value_digest": JsonValue.string(reference.value_digest),
         }))?
         trace("staged-namespace-reference\t" + detail)

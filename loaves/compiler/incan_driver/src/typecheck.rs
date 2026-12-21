@@ -118,22 +118,7 @@ pub(crate) fn typecheck_modules(
         memory_trace: incan_frontend::trace_flags::enabled(incan_frontend::trace_flags::Category::TypecheckMemory),
     };
     let mut products = CheckProducts::new(modules.len(), defer_warnings);
-    if modules.len() > 1 {
-        let module_asts = modules
-            .iter()
-            .map(|module| (module.path_segments.as_slice(), &module.ast));
-        for (index, error) in
-            typechecker::declaration_rename_conflicts(module_asts, unit.record_package_identity().as_ref(), true)
-        {
-            let module = &modules[index];
-            products.diagnostics.push(CliDiagnostic {
-                file_path: module.file_path.to_string_lossy().to_string(),
-                source: module.source.clone(),
-                phase: typecheck_diagnostic_phase(module, &error),
-                error,
-            });
-        }
-    }
+    record_rename_conflicts(modules, unit, &mut products.diagnostics);
     let mut namespace_records = context.namespace_records().map_err(typecheck_failure)?;
     if let Some(record) = observed.and_then(|index| namespace_records.get_mut(index)) {
         *record = None;
@@ -185,17 +170,13 @@ pub(crate) fn typecheck_modules(
         } else {
             context.check_module(&mut products, idx, dep_indexes, visit, retained.as_deref_mut());
         }
-        let mut retired = 0;
-        for &provider in &interfaces_to_release[idx] {
-            let interface = products.dependency_interfaces[provider].take();
-            debug_assert!(
-                interface.is_some()
-                    || (restored[provider] && last_readers[provider].is_none())
-                    || !products.diagnostics.is_empty()
-            );
-            retired += usize::from(interface.is_some());
-            drop(context.dependency_exports[provider].take());
-        }
+        let retired = release_checked_interfaces(
+            &interfaces_to_release[idx],
+            &mut products,
+            &mut context.dependency_exports,
+            &restored,
+            &last_readers,
+        );
         trace_typecheck_memory(
             context.memory_trace,
             "released",
@@ -217,6 +198,49 @@ pub(crate) fn typecheck_modules(
         }
     }
     products.finish(modules, package)
+}
+
+/// Publish conflicts that can be seen only across the unit's authored declarations.
+fn record_rename_conflicts(modules: &[ParsedModule], unit: &UnitDescription, diagnostics: &mut Vec<CliDiagnostic>) {
+    if modules.len() < 2 {
+        return;
+    }
+    let module_asts = modules
+        .iter()
+        .map(|module| (module.path_segments.as_slice(), &module.ast));
+    for (index, error) in
+        typechecker::declaration_rename_conflicts(module_asts, unit.record_package_identity().as_ref(), true)
+    {
+        let module = &modules[index];
+        diagnostics.push(CliDiagnostic {
+            file_path: module.file_path.to_string_lossy().to_string(),
+            source: module.source.clone(),
+            phase: typecheck_diagnostic_phase(module, &error),
+            error,
+        });
+    }
+}
+
+/// Retire the pass-owned tables and their exports after all of their readers have finished.
+fn release_checked_interfaces(
+    providers: &[usize],
+    products: &mut CheckProducts,
+    dependency_exports: &mut [std::cell::OnceCell<Arc<[ExportedSymbol]>>],
+    restored: &[bool],
+    last_readers: &[Option<usize>],
+) -> usize {
+    let mut retired = 0;
+    for &provider in providers {
+        let interface = products.dependency_interfaces[provider].take();
+        debug_assert!(
+            interface.is_some()
+                || (restored[provider] && last_readers[provider].is_none())
+                || !products.diagnostics.is_empty()
+        );
+        retired += usize::from(interface.is_some());
+        drop(dependency_exports[provider].take());
+    }
+    retired
 }
 
 /// Keep each pass-owned interface through its observer, its import cycle, and its last transitive reader.

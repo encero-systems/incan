@@ -1,5 +1,7 @@
 //! Call and partial arguments, lists, logical chains and fluent method chains.
 
+use incan_syntax::lexer::{self, TokenKind};
+
 use super::{BinaryOp, CallArg, Expr, Formatter, ListEntry, Literal, MethodChainSegment, PartialArg, Span, Spanned};
 
 impl Formatter {
@@ -271,17 +273,18 @@ impl Formatter {
     ///
     /// Spans distinguish equal-valued literals with different spellings and remain stable during speculative layout.
     pub(in crate::formatter) fn format_spanned_expr(&mut self, expr: &Spanned<Expr>) {
-        if matches!(expr.node, Expr::Literal(Literal::String(_))) && self.write_source_string(expr.span) {
+        if let Expr::Literal(Literal::String(value)) = &expr.node
+            && self.write_source_string(expr.span, value)
+        {
             self.fluent_tail = false;
             return;
         }
         self.format_expr(&expr.node);
     }
 
-    /// Write an original string token with every escape exactly as spelled: `"\u{1b}"` stays an escape, never a raw
-    /// control character. A triple-quoted token is written verbatim, content indentation included. A single-line
-    /// literal is written between double quotes.
-    pub(super) fn write_source_string(&mut self, span: Span) -> bool {
+    /// Write the authored spelling and retain triple-quoted tokens verbatim, including content indentation.
+    /// A single-line token changes delimiters only when the lexer proves the candidate has the original value.
+    pub(super) fn write_source_string(&mut self, span: Span, value: &str) -> bool {
         let Some(raw) = self
             .source
             .as_deref()
@@ -289,38 +292,56 @@ impl Formatter {
         else {
             return false;
         };
-        if raw.starts_with("'''") || raw.starts_with('"') {
-            self.writer.write(raw);
-            return true;
-        }
-        let Some(content) = raw.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')) else {
+        let mut characters = raw.chars();
+        let Some(original @ ('"' | '\'')) = characters.next() else {
             return false;
         };
-        self.writer.write(&double_quoted(content));
+        let Some(content) = characters.as_str().strip_suffix(original) else {
+            return false;
+        };
+        if let Some(preferred) = self.writer.config().quote_style.delimiter()
+            && !preferred.starts_with(original)
+            && !raw.starts_with("\"\"\"")
+            && !raw.starts_with("'''")
+        {
+            let candidate = requote(content, original, preferred);
+            if lexer::lex(&candidate).is_ok_and(|tokens| {
+                tokens.first().is_some_and(|token| {
+                    token.span.end == candidate.len()
+                        && matches!(&token.kind, TokenKind::String(decoded) if decoded == value)
+                })
+            }) {
+                self.writer.write(&candidate);
+                return true;
+            }
+        }
+        self.writer.write(raw);
         true
     }
 }
 
-/// Respell a single-quoted literal's content between double quotes. Only the quotes change: `\'` needs no escape
-/// there and a bare `"` does; every other escape keeps its spelling.
-fn double_quoted(content: &str) -> String {
+/// Respell the content between new delimiters, adjusting delimiter escapes and keeping other escapes as written.
+fn requote(content: &str, original: char, preferred: &str) -> String {
     let mut spelled = String::with_capacity(content.len() + 2);
-    spelled.push('"');
+    spelled.push_str(preferred);
     let mut characters = content.chars();
     while let Some(character) = characters.next() {
         match character {
             '\\' => match characters.next() {
-                Some('\'') => spelled.push('\''),
+                Some(escaped) if escaped == original => spelled.push(original),
                 Some(escaped) => {
                     spelled.push('\\');
                     spelled.push(escaped);
                 }
                 None => spelled.push('\\'),
             },
-            '"' => spelled.push_str("\\\""),
+            c if preferred.starts_with(c) => {
+                spelled.push('\\');
+                spelled.push(c);
+            }
             other => spelled.push(other),
         }
     }
-    spelled.push('"');
+    spelled.push_str(preferred);
     spelled
 }

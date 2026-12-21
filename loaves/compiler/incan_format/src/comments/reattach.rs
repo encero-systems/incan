@@ -113,7 +113,7 @@ struct Reattachment<'a> {
     inline_idx: usize,
     formatted_state: StringState,
     formatted_anchor_occurrences: HashMap<String, usize>,
-    pending_trailing: VecDeque<AnchoredStandaloneBlock>,
+    pending_trailing: VecDeque<&'a AnchoredStandaloneBlock>,
 }
 
 /// One formatted line as the attachment rules read it.
@@ -273,7 +273,7 @@ impl<'a> Reattachment<'a> {
             if !anchored {
                 return;
             }
-            self.pending_trailing.push_back(block.clone());
+            self.pending_trailing.push_back(block);
             self.trailing_idx += 1;
         }
     }
@@ -284,9 +284,9 @@ impl<'a> Reattachment<'a> {
             emit_anchored_block(&mut self.out_lines, block, block.indent, true);
         }
         self.pending_trailing
-            .extend(self.extracted.trailing_standalone[self.trailing_idx..].iter().cloned());
+            .extend(self.extracted.trailing_standalone[self.trailing_idx..].iter());
         while let Some(block) = self.pending_trailing.pop_front() {
-            emit_anchored_block(&mut self.out_lines, &block, block.indent, true);
+            emit_anchored_block(&mut self.out_lines, block, block.indent, true);
         }
         if !self.extracted.eof_standalone.is_empty() {
             if self.out_lines.ends_with_nonblank_line() {
@@ -333,7 +333,7 @@ fn emit_anchored_block(
 /// Flush trailing comment blocks once the formatted stream has moved out of their indentation scope.
 fn flush_ready_trailing_blocks(
     out_lines: &mut NormalizedLineBuffer,
-    pending_trailing: &mut VecDeque<AnchoredStandaloneBlock>,
+    pending_trailing: &mut VecDeque<&AnchoredStandaloneBlock>,
     line_trimmed: &str,
     current_indent: usize,
 ) {
@@ -347,7 +347,7 @@ fn flush_ready_trailing_blocks(
             break;
         }
         if let Some(block) = pending_trailing.pop_front() {
-            emit_anchored_block(out_lines, &block, block.indent, false);
+            emit_anchored_block(out_lines, block, block.indent, false);
         }
     }
 }

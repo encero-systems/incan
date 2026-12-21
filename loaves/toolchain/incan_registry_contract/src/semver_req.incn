@@ -308,7 +308,7 @@ pub def lower_bound(requirement: VersionReq) -> Option[Version]:
     The version a requirement names as its lower bound: the highest that its `^`, `~`, `>=`, `=` and partial wildcard
     comparators name. `>` excludes the version it names, and `*` names none.
     """
-    mut bounds: list[Version] = []
+    mut greatest: Option[Version] = None
     for comparator in requirement.comparators:
         operator = comparator.operator
         if operator == Operator.Greater or operator == Operator.Less or operator == Operator.LessEqual:
@@ -316,13 +316,11 @@ pub def lower_bound(requirement: VersionReq) -> Option[Version]:
         if len(comparator.parts) == 0:
             continue
         bound = named_version(comparator)
-        if len(bounds) == 0:
-            bounds.append(bound)
-        elif compare_versions(bound, bounds[0]) > 0:
-            bounds[0] = bound
-    if len(bounds) == 0:
-        return None
-    return Some(bounds[0])
+        if let Some(selected) = greatest:
+            if compare_versions(bound, selected) <= 0:
+                continue
+        greatest = Some(bound)
+    return greatest
 
 
 pub def version_text(version: Version) -> str:

@@ -2,12 +2,14 @@
 
 #[cfg(test)]
 use incan_mir_plan_native::Local;
+use incan_mir_plan_native::SpanFile;
 use incan_mir_plan_native::{
     FunctionSlot, GenericLoan, NativeBodyUse, OpenOwner, OpenParameter, PositionedFunction, ZipCarrier,
     fold_native_callee, fold_native_type,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::sync::OnceLock;
 
 use crate::plan::{
     Callee, EnumDeclaration, ExternalFunction, Function, GenericEnumDeclaration, GenericModelDeclaration,
@@ -19,7 +21,17 @@ use crate::plan::{
 pub(crate) struct DeclarationIndexes {
     functions: HashMap<String, usize>,
     repeated_functions: HashSet<usize>,
-    externals: HashMap<String, Vec<usize>>,
+    externals: HashMap<String, ExternalPositions>,
+}
+
+/// A path's admitted order retains its original wire shape. Its per-site index is request-local and only built when
+/// a caller demands it, so unrelated paths are neither traversed nor indexed a second time.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(transparent)]
+struct ExternalPositions {
+    indices: Vec<usize>,
+    #[serde(skip)]
+    sites: OnceLock<HashMap<(SpanFile, i64, i64), Vec<usize>>>,
 }
 
 impl DeclarationIndexes {
@@ -45,12 +57,18 @@ impl DeclarationIndexes {
                 }
             }
         }
-        let mut external_positions: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut external_positions: HashMap<String, ExternalPositions> = HashMap::new();
         for (position, external) in externals.iter().enumerate() {
             match external_positions.get_mut(&external.path) {
-                Some(positions) => positions.push(position),
+                Some(positions) => positions.indices.push(position),
                 None => {
-                    external_positions.insert(external.path.clone(), vec![position]);
+                    external_positions.insert(
+                        external.path.clone(),
+                        ExternalPositions {
+                            indices: vec![position],
+                            ..Default::default()
+                        },
+                    );
                 }
             }
         }
@@ -68,7 +86,31 @@ impl DeclarationIndexes {
 
     /// Lend the available exact equations for this path in declaration order.
     pub(crate) fn externals(&self, path: &str) -> &[usize] {
-        self.externals.get(path).map_or(&[], Vec::as_slice)
+        self.externals
+            .get(path)
+            .map_or(&[], |positions| positions.indices.as_slice())
+    }
+
+    /// Lend the exact call equations at one source site. Build only this path's index once, sharing file handles and
+    /// retaining row positions across metadata refinement; the index is released with the declaration roster.
+    pub(crate) fn externals_at(&self, externals: &[ExternalFunction], path: &str, span: &SourceSpan) -> &[usize] {
+        let Some(positions) = self.externals.get(path) else {
+            return &[];
+        };
+        let sites = positions.sites.get_or_init(|| {
+            let mut sites: HashMap<_, Vec<usize>> = HashMap::new();
+            for &position in &positions.indices {
+                let source = &externals[position].span;
+                sites
+                    .entry((source.file.clone(), source.line, source.column))
+                    .or_default()
+                    .push(position);
+            }
+            sites
+        });
+        sites
+            .get(&(span.file.clone(), span.line, span.column))
+            .map_or(&[], Vec::as_slice)
     }
 }
 
@@ -476,6 +518,15 @@ impl<'a> NativeBodyDeclarations<'a> {
     }
 }
 
+/// Standalone declaration readers own an empty demand index; body readers borrow their validation generation's
+/// shared index. Both forms use the same ABI relation and never retain a signature across metadata refinement.
+enum SignatureIndex<'a> {
+    /// A declaration view can resolve signatures independently before any executable body is demanded.
+    Local(crate::native_signatures::NativeSignatures),
+    /// Independent body readers share the same fixed-generation ABI facts.
+    Shared(&'a crate::native_signatures::NativeSignatures),
+}
+
 /// All non-body inputs used by the validation pass. A body is supplied separately as one product at a time.
 pub(crate) struct DeclarationInputs<'a> {
     pub(crate) models: &'a [ModelDeclaration],
@@ -490,6 +541,7 @@ pub(crate) struct DeclarationInputs<'a> {
     pub(crate) programs: &'a [String],
     functions: CallableDeclarations<'a>,
     indexes: &'a DeclarationIndexes,
+    native_signatures: SignatureIndex<'a>,
 }
 
 impl<'a> DeclarationInputs<'a> {
@@ -516,7 +568,51 @@ impl<'a> DeclarationInputs<'a> {
             programs: &plan.programs,
             functions,
             indexes,
+            native_signatures: SignatureIndex::Local(Default::default()),
         }
+    }
+
+    /// Lend this declaration view under the validation owner for its exact immutable generation, without copying
+    /// declaration payloads or rebuilding signature facts for each independently demanded body.
+    pub(crate) fn with_native_signatures<'b>(
+        &'b self,
+        signatures: &'b crate::native_signatures::NativeSignatures,
+    ) -> DeclarationInputs<'b> {
+        let functions = match &self.functions {
+            CallableDeclarations::Positioned(values) => CallableDeclarations::Positioned(values),
+            CallableDeclarations::Headers(values) => CallableDeclarations::Headers(values),
+        };
+        DeclarationInputs {
+            models: self.models,
+            enums: self.enums,
+            generic_models: self.generic_models,
+            generic_enums: self.generic_enums,
+            open_traits: self.open_traits,
+            statics: self.statics,
+            externals: self.externals,
+            span: self.span,
+            programs: self.programs,
+            functions,
+            indexes: self.indexes,
+            native_signatures: SignatureIndex::Shared(signatures),
+        }
+    }
+
+    /// Select a canonical ABI or an independent const-result equation under the same normalized comparison used
+    /// by preflight. The index is demand-built once per native path and fixed declaration generation.
+    pub(crate) fn external_signature(
+        &self,
+        path: &str,
+        arguments: &[PlanType],
+        span: &SourceSpan,
+    ) -> Result<Option<&'a ExternalFunction>, crate::error::PlanError> {
+        let signatures = match &self.native_signatures {
+            SignatureIndex::Local(index) => index,
+            SignatureIndex::Shared(index) => index,
+        };
+        signatures
+            .select(self.externals, self.indexes.externals(path), path, arguments, span)
+            .map(|position| position.map(|position| &self.externals[position]))
     }
 
     /// Lend callable headers in canonical order, including duplicates for validation.

@@ -41,69 +41,47 @@ pub(super) fn apply_fragments(program: &Program, source: &str, map: &mut [Option
     });
 }
 
-/// Clear one fragment's extent from the token layer, then paint its own classification over it.
-///
-/// Hole bytes are deliberately left as the token layer classified them: a hole is ordinary Incan, typechecked and
-/// lowered exactly as the same expression in ordinary position, so re-deriving it here would be a second opinion
-/// about what the fragment owns.
-///
-/// One boundary is worth stating, because it is easy to read as a disagreement with
-/// [`EmbeddedFragmentExpr::ownership_at`] and is not. That method answers for a *cursor position*, where the offset
-/// just past a name still resolves to it — the right convention for hover. This paints *bytes*, and the byte at a
-/// hole's end is the hole's closing delimiter, which is DSL-owned punctuation rather than part of the expression.
-/// The two answers coincide everywhere else.
-pub(super) fn apply_fragment(
-    fragment: &incan_syntax::ast::EmbeddedFragmentExpr,
-    source: &str,
-    map: &mut [Option<Paint>],
-) {
-    let Some((extent, ranges)) = fragment_ranges(fragment, source) else {
+/// Clear the lexical layer only between the fragment's ordinary Incan holes, then paint the fragment's nodes.
+/// Hole offsets are half-open byte ranges, so the closing delimiter stays fragment punctuation.
+fn apply_fragment(fragment: &incan_syntax::ast::EmbeddedFragmentExpr, source: &str, map: &mut [Option<Paint>]) {
+    let Some(extent) = fragment.node_extent() else {
         return;
     };
-    let holes: Vec<_> = fragment.holes().iter().map(|hole| hole.span).collect();
-    let limit = map.len();
-    for (offset, slot) in map
-        .iter_mut()
-        .enumerate()
-        .take(extent.end.min(limit))
-        .skip(extent.start.min(limit))
-    {
-        let in_hole = holes.iter().any(|span| span.start <= offset && offset < span.end);
-        if !in_hole {
-            *slot = None;
-        }
-    }
-    paint(map, &ranges);
-}
-
-/// Classify one fragment's bytes, returning its extent alongside the ranges covering the DSL-owned part.
-///
-/// Every byte of the extent is decided here except the holes, which are left uncovered so the token-stream layer's
-/// ordinary-Incan classification shows through. That inversion is deliberate: a hole is not embedded syntax at all,
-/// and the compiler already typechecks it exactly as it would the same expression in ordinary position.
-pub(super) fn fragment_ranges(
-    fragment: &incan_syntax::ast::EmbeddedFragmentExpr,
-    source: &str,
-) -> Option<(incan_syntax::ast::Span, Vec<ClassifiedRange>)> {
-    let extent = fragment.node_extent()?;
     let start = extent.start.min(source.len());
     let end = extent.end.min(source.len());
     if end <= start {
-        return None;
+        return;
     }
+    let holes = fragment.holes();
+    let mut cursor = start;
+    for hole in &holes {
+        let gap_end = hole.span.start.clamp(cursor, end);
+        map[cursor..gap_end].fill(None);
+        cursor = hole.span.end.clamp(gap_end, end);
+    }
+    map[cursor..end].fill(None);
+    paint(map, &fragment_ranges(fragment, source, start, end, &holes));
+}
 
-    // A byte map is the simplest way to let node categories, nested children and holes all overwrite one another in
-    // tree order without an interval-arithmetic pass. Fragments are editor-sized, so the cost is irrelevant.
+/// Classify the fragment's own bytes and leave its already classified Incan expressions untouched.
+fn fragment_ranges(
+    fragment: &incan_syntax::ast::EmbeddedFragmentExpr,
+    source: &str,
+    start: usize,
+    end: usize,
+    holes: &[&Spanned<Expr>],
+) -> Vec<ClassifiedRange> {
     let default = submode_category(fragment.submode);
     let mut bytes = vec![Some(default); end - start];
     paint_nodes(&fragment.nodes, start, &mut bytes);
-    for hole in fragment.holes() {
-        for offset in hole.span.start.max(start)..hole.span.end.min(end) {
-            bytes[offset - start] = None;
+    for hole in holes {
+        let lower = hole.span.start.clamp(start, end) - start;
+        let upper = hole.span.end.clamp(start, end) - start;
+        if let Some(span) = bytes.get_mut(lower..upper) {
+            span.fill(None);
         }
     }
-
-    Some((extent, run_length_ranges(&bytes, start, source)))
+    run_length_ranges(&bytes, start, source)
 }
 
 /// Paint node-specific categories over a fragment's byte map, in tree order so children refine their parents.
@@ -218,4 +196,54 @@ pub(super) fn comment_ranges(source: &str, claimed: &[Option<Paint>]) -> Vec<Cla
         offset = end;
     }
     ranges
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Category, EmbeddedNode, Expr, Spanned, apply_fragment};
+    use incan_semantics_core::SurfaceFeatureKey;
+    use incan_syntax::ast::{EmbeddedElement, EmbeddedFragmentExpr, Span};
+    use incan_vocab::EmbeddedFragmentSubmode;
+
+    /// A Unicode hole and a following hole retain their lexical classification while the fragment owns the gaps.
+    #[test]
+    fn paint_keeps_both_fragment_holes_and_their_modifiers() {
+        let source = "<em>{é} text {x}</em>";
+        let hole = |name: &str, start: usize| {
+            let end = start + name.len();
+            Spanned::new(
+                EmbeddedNode::Hole(Box::new(Spanned::new(
+                    Expr::Ident(name.to_owned()),
+                    Span::new(start, end),
+                ))),
+                Span::new(start - 1, end + 1),
+            )
+        };
+        let fragment = EmbeddedFragmentExpr {
+            key: SurfaceFeatureKey::ScopedDslSurface {
+                dependency_key: "example".into(),
+                descriptor_key: "markup".into(),
+            },
+            submode: EmbeddedFragmentSubmode::Markup,
+            nodes: vec![Spanned::new(
+                EmbeddedNode::Element(EmbeddedElement {
+                    name: "em".into(),
+                    attrs: Vec::new(),
+                    children: vec![hole("é", 5), hole("x", 15)],
+                    self_closing: false,
+                }),
+                Span::new(0, source.len()),
+            )],
+            source_text: source.to_owned(),
+            layout_sensitive: false,
+        };
+        let lexical = (Category::Variable, super::super::Modifier::Declaration.mask());
+        let mut map = vec![Some(lexical); source.len()];
+        apply_fragment(&fragment, source, &mut map);
+        assert_eq!(&map[5..7], &[Some(lexical); 2]);
+        assert_eq!(map[15], Some(lexical));
+        assert_eq!(map[4], Some((Category::Macro, 0)));
+        assert_eq!(map[7], Some((Category::Macro, 0)));
+        assert_eq!(map[16], Some((Category::Macro, 0)));
+    }
 }

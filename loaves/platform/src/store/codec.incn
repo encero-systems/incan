@@ -8,7 +8,8 @@ from loaf.store.index import Entry, Location
 from loaf.store.files import StoreError, failure
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.segment_data import (
-    DIRECTORY_HEADER_BYTES, DIRECTORY_ROW_BYTES, LOCATOR_BYTES, SegmentData, SegmentFrame, segment_magic,
+    DIRECTORY_HEADER_BYTES, DIRECTORY_ROW_BYTES, LOCATOR_BYTES, SegmentData, SegmentFrame,
+    INLINE_VALUE_DIGEST_KIND, legacy_segment_magic, segment_magic,
 )
 pub from loaf.store.segment_data import Write
 
@@ -49,6 +50,7 @@ pub model FrameIndex:
     pub lengths: list[int]
     pub digests: list[bytes]
     pub tombstones: list[bool]
+    pub inline_values: list[bool]
 
 
 model SegmentEntry:
@@ -57,30 +59,41 @@ model SegmentEntry:
     prefix: bytes
     digest: bytes
     length: int
+    inline_value: bool
 
 
 pub def encoded_frames(writes: Borrowed[list[Rc[Write]]]) -> Result[tuple[SegmentData, FrameIndex], StoreError]:
     """Index each distinct frame and keep a handle to its payload for the canonical write."""
     mut entries: Dict[str, SegmentEntry] = {}
+    mut uses_value_digests = false
     for position in range(len(writes)):
         let write: Borrowed[Write] = writes[position].as_ref()
         if write.kind != KIND_VALUE and write.kind != KIND_TOMBSTONE:
             return Err(failure(StoreFailure.Format, write.key, "index removal cannot be encoded as a frame"))
         key = write.key.encode("utf-8")
         prefix = frame_prefix(key)?
-        digest = frame_digest(prefix, write)
-        order = fingerprint(key) + "\t" + frame_identity(write.key, digest, write.kind == KIND_TOMBSTONE)
+        inline_value = not write.legacy_digest and write.kind == KIND_VALUE
+        uses_value_digests = uses_value_digests or inline_value
+        digest = match inline_value:
+            true => frame_digest(b"", write)
+            false => frame_digest(prefix, write)
+        order = fingerprint(key) + "\t" + frame_identity(write.key, digest, write.kind == KIND_TOMBSTONE, inline_value)
         mut length = len(prefix)
         if write.kind == KIND_VALUE:
             length += write.payload_length()
-        entries[order] = SegmentEntry(position=position, prefix=prefix, digest=digest, length=length)
+        entries[order] = SegmentEntry(
+            position=position, prefix=prefix, digest=digest, length=length, inline_value=inline_value,
+        )
 
     ordered = sorted([order for order in entries.keys()])
     mut buffer: list[u8] = []
-    append(buffer, segment_magic())
+    if uses_value_digests:
+        append(buffer, segment_magic())
+    else:
+        append(buffer, legacy_segment_magic())
     write_u64(buffer, len(ordered))?
     mut offset = DIRECTORY_HEADER_BYTES + len(ordered) * DIRECTORY_ROW_BYTES
-    mut result = FrameIndex(keys=[], offsets=[], lengths=[], digests=[], tombstones=[])
+    mut result = FrameIndex(keys=[], offsets=[], lengths=[], digests=[], tombstones=[], inline_values=[])
     mut frames: list[SegmentFrame] = []
     for order in ordered:
         entry = entries[order]
@@ -90,12 +103,13 @@ pub def encoded_frames(writes: Borrowed[list[Rc[Write]]]) -> Result[tuple[Segmen
         write_u64(buffer, offset)?
         write_u64(buffer, entry.length)?
         append(buffer, entry.digest)
-        append(buffer, entry_tail(kind))
+        append(buffer, entry_tail(kind, entry.inline_value))
         result.keys.append(write.key)
         result.offsets.append(offset)
         result.lengths.append(entry.length)
         result.digests.append(entry.digest)
         result.tombstones.append(kind == KIND_TOMBSTONE)
+        result.inline_values.append(entry.inline_value)
         payload = match kind == KIND_VALUE:
             true => Some(writes[entry.position].clone())
             false => None
@@ -104,19 +118,28 @@ pub def encoded_frames(writes: Borrowed[list[Rc[Write]]]) -> Result[tuple[Segmen
     return Ok((SegmentData(directory=buffer, frames=frames, length=offset), result))
 
 
-pub def frame_identity(key: str, digest: bytes, tombstone: bool) -> str:
-    """Key the frame by its full key, authenticated contents and directory kind."""
-    kind = match tombstone:
-        true => "1"
-        false => "0"
+pub def frame_identity(key: str, digest: bytes, tombstone: bool, inline_value: bool) -> str:
+    """Key a complete frame by its full key, digest and digest kind."""
+    mut kind = "0"
+    if tombstone:
+        kind = "1"
+    elif inline_value:
+        kind = str(INLINE_VALUE_DIGEST_KIND)
     return key + "\t" + hexlify(digest) + kind
 
 
 pub def binding_revision(key: str, location: Location) -> str:
     """Bind the physical content to its full logical key, preserving either layout's revision identity."""
-    if not location.is_shared():
+    if not location.is_shared() and not location.inline_value:
         return hexlify(location.digest)
     return hexlify(sha256.digest(("incan.store.shared-revision/1:" + hexlify(location.digest) + key).encode("utf-8")))
+
+
+pub def value_length(key: str, location: Location) -> int:
+    """The value bytes a live location fixes: a shared value fills its file, and a frame first holds its key."""
+    if location.is_shared():
+        return location.length
+    return location.length - 8 - len(key.encode("utf-8"))
 
 
 pub def tombstone_revision(key: str) -> Result[str, StoreError]:
@@ -132,6 +155,8 @@ pub def matches_value_frame(write: Borrowed[Write], location: Location) -> Resul
     key = write.key.encode("utf-8")
     if location.length != 8 + len(key) + write.payload_length():
         return Ok(false)
+    if location.inline_value:
+        return Ok(frame_digest(b"", write) == location.digest)
     return Ok(frame_digest(frame_prefix(key)?, write) == location.digest)
 
 
@@ -150,8 +175,10 @@ pub def frame_digest(prefix: bytes, write: Borrowed[Write]) -> bytes:
     return write.prefixed_digest(prefix, write.kind == KIND_VALUE)
 
 
-def entry_tail(kind: int) -> bytes:
+def entry_tail(kind: int, inline_value: bool) -> bytes:
     """The kind byte and the padding that end a directory entry."""
+    if inline_value:
+        return [INLINE_VALUE_DIGEST_KIND, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
     if kind == KIND_TOMBSTONE:
         return b"\x01\x00\x00\x00\x00\x00\x00\x00"
     return b"\x00\x00\x00\x00\x00\x00\x00\x00"
@@ -176,7 +203,7 @@ pub def leaf_entries(encoded: Borrowed[FrameIndex], segment: str) -> list[Entry]
             offset=encoded.offsets[position],
             length=encoded.lengths[position],
             digest=encoded.digests[position],
-            tombstone=encoded.tombstones[position],
+            tombstone=encoded.tombstones[position], inline_value=encoded.inline_values[position],
         )
         result.append(Entry(key=encoded.keys[position], location=Some(location), child=""))
     return result

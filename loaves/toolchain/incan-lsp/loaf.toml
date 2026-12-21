@@ -12,6 +12,7 @@ incan_syntax = { loaf = "incan_syntax", path = "../../kernel/incan_syntax" }
 incan_vocab = { loaf = "incan_vocab", path = "../../kernel/incan_vocab" }
 serde = { features = ["derive"], loaf = "crates-io/serde", version = "1.0" }
 serde_json = { loaf = "crates-io/serde_json", version = "1.0" }
+tempfile = { loaf = "crates-io/tempfile", version = "3" }
 # A multi-thread runtime, stdio transport, `spawn_blocking`, and the `RwLock`/`spawn` surface `backend.rs` uses.
 tokio = { features = ["rt-multi-thread", "io-std", "io-util", "sync", "macros", "time"], loaf = "crates-io/tokio", version = "1" }
 tower-lsp = { loaf = "crates-io/tower-lsp", version = "0.20" }
@@ -28,3 +29,6 @@ path = "src/main.rs"
 # Document tests create local fixture projects under a temporary root.
 [tool.incan.authority.environments.test]
 allow = ["host.fs.read", "host.fs.write", "host.env.read"]
+
+[envs.test.dependencies]
+incan_test_rows = { path = "../../kernel/incan_test_rows" }

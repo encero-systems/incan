@@ -2,6 +2,7 @@
 
 use crate::native_declarations::DeclarationInputs;
 use crate::plan::{Function, GenericLayoutType, Operand, PlanType};
+use incan_lang::interop::metadata::RustCollectionFamily;
 
 use super::{Leaf, Numeric, PlanError, Scalar, enum_declaration, invalid, model, operand, scalar};
 
@@ -100,6 +101,21 @@ fn matches_type(
         }
         (GenericLayoutType::Applied(path, types), Scalar::Enum(slot)) => {
             matching_enum(plan, path, types, *slot, names, arguments)
+        }
+        (GenericLayoutType::Applied(path, types), Scalar::Dict(key, value))
+            if path == RustCollectionFamily::HashMap.canonical_path() =>
+        {
+            let [key_layout, value_layout] = types.as_slice() else {
+                return false;
+            };
+            leaf_type(key).is_some_and(|ty| matches_type(plan, key_layout, &ty, names, arguments))
+                && leaf_type(value).is_some_and(|ty| matches_type(plan, value_layout, &ty, names, arguments))
+        }
+        (GenericLayoutType::Applied(path, types), Scalar::Set(element))
+            if path == RustCollectionFamily::HashSet.canonical_path() =>
+        {
+            let [layout] = types.as_slice() else { return false };
+            leaf_type(element).is_some_and(|ty| matches_type(plan, layout, &ty, names, arguments))
         }
         (GenericLayoutType::Applied(path, types), Scalar::List(leaf, depth)) if path == "std::vec::Vec" => {
             let [element] = types.as_slice() else { return false };

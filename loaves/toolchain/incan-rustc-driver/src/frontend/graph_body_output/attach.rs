@@ -3,7 +3,7 @@
 use super::{
     BTreeMap, BodyIrModule, CompilerNodeId, ExecutableOwnerInputs, ExecutableScopeRecords, ExecutableScopeWitness,
     GraphBodyOutput, ParsedModule, PendingBodyValue, PendingNamespaceValue, TypeChecker, canonical_lowering_inputs,
-    encode_graph_executable_namespace, encode_graph_executable_owner,
+    encode_graph_executable_namespace, prepare_graph_executable_owner,
 };
 
 /// The settled lowering witness of each body, by its direct call identity.
@@ -18,6 +18,7 @@ struct ModuleAttachment<'a> {
     owners: Option<&'a OwnersBySpan>,
     scopes: &'a ExecutableScopeRecords,
     capture_preparation: bool,
+    lowering: &'a LoweringWitnesses<'a>,
 }
 
 impl GraphBodyOutput {
@@ -77,6 +78,7 @@ impl GraphBodyOutput {
                 owners,
                 scopes: &scopes,
                 capture_preparation,
+                lowering: &lowering,
             };
             if let Some(namespace) = namespace.as_deref_mut() {
                 attach_namespace(namespace, &attachment, lowered, &lowering, access, &self.values, retain)?;
@@ -86,9 +88,16 @@ impl GraphBodyOutput {
             attach_owner_rows(&mut self.values, &attachment, lowered, unreferenced)?;
             place_scopes(&mut self.scope_values, scopes, namespace, &referenced_scopes)?;
         }
+        if !self.defer_native_output {
+            self.complete_owner_projections(None)?;
+        }
         self.retire_rowless_methods();
         self.retire_shared_identities();
-        if let Some(value) = self.values.iter().find(|value| value.body_ir.is_empty()) {
+        if let Some(value) = self
+            .values
+            .iter()
+            .find(|value| value.body_ir.is_empty() && value.prepared_body_ir.is_none())
+        {
             return Err(format!(
                 "compiled graph output has no Body IR row for {} in {}",
                 value.identity, value.module
@@ -358,24 +367,35 @@ fn attach_owner_rows(
         } else {
             &[]
         };
-        pending.body_ir = encode_graph_executable_owner(
-            ExecutableOwnerInputs {
-                module: &lowered.module_id,
-                source: module_path,
-                identity: &pending.identity,
-                physical_inputs,
-                coordinates,
-                call_witness: witness.as_deref(),
-                scope_digest,
-            },
-            body,
-        )
-        .map_err(|error| {
-            format!(
-                "checked executable owner {} in {module_path}: {error}",
-                pending.identity
+        pending.prepared_body_ir = Some(
+            prepare_graph_executable_owner(
+                ExecutableOwnerInputs {
+                    module: &lowered.module_id,
+                    source: module_path,
+                    identity: &pending.identity,
+                    physical_inputs,
+                    meaning: module
+                        .lowering
+                        .get(&body.direct_call_id)
+                        .and_then(|witness| witness.strip_prefix("namespace-body:"))
+                        .map(|meaning| {
+                            meaning
+                                .split_once("|incan.settled-calls/1:")
+                                .map_or(meaning, |(base, _)| base)
+                        }),
+                    coordinates,
+                    call_witness: witness.as_deref(),
+                    scope_digest,
+                },
+                body,
             )
-        })?;
+            .map_err(|error| {
+                format!(
+                    "checked executable owner {} in {module_path}: {error}",
+                    pending.identity
+                )
+            })?,
+        );
     }
     Ok(())
 }

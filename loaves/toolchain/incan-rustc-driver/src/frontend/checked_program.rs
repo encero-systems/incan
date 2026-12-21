@@ -411,9 +411,11 @@ pub(super) fn check_collected_modules(
     inspection: bool,
     collected: Option<CollectedAttempt>,
 ) -> Result<CheckedProgram, String> {
-    let rust_lookup_capture =
-        (graph_body_output.is_some() && unit.kind != UnitKind::Library && unit.graph_rust_records.is_some())
-            .then(incan_frontend::loaf_index::RustLookupCapture::default);
+    // A library's owner census has no Rust lookup rows; a library compiled with records publishes them as a
+    // program does.
+    let records = unit.kind != UnitKind::Library || !graph_body_records.is_empty();
+    let rust_lookup_capture = (graph_body_output.is_some() && records && unit.graph_rust_records.is_some())
+        .then(incan_frontend::loaf_index::RustLookupCapture::default);
     let request = AttemptRequest {
         unit,
         rust,
@@ -948,6 +950,8 @@ mod tests {
         let (callables, start) = retain_linked_loaf_declarations(&mut modules, 1, 1);
         modules[4].loaf_callables = callables;
         let mut program = CheckedProgram {
+            pending_graph_output: None,
+            native_meanings: Default::default(),
             signature_documentation: None,
             native_documentation: Default::default(),
             body_evaluations: 0,

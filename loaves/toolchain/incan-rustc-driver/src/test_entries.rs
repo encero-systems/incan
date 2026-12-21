@@ -96,7 +96,7 @@ pub(crate) struct EntryWriter<'a> {
     pub(crate) shared: HashSet<String>,
     /// In a batch unit, the module's place, and the shared plain session fixtures whose accessors its conftests host
     /// (`crate::test_batch`).
-    pub(crate) batch: Option<BatchPlace>,
+    pub(crate) batch: Option<BatchPlace<'a>>,
     pub(crate) hosted: HashSet<String>,
     uses: RefCell<Uses>,
     locals: Cell<usize>,

@@ -2,15 +2,18 @@
 //! declarations, references and calls of a checked identity or a call hierarchy item, at byte ranges in their files;
 //! the editor maps those ranges against the buffers it holds, or the files on disk, and never resolves a target itself.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use incan_semantics_core::CanonicalSymbolId;
 use tower_lsp::lsp_types::{
     CallHierarchyIncomingCall, CallHierarchyItem, CallHierarchyOutgoingCall, Location, Range, SymbolKind, Url,
 };
 
-use super::{DocumentState, span_to_range};
+use crate::diagnostics::LineIndex;
+
+use super::live_documents::{LiveBuffer, LiveSnapshot};
 
 /// What one graph ask needs of the editor: the asking document's buffer and version, and every open buffer.
 pub(super) struct GraphRequest {
@@ -19,30 +22,27 @@ pub(super) struct GraphRequest {
     /// The asking document's URI, which items name as the document they were prepared in.
     pub(super) uri: Url,
     /// Its buffer.
-    pub(super) source: String,
+    pub(super) source: Arc<str>,
     /// Its version.
     pub(super) version: i32,
+    /// The open document revision, distinct across close and reopen.
+    pub(super) revision: u64,
     /// Every open buffer, by canonical path, which the overlay mirrors and the answer's ranges describe.
-    pub(super) open_sources: HashMap<PathBuf, String>,
+    pub(super) open_sources: HashMap<PathBuf, Arc<str>>,
 }
 
 impl GraphRequest {
-    /// The request for a document, when it is a file.
-    pub(super) fn for_document(uri: &Url, documents: &HashMap<Url, DocumentState>) -> Option<Self> {
-        let document = documents.get(uri)?;
-        let path = uri.to_file_path().ok()?;
-        let open_sources = documents
-            .iter()
-            .filter_map(|(open, document)| {
-                let path = open.to_file_path().ok()?;
-                Some((path.canonicalize().unwrap_or(path), document.source.clone()))
-            })
-            .collect();
+    /// Select live buffers and resolve paths on the blocking overlay thread.
+    pub(super) fn for_document(uri: Url, buffer: &LiveBuffer, snapshot: &LiveSnapshot) -> Option<Self> {
+        let path = buffer.path()?.to_path_buf();
+        let mut open_sources = snapshot.sources();
+        open_sources.insert(path.clone(), Arc::clone(&buffer.source));
         Some(Self {
-            path: path.canonicalize().unwrap_or(path),
-            uri: uri.clone(),
-            source: document.source.clone(),
-            version: document.version,
+            path,
+            uri,
+            source: Arc::clone(&buffer.source),
+            version: buffer.version,
+            revision: buffer.revision,
             open_sources,
         })
     }
@@ -71,6 +71,7 @@ impl GraphRequest {
     pub(super) fn item_ask(&self, query: &str, item: &CallHierarchyItem) -> Option<serde_json::Value> {
         let data = item.data.as_ref()?;
         if data.get("documentVersion")?.as_i64()? != i64::from(self.version)
+            || data.get("documentRevision")?.as_u64()? != self.revision
             || data.get("document")?.as_str()? != self.uri.as_str()
         {
             return None;
@@ -78,26 +79,9 @@ impl GraphRequest {
         Some(serde_json::json!({"query": query, "item": data.get("id")?.as_str()?}))
     }
 
-    /// A hit's location, mapped against the open buffer of its file or the file on disk.
-    fn location(&self, hit: &serde_json::Value) -> Option<Location> {
-        let path = PathBuf::from(hit["path"].as_str()?);
-        let start = usize::try_from(hit["start"].as_u64()?).ok()?;
-        let end = usize::try_from(hit["end"].as_u64()?).ok()?;
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-        let source = match self.open_sources.get(&canonical) {
-            Some(source) => source.clone(),
-            None => std::fs::read_to_string(&path).ok()?,
-        };
-        source.get(start..end)?;
-        Some(Location {
-            uri: Url::from_file_path(&path).ok()?,
-            range: span_to_range(&source, start, end),
-        })
-    }
-
     /// A declaration hit as a call hierarchy item bound to this request's document and version.
-    fn item(&self, hit: &serde_json::Value) -> Option<CallHierarchyItem> {
-        let location = self.location(hit)?;
+    fn item(&self, hit: &serde_json::Value, sources: &mut ReplySources<'_>) -> Option<CallHierarchyItem> {
+        let location = sources.location(hit)?;
         let kind = match hit["kind"].as_str()? {
             "function" => SymbolKind::FUNCTION,
             "method" => SymbolKind::METHOD,
@@ -117,6 +101,7 @@ impl GraphRequest {
             data: Some(serde_json::json!({
                 "id": hit["id"].as_str()?,
                 "documentVersion": self.version,
+                "documentRevision": self.revision,
                 "document": self.uri.as_str(),
             })),
         })
@@ -124,23 +109,33 @@ impl GraphRequest {
 
     /// The first located hit.
     pub(super) fn definition(&self, hits: &[serde_json::Value]) -> Option<Location> {
-        hits.iter().find_map(|hit| self.location(hit))
+        let mut sources = ReplySources::new(&self.open_sources);
+        hits.iter().find_map(|hit| sources.location(hit))
     }
 
     /// Every located hit once, in the order the answer lists them.
     pub(super) fn references(&self, hits: &[serde_json::Value]) -> Vec<Location> {
-        let mut locations = Vec::new();
-        for location in hits.iter().filter_map(|hit| self.location(hit)) {
-            if !locations.contains(&location) {
-                locations.push(location);
-            }
-        }
-        locations
+        let mut sources = ReplySources::new(&self.open_sources);
+        let mut seen = HashSet::new();
+        hits.iter()
+            .filter_map(|hit| sources.location(hit))
+            .filter(|location| {
+                let Range { start, end } = location.range;
+                seen.insert((
+                    location.uri.clone(),
+                    start.line,
+                    start.character,
+                    end.line,
+                    end.character,
+                ))
+            })
+            .collect()
     }
 
     /// The declarations as call hierarchy items.
     pub(super) fn items(&self, hits: &[serde_json::Value]) -> Vec<CallHierarchyItem> {
-        hits.iter().filter_map(|hit| self.item(hit)).collect()
+        let mut sources = ReplySources::new(&self.open_sources);
+        hits.iter().filter_map(|hit| self.item(hit, &mut sources)).collect()
     }
 
     /// Each caller with the ranges of its calls.
@@ -162,20 +157,112 @@ impl GraphRequest {
     /// An incoming or outgoing answer's items and call ranges, by item id.
     fn calls(&self, calls: &[serde_json::Value]) -> BTreeMap<String, (CallHierarchyItem, Vec<Range>)> {
         let mut grouped = BTreeMap::new();
+        let mut sources = ReplySources::new(&self.open_sources);
         for call in calls {
-            let Some(item) = self.item(&call["item"]) else {
+            let Some(item) = self.item(&call["item"], &mut sources) else {
                 continue;
             };
             let ranges = call["ranges"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|range| self.location(range))
+                .filter_map(|range| sources.location(range))
                 .map(|location| location.range)
                 .collect::<Vec<_>>();
             let id = call["item"]["id"].as_str().unwrap_or_default().to_string();
             grouped.insert(id, (item, ranges));
         }
         grouped
+    }
+}
+
+/// A source and its line index pinned for every occurrence projected from one reply.
+struct SourceView {
+    source: Arc<str>,
+    lines: LineIndex,
+}
+
+/// Resolve each hit path once and observe each canonical file at most once, including failed reads.
+struct ReplySources<'a> {
+    open: &'a HashMap<PathBuf, Arc<str>>,
+    canonical: HashMap<PathBuf, PathBuf>,
+    observed: HashMap<PathBuf, Option<SourceView>>,
+}
+
+impl<'a> ReplySources<'a> {
+    /// Start a reply with its immutable open buffers. Disk files are observed only if a hit names them.
+    fn new(open: &'a HashMap<PathBuf, Arc<str>>) -> Self {
+        Self {
+            open,
+            canonical: HashMap::new(),
+            observed: HashMap::new(),
+        }
+    }
+
+    /// Convert one well-formed graph hit using its pinned source. Keep the engine's URI spelling.
+    fn location(&mut self, hit: &serde_json::Value) -> Option<Location> {
+        let path = Path::new(hit["path"].as_str()?);
+        let start = usize::try_from(hit["start"].as_u64()?).ok()?;
+        let end = usize::try_from(hit["end"].as_u64()?).ok()?;
+        let uri = Url::from_file_path(path).ok()?;
+        if !self.canonical.contains_key(path) {
+            let canonical = if self.open.contains_key(path) {
+                path.to_path_buf()
+            } else {
+                path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+            };
+            self.canonical.insert(path.to_path_buf(), canonical);
+        }
+        let canonical = self.canonical.get(path)?;
+        if !self.observed.contains_key(canonical) {
+            let source = self
+                .open
+                .get(canonical)
+                .cloned()
+                .or_else(|| std::fs::read_to_string(canonical).ok().map(Arc::from));
+            self.observed.insert(
+                canonical.clone(),
+                source.map(|source| SourceView {
+                    lines: LineIndex::new(&source),
+                    source,
+                }),
+            );
+        }
+        let view = self.observed.get(canonical)?.as_ref()?;
+        view.source.get(start..end)?;
+        Some(Location {
+            uri,
+            range: view.lines.range(&view.source, start, end),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HashMap, ReplySources};
+
+    /// A closed source remains the same observation for every hit until the next reply.
+    #[test]
+    fn one_source_revision_supplies_every_hit() -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::env::temp_dir().join(format!("incan-lsp-reply-{}.incn", std::process::id()));
+        let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(&path)?;
+        let result = (|| {
+            use std::io::Write;
+            file.write_all("😀hello\n".as_bytes())?;
+            let hit = serde_json::json!({"path": path, "start": 4, "end": 9});
+            let open = HashMap::new();
+            let mut first = ReplySources::new(&open);
+            let observed = first.location(&hit).ok_or("no initial location")?;
+            std::fs::write(&path, "x\n hello\n")?;
+            let retained = first.location(&hit).ok_or("no retained location")?;
+            assert_eq!(retained, observed);
+            assert_eq!(retained.range.start.character, 2);
+            let later = ReplySources::new(&open).location(&hit).ok_or("no later location")?;
+            assert_eq!(later.range.start.line, 1);
+            Ok(())
+        })();
+        drop(file);
+        std::fs::remove_file(path)?;
+        result
     }
 }

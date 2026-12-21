@@ -1,8 +1,14 @@
-"""Bounded reads of a content-named compiler directory. Implemented in Rust by `incan_worker_host_native`; this module keeps the reference import path."""
+"""
+Bounded reads of a content-named compiler directory.
+Implemented in Rust by `incan_worker_host_native`; this module keeps the reference import path.
+"""
 
-pub from rust::incan_worker_host_native import (
+pub from rust::incan_worker_host_native::record_directory import (
     DirectoryMember,
     DirectoryAnswer,
+    classed_directory,
+    classed_directory_name,
+    classed_directory_pin,
     directory_member_key,
     read_directory,
 )

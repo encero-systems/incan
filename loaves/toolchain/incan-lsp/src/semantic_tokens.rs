@@ -39,7 +39,7 @@ use tower_lsp::lsp_types::{SemanticToken, SemanticTokenModifier, SemanticTokenTy
 
 use incan_syntax::ast_walk::any_expr_in_program;
 
-use crate::diagnostics::protocol_count;
+use crate::diagnostics::{LineIndex, protocol_count};
 
 mod fragments_and_comments;
 mod regions;
@@ -104,10 +104,10 @@ pub fn legend() -> SemanticTokensLegend {
 /// A classification, named rather than written as a bare legend index at each call site.
 ///
 /// Discriminants are the legend indices, so [`Category::index`] is the identity mapping and the two lists cannot
-/// drift apart without the compiler noticing. The `u32` representation makes the discriminant the protocol's own index
-/// type, so reading it cannot truncate.
+/// drift apart without the compiler noticing. A category fits in one byte in the classification maps. Encoding
+/// widens it to the protocol's index type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u32)]
+#[repr(u8)]
 pub enum Category {
     Keyword = 0,
     Operator = 1,
@@ -135,7 +135,7 @@ pub enum Category {
 impl Category {
     /// Index of this category in [`TOKEN_TYPES`].
     pub fn index(self) -> u32 {
-        self as u32
+        u32::from(self as u8)
     }
 }
 
@@ -157,7 +157,7 @@ impl Modifier {
     }
 
     /// This modifier as a one-bit mask, ready to be `|`-combined into a token's modifier bitset.
-    pub fn mask(self) -> u32 {
+    pub fn mask(self) -> u8 {
         1 << self.index()
     }
 }
@@ -176,7 +176,7 @@ pub struct ClassifiedRange {
     /// What the range is.
     pub category: Category,
     /// Combined [`Modifier`] masks.
-    pub modifiers: u32,
+    pub modifiers: u8,
 }
 
 impl ClassifiedRange {
@@ -279,14 +279,21 @@ impl RegionCollector {
 // ============================================================================
 
 /// One byte's classification while the layers are being composed.
-type Paint = (Category, u32);
+type Paint = (Category, u8);
+
+const _: () = {
+    assert!(TOKEN_MODIFIERS.len() <= u8::BITS as usize);
+    assert!(std::mem::size_of::<Option<Paint>>() == 2);
+    assert!(std::mem::size_of::<Option<RegionKind>>() == 1);
+    assert!(std::mem::size_of::<Option<Category>>() == 1);
+};
 
 /// Paint ranges onto the byte map, later ranges overwriting earlier ones.
 fn paint(map: &mut [Option<Paint>], ranges: &[ClassifiedRange]) {
     let limit = map.len();
     for range in ranges {
-        for slot in map.iter_mut().take(range.end.min(limit)).skip(range.start) {
-            *slot = Some((range.category, range.modifiers));
+        if let Some(span) = map.get_mut(range.start..range.end.min(limit)) {
+            span.fill(Some((range.category, range.modifiers)));
         }
     }
 }
@@ -296,12 +303,15 @@ fn paint(map: &mut [Option<Paint>], ranges: &[ClassifiedRange]) {
 /// The layers are composed over a byte map rather than merged as intervals. Overlap is the normal case, not an edge
 /// one — an f-string's holes sit inside its own string span, and a fragment's holes sit inside the fragment — and a
 /// byte map answers "who owns this byte" once, in layer order, instead of at each pairwise intersection.
+/// The primary map holds two bytes per source byte. The region and fragment phases each need up to one more
+/// byte per source byte, and release that auxiliary map before the next phase.
 pub fn classified_ranges(source: &str, ast: Option<&Program>) -> Vec<ClassifiedRange> {
-    let regions = resolve_regions(&ast.map(collect_regions).unwrap_or_default(), source.len());
-    let (tokens, _lex_errors) = lexer::lex_tolerant(source);
-
     let mut map: Vec<Option<Paint>> = vec![None; source.len()];
-    paint(&mut map, &classify_token_stream(&tokens, &regions));
+    {
+        let regions = resolve_regions(&ast.map(collect_regions).unwrap_or_default(), source.len());
+        let (tokens, _) = lexer::lex_tolerant(source);
+        paint(&mut map, &classify_token_stream(&tokens, &regions));
+    }
 
     // ---- Embedded fragments replace the token layer over their own extent ----
     if let Some(program) = ast {
@@ -342,7 +352,7 @@ fn push_run(
     start: usize,
     end: usize,
     category: Category,
-    modifiers: u32,
+    modifiers: u8,
     source: &str,
 ) {
     let mut start = start;
@@ -393,7 +403,7 @@ pub fn encode(source: &str, ranges: &[ClassifiedRange]) -> Vec<SemanticToken> {
                 delta_start,
                 length,
                 token_type: range.category.index(),
-                token_modifiers_bitset: range.modifiers,
+                token_modifiers_bitset: u32::from(range.modifiers),
             });
             previous_line = line;
             previous_start = start_char;
@@ -401,50 +411,6 @@ pub fn encode(source: &str, ranges: &[ClassifiedRange]) -> Vec<SemanticToken> {
     }
 
     encoded
-}
-
-/// Byte offsets of every line start, so a position can be resolved without rescanning the document.
-///
-/// Resolving each range by walking `char_indices` from the beginning is `O(ranges × document)`, which measured at
-/// 4.2 seconds for an 84 KB file — the dominant cost of the whole pass, and one the language server would pay on
-/// every keystroke. Locating the line by search and counting UTF-16 units only from that line's start makes it
-/// proportional to the lines a range actually covers.
-struct LineIndex {
-    starts: Vec<usize>,
-}
-
-impl LineIndex {
-    /// Index every line start in `source`.
-    fn new(source: &str) -> Self {
-        let mut starts = vec![0];
-        starts.extend(source.match_indices('\n').map(|(offset, _)| offset + 1));
-        Self { starts }
-    }
-
-    /// Return the 0-based line containing `offset`.
-    fn line_of(&self, offset: usize) -> usize {
-        match self.starts.binary_search(&offset) {
-            Ok(line) => line,
-            Err(next) => next.saturating_sub(1),
-        }
-    }
-
-    /// Count UTF-16 code units between a line's start and `offset`.
-    fn utf16_column(&self, source: &str, line: usize, offset: usize) -> u32 {
-        let line_start = self.starts.get(line).copied().unwrap_or(0);
-        source[line_start..offset.min(source.len())]
-            .chars()
-            .map(|character| protocol_count(character.len_utf16()))
-            .sum()
-    }
-
-    /// Byte offset one past the end of a line's content, excluding its newline.
-    fn line_end(&self, source: &str, line: usize) -> usize {
-        self.starts
-            .get(line + 1)
-            .map(|next| next.saturating_sub(1))
-            .unwrap_or(source.len())
-    }
 }
 
 /// Split a byte range into one `(line, startChar, length)` triple per line it covers, in UTF-16 code units.

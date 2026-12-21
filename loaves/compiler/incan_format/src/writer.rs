@@ -127,6 +127,11 @@ impl FormatWriter {
         self.current_line_length += s.len();
     }
 
+    /// Append one character with the same indentation and byte-width accounting as a string.
+    pub(crate) fn write_char(&mut self, character: char) {
+        self.write(character.encode_utf8(&mut [0; 4]));
+    }
+
     /// Write a string and newline
     pub fn writeln(&mut self, s: &str) {
         self.write(s);

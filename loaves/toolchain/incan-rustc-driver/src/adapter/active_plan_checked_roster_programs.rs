@@ -13,6 +13,32 @@ const TUPLE_KEYS: &str = concat!(
     "    return 0\n",
 );
 
+/// Two lent models compare through their authored ordering without copying either operand, and a sort reaches the
+/// same bodies through the native ordering bridge.
+const BORROWED_MODEL_ORDER: &str = concat!(
+    "from rust::incan_std_primitives::collections import list_get\n",
+    "from std.derives.comparison import Ord\n\n",
+    "model Held with Ord:\n",
+    "    pub rank: int\n",
+    "    pub items: list[int]\n\n",
+    "    def __eq__(self, other: Self) -> bool:\n        return self.rank == other.rank\n\n",
+    "    def __lt__(self, other: Self) -> bool:\n        return self.rank < other.rank\n\n",
+    "    def __le__(self, other: Self) -> bool:\n        return self.rank <= other.rank\n\n",
+    "    def __gt__(self, other: Self) -> bool:\n        return self.rank > other.rank\n\n",
+    "    def __ge__(self, other: Self) -> bool:\n        return self.rank >= other.rank\n\n",
+    "def less_borrowed(values: list[Held], left_index: int, right_index: int) -> bool:\n",
+    "    left: Borrowed[Held] = list_get(values, left_index)\n",
+    "    right: Borrowed[Held] = list_get(values, right_index)\n",
+    "    return left < right\n\n",
+    "def main() -> int:\n",
+    "    values = [Held(rank=3, items=[1]), Held(rank=5, items=[2]), Held(rank=4, items=[3])]\n",
+    "    assert less_borrowed(values, 0, 1)\n",
+    "    assert not less_borrowed(values, 1, 2)\n",
+    "    ordered = sorted(values)\n",
+    "    assert ordered[0].rank == 3 and ordered[1].rank == 4 and ordered[2].rank == 5\n",
+    "    return 0\n",
+);
+
 /// A lent optional scalar's payload compares with an owned scalar, directly and in a closed generic instance.
 const BORROWED_OPTION_SCALAR: &str = concat!(
     "from rust::incan_std_primitives::collections import list_get\n\n",
@@ -464,6 +490,12 @@ const ENTRY_SLICE: &str = concat!(
 #[test]
 fn checked_tuple_keys_use_their_declared_helpers() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(TUPLE_KEYS, "tuple-keys")
+}
+
+/// An ordering of two lent models calls the authored method with both loans.
+#[test]
+fn checked_borrowed_models_compare_without_a_copy() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(BORROWED_MODEL_ORDER, "borrowed-model-order")
 }
 
 /// A lent scalar payload compares with an owned scalar of its type.

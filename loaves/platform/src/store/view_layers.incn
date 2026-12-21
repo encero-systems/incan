@@ -3,7 +3,7 @@
 from rust::std::rc import Rc
 from rust::std::mem import take
 from loaf.store import Snapshot, begin, commit, put, snapshot, switch
-from loaf.store.codec import KIND_VALUE, Write
+from loaf.store.codec import KIND_VALUE, Write, value_length
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, ensure_directory, failure, index_failure, io_failure
 from loaf.store.index import (
@@ -127,6 +127,19 @@ pub def visible_location(view: Snapshot, key: str) -> Result[Option[Location], S
     if parent == "":
         return Ok(None)
     return find(view.root, parent, key).map_err(index_failure)
+
+
+pub def visible_value_length(view: Snapshot, key: str) -> Result[Option[int], StoreError]:
+    """
+    The length of the live value `key` names, fixed by its authenticated index entry without opening its frame. A
+    later read of the value authenticates its bytes against the same entry.
+    """
+    match visible_location(view, key)?:
+        Some(location) =>
+            if not location.tombstone:
+                return Ok(Some(value_length(key, location)))
+            return Ok(None)
+        None => return Ok(None)
 
 
 pub def first_visible_key(view: Snapshot, lower: str) -> Result[Option[str], StoreError]:

@@ -345,8 +345,9 @@ fn retain_shared_parameter(
 /// shared storage because the binding is immutable; a move, store, return or owned call inside it materializes the
 /// independent value at that operation, unless the body consumes the input on any path (`consumed_reads`). Open trait
 /// slots and their checked implementations keep the trait's authored ABI because an implementation body cannot refine
-/// that contract independently. A method targeted by a partial also keeps its authored ABI because the retained partial
-/// frame has already copied that parameter surface.
+/// that contract independently. An authored standard comparison is the exception: native comparison bridges forward to
+/// its settled operand, so its body decides whether that operand is lent. A method targeted by a partial also keeps its
+/// authored ABI because the retained partial frame has already copied that parameter surface.
 fn candidate_parameters(
     modules: &[bir::BodyIrModule],
     selected: &HashSet<CanonicalSymbolId>,
@@ -362,13 +363,13 @@ fn candidate_parameters(
         let trait_implementations = module
             .trait_implementations
             .iter()
-            .filter(|implementation| !super::source_comparison::authored_equality(implementation))
+            .filter(|implementation| !super::source_comparison::authored_comparison(implementation))
             .map(|implementation| implementation.implementation.clone())
             .collect::<HashSet<_>>();
-        let equalities = module
+        let comparisons = module
             .trait_implementations
             .iter()
-            .filter(|implementation| super::source_comparison::authored_equality(implementation))
+            .filter(|implementation| super::source_comparison::authored_comparison(implementation))
             .map(|implementation| &implementation.implementation)
             .collect::<HashSet<_>>();
         let method_partial_targets = module
@@ -393,12 +394,12 @@ fn candidate_parameters(
                 continue;
             }
             for (parameter_index, parameter) in body.params.iter().enumerate() {
-                let equality_operand = parameter_index == 1
+                let comparison_operand = parameter_index == 1
                     && body
                         .canonical
                         .as_ref()
-                        .is_some_and(|identity| equalities.contains(identity));
-                if parameter_is_candidate(body, parameter, rule, &copy_nominals, equality_operand) {
+                        .is_some_and(|identity| comparisons.contains(identity));
+                if parameter_is_candidate(body, parameter, rule, &copy_nominals, comparison_operand) {
                     candidates.insert((module_index, body_index, parameter_index));
                 }
             }
@@ -481,7 +482,7 @@ fn parameter_is_candidate(
     parameter: &bir::CallableParam,
     rule: InputRule,
     copy_nominals: &HashSet<CanonicalSymbolId>,
-    equality_operand: bool,
+    comparison_operand: bool,
 ) -> bool {
     let ty = declaring_parameter_type(body, parameter);
     let shareable = match rule {
@@ -497,7 +498,7 @@ fn parameter_is_candidate(
             ty.has_shared_executable_form()
                 || (matches!(ty, IncanType::Generic { base, .. } if base == incan_semantics_core::OWNED_CALLABLE_STORAGE)
                     && !only_called_parameter(body, parameter))
-                || (equality_operand && matches!(ty, IncanType::Generic { .. }))
+                || (comparison_operand && matches!(ty, IncanType::Generic { .. }))
         }
     };
     parameter.input_access == incan_semantics_core::IncanInputAccess::Inferred
@@ -506,7 +507,7 @@ fn parameter_is_candidate(
             .params
             .iter()
             .all(|input| input.kind == incan_semantics_core::IncanCallableParamKind::Normal)
-        && (equality_operand || matches!(parameter.default, bir::CallableParamDefault::Required))
+        && (comparison_operand || matches!(parameter.default, bir::CallableParamDefault::Required))
         && !parameter.mutable
         && !parameter.native_owned
         && !ty.abi_v0_facts().ownership.is_trivially_copy()

@@ -19,13 +19,20 @@ pub const DIRECTORY_HEADER_BYTES: int = 2 * COORDINATE_BYTES
 pub const FRAME_OFFSET: int = LOCATOR_BYTES
 pub const FRAME_LENGTH: int = FRAME_OFFSET + COORDINATE_BYTES
 pub const FRAME_DIGEST: int = FRAME_LENGTH + COORDINATE_BYTES
-pub const DIRECTORY_ROW_BYTES: int = FRAME_DIGEST + DIGEST_BYTES + COORDINATE_BYTES
+pub const FRAME_KIND: int = FRAME_DIGEST + DIGEST_BYTES
+pub const DIRECTORY_ROW_BYTES: int = FRAME_KIND + COORDINATE_BYTES
+pub const INLINE_VALUE_DIGEST_KIND: u8 = 3u8
 
 const SEGMENT_BUFFER_BYTES: usize = 1048576
 
 
 pub def segment_magic() -> bytes:
-    """Return the common canonical segment directory signature."""
+    """Identify a directory that can authenticate the value extent of inline frames."""
+    return b"INCSEG\x00\x04"
+
+
+pub def legacy_segment_magic() -> bytes:
+    """Identify a directory whose inline frames authenticate their key and value together."""
     return b"INCSEG\x00\x03"
 
 
@@ -156,6 +163,7 @@ pub model Write:
     payload: StagedValue
     pub expect: int
     pub shared: bool = false
+    pub legacy_digest: bool = false
 
     @staticmethod
     pub def create(

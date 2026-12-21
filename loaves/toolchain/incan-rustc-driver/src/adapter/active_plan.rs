@@ -706,9 +706,11 @@ impl PlanReader {
         types: &[crate::plan::PlanType],
         site: ExternalSite<'_>,
     ) -> Result<&crate::plan::ExternalFunction, super::PlanError> {
-        let index = self
-            .indexes
-            .externals(path)
+        let positions = match site {
+            ExternalSite::Signature => self.indexes.externals(path),
+            ExternalSite::Call(span) => self.indexes.externals_at(&self.externals, path, span),
+        };
+        let index = positions
             .iter()
             .copied()
             .find(|&index| {
@@ -723,10 +725,6 @@ impl PlanReader {
                     external.type_arguments.as_slice()
                 };
                 checked_types == types
-                    && match site {
-                        ExternalSite::Signature => true,
-                        ExternalSite::Call(span) => external.span == *span,
-                    }
             })
             .ok_or_else(|| super::PlanError::UnknownCallee(path.into()))?;
         self.query_inputs.track_external(tcx, index, site);

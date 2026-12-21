@@ -116,35 +116,54 @@ fn loaf_imports_complete_and_hover_from_the_engine_index() -> Result<(), Box<dyn
 /// the document version it was prepared in.
 #[test]
 fn navigation_maps_ranges_and_refuses_stale_items() -> Result<(), Box<dyn std::error::Error>> {
-    use super::graph_navigation::GraphRequest;
-    use std::collections::HashMap;
+    use super::{graph_navigation::GraphRequest, live_documents::LiveDocuments};
     use tower_lsp::lsp_types::Url;
 
     let path = std::env::temp_dir().join("incan-lsp-navigation-fixture.incn");
     let uri = Url::from_file_path(&path).map_err(|()| "the fixture path is not absolute")?;
-    let source = "é = helper()\n".to_string();
-    let request = GraphRequest {
-        path: path.clone(),
-        uri: uri.clone(),
-        source: source.clone(),
-        version: 3,
-        open_sources: HashMap::from([(path.clone(), source.clone())]),
-    };
+    let sibling_path = path.with_file_name("incan-lsp-navigation-sibling.incn");
+    let sibling = Url::from_file_path(&sibling_path).map_err(|()| "the sibling path is not absolute")?;
+    let mut live = LiveDocuments::default();
+    let buffer = live
+        .update(&uri, "é = helper()\n".into(), 3, true)
+        .ok_or("open was ignored")?;
+    live.update(&sibling, "old".into(), 1, true)
+        .ok_or("sibling open was ignored")?;
+    let snapshot = live.snapshot();
+    let request = GraphRequest::for_document(uri.clone(), &buffer, &snapshot).ok_or("missing request")?;
     let hit = serde_json::json!({"id": "d.helper", "name": "helper", "kind": "function", "path": path, "start": 5, "end": 11});
     let location = request
         .definition(std::slice::from_ref(&hit))
         .ok_or("the hit has no location")?;
     assert_eq!((location.range.start.character, location.range.end.character), (4, 10));
+    let references = request.references(&[hit.clone(), hit.clone()]);
+    assert_eq!(references, [location]);
     let items = request.items(std::slice::from_ref(&hit));
     assert_eq!(items.len(), 1);
     assert!(request.item_ask("incoming", &items[0]).is_some());
-    let edited = GraphRequest {
-        path,
-        uri,
-        source,
-        version: 4,
-        open_sources: HashMap::new(),
-    };
-    assert!(edited.item_ask("incoming", &items[0]).is_none());
+    // The pending sibling edit invalidates a reply even before that sibling has any completed analysis.
+    live.update(&sibling, "pending".into(), 2, false)
+        .ok_or("sibling edit was ignored")?;
+    assert!(!live.is_current(&snapshot));
+    let pending = live.snapshot();
+    let edited = GraphRequest::for_document(uri.clone(), &buffer, &pending).ok_or("missing edited request")?;
+    assert_eq!(
+        edited.open_sources.get(&sibling_path).map(AsRef::as_ref),
+        Some("pending")
+    );
+
+    // Closing a pending edit withdraws its source. Delayed didChange and stale warnings cannot restore it.
+    live.close(&sibling);
+    assert!(!live.is_current(&pending));
+    assert!(!live.snapshot().sources().contains_key(&sibling_path));
+    assert!(live.update(&sibling, "delayed".into(), 3, false).is_none());
+    assert!(!live.warn(&sibling, 3));
+    assert!(live.warn(&uri, buffer.revision));
+    assert!(!live.warn(&uri, buffer.revision));
+
+    live.close(&uri);
+    let reopened = live.update(&uri, "new".into(), 3, true).ok_or("reopen was ignored")?;
+    let reopened = GraphRequest::for_document(uri, &reopened, &live.snapshot()).ok_or("missing reopened request")?;
+    assert!(reopened.item_ask("incoming", &items[0]).is_none());
     Ok(())
 }

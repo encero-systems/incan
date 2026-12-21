@@ -7,7 +7,7 @@ use internal_models_bindings::Value;
 use internal_models_native::crumb_rows::required_value;
 use internal_models_native::graph_crumb_fields::{integer, number, text};
 
-use crate::json_text::{Field, object, parse_document};
+use crate::json_text::{Field, object, parse_document, required_text};
 use crate::worker_packets::{
     COMPILE, COMPLETE, EVALUATE, FAULT, NEED, PREFIX, PREPARE, PREPARED, PRODUCED, Packet, READY, REFUSAL, is_key,
     read_packet, value_of, write_packet,
@@ -241,17 +241,6 @@ pub fn encode_record_message(message: &RecordMessage, generation: &str) -> Vec<u
     fields.insert("generation", Field::Text(generation.to_owned()));
     fields.insert("kind", Field::Text(kind.value().to_owned()));
     object(fields).into_bytes()
-}
-
-/// Read one required string field without accepting another JSON kind.
-fn required_text(document: &serde_json::Value, name: &str) -> Result<String, String> {
-    match document.get(name) {
-        Some(value) => value
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| format!("`{name}` must be text")),
-        None => Err(format!("missing `{name}`")),
-    }
 }
 
 /// Read one unsigned 32-bit protocol integer through the language's integer carrier.

@@ -18,6 +18,7 @@ an inner entry's key is the smallest key below its child.
 
 A request observes each backing once. Exact placement, generation, extent and digest name a checked layout.
 Cached layouts own a copy of the checked page, so a warm page need not map or hash its extent again.
+Streaming cursors share bounded span proofs while their request already owns the original immutable mapping.
 """
 
 from rust::std::cell import RefCell
@@ -33,7 +34,9 @@ from std.primitives.views import MappedFile, MappedView
 from loaf.store.bytes import append_bytes, append_u64
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.path import StoreIoError, StorePath as Path
-from loaf.store.page_request import PageRequest, page_request
+from loaf.store.page_request import PageRequest, isolated_page_request, page_request
+from loaf.store.page_proofs import PageProof, RequestPages, Span
+from loaf.store.segment_data import COORDINATE_BYTES, INLINE_VALUE_DIGEST_KIND
 
 const FANOUT: int = 32
 const NAME_BYTES: int = 64
@@ -58,6 +61,8 @@ pub model Location:
     pub length: int
     pub digest: bytes
     pub tombstone: bool
+    # An inline value can authenticate just its payload while retaining the complete frame extent.
+    pub inline_value: bool = false
 
     @staticmethod
     pub def shared_value(segment: str, length: int, digest: bytes) -> Location:
@@ -73,6 +78,12 @@ pub model Location:
         if self.is_shared():
             return 0
         return self.offset
+
+    pub def value_prefix_length(self, key: str) -> int:
+        """The bytes before the payload within this extent, regardless of its digest kind."""
+        if self.is_shared():
+            return 0
+        return COORDINATE_BYTES + len(key.encode("utf-8"))
 
 
 pub model Entry:
@@ -106,14 +117,6 @@ pub model SearchResult:
 
     pub location: Option[Location]
     pub path_digest: str
-
-
-model Span:
-    """Where one entry of a mapped page lies: its key's offset and length, and the offset of the field after it."""
-
-    key: int
-    size: int
-    field: int
 
 
 model Layout:
@@ -174,17 +177,59 @@ pub model PageCacheUsage:
     pub span_bytes: int = 0
     pub metadata_bytes: int = 0
 
-    def checked(self, binding: str) -> Option[Layout]:
-        """Return evidence already checked for this physical extent."""
-        if binding not in self.pages:
-            return None
-        return Some(self.pages[binding])
+    pub def bytes(self) -> int:
+        """Return the cache's simultaneous working set in charged bytes."""
+        return self.mapping_bytes + self.span_bytes + self.metadata_bytes
 
-    def keep(mut self, binding: str, page: Layout) -> None:
-        """Keep one checked page; past `CHECKED_PAGE_LIMIT` pages the process starts again from none."""
-        if len(self.pages) >= CHECKED_PAGE_LIMIT:
-            self.pages = {}
-        self.pages[binding] = page
+
+model CachedPage:
+    """One retained page and its sole position in the recency index."""
+
+    pub layout: Layout
+    pub usage: PageCacheUsage
+    pub touched: int
+
+
+class CheckedPages:
+    """Bound checked layouts by working bytes and evict the least recently used extent first."""
+
+    pages: Dict[str, CachedPage] = {}
+    recency: BTreeMap[int, str] = BTreeMap.new()
+    clock: int = 0
+    pub usage: PageCacheUsage = PageCacheUsage()
+
+    pub def checked(mut self, binding: str) -> Option[Layout]:
+        """Retain a hit and move only its own recency position."""
+        if let Some(entry) = self.pages.get(binding):
+            if entry.touched != self.clock:
+                _ = self.recency.remove(entry.touched)
+                self.keep_recent(binding, entry.layout, entry.usage)
+            return Some(entry.layout)
+        return None
+
+    pub def keep(mut self, binding: str, page: Layout, usage: PageCacheUsage) -> Result[Layout, IndexError]:
+        """Admit this binding or reuse the page another reader kept while checking ran outside the cache lock."""
+        if let Some(resident) = self.checked(binding):
+            return Ok(resident)
+        while usage.bytes() > CHECKED_PAGE_BYTES - self.usage.bytes():
+            if let Some((_, oldest)) = self.recency.pop_first():
+                if let Some(retired) = HashMap.remove(self.pages, oldest):
+                    self.usage.mapping_bytes -= retired.usage.mapping_bytes
+                    self.usage.span_bytes -= retired.usage.span_bytes
+                    self.usage.metadata_bytes -= retired.usage.metadata_bytes
+                    continue
+            return Err(damaged(binding, "checked page cache accounting is inconsistent"))
+        self.usage.mapping_bytes += usage.mapping_bytes
+        self.usage.span_bytes += usage.span_bytes
+        self.usage.metadata_bytes += usage.metadata_bytes
+        self.keep_recent(binding, page, usage)
+        return Ok(page)
+
+    def keep_recent(mut self, binding: str, page: Layout, usage: PageCacheUsage) -> None:
+        """Record one ordered position per retained binding."""
+        self.clock += 1
+        self.pages[binding] = CachedPage(layout=page, usage=usage, touched=self.clock)
+        _ = self.recency.insert(self.clock, binding)
 
 
 # Index pages this process has read, and the bytes it copied out of them, for measuring what a lookup touches.
@@ -192,6 +237,7 @@ static pages_read: dict[str, int] = {}
 # The pages this process has checked. A lookup reads them in place through the model's own methods: reading a key of a
 # static dictionary would copy the whole dictionary.
 static CHECKED: CheckedPages = CheckedPages()
+static SCOPED: RequestPages = RequestPages.open()
 
 
 pub def page_cache_usage() -> PageCacheUsage:
@@ -322,7 +368,7 @@ def find_location(root: Path, top: str, key: str, record_path: bool, mut pages: 
             match select_span(page, key, false).map_err((detail) => malformed_at(name, detail))?:
                 None => return Ok(None)
                 Some(span) =>
-                    found = location_at(page.view, span).map_err((detail) => malformed_at(name, detail))?
+                    found = location_at(page, span).map_err((detail) => malformed_at(name, detail))?
                     return Ok(Some(found))
         match select_span(page, key, true).map_err((detail) => malformed_at(name, detail))?:
             None => return Ok(None)
@@ -671,13 +717,16 @@ pub def page_working_bytes(root: Path, reference: str) -> Result[int, IndexError
     if length < 0:
         length = location.file.store_stat().map_err((error) => unreadable(location.file, error))?.length
     if length > (9223372036854775807 - 4096) // 16:
-        return Err(IndexError(kind=StoreFailure.Busy, object=reference, detail="index page exceeds working range"))
+        return Err(IndexError(
+            kind=StoreFailure.Resource, object=reference,
+            detail="index page exceeds working range; retain the store and report this page",
+        ))
     return Ok(4096 + length * 16)
 
 
 pub def read_transient_page(root: Path, reference: str) -> Result[Page, IndexError]:
-    """Decode a collection page without adding it to the process's persistent page cache."""
-    mut request = page_request()
+    """Decode one collection page without retaining its backing in an outer request or the persistent page cache."""
+    mut request = isolated_page_request()
     return decoded_page(mapped_page(request, root, reference, keep=false)?, reference)
 
 
@@ -699,7 +748,10 @@ def mapped_page(
 def mapped_page_at(
     mut request: BorrowedMut[PageRequest], location: PageLocation, keep: bool, cursor_capacity: Option[int] = None,
 ) -> Result[Layout, IndexError]:
-    """Use cached evidence only after binding the location to an admitted backing and valid extent."""
+    """
+    Bind the extent to an admitted backing before reusing checked evidence. Scoped span proofs borrow only this
+    request's existing mapping; independent requests authenticate again unless an owned checked page remains.
+    """
     path = location.file
     physical = f"{len(path.placement)}:{path.placement}{len(path.value)}:{path.value}"
     mut backing = request.admit(path, physical).map_err((error) => unreadable(path, error))?
@@ -724,6 +776,12 @@ def mapped_page_at(
     match mapped.view(location.offset, length):
         None => return Err(malformed(path, "the page lies outside its file"))
         Some(view) =>
+            if request.shared:
+                if let Some(proof) = SCOPED.find(request.serial, binding):
+                    admit_cursor_page(path, length, len(proof.spans.as_ref()), cursor_capacity)?
+                    return Ok(Layout(
+                        view=view, level=proof.level, spans=proof.spans, version=proof.version, pack=proof.pack,
+                    ))
             pages_read["checked"] = pages_read.get("checked", 0) + 1
             pages_read["checked_bytes"] = pages_read.get("checked_bytes", 0) + view.len()
             if hexlify(view_digest(view)) != location.digest:
@@ -734,7 +792,12 @@ def mapped_page_at(
             admit_cursor_page(path, view.len(), count, cursor_capacity)?
             usage = PageCacheUsage(mapping_bytes=length, span_bytes=count * 48, metadata_bytes=256 + len(binding) * 2)
             if not keep or usage.bytes() > CHECKED_PAGE_BYTES:
-                return layout(view, location.pack, count).map_err((detail) => malformed(path, detail))
+                decoded = layout(view, location.pack, count).map_err((detail) => malformed(path, detail))?
+                if request.shared and cursor_capacity is None:
+                    SCOPED.keep(request.serial, binding, PageProof(
+                        level=decoded.level, spans=decoded.spans, version=decoded.version, pack=decoded.pack,
+                    ))
+                return Ok(decoded)
             decoded = layout(checked_copy(path, view)?, location.pack, count).map_err(
                 (detail) => malformed(path, detail),
             )?
@@ -750,7 +813,10 @@ def admit_cursor_page(path: Path, length: int, count: int, available: Option[int
     """Refuse the span allocation when the mapped extent and its layout would exceed the live cursor budget."""
     if let Some(ceiling) = available:
         if length > ceiling or count > (ceiling - length - 256) // 48 or ceiling - length < 256:
-            return Err(IndexError(kind=StoreFailure.Busy, object=path.value, detail="index cursor working limit"))
+            return Err(IndexError(
+                kind=StoreFailure.Resource, object=path.value,
+                detail="index cursor working limit exceeded; retain the store and report this page",
+            ))
     return Ok(None)
 
 
@@ -762,9 +828,26 @@ def checked_copy(path: Path, view: MappedView) -> Result[MappedView, IndexError]
         Some(whole) => return Ok(whole)
 
 
+pub model ViewHashWork:
+    """The calls and physical bytes authenticated through mapped store views in this process."""
+
+    pub calls: int
+    pub bytes: int
+
+
+static VIEW_WORK: ViewHashWork = ViewHashWork(calls=0, bytes=0)
+
+
+pub def view_hash_work() -> ViewHashWork:
+    """Read the store's authentication census independently of logical lookup counts."""
+    return VIEW_WORK
+
+
 pub def view_digest(view: MappedView) -> bytes:
     """The SHA-256 of a mapped view, hashed where it lies; the store checks every object it reads with it."""
     mut hasher = sha256.new()
+    VIEW_WORK.calls += 1
+    VIEW_WORK.bytes += view.len()
     hasher.update_view(view)
     return hasher.finalize_bytes()
 
@@ -775,7 +858,11 @@ def layout(view: MappedView, pack: str, count: int) -> Result[Layout, str]:
         return Err("not an index page")
     magic = scalar(view, 0)?
     mut version = 0
-    if magic == u64_at(page_magic(), 0)? or magic == u64_at(shared_page_magic(), 0)?:
+    if magic == u64_at(inline_value_page_magic(), 0)?:
+        version = 4
+    elif magic == u64_at(shared_page_magic(), 0)?:
+        version = 3
+    elif magic == u64_at(page_magic(), 0)?:
         version = 2
     elif magic == u64_at(page_file_magic(), 0)?:
         version = 1
@@ -793,7 +880,7 @@ def layout(view: MappedView, pack: str, count: int) -> Result[Layout, str]:
         mut width = NAME_BYTES
         if level == 0:
             width = NAME_BYTES + 17 + DIGEST_BYTES
-        elif version == 2:
+        elif version > 1:
             if field + 8 > view.len():
                 return Err("entry runs past the page")
             width = 8 + scalar(view, field)?
@@ -818,7 +905,7 @@ def entry_at(page: Layout, span: Span) -> Result[Entry, str]:
     """One entry copied out of its page: the key, then the location of a leaf or the child of an inner page."""
     key = key_at(page.view, span)?
     if page.level == 0:
-        return Ok(Entry(key=key, location=Some(location_at(page.view, span)?), child=""))
+        return Ok(Entry(key=key, location=Some(location_at(page, span)?), child=""))
     return Ok(Entry(key=key, location=None, child=child_at(page, span)?))
 
 
@@ -848,8 +935,9 @@ def child_at(page: Layout, span: Span) -> Result[str, str]:
     return Ok(child)
 
 
-def location_at(view: MappedView, span: Span) -> Result[Location, str]:
+def location_at(page: Borrowed[Layout], span: Span) -> Result[Location, str]:
     """A leaf entry's frame location, copied out: segment, offset, length, digest and kind."""
+    view = page.view
     segment = text_of(copied(view, span.field, NAME_BYTES)?)?
     start = scalar(view, span.field + NAME_BYTES)?
     length = scalar(view, span.field + NAME_BYTES + 8)?
@@ -857,13 +945,16 @@ def location_at(view: MappedView, span: Span) -> Result[Location, str]:
     match view.read_u8(span.field + NAME_BYTES + 16 + DIGEST_BYTES):
         None => return Err("location runs past the page")
         Some(kind) =>
-            if kind > 2u8:
+            if kind > INLINE_VALUE_DIGEST_KIND or (kind == INLINE_VALUE_DIGEST_KIND and page.version < 4):
                 return Err("unsupported index location kind")
             if kind == 2u8:
                 if start != 0:
                     return Err("shared values must start at the beginning of their file")
                 return Ok(Location.shared_value(segment, length, digest))
-            return Ok(Location(segment=segment, offset=start, length=length, digest=digest, tombstone=kind == 1u8))
+            return Ok(Location(
+                segment=segment, offset=start, length=length, digest=digest, tombstone=kind == 1u8,
+                inline_value=kind == INLINE_VALUE_DIGEST_KIND,
+            ))
 
 
 def copied(view: MappedView, offset: int, size: int) -> Result[bytes, str]:
@@ -1073,7 +1164,10 @@ def placed_page(data: bytes, mut state: BorrowedMut[PackState], limit: Option[in
         return Ok(state.placed[digest])
     if let Some(ceiling) = limit:
         if len(data) > ceiling - state.size:
-            return Err(IndexError(kind=StoreFailure.Busy, object="index pack", detail="compaction pack budget"))
+            return Err(IndexError(
+                kind=StoreFailure.Resource, object="index pack",
+                detail="compaction pack budget exceeded; retain the store and report this pack",
+            ))
     reference = f":{state.size}:{len(data)}:{digest}"
     state.pages.append(data)
     state.size += len(data)
@@ -1143,9 +1237,12 @@ pub def encode_page(page: Page) -> Result[bytes, str]:
                 append_u64(buffer, location.physical_offset(), "index")?
                 append_u64(buffer, location.length, "index")?
                 append_bytes(buffer, location.digest)
-                if location.is_shared():
-                    # Only leaf pages with a new location require the new reader.
-                    buffer[PAGE_VERSION_BYTE] = shared_page_magic()[PAGE_VERSION_BYTE]
+                if location.inline_value:
+                    buffer[PAGE_VERSION_BYTE] = inline_value_page_magic()[PAGE_VERSION_BYTE]
+                    buffer.append(INLINE_VALUE_DIGEST_KIND)
+                elif location.is_shared():
+                    if buffer[PAGE_VERSION_BYTE] < shared_page_magic()[PAGE_VERSION_BYTE]:
+                        buffer[PAGE_VERSION_BYTE] = shared_page_magic()[PAGE_VERSION_BYTE]
                     append_bytes(buffer, b"\x02")
                 elif location.tombstone:
                     append_bytes(buffer, b"\x01")
@@ -1161,6 +1258,11 @@ pub def encode_page(page: Page) -> Result[bytes, str]:
 def page_magic() -> bytes:
     """The header every page in a pack starts with: inner entries name their child by a length-prefixed reference."""
     return b"INCIDX\x00\x02"
+
+
+def inline_value_page_magic() -> bytes:
+    """Identify a page with inline locations that authenticate the value extent."""
+    return b"INCIDX\x00\x04"
 
 
 def shared_page_magic() -> bytes:

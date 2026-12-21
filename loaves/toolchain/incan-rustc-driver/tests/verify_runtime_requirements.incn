@@ -183,9 +183,13 @@ def consumer_unit(
     mut loaves = [item for item in runtime]
     loaves.append(
         JsonValue.object(
-            {"dir": JsonValue.string(provider.0), "key": JsonValue.string("runtime_requirement_hex"), "name": JsonValue.string(
-                "runtime_requirement_hex",
-            ), "standard": JsonValue.bool(false), "toolchain_provided": JsonValue.bool(false)},
+            {
+                "dir": JsonValue.string(provider.0),
+                "key": JsonValue.string("runtime_requirement_hex"),
+                "name": JsonValue.string("runtime_requirement_hex"),
+                "standard": JsonValue.bool(false),
+                "toolchain_provided": JsonValue.bool(false),
+            },
         ),
     )
     fields["loaves"] = JsonValue.array(loaves)
@@ -226,7 +230,13 @@ def runtime_loaves(template: JsonValue) -> Result[list[JsonValue], str]:
 
 def identify(settings: Settings, unit: Path, project: Path) -> Result[None, str]:
     """Ask the source-built native helper to identify one projected unit."""
-    result = run(settings.builder, [settings.source_root, "identify", unit.0], project, project.joinpath("identify"), {})?
+    result = run(
+        settings.builder,
+        [settings.source_root, "identify", unit.0],
+        project,
+        project.joinpath("identify"),
+        {},
+    )?
     if result.code != 0:
         return Err(f"identify failed with status {result.code}: {result.stderr.strip()}")
     return Ok(None)

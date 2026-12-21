@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
-    Carrier, EnumDeclaration, ExternalFunction, Function, FunctionSlot, GenericLoan, PlanType, StaticCell,
+    Carrier, EnumDeclaration, ExternalFunction, Function, FunctionSlot, GenericLoan, PlanType, SpanFile, StaticCell,
     UnitNominals, carrier_position,
 };
 use incan_semantics_core::IncanType;
@@ -645,10 +645,16 @@ impl ExternalBatch<'_> {
     }
 }
 
-/// Positions of each native path's signatures in the settled prefix of an ordered declaration list.
+/// A call site's exact source coordinates, sharing the file's existing allocation.
+type ExternalCallSite = (SpanFile, i64, i64);
+
+/// Positions of each native path and call site's signatures in the settled declaration prefix. Separate sites
+/// retain independent const-argument equations even when their explicit type arguments agree.
 #[derive(Default)]
 pub struct ExternalIndex {
-    pub positions: BTreeMap<String, Vec<usize>>,
+    /// Settled row positions grouped by native path and exact source call coordinates.
+    pub positions: BTreeMap<String, BTreeMap<ExternalCallSite, Vec<usize>>>,
+    /// Length of the declaration prefix already represented in the index.
     pub indexed: usize,
 }
 
@@ -657,10 +663,17 @@ impl ExternalIndex {
     pub(crate) fn split_off(&mut self, externals: &mut Vec<ExternalFunction>, start: usize) -> Vec<ExternalFunction> {
         while self.indexed > start {
             self.indexed -= 1;
-            let path = &externals[self.indexed].path;
-            if let Some(bucket) = self.positions.get_mut(path) {
-                bucket.pop();
-                if bucket.is_empty() {
+            let external = &externals[self.indexed];
+            let path = &external.path;
+            let site = external_call_site(external);
+            if let Some(sites) = self.positions.get_mut(path) {
+                if let Some(bucket) = sites.get_mut(&site) {
+                    bucket.pop();
+                    if bucket.is_empty() {
+                        sites.remove(&site);
+                    }
+                }
+                if sites.is_empty() {
                     self.positions.remove(path);
                 }
             }
@@ -669,7 +682,8 @@ impl ExternalIndex {
     }
 }
 
-/// Merge by native path, preserving declaration order and checking all conflicting instantiations.
+/// Merge by native path and call site, preserving declaration order and each site's const-argument equation.
+/// Repeated declarations at one site must agree on their instantiated ABI; rustc validates distinct sites separately.
 pub fn merge_indexed(
     externals: &mut Vec<ExternalFunction>,
     index: &mut ExternalIndex,
@@ -681,11 +695,17 @@ pub fn merge_indexed(
                 .positions
                 .entry(externals[index.indexed].path.clone())
                 .or_default()
+                .entry(external_call_site(&externals[index.indexed]))
+                .or_default()
                 .push(index.indexed);
             index.indexed += 1;
         }
         let mut found = false;
-        if let Some(positions) = index.positions.get(&external.path) {
+        if let Some(positions) = index
+            .positions
+            .get(&external.path)
+            .and_then(|sites| sites.get(&external_call_site(&external)))
+        {
             for position in positions {
                 let retained = &externals[*position];
                 if retained.type_arguments == external.type_arguments {
@@ -701,6 +721,11 @@ pub fn merge_indexed(
         }
     }
     Ok(())
+}
+
+/// Index the same physical call coordinates the native adapter uses to select a checked const-argument equation.
+fn external_call_site(external: &ExternalFunction) -> ExternalCallSite {
+    (external.span.file.clone(), external.span.line, external.span.column)
 }
 
 /// Keep each conflicting checked signature and source location in the native merge refusal.
@@ -795,6 +820,20 @@ mod tests {
             .ok_or("competing signature was accepted")?;
         assert!(error.contains("conflicting native call signatures for first"));
         assert_eq!(externals.first(), Some(&first));
+        let mut second_site = first.clone();
+        second_site.span = source_span("linkage.incn", 2, 1);
+        merge_indexed(
+            &mut externals,
+            &mut index,
+            vec![second_site.clone(), second_site.clone()],
+        )?;
+        assert_eq!(externals.last(), Some(&second_site));
+        assert_eq!(externals.len(), 3);
+        let mut other_extent = second_site;
+        other_extent.return_type = PlanType::Bool;
+        other_extent.span = source_span("linkage.incn", 3, 1);
+        merge_indexed(&mut externals, &mut index, vec![other_extent.clone()])?;
+        assert_eq!(externals.last(), Some(&other_extent));
         Ok(())
     }
 }
