@@ -130,6 +130,9 @@ impl TypeChecker {
         if !self.recorded_mut_arguments_hold(&local.mutation, &local.expressions) {
             return Err(NodeBindingError::BaselineDifference("mut argument inputs".into()));
         }
+        if !self.recorded_type_answers_hold(&local.protocols) {
+            return Err(NodeBindingError::BaselineDifference("value type inputs".into()));
+        }
         let identity = binding.identity.as_ref().ok_or(NodeBindingError::MissingOwner)?;
         self.reuse_checked_declaration(Arc::new(restored.view), current)
             .map_err(|_| NodeBindingError::ChangedBody)?;

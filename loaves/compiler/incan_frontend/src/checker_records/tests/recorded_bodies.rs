@@ -103,6 +103,12 @@ pub def read(text: str) -> Result[Label, str]:
     if text == "":
         return Err("empty")
     return Ok(Label(text=text))
+
+pub def tone(text: str) -> Tone:
+    return Tone.Quiet
+
+pub def buffer() -> Buffer:
+    return Buffer()
 "#;
 
 const FORMS: &[Form] = &[
@@ -264,6 +270,38 @@ const CHANGES: &[Change] = &[
         before: "pub def measure(self, mut values: list[int])",
         after: "pub def measure(self, values: list[int])",
         source: "from shapes import Row\n\ndef use(row: Row) -> int:\n    mut values = [1]\n    return row.measure(values)\n",
+    },
+];
+
+/// A body that needs a declaration's signature, and the declaration.
+struct SignatureRead {
+    name: &'static str,
+    source: &'static str,
+    declaration: &'static str,
+}
+
+/// A graph checks a body again when the signature of a declaration its record names changes. Restoring the record
+/// relies on that, so each body has to name what it reached without an import.
+const SIGNATURE_READS: &[SignatureRead] = &[
+    SignatureRead {
+        name: "a function reached through its module",
+        source: "import shapes\n\ndef use(text: str) -> None:\n    found = shapes.size(text)\n",
+        declaration: "size",
+    },
+    SignatureRead {
+        name: "a method that an adopted trait provides",
+        source: "from shapes import Label, Titled, label\n\ndef use(text: str) -> None:\n    found = label(text).title()\n",
+        declaration: "title",
+    },
+    SignatureRead {
+        name: "a member that an enum with values provides",
+        source: "from shapes import tone\n\ndef use(text: str) -> None:\n    found = tone(text).value()\n",
+        declaration: "Tone",
+    },
+    SignatureRead {
+        name: "one of a class's overloaded methods",
+        source: "from shapes import buffer\n\ndef use(text: str) -> None:\n    mut held = buffer()\n    held.write(text)\n",
+        declaration: "write",
     },
 ];
 
@@ -449,12 +487,16 @@ fn rechecked(
     }
     if cold.errors.is_empty() {
         let rows = |checked: &Checked| -> Result<BTreeSet<String>, Box<dyn std::error::Error>> {
-            Ok(self::records(checked)?
-                .into_iter()
-                .flat_map(|owner| owner.local.rows.into_iter().chain(owner.final_value.rows))
-                .filter(|row| row[0] != "header")
-                .map(|row| row.join(" "))
-                .collect())
+            let mut rows = BTreeSet::new();
+            for owner in self::records(checked)? {
+                let families = [&owner.local, &owner.final_value];
+                let fields = families.iter().flat_map(|family| &family.rows);
+                rows.extend(fields.filter(|row| row[0] != "header").map(|row| row.join(" ")));
+                let reflections = families.iter().flat_map(|family| &family.reflections);
+                rows.extend(reflections.map(|reflection| format!("{reflection:?}")));
+                rows.extend(owner.dependency_reads.iter().map(|read| format!("{read:?}")));
+            }
+            Ok(rows)
         };
         let (restored, fresh) = (rows(&warm)?, rows(&cold)?);
         if restored != fresh {
@@ -507,6 +549,31 @@ fn bodies_are_checked_again_after_a_change_they_depend_on() {
                 0 => Err("the body was restored".into()),
                 _ => Ok(()),
             }
+        })
+    });
+    let failures = failures.collect::<Vec<_>>();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A record names every declaration whose signature its body needs, also when a check restored the body.
+#[test]
+fn records_name_the_declarations_whose_signatures_they_need() {
+    let failures = SIGNATURE_READS.iter().flat_map(|read| {
+        each_route(read.name, |route| {
+            let selected = published(read.source, route)?;
+            let restored = checked(read.source, PROVIDER, route, selected)?;
+            assert_eq!(restored.checker.check_work().function_bodies, 0);
+            for checked in [
+                &checked(read.source, PROVIDER, route, GraphBodyRecords::default())?,
+                &restored,
+            ] {
+                let reads = records(checked)?.into_iter().flat_map(|owner| owner.dependency_reads);
+                let names = reads.map(|read| read.declaration_name).collect::<BTreeSet<_>>();
+                if !names.contains(read.declaration) {
+                    return Err(format!("the record names only {names:?}").into());
+                }
+            }
+            Ok(())
         })
     });
     let failures = failures.collect::<Vec<_>>();
