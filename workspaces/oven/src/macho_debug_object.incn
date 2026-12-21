@@ -4,7 +4,7 @@ from std.io import BytesIO, Endian, _BytesIO
 from pub::incan_platform.error_text import io_result
 from loaf.mach64_layout import little_u32
 from loaf.dwarf_apple_names import authored_apple_names
-from loaf.dwarf_line_program import LineAnchor, directory_from_debug_info, relocate_line_table
+from loaf.dwarf_line_program import LineAnchor, directory_from_debug_info, line_unit_files, relocate_line_table
 from loaf.dwarf_source_attributes import DebugOperand, authored_debug_attributes, relocated_debug_operand
 
 const MACHO_64: int = 4277009103
@@ -58,12 +58,12 @@ pub def authored_debug_object(image: bytes, positions: Dict[str, list[LineAnchor
     2. Regenerate line rows and DIE attributes and retarget references to them.
     3. Replace only the authored debug contributions in the private object.
     """
-    # 1. Other archive members have no Mach-O line section, or a C compiler's line unit in another DWARF version.
+    # 1. Other archive members have no Mach-O line section, or line units that another compiler wrote.
     sections = debug_sections(image)?
     if LINE not in sections:
         return Ok(None)
     lines = section_bytes(image, sections, LINE)
-    if not holds_compiler_lines(lines)?:
+    if not holds_compiler_lines(lines, positions)?:
         return Ok(None)
     info = section_bytes(image, sections, INFO)
     abbrev = section_bytes(image, sections, ABBREVIATIONS)
@@ -93,11 +93,28 @@ pub def authored_debug_object(image: bytes, positions: Dict[str, list[LineAnchor
     return Ok(Some(replace_sections(image, line_section.segment, patches)?))
 
 
-def holds_compiler_lines(lines: bytes) -> Result[bool, str]:
-    """The Incan compiler emits DWARF32 version 4 line units; C objects follow their own compiler's default."""
-    if len(lines) < LINE_UNIT_HEADER:
-        return Ok(false)
-    return Ok(little_u32(lines, 0)? != DWARF64 and little_u32(lines, 4)? % 65536 == LINE_UNIT_VERSION)
+def holds_compiler_lines(lines: bytes, positions: Dict[str, list[LineAnchor]]) -> Result[bool, str]:
+    """
+    The Incan compiler writes one DWARF32 version 4 line unit per object.
+
+    A C object follows its own compiler's version, and Rust's runtime library joins several units in one object. An
+    authored file in joined units is refused, because its rows would keep their compiler positions.
+    """
+    mut at = 0
+    while at < len(lines):
+        if len(lines) - at < LINE_UNIT_HEADER:
+            return Ok(false)
+        length = little_u32(lines, at)?
+        stop = at + length + 4
+        if length == DWARF64 or stop > len(lines) or little_u32(lines, at + 4)? % 65536 != LINE_UNIT_VERSION:
+            return Ok(false)
+        if at == 0 and stop == len(lines):
+            return Ok(true)
+        for file in line_unit_files(lines[at:stop])?:
+            if file in positions:
+                return Err(f"native object joins the authored line unit of {file} with another")
+        at = stop
+    return Ok(false)
 
 
 def section_bytes(image: bytes, sections: Dict[int, DebugSection], name: int) -> bytes:

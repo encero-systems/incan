@@ -200,6 +200,14 @@ pub def relocate_line_table(
     return Ok(LineTable(data=output.getvalue(), addresses=addresses, files=program.header.files))
 
 
+pub def line_unit_files(unit: bytes) -> Result[list[str], str]:
+    """Name the files of one DWARF32 version 4 line unit as its own table spells them."""
+    mut reader = Reader(data=unit, offset=6)
+    size = reader.word(4)?
+    body = reader.offset + size
+    return Ok(read_header(reader, body, "")?.files)
+
+
 def read_header(mut reader: Reader, end: int, compilation_directory: str) -> Result[Header, str]:
     """Read the opcode lengths and evaluate paths relative to their directory entries."""
     _ = reader.take(3)?

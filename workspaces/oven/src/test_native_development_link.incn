@@ -84,6 +84,44 @@ pub def test_a_c_object_keeps_its_own_debug_version() -> Result[None, str]:
     return Ok(None)
 
 
+pub def test_joined_line_units_pass_unless_one_is_authored() -> Result[None, str]:
+    """
+    An object with several line units passes through unchanged, as the members of Rust's runtime library do.
+
+    One of those units naming an authored file is refused, because its rows would otherwise keep their compiler positions.
+    """
+    if OS != "macos":
+        return Ok(None)
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    positions: Dict[str, list[LineAnchor]] = {"source/main.incn": []}
+    runtime = joined_line_units(root, "runtime", ["one.rs", "two.rs"])?
+    if let Some(_) = authored_debug_object(runtime, positions)?:
+        return Err("an object of joined runtime units was rewritten")
+    authored = joined_line_units(root, "authored", ["one.rs", "source/main.incn"])?
+    match authored_debug_object(authored, positions):
+        Ok(_) => return Err("an authored line unit joined with another was accepted")
+        Err(message) => assert "authored line unit of source/main.incn" in message, message
+    return Ok(None)
+
+
+def joined_line_units(root: Path, name: str, files: list[str]) -> Result[bytes, str]:
+    """Assemble one object whose line section holds an empty version 4 unit for each file."""
+    mut rows = [".section __DWARF,__debug_line,regular,debug"]
+    for file in files:
+        header = 24 + len(file)
+        rows.append(f".long {header + 6}\n.short 4\n.long {header}\n.byte 1, 1, 1, -5, 14, 13")
+        rows.append(f".byte 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0\n.asciz \"{file}\"\n.byte 0, 0, 0, 0")
+    source = root.joinpath(f"{name}.s")
+    write(source, "\n".join(rows) + "\n")?
+    object = root.joinpath(f"{name}.o")
+    arguments = ["clang", "-c", source.0, "-o", object.0]
+    built = Command.new("/usr/bin/xcrun").args(arguments).output().map_err((error) => str(error))?
+    if not built.status.success():
+        return Err(f"clang could not assemble {name}")
+    return read_bytes(object)
+
+
 def exercise_development_link(root: Path, binary: str) -> Result[None, str]:
     """Reuse one compiler and require a selected object independently of its hash observation."""
     trace = root.joinpath("trace")
