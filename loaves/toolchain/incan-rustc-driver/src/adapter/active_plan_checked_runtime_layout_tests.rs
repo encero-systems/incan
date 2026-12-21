@@ -531,7 +531,7 @@ fn verify_static_guard_signatures(
         .collect();
     assert_eq!(
         guards.len(),
-        13,
+        14,
         "fixture did not lower its direct, projected, exclusive, collection, and observation static guards"
     );
     for guard in guards {

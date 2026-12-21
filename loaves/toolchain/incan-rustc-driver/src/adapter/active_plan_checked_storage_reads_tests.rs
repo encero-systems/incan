@@ -108,6 +108,12 @@ def read(name: str) -> int:
         found += ROWS.index(name)
     return found
 
+def measured() -> int:
+    mut found = len(TABLE) + len(SEEN) + len(STATE.table) + len(STATE.seen)
+    if bool(TABLE) and bool(SEEN) and bool(STATE.table) and bool(STATE.seen):
+        found += 100
+    return found
+
 def kept(name: str) -> int:
     before = ROWS.clone()
     ROWS.append(name)
@@ -118,6 +124,7 @@ def main() -> int:
     keyed("c")
     assert len(TABLE) == 3 and len(SEEN) == 2
     assert field("c") == "c"
+    assert measured() == 110
     itself()
     assert ROWS[1] == "1"
     assert read("1") == 7
@@ -132,7 +139,7 @@ def main() -> int:
 #[test]
 fn a_static_collection_changes_in_its_storage() -> Result<(), Box<dyn std::error::Error>> {
     let plan = checked_plan(CHANGED_STATICS, "changed-statics")?;
-    for name in ["listed", "keyed", "field", "emptied", "itself", "read"] {
+    for name in ["listed", "keyed", "field", "emptied", "itself", "read", "measured"] {
         assert_eq!(whole_values(&plan, CHANGED_STATICS, name)?, 0, "{name}");
     }
     assert_eq!(whole_values(&plan, CHANGED_STATICS, "kept")?, 1);
