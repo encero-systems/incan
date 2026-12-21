@@ -5,7 +5,8 @@ from rust::std::env::consts import OS
 from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
-from pub::incan_platform.resident_processes import remove_resident_scratch
+from release_trace import ReleaseSpan, ReleaseTrace, finish_traced_result
+from release_support import begin_step_trace
 from check_support import io_result, make_directory, read, write
 from oven_test_program import (
     Invocation, PROJECT_RESERVATION_BYTES, PoolOutcome, file_lines, host_memory, listed_tests,
@@ -32,6 +33,7 @@ pub model ScriptTests:
     pub evidence: Path
     pub jobs: int
     pub timeout_seconds: int
+    pub trace: Option[ReleaseTrace] = None
 
     pub def run(self) -> Result[None, str]:
         """
@@ -67,15 +69,19 @@ pub model ScriptTests:
         write(logs.joinpath("prerequisites.tsv"), prerequisites)?
         planned = self.plan(declared.sources, logs, scratch, search)?
         _ = io_result(temporary.persist())?
-        failed = match run_all_failures(self.oven.0, planned, self.jobs, memory, len(planned)):
-            Ok(positions) => positions
-            Err(message) =>
-                return Err(f"{GATE}: {message}; logs: {logs.0}; scratch retained at {scratch.0}")
+        settled = run_script_pool(self.oven.0, planned, self.jobs, memory, self.trace)
 
         # 3. Write results in inventory order before propagating a test refusal.
-        written = retain_results(logs, planned, failed)
-        remove_resident_scratch(self.oven, scratch)?
-        return written
+        mut errors = settled.errors.clone()
+        if let Err(message) = retain_results(logs, planned, settled):
+            errors.append(message)
+        span = begin_step_trace(self.trace, "release-script-scratch")
+        released = retire_gate_scratch(scratch, planned, settled.started)
+        if let Err(message) = finish_scratch_trace(self.trace, span, released):
+            errors.append(message)
+        if len(errors) > 0:
+            return Err(f"{GATE}: {"; ".join(errors)}; logs: {logs.0}")
+        return Ok(None)
 
     def plan(self, sources: list[Path], logs: Path, scratch: Path, search: str) -> Result[list[Invocation], str]:
         """One installed compiler command, one test worker, one deadline and one scratch directory per test file."""
@@ -186,7 +192,37 @@ def check_prerequisites(check: PrerequisiteCheck, inventory: ScriptInventory) ->
     return Ok(rows)
 
 
-def retain_results(logs: Path, planned: list[Invocation], failed: list[int]) -> Result[None, str]:
+def retire_gate_scratch(scratch: Path, planned: list[Invocation], started: list[int]) -> Result[None, str]:
+    """Drop unstarted, empty directories, then release the root only when no private owner remains."""
+    mut errors: list[str] = []
+    if len(started) < len(planned):
+        admitted = set(started)
+        for position in range(len(planned)):
+            if position not in admitted:
+                if let Err(error) = Path(planned[position].scratch).rmdir():
+                    errors.append(error.message())
+    if let Err(error) = scratch.rmdir():
+        errors.append(f"scratch retained at {scratch.0}: {error.message()}")
+    if len(errors) > 0:
+        return Err("; ".join(errors))
+    return Ok(None)
+
+
+def finish_scratch_trace(
+    trace: Option[ReleaseTrace],
+    span: Result[Option[ReleaseSpan], str],
+    released: Result[None, str],
+) -> Result[None, str]:
+    """Keep the cleanup diagnostic when opening its trace also failed."""
+    match span:
+        Ok(opened) => return finish_traced_result(trace, opened, released)
+        Err(message) =>
+            if let Err(cleanup) = released:
+                return Err(message + "; " + cleanup)
+            return Err(message)
+
+
+def retain_results(logs: Path, planned: list[Invocation], settled: Borrowed[PoolOutcome]) -> Result[None, str]:
     """Keep PASS or FAIL and the corresponding log for every file this run settled."""
     mut rows = "file\tresult\tlog\n"
     failed = set(settled.failed)

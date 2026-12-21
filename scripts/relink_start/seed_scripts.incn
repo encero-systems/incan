@@ -2,6 +2,7 @@
 
 from rust::std::env import args
 from rust::std::process import Command, exit
+from rust::std::time import Instant
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
@@ -30,6 +31,7 @@ pub def run_seed_script(entry: str) -> None:
 
 pub def seed_script(location: RelinkLocation, action: str, entry: str, arguments: list[str]) -> Result[i32, str]:
     """Run or check a release entry with the seed's Platform and shipped standard Loaves."""
+    started = Instant.now()
     program = match entry:
         "scripts/release.incn" => "scripts/release_program.incn"
         "scripts/oven_tests.incn" => "scripts/oven_test_program.incn"
@@ -52,6 +54,8 @@ pub def seed_script(location: RelinkLocation, action: str, entry: str, arguments
     command.current_dir(location.repo.0).env("INCAN_HOME", home.0).env_remove("INCAN_STDLIB")
     command.env(SEED_SOURCE_OPTION, seed)
     command.args([action, project.joinpath(program).0]).args(arguments)
+    if entry == "scripts/release.incn" and action == "run":
+        command.env("INCAN_RELEASE_SEED_PROJECTION_NS", str(int(started.elapsed().as_nanos())))
     status = command.status().map_err((error) => f"cannot start {entry} with the seed toolchain: {error}")?
     _ = held
     return Ok(status.code().unwrap_or(1))

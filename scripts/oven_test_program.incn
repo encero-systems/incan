@@ -71,7 +71,7 @@ from check_support import (
 from repository_workspace import oven_copy_workspace
 from oven_test_permissions import permission_test_options, tests_run_as_root
 from verification_options import TEST_DEPENDENCY_VIEW_PROJECT, disposable_verification_views
-from release_support import ReleaseSpan, ReleaseTrace
+from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseSpan, ReleaseTrace, begin_invocation_trace
 from release_processes import (
     ReleaseMember,
     ReleaseTermination,
@@ -98,7 +98,6 @@ const FAILED: str = "^test_[A-Za-z0-9_]+[.]incn::test_[A-Za-z0-9_]+ (FAILED|XPAS
 const NEEDS_SETTLED_INSTALLATION: FrozenList[str] = ["test_engine_protocol.incn", "test_engine_records_check.incn"]
 # How long a running invocation's observed process tree stands before it is probed again: each probe starts `ps`.
 pub const CUSTODY_INTERVAL_MS: int = 1000
-const OPENING_INVOCATIONS: int = 4
 # Where the label, the value and its unit sit in a `/proc/meminfo` line such as `MemTotal: VALUE kB`.
 const USAGE: str = "usage: oven_tests.incn OVEN EVIDENCE [--jobs N] [--memory GIB] [--timeout SECONDS] [--keep-going]"
 const DEFAULT_TIMEOUT_SECONDS: int = 3600
@@ -158,6 +157,7 @@ pub model Invocation:
     pub loaf: str = ""
     # The next invocation compiles again in the workers this one leaves, so a pool that gives residents back keeps them.
     pub serves_next: bool = false
+    pub link_trace_child: bool = false
     # A private per-file scratch tree, retired at settlement. Live children outside resident scopes fail the file.
     pub scratch: str = ""
 
@@ -530,7 +530,7 @@ pub def planned_outcome(
         mut settled_ignored = 0
         if keep_going:
             settled_ignored = len(settled)
-        second = run_pool(oven, settled, 1, memory, settled_ignored)?
+        second = run_pool(oven, settled, 1, memory, settled_ignored, trace=trace).checked()?
         for index in second.started:
             logs.append(settled[index].log.0)
         succeeded = succeeded and len(second.failed) == 0
@@ -747,13 +747,21 @@ pub def run_all_failures(
     memory: int,
     ignored_prefix: int = 0,
     quiet: Option[ReleaseResidents] = None,
+    trace: Option[ReleaseTrace] = None,
 ) -> Result[list[int], str]:
     """
     Run within the count and memory budgets, stopping after the first failure outside `ignored_prefix`. With `quiet`,
     whenever every started invocation has ended, those residents go back before the next one starts, unless one that
     ended since the last give-back `serves_next`.
     """
-    return Ok(run_pool(oven, planned, jobs, memory, ignored_prefix, quiet=quiet)?.failed)
+    return Ok(run_pool(oven, planned, jobs, memory, ignored_prefix, trace=trace, quiet=quiet).checked()?.failed)
+
+
+pub def run_script_pool(
+    oven: str, planned: list[Invocation], jobs: int, memory: int, trace: Option[ReleaseTrace],
+) -> PoolOutcome:
+    """Attempt every script unless scheduler custody requires stopping, returning all admitted positions."""
+    return run_pool(oven, planned, jobs, memory, len(planned), trace=trace)
 
 
 def run_pool(
@@ -778,7 +786,6 @@ def run_pool(
     mut active: list[Running] = []
     mut failed: list[int] = []
     mut errors: list[str] = []
-    mut started_count = 0
     pool_started = Instant.now()
     guarded_memory = guarded_release_memory(host_memory())
     mut keep_residents = false
@@ -800,24 +807,38 @@ def run_pool(
         if let Some(residents) = quiet:
             if len(active) > 0 and len(settled.running) == 0:
                 if not keep_residents:
-                    residents.retire()?
+                    if let Err(message) = retire_pool_residents(residents, trace):
+                        errors.append(message)
+                        break
                 keep_residents = false
 
-        ready = [index for index in waiting if builds.ready(planned[index], index)]
-        if guarded_memory > 0 and len(ready) > 0 and len(settled.running) == 0:
-            await_release_headroom(guarded_memory)?
-        admission = start_waiting(
-            oven, planned, reservations, ready, settled.running, jobs, memory, trace, started_count, pool_started,
-        )
-        if len(admission.errors) > 0:
-            return Err("; ".join(admission.errors))
-        started = [index for index in ready if index not in admission.waiting]
-        started_count += len(started)
-        waiting = [index for index in waiting if index not in started]
-        active = admission.active
+        active = settled.running
+        if (capacity_changed or completed) and len(active) < jobs:
+            ready = waiting.eligible()
+            if guarded_memory > 0 and len(ready) > 0 and len(active) == 0:
+                if let Err(message) = await_release_headroom(guarded_memory):
+                    errors.append(message)
+                    break
+            admission = start_waiting(oven, planned, reservations, ready, active, jobs, memory, trace, pool_started)
+            waiting.admit(admission.started)
+            failed += admission.failed
+            errors = admission.errors
+            if len(errors) > 0:
+                break
+            active = admission.active
+        capacity_changed = false
         if len(active) > 0:
             sleep(Duration.from_millis(20))
-    return Ok(PoolOutcome(started=waiting.admitted(len(planned)), failed=sorted(failed)))
+    return PoolOutcome(started=waiting.admitted(len(planned)), failed=sorted(failed), errors=errors)
+
+
+def retire_pool_residents(residents: ReleaseResidents, trace: Option[ReleaseTrace]) -> Result[None, str]:
+    """Retire an idle pool with its existing trace span."""
+    match trace:
+        Some(selected) =>
+            retirement = selected.begin("resident-retirement")?
+            return selected.finish_result(retirement, residents.retire())
+        None => return residents.retire()
 
 
 def settle_active(
@@ -940,7 +961,6 @@ def start_waiting(
     jobs: int,
     memory: int,
     trace: Option[ReleaseTrace],
-    started_count: int,
     pool_started: Borrowed[Instant],
 ) -> Admission:
     """Admit work only after settlement; one start error drains every child already owned by this scheduler."""
@@ -953,22 +973,30 @@ def start_waiting(
         worker = free_worker(planned[index].workers, busy)
         if len(planned[index].workers) > 0 and worker == "":
             continue
-        observed = planned[index].observe_timing and trace is not None
+        mut item = planned[index].clone()
+        observed = item.observe_timing and trace is not None
         wait_ns = int(pool_started.elapsed().as_nanos())
-        match start(oven, planned[index], worker, observed):
+        name = match item.link_trace_child:
+            true => item.name
+            false => "oven-test-invocation"
+        span = match begin_invocation_trace(trace, name, item.log.0, index, worker, wait_ns):
+            Ok(opened) => opened
             Err(message) =>
-                errors.append(f"cannot start {planned[index].log.stem()}: {message}; log: {planned[index].log.0}")
+                errors.append(message)
+                break
+        if item.link_trace_child:
+            if let (Some(selected), Some(parent)) = (trace, span):
+                item.environment[str(RELEASE_TRACE_DIR)] = selected.directory().0
+                item.environment[str(RELEASE_TRACE_PARENT)] = parent.id
+        match start(oven, item, worker, observed):
+            Err(message) =>
+                errors.append(f"cannot start {item.log.stem()}: {message}; log: {item.log.0}")
+                if let (Some(selected), Some(opened)) = (trace, span):
+                    if let Err(failure) = selected.finish(opened, outcome="spawn-error"):
+                        errors.append(failure)
                 break
             Ok(child) =>
                 started_at = Instant.now()
-                mut span: Option[ReleaseSpan] = None
-                if observed or started_count + len(started) < OPENING_INVOCATIONS:
-                    match begin_invocation_trace(
-                        trace, planned[index].log.0, int(child.id()), index, worker, wait_ns,
-                    ):
-                        Ok(opened) => span = opened
-                        Err(message) => errors.append(message)
-                # A failed trace write leaves the child owned by the same drain as a failed spawn.
                 busy.append(worker)
                 started.append(index)
                 running.append(
@@ -1017,35 +1045,13 @@ def running_custody(item: Borrowed[Running], probe: bool) -> ReleaseTermination:
     return merge_release_terminations(known, observed)
 
 
-def begin_invocation_trace(
-    trace: Option[ReleaseTrace], invocation: str, child_pid: int, position: int, worker: str, wait_ns: int,
-) -> Result[Option[ReleaseSpan], str]:
-    """Attach a child's admission time and identity to its durable log."""
-    if let Some(selected) = trace:
-        fields = {
-            "invocation": JsonValue.string(invocation),
-            "child_pid": JsonValue.int(child_pid),
-            "position": JsonValue.int(position),
-            "worker": JsonValue.string(worker),
-            "admission_wait_ns": JsonValue.int(wait_ns),
-        }
-        return Ok(Some(selected.begin("oven-test-invocation", fields, "scripts/oven_tests.incn")?))
-    return Ok(None)
-
-
 def settle_invocation(
     oven: str, item: Running, trace: Option[ReleaseTrace], probe: bool, disposition: str,
     exit_code: Option[int],
 ) -> InvocationSettlement:
     """Record the root outcome and attempt custody cleanup even when writing the trace fails."""
+    execution_ns = int(item.started.elapsed().as_nanos())
     mut errors: list[str] = []
-    if let (Some(selected), Some(span)) = (trace, item.trace_span):
-        code = match exit_code:
-            Some(value) => JsonValue.int(value)
-            None => JsonValue.null()
-        match selected.finish(span, {"disposition": JsonValue.string(disposition), "exit_code": code}):
-            Ok(_) => None
-            Err(message) => errors.append(message)
     mut custody = running_custody(item, probe)
     # The owned process group can still hold children reparented before the first or last periodic probe.
     if item.scratch != "":
@@ -1077,6 +1083,23 @@ def settle_invocation(
             if item.scratch != "":
                 if let Err(message) = remove_resident_scratch(Path(oven), Path(item.scratch)):
                     errors.append(message)
+    if let (Some(selected), Some(span)) = (trace, item.trace_span):
+        code = match exit_code:
+            Some(value) => JsonValue.int(value)
+            None => JsonValue.null()
+        terminal = match exit_code:
+            Some(0) => "passed"
+            Some(_) => "refused"
+            None => disposition
+        outcome = match leaked or len(errors) > 0:
+            true => "drain-error"
+            false => terminal
+        mut fields = {
+            "disposition": JsonValue.string(disposition), "exit_code": code,
+            "execution_ns": JsonValue.int(execution_ns), "child_pid": JsonValue.int(int(item.child.borrow().id())),
+        }
+        if let Err(message) = selected.finish(span, fields, outcome):
+            errors.append(message)
     return InvocationSettlement(leaked=leaked, errors=errors)
 
 
