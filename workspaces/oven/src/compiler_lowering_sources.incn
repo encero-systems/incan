@@ -22,6 +22,10 @@ from compiler_prepared_records import PreparedBodyRecordSource, member_plan_inpu
 from compiler_source_projection import SourceProjection, scope_key, signature_scope_key
 from selected_provider_call_shapes import ProviderCallShapeSelection, dependency_provider_keys
 from unit import UnitDescription, dependency_source_roots
+from rust::incan_semantics_core import decode_checked_declaration_identity
+
+# The most checker-record fallbacks a refused lowering event names; the rest are counted.
+const NAMED_FALLBACKS: int = 5
 
 
 pub model LoweringBody:
@@ -166,11 +170,45 @@ pub def body_value(
     fallbacks: list[CompiledBodyFallback],
     identity: str,
 ) -> Result[LoweringBody, str]:
-    """Authenticate one lowering event against graph-eligible Body IR, retaining an exact checker fallback reason."""
+    """
+    Authenticate one lowering event against graph-eligible Body IR, retaining an exact checker fallback reason. The
+    refusal counts the eligible owners instead of naming them, and names the fallbacks of the owner's declaration
+    first, so that it stays short enough for a trace line.
+    """
     if identity in values:
         return Ok(values[identity])
-    available = sorted([symbol for symbol in values.keys()])
-    reasons = "; ".join(fallback_reasons(fallbacks))
-    return Err(
-        f"lowering output owner {identity} is absent from graph-eligible Body IR: {available}; checker-record fallbacks: {reasons}",
-    )
+    absent = f"lowering output owner {identity} is absent from the {len(values)} owners with graph-eligible Body IR"
+    return Err(f"{absent}; {len(fallbacks)} checker-record fallbacks: {named_fallbacks(fallbacks, identity)}")
+
+
+def named_fallbacks(fallbacks: list[CompiledBodyFallback], identity: str) -> str:
+    """
+    Name the fallbacks of the declaration an event identity names, then the others in order, at most NAMED_FALLBACKS
+    of them, and count the rest.
+    """
+    name = match decode_checked_declaration_identity(identity):
+        Ok(Some(selected)) => selected.declaration_name
+        _ => ""
+
+    reasons = fallback_reasons(fallbacks)
+    mut own: list[str] = []
+    mut others: list[str] = []
+    for index, fallback in enumerate(fallbacks):
+        if names_declaration(fallback, identity, name):
+            own.append(reasons[index])
+        else:
+            others.append(reasons[index])
+    ordered = own + others
+    mut named = "; ".join(ordered[:NAMED_FALLBACKS])
+    if len(ordered) > NAMED_FALLBACKS:
+        named += f"; and {len(ordered) - NAMED_FALLBACKS} more"
+    return named
+
+
+def names_declaration(fallback: CompiledBodyFallback, identity: str, name: str) -> bool:
+    """Whether a fallback belongs to the declaration an event names, by its identity or by the declaration's name."""
+    if name != "" and fallback.name == name:
+        return true
+    match fallback.identity:
+        Some(held) => return held == identity
+        None => return false
