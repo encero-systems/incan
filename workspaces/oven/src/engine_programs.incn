@@ -629,36 +629,13 @@ def settle_record_program(
     if unmarked:
         stage_put(request_transaction, trust_mark_key(origin, request.unit.source), b"")
         validations = 1
-    fact = produced_fact(produced.fact)?
-    library = request.unit.kind == "library"
-    mut unit: Option[NativeUnit] = None
-    mut indexed: Option[Transaction] = None
-    mut view_records: Option[Transaction] = None
-    mut sealed: Option[SealedProgram] = None
-    mut retained: list[str] = []
-    if library:
-        # A library selects no native descriptor. Its records commit with the request; its Fact is viewed after.
-        indexed, view_records = graph_transactions(request_transaction, native, shared_graph)
-        sealed = Some(SealedProgram(fact=fact, binary=binary.0, shared=false))
-        retained = [produced.identity.clone()]
-        if produced.warnings != "":
-            retained.append(produced.warnings.clone())
-    else:
-        program = NativeUnit(
-            identity=key.digest, payload=executable_payload(fact, binary.name())?, binary=binary.0,
-            warnings=produced.warnings.clone(),
-            position_sources=library_position_sources(request.unit, request.toolchain),
-        )
-        indexed, view_records, sealed = index_baked_program(
-            request, produced, key, program, fact, binary, request_transaction, native, shared_graph,
-        )?
-        unit = Some(program)
+    indexed = index_settled_unit(request, produced, key, binary, request_transaction, native, shared_graph)?
     return Ok(
         ProgramOutcome(
             code=0,
-            unit=unit,
-            library=library,
-            retained=retained,
+            unit=indexed.unit,
+            library=request.unit.kind == "library",
+            retained=indexed.retained,
             evaluations=produced.evaluations,
             body_evaluations=body_evaluations,
             body_reuses=body_reuses,
@@ -680,8 +657,8 @@ def settle_record_program(
             artifact_refusals=checker_counts.artifact_refusals, lowering_work=lowering_work,
             console=request.console,
             epoch_reads=request.epoch_reads,
-            transaction=indexed,
-            view_transaction=view_records,
+            transaction=indexed.transaction,
+            view_transaction=indexed.view_transaction,
             claim=produced.claim,
             registration=produced.registration,
             prepared_warnings=produced.prepared_warnings,
@@ -691,9 +668,46 @@ def settle_record_program(
             changed_records=take(projected.keys),
             kept_bodies=kept_bodies,
             graph_readers=reconciliation.readers,
-            sealed=sealed,
+            sealed=indexed.sealed,
         ),
     )
+
+
+model IndexedUnit:
+    """What a settled program publishes: its native unit or its library, and the transactions that hold the records."""
+
+    unit: Option[NativeUnit] = None
+    transaction: Option[Transaction] = None
+    view_transaction: Option[Transaction] = None
+    sealed: Option[SealedProgram] = None
+    retained: list[str] = []
+
+
+def index_settled_unit(
+    request: Borrowed[RecordProgramRequest], produced: Borrowed[Made], key: Key, binary: Path,
+    request_transaction: Transaction, native: Option[Transaction], shared_graph: bool,
+) -> Result[IndexedUnit, str]:
+    """Place the compiler records in the views that own them, with a descriptor when the program is an executable."""
+    fact = produced_fact(produced.fact)?
+    if request.unit.kind == "library":
+        # A library selects no native descriptor. Its records commit with the request; its Fact is viewed after.
+        shared, view_records = graph_transactions(request_transaction, native, shared_graph)
+        mut retained = [produced.identity.clone()]
+        if produced.warnings != "":
+            retained.append(produced.warnings.clone())
+        return Ok(IndexedUnit(
+            transaction=shared, view_transaction=view_records, retained=retained,
+            sealed=Some(SealedProgram(fact=fact, binary=binary.0, shared=false)),
+        ))
+    program = NativeUnit(
+        identity=key.digest, payload=executable_payload(fact, binary.name())?, binary=binary.0,
+        warnings=produced.warnings.clone(),
+        position_sources=library_position_sources(request.unit, request.toolchain),
+    )
+    indexed, view_records, sealed = index_baked_program(
+        request, produced, key, program, fact, binary, request_transaction, native, shared_graph,
+    )?
+    return Ok(IndexedUnit(unit=Some(program), transaction=indexed, view_transaction=view_records, sealed=sealed))
 
 
 def verify_captured_program(request: Borrowed[RecordProgramRequest], epoch: Borrowed[BuildEpoch]) -> Result[None, str]:
