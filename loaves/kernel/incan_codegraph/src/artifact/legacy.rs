@@ -1,5 +1,5 @@
 //! The read-only reader of layout 8, the graph layout before typed columns, kept so that a graph a published Loaf
-//! carries in that layout stays readable. Nothing writes layout 8 any more.
+//! carries in that layout stays readable. Historical Bakery graphs also use this reader.
 //!
 //! After the origins row, layout 8 holds a record directory (shared field names, record kinds and paged ranges) and
 //! then one Crumb row per record. Each row's model wraps a 32-byte digest of the record's identity and a Crumb
@@ -48,7 +48,7 @@ pub(in crate::artifact) struct LegacyGraph {
 }
 
 /// One record kind's admitted row model.
-struct RowModel {
+pub(in crate::artifact) struct RowModel {
     dictionary: Arc<[Stored]>,
     supplied: Arc<[Meta]>,
     encoded: [Vec<u8>; 1],
@@ -89,10 +89,7 @@ impl LegacyGraph {
             rows,
             codecs,
         };
-        let header = graph.value(data, 0)?;
-        if header.get("schema_version").and_then(Json::as_u64) != Some(u64::from(crate::CODEGRAPH_SCHEMA_VERSION)) {
-            return Err(malformed("unsupported graph wire schema"));
-        }
+        graph.value(data, 0)?;
         Ok(graph)
     }
 
@@ -130,31 +127,16 @@ impl LegacyGraph {
         let row = data
             .get(start..start + entry.length)
             .ok_or_else(|| malformed("graph record outside the file"))?;
-        let payload = self
-            .codecs
+        self.codecs
             .get(&entry.kind)
-            .and_then(|codec| codec.read(row, &entry.id))
-            .ok_or_else(|| malformed("graph Crumb row does not match its index"))?;
-        let mut budget = Budget::new(PAYLOAD_BUDGET_BYTES, 1_048_576, 128);
-        let meta =
-            rows::read_metadata(&payload, 0, &mut budget).map_err(|_| malformed("cannot read graph Crumb value"))?;
-        let Json::Object(mut value) = restore(meta, &self.fields)? else {
-            return Err(malformed("expected graph record fields"));
-        };
-        if value.contains_key("record") || value.contains_key("id") {
-            return Err(malformed("repeated graph record identity"));
-        }
-        value.insert("record".into(), Json::String(entry.kind.clone()));
-        if !entry.id.is_empty() {
-            value.insert("id".into(), Json::String(entry.id.clone()));
-        }
-        Ok(Json::Object(value))
+            .ok_or_else(|| malformed("missing graph row model"))?
+            .decode(row, &entry.kind, &entry.id, &self.fields)
     }
 }
 
 impl RowModel {
     /// Admit one record kind's row model.
-    fn new(kind: &str) -> Result<Self, GraphArtifactError> {
+    pub(in crate::artifact) fn new(kind: &str) -> Result<Self, GraphArtifactError> {
         let (selector, model) =
             row_model(kind).ok_or_else(|| malformed(&format!("unknown graph record kind {kind}")))?;
         let mut budget = Budget::new(PAYLOAD_BUDGET_BYTES, 1_048_576, 128);
@@ -176,6 +158,38 @@ impl RowModel {
             supplied: vec![schema].into(),
             encoded: [encoded],
         })
+    }
+
+    /// Admit the model, identity and wire fields before either consumer sees the projected record.
+    pub(in crate::artifact) fn decode(
+        &self,
+        row: &[u8],
+        kind: &str,
+        id: &str,
+        fields: &[String],
+    ) -> Result<Json, GraphArtifactError> {
+        let payload = self
+            .read(row, id)
+            .ok_or_else(|| malformed("graph Crumb row does not match its index"))?;
+        let mut budget = Budget::new(PAYLOAD_BUDGET_BYTES, 1_048_576, 128);
+        let meta =
+            rows::read_metadata(&payload, 0, &mut budget).map_err(|_| malformed("cannot read graph Crumb value"))?;
+        let Json::Object(mut value) = restore(meta, fields)? else {
+            return Err(malformed("expected graph record fields"));
+        };
+        if value.contains_key("record") || value.contains_key("id") {
+            return Err(malformed("repeated graph record identity"));
+        }
+        value.insert("record".into(), Json::String(kind.to_owned()));
+        if !id.is_empty() {
+            value.insert("id".into(), Json::String(id.to_owned()));
+        }
+        if kind == "header"
+            && value.get("schema_version").and_then(Json::as_u64) != Some(u64::from(crate::CODEGRAPH_SCHEMA_VERSION))
+        {
+            return Err(malformed("unsupported graph wire schema"));
+        }
+        Ok(Json::Object(value))
     }
 
     /// Restore the payload of one row, refusing another model, record count or identity digest at that address.

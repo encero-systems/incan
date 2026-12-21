@@ -147,6 +147,7 @@ def verify_ranked_project(
     assert actual == expected, f"{origin}: warm evaluations {actual:?}, expected {expected:?}"
     assert proof_count(report, "native_interface_evaluations")? == 1
     assert proof_count(report, "native_bakes")? == 1
+    println(f"{origin}: ranked evaluations {actual:?}, native interface 1, native bake 1")
     return Ok(None)
 
 
@@ -235,6 +236,7 @@ def verify_profile(
     observed = [proof_count(warm_proof, name)? for name in names]
     assert observed == dirty, f"{profile}: warm evaluations {observed}, cold pair's dirty counts {dirty}"
     assert proof_count(warm_proof, "native_bakes")? == interface_dirty, f"{profile}: native bake count differs"
+    println(f"{profile}: ranked evaluations {observed:?}, native bakes {interface_dirty}")
     return Ok(None)
 
 

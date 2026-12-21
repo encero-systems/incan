@@ -1,0 +1,91 @@
+"""Read retained checked graph selections written before typed layout-9 store records."""
+
+from std.encoding.hex import hexlify
+from std.json import JsonValue
+from std.primitives.crumb.values import Value
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store import Snapshot
+from pub::incan_platform.store.record_index import RecordIndex
+from pub::incan_platform.store.record_rows import StoreRow
+from files import json_text, parse_json
+from graph_store_ranges import HEADER_ROW, required_data, wanted_kinds
+from json_fields import array_value
+
+pub const LEGACY_DIRECTORY: str = "incan.codegraph/1\tdirectory"
+pub const LEGACY_ORIGINS: str = "incan.codegraph/1\torigins"
+
+model RowAddress:
+    """The address and kind selected by the historical directory."""
+
+    kind: str
+    key: str
+
+
+def addresses(selected: Snapshot) -> Result[list[RowAddress], str]:
+    """Read the selected owner's row directory without opening its data rows."""
+    match required_data(selected, LEGACY_DIRECTORY):
+        Err(reason) => return Err(reason)
+        Ok(raw) =>
+            document = raw.decode("utf-8", "strict").map_err((error) => str(error))?
+            mut result: list[RowAddress] = []
+            for line in document.split("\n"):
+                fields = line.split("\t")
+                if len(fields) != 3 or fields[0] == "" or not fields[1].startswith("row/"):
+                    return Err("invalid committed codegraph row directory")
+                result.append(RowAddress(kind=fields[0], key=fields[1]))
+            return Ok(result)
+
+
+def row_shape() -> StoreRow:
+    """Read the historical metadata payload with its field table and selection keys."""
+    return StoreRow.define(b"cgstor\x00", "incan.codegraph.stored-row/1", [
+        ("kind", "string"), ("id", "string"), ("fields", "list<string>"), ("data", "binary"),
+    ])
+
+
+pub def legacy_origins(selected: Snapshot) -> Result[str, str]:
+    """Render the raw origins value held by a historical checked selection."""
+    raw = required_data(selected, LEGACY_ORIGINS)?
+    origins = parse_json(raw.decode("utf-8", "strict").map_err((error) => str(error))?)?
+    mut lines: list[str] = []
+    for origin in array_value(origins)?:
+        lines.append(json_text(origin)?)
+    return Ok("\n".join(lines))
+
+
+pub def legacy_rows(
+    selected: Snapshot, header: bytes, collection: str, group: str, identity: str,
+) -> Result[list[str], str]:
+    """Open selected legacy payloads in the order of the retained directory."""
+    shape = row_shape()
+    mut lines = [project_row(shape, HEADER_ROW, header)?]
+    if identity != "":
+        if let Some(record) = store_result(RecordIndex.open(selected, collection).lookup(identity))?:
+            lines.append(project_row(shape, record.key, record.binding.value)?)
+        return Ok(lines)
+    wanted = wanted_kinds(group)
+    for row in addresses(selected)?:
+        if row.key != HEADER_ROW and (group == "" or row.kind in wanted):
+            lines.append(project_row(shape, row.key, required_data(selected, row.key)?)?)
+    return Ok(lines)
+
+
+def project_row(shape: StoreRow, key: str, data: bytes) -> Result[str, str]:
+    """Return the authenticated Crumb row and its field table for the existing native graph decoder."""
+    cells = store_result(shape.decode(key, data))?
+    if let Value.Text(kind) = cells[0]:
+        if let Value.Text(id) = cells[1]:
+            if let Value.List(names) = cells[2]:
+                if let Value.Binary(raw) = cells[3]:
+                    mut fields: list[JsonValue] = []
+                    for field in names:
+                        if let Value.Text(name) = field:
+                            fields.append(JsonValue.string(name))
+                        else:
+                            return Err(f"invalid codegraph field name in {key}")
+                    return json_text(JsonValue.object({
+                        "kind": JsonValue.string(kind), "id": JsonValue.string(id), "identity": JsonValue.null(),
+                        "fields": JsonValue.array(fields),
+                        "encoded": JsonValue.string(hexlify(raw)),
+                    }))
+    return Err(f"invalid stored codegraph model in {key}")

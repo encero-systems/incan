@@ -54,7 +54,7 @@ pub(super) struct ResolvedRustFact {
     pub(super) item: Arc<RustItemMetadata>,
     declaration: Option<Arc<NativeDeclaration>>,
     public_type: Option<String>,
-    defining_kind: Option<RustItemKind>,
+    projected_signature: bool,
 }
 
 /// Decoded items shared by every checker in this compilation and released together after checking.
@@ -70,13 +70,8 @@ pub(super) struct ResolvedRustItems {
 
 impl ResolvedRustFact {
     /// Fingerprint the authenticated native values already held by this resolver entry.
-    fn witness(&self, path: &str) -> Result<RustLookupWitness, serde_json::Error> {
-        RustLookupWitness::item(
-            path,
-            &self.item,
-            self.declaration.as_deref(),
-            self.defining_kind.as_ref().unwrap_or(&self.item.kind),
-        )
+    fn witness(&self, path: &str) -> Result<RustLookupWitness, RustWitnessError> {
+        RustLookupWitness::item(path, &self.item, self.declaration.as_deref(), self.projected_signature)
     }
 }
 
@@ -112,8 +107,8 @@ impl LoafIndex {
         let fact = ResolvedRustFact {
             item: Arc::clone(&item),
             declaration: lookup.declaration.map(Arc::new),
-            defining_kind: lookup.defining_kind,
             public_type: lookup.public_type,
+            projected_signature: lookup.defining_kind.is_some(),
         };
         items
             .reexports
@@ -448,7 +443,7 @@ impl LoafIndex {
     fn witness_rust_lookup(
         &self,
         selector: &str,
-        witness: impl FnOnce() -> Result<RustLookupWitness, serde_json::Error>,
+        witness: impl FnOnce() -> Result<RustLookupWitness, RustWitnessError>,
     ) -> Option<Arc<RustLookupWitness>> {
         if rust_lookup_is_frozen(selector) {
             return None;
@@ -457,7 +452,7 @@ impl LoafIndex {
         if let Some(retained) = witnesses.get(selector) {
             return retained.as_ref().ok().cloned();
         }
-        let retained = witness().map(Arc::new).map_err(|error| error.to_string());
+        let retained = witness().map(Arc::new);
         let observed = retained.as_ref().ok().cloned();
         witnesses.insert(selector.to_owned(), retained);
         observed
@@ -512,8 +507,8 @@ impl LoafIndex {
         let resolved = ResolvedRustFact {
             item: Arc::new(lookup.item),
             declaration: lookup.declaration.map(Arc::new),
-            defining_kind: lookup.defining_kind,
             public_type: lookup.public_type,
+            projected_signature: lookup.defining_kind.is_some(),
         };
         let result = project(&resolved);
         items.projected.insert(path.to_owned(), resolved);

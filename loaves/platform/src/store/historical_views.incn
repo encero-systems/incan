@@ -1,0 +1,34 @@
+"""One committed generation's view, admitted and leased in one step under the store's lifecycle gate."""
+
+from rust::std::mem import drop
+from rust::std::rc import Rc
+from loaf.store import Snapshot, check_retained, read_manifest, register_lease
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, ensure_directory, io_failure
+from loaf.store.manifest import check_view_key
+from loaf.store.path import StorePath
+
+
+pub def historical_view(
+    root: StorePath, generation: int, digest: str, view: str,
+) -> Result[Option[Snapshot], StoreError]:
+    """
+    Admit `view` of the committed generation `generation` with manifest `digest`, and lease it while the lifecycle gate
+    is held, so collection cannot expire it between the two. A generation that collection no longer retains is a
+    cache miss, never a missing manifest.
+    """
+    check_view_key(view)?
+    ensure_directory(root.joinpath("locks"))?
+    gate = root.joinpath("locks/lifecycle").store_lock_exclusive().map_err((error) => io_failure(root, error))?
+    coordinates = Snapshot(root=root, generation=generation, digest=digest, view=view, index="", views=Rc.new([]))
+    match check_retained(coordinates):
+        Ok(_) => pass
+        Err(error) =>
+            if error.kind == StoreFailure.Expired:
+                return Ok(None)
+            return Err(error)
+    mut selected = read_manifest(root, generation, digest, view)?
+    if selected.index != "":
+        selected.pin = Some(register_lease(selected)?)
+    drop(gate)
+    return Ok(Some(selected))

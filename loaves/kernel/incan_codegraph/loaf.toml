@@ -1,4 +1,5 @@
 [dependencies]
+hex = { loaf = "crates-io/hex", version = "0.4.3" }
 incan_semantics_core = { loaf = "incan_semantics_core", path = "../incan_semantics_core" }
 incan_crumb_codec = { loaf = "incan_crumb_codec", path = "../incan_crumb_codec" }
 incan_loaf_names = { loaf = "incan_loaf_names", path = "../incan_loaf_names" }

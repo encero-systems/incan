@@ -1,0 +1,121 @@
+"""Select the authenticated history floor and retire elapsed journal keys with it."""
+
+from std.primitives.crumb.values import Value
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from loaf.store import Lookup, Snapshot, ViewRoot, owned, read_frame, sync_pages
+from loaf.store.codec import EXPECT_ANY, KIND_VALUE, Write
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, ensure_directory, failure, index_failure, publication_staging, remove_tree
+from loaf.store.history_policy import ViewHistory
+from loaf.store.index import Entry, IndexCursor, PageWriter, insert, install_pack, installed_reference, page_directory
+from loaf.store.path import StorePath
+from loaf.store.record_rows import StoreRow
+
+pub const JOURNAL_PREFIX: str = "incan.store.record-journal/1\t"
+const EXPIRY_PREFIX: str = "incan.store.record-replay-expiry/1\t"
+const GENERATION_BASE: int = 1000000000000000000
+
+
+pub def journal_expiry(batch: str, revision: int) -> Result[Write, StoreError]:
+    """Index the batch by publication revision so later policy changes can seek directly to elapsed keys."""
+    identity = hexlify(sha256.digest(batch.encode("utf-8")))
+    key = f"{expiry_boundary(revision)}{identity}"
+    value = expiry_shape().encode(key, [Value.Text(batch)])?
+    return Ok(Write.create(key=key, kind=KIND_VALUE, value=value, expect=EXPECT_ANY))
+
+
+pub def replay_floor(view: Snapshot) -> Option[int]:
+    """Use the selected manifest's own history boundary for a live or saved observation."""
+    if let Some(state) = view.histories.as_ref().get(view.view):
+        return Some(state.floor())
+    return None
+
+
+pub def retire_replay(
+    latest: Snapshot, views: list[ViewRoot], histories: Borrowed[dict[str, ViewHistory]],
+    transaction: str,
+) -> Result[list[ViewRoot], StoreError]:
+    """Stage only advancing replay floors and return the roots that the next CURRENT will select."""
+    if len(histories) == 0:
+        return Ok(views)
+    mut pending: list[tuple[ViewRoot, int]] = []
+    for entry in views:
+        if let Some(state) = histories.get(entry.view):
+            if let Some(floor) = next_floor(latest, entry, state):
+                pending.append((entry, floor))
+    if len(pending) == 0:
+        return Ok(views)
+    staged = publication_staging(latest.root).joinpath(f"replay-{transaction}")
+    result = stage_replay(latest, views, pending, staged)
+    remove_tree(staged)
+    return result
+
+
+def stage_replay(
+    latest: Snapshot, views: list[ViewRoot], pending: list[tuple[ViewRoot, int]], staged: StorePath,
+) -> Result[list[ViewRoot], StoreError]:
+    """Rewrite only indexes that contain elapsed replay keys before one pack installation."""
+    writer = PageWriter()
+    mut replacements: dict[str, str] = {}
+    for entry, floor in pending:
+        selected = latest.scope_to(entry.view, entry.root)
+        changes = expired_entries(selected, floor)?
+        if len(changes) > 0:
+            replacements[entry.view] = insert(selected.root, selected.index, writer, changes).map_err(index_failure)?
+    if len(replacements) == 0:
+        return Ok(views)
+    ensure_directory(page_directory(latest.root))?
+    pack = install_pack(latest.root, writer, staged.joinpath("pages")).map_err(index_failure)?
+    sync_pages(latest.root)?
+    return Ok([selected_root(entry, replacements, pack) for entry in views])
+
+
+def next_floor(latest: Snapshot, entry: ViewRoot, state: ViewHistory) -> Option[int]:
+    """Skip quiet views from the authenticated summaries alone."""
+    if entry.root == "":
+        return None
+    next = state.floor()
+    if let Some(prior) = latest.histories.as_ref().get(entry.view):
+        if next <= prior.floor():
+            return None
+    return Some(next)
+
+
+def expired_entries(selected: Snapshot, floor: int) -> Result[list[Entry], StoreError]:
+    """Walk only elapsed expiry entries and remove their exact journal bindings."""
+    boundary = expiry_boundary(floor)
+    mut cursor = IndexCursor.open(selected.root, selected.index, EXPIRY_PREFIX)
+    mut drops: list[Entry] = []
+    while let Some(entry) = cursor.next().map_err(index_failure)?:
+        if entry.key >= boundary:
+            break
+        if let Some(location) = entry.location:
+            if let Lookup.Found(value) = read_frame(selected.root, entry.key, location)?:
+                cells = expiry_shape().decode(entry.key, owned(value))?
+                if let Value.Text(batch) = cells[0]:
+                    identity = hexlify(sha256.digest(batch.encode("utf-8")))
+                    if not batch.startswith(JOURNAL_PREFIX) or "\tbatch\t" not in batch or not entry.key.endswith(identity):
+                        return Err(failure(StoreFailure.Integrity, entry.key, "expiry entry names a non-journal record"))
+                    drops.append(Entry(key=entry.key, location=None, child=""))
+                    drops.append(Entry(key=batch, location=None, child=""))
+                    continue
+        return Err(failure(StoreFailure.Integrity, entry.key, "invalid replay expiry entry"))
+    return Ok(drops)
+
+
+def selected_root(entry: ViewRoot, changes: Borrowed[dict[str, str]], pack: str) -> ViewRoot:
+    """Resolve staged offsets only for the views whose replay floor changed."""
+    if let Some(reference) = changes.get(entry.view):
+        return ViewRoot(view=entry.view, root=installed_reference(reference, pack))
+    return entry
+
+
+def expiry_boundary(revision: int) -> str:
+    """Render a fixed-width sortable coordinate within the store's generation range."""
+    return f"{EXPIRY_PREFIX}{GENERATION_BASE + revision}\t"
+
+
+def expiry_shape() -> StoreRow:
+    """Describe the exact record key owned by one expiry coordinate."""
+    return StoreRow.define(b"\x91\xb8\x48\x9c\x9f\xc1\x00", EXPIRY_PREFIX, [("batch", "string")])

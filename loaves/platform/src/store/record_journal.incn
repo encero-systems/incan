@@ -1,0 +1,326 @@
+"""Read committed record transitions since a saved observation."""
+
+from rust::std::rc import Rc
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from std.primitives.crumb.values import Value
+from loaf.store import Snapshot, Transaction, get, store_identity
+from loaf.store.codec import EXPECT_ANY, KIND_VALUE, Write, binding_revision
+from loaf.store.index import Entry
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, decode_text, failure
+from loaf.store.history import current_revision
+from loaf.store.history_state import default_policy
+from loaf.store.record_index import require_record_base
+from loaf.store.record_rows import StoreRow, optional_text, optional_text_cell
+
+from loaf.store.replay_control import JOURNAL_PREFIX, journal_expiry, replay_floor
+
+const JOURNAL_SHAPE: str = "incan.store.record-change-batch/2"
+# A batch is one encoded value, so it must fit one value's Crumb allowance (1,048,576 elements and 64 MiB of charged
+# work). Encoding charges about twenty bytes for each byte of text: one key of 3.1 MB still fits, 3.4 MB does not. A
+# batch closes at 8,192 changes, whose revision addresses are 1 MiB, or at keys of 262,144 Unicode scalars, at most
+# 1 MiB, whichever comes first.
+pub const JOURNAL_BATCH_ROWS: int = 8192
+pub const JOURNAL_BATCH_KEY_SCALARS: int = 262144
+const JOURNAL_SELECTOR: bytes = b"\xf0\x53\x77\xd6\xb2\x30\x00"
+
+
+
+pub enum RecordChangeKind:
+    """The three transitions between valid record revisions."""
+
+    Added
+    Modified
+    Retired
+
+
+pub model RecordChange:
+    """One stable record key and its revision on either side of a publication."""
+
+    pub key: str
+    pub before: Option[str]
+    pub after: Option[str]
+
+    pub def kind(self) -> Result[RecordChangeKind, StoreError]:
+        """Classify a change, refusing a missing, empty, or equal pair of revisions."""
+        if self.key == "" or self.before == self.after or self.before == Some("") or self.after == Some(""):
+            return Err(failure(StoreFailure.Format, self.key, "invalid record transition"))
+        if self.before is None:
+            return Ok(RecordChangeKind.Added)
+        if self.after is None:
+            return Ok(RecordChangeKind.Retired)
+        return Ok(RecordChangeKind.Modified)
+
+
+pub model RecordObservation:
+    """The record keys whose actual frame changes are appended to one collection's journal."""
+
+    pub collection: str
+    pub keys: set[str]
+
+
+pub model RecordCursor:
+    """A serializable position in one view's record journal."""
+
+    pub scope: str
+    pub head: str
+    pub revision: int = 0
+
+
+pub model RecordHistoryGap:
+    """A requested observation and the earliest revision still admitted for replay."""
+
+    pub requested: RecordCursor
+    pub oldest_revision: int
+
+
+pub enum RecordReplayFailure:
+    """A replay refused by retention or by the underlying store."""
+
+    HistoryGap(RecordHistoryGap)
+    Store(StoreError)
+
+    pub def message(self) -> str:
+        """Describe a replay refusal without changing its typed outcome."""
+        match self:
+            RecordReplayFailure.HistoryGap(gap) =>
+                return f"saved revision {gap.requested.revision} precedes replay floor {gap.oldest_revision}"
+            RecordReplayFailure.Store(error) => return error.message()
+
+
+model RecordChangeBatch:
+    """One commit's changed keys, with the authenticated head it extends."""
+
+    previous: str
+    rows: list[RecordChange]
+
+
+pub class RecordJournal:
+    """One collection's journal, selected at an immutable snapshot."""
+
+    selected: Snapshot
+    collection: str
+    prefix: str
+
+    @staticmethod
+    pub def open(selected: Snapshot, collection: str) -> RecordJournal:
+        """Bind one collection to a pinned view without reading its journal."""
+        return RecordJournal(selected=selected, collection=collection, prefix=journal_prefix(collection))
+
+    pub def cursor(self) -> Result[RecordCursor, StoreError]:
+        """Identify the physical store and read the selected head without opening changed records."""
+        identity = store_identity(self.selected.root)?
+        scope = identity + "\t" + self.selected.view + "\t" + self.prefix
+        return Ok(RecordCursor(scope=scope, head=self.head()?, revision=current_revision(self.selected)))
+
+    pub def changes_since(self, cursor: Borrowed[RecordCursor]) -> Result[list[RecordChange], RecordReplayFailure]:
+        """
+        Return every transition after the cursor, in commit order and then by key.
+        1. Match the cursor to this journal and its replay floor.
+        2. Open only the appended batches up to the saved head.
+        3. Return oldest changes first.
+        """
+        # 1. An observation names one journal and holds no retention beyond its floor.
+        mut current = self.cursor().map_err((error) => RecordReplayFailure.Store(error))?
+        if current.scope != cursor.scope:
+            return Err(RecordReplayFailure.Store(failure(
+                StoreFailure.Conflict, self.prefix, "cursor belongs to another journal",
+            )))
+        if let Some(floor) = replay_floor(self.selected):
+            if cursor.revision < floor:
+                return Err(RecordReplayFailure.HistoryGap(RecordHistoryGap(requested=cursor, oldest_revision=floor)))
+        # 2. Follow the journal's verified chain back to the observation.
+        mut batches: list[list[RecordChange]] = []
+        while current.head != cursor.head:
+            if current.head == "":
+                return Err(RecordReplayFailure.Store(failure(
+                    StoreFailure.Conflict, self.prefix, "cursor is outside this journal's ancestry",
+                )))
+            batch = self.batch(current.head).map_err((error) => RecordReplayFailure.Store(error))?
+            current.head = batch.previous
+            batches.append(batch.rows)
+        # 3. The append order is the publication order.
+        mut changes: list[RecordChange] = []
+        while len(batches) > 0:
+            changes.extend(batches.pop())
+        return Ok(changes)
+
+    pub def observe(self, mut transaction: Transaction, keys: set[str]) -> Result[None, StoreError]:
+        """Log committed changes and give a managed view its placement's default on its first observation."""
+        require_record_base(self.selected, transaction)?
+        if len(keys) > 0:
+            transaction.observations.append(RecordObservation(collection=self.collection, keys=keys))
+            if self.selected.root.managed_layouts and transaction.history_default is None:
+                if self.selected.view not in self.selected.histories.as_ref():
+                    transaction.history_default = Some(default_policy(self.selected.root.placement != "disk"))
+        return Ok(None)
+
+    pub def append(self, rows: list[RecordChange], mut writes: list[Rc[Write]]) -> Result[None, StoreError]:
+        """
+        Attach immutable batches and the head to the same publication as the changed records.
+
+        Each batch names the one before it and stays inside one value's allowance, so a publication that changes more
+        records than one value can hold still journals them all, and a reader replays them in key order.
+        """
+        head_key = self.head_key()
+        mut name = self.head()?
+        mut start = 0
+        while start < len(rows):
+            end = batch_end(rows, start)
+            encoded = journal_shape().encode(head_key, [
+                Value.Text(name), Value.List([change_value(rows[index]) for index in range(start, end)]),
+            ])?
+            name = hexlify(sha256.digest(encoded))
+            batch = self.batch_key(name)
+            writes.append(Rc.new(Write.create(key=batch, kind=KIND_VALUE, value=encoded, expect=EXPECT_ANY)))
+            expiry: Write = journal_expiry(batch, self.selected.generation + 1)?
+            writes.append(Rc.new[Write](expiry))
+            start = end
+        writes.append(Rc.new(Write.create(
+            key=head_key, kind=KIND_VALUE, value=name.encode("utf-8"), expect=EXPECT_ANY,
+        )))
+        return Ok(None)
+
+    def head(self) -> Result[str, StoreError]:
+        """Read the selected journal's current batch address or its empty starting position."""
+        key = self.head_key()
+        match get(self.selected, key)?:
+            None => return Ok("")
+            Some(value) => return self.address(key, value)
+
+    def batch(self, head: str) -> Result[RecordChangeBatch, StoreError]:
+        """Authenticate one batch by both its store frame and its journal address."""
+        key = self.batch_key(head)
+        match get(self.selected, key)?:
+            None => return Err(failure(StoreFailure.Integrity, key, "journal batch is missing"))
+            Some(value) =>
+                if hexlify(sha256.digest(value)) != head:
+                    return Err(failure(StoreFailure.Integrity, key, "journal batch does not match its address"))
+                return decode_batch(key, value)
+
+    def address(self, key: str, value: bytes) -> Result[str, StoreError]:
+        """Admit a full lowercase SHA-256 journal address."""
+        if let Some(address) = decode_text(value):
+            if len(address) == 64:
+                for character in address:
+                    if character not in "0123456789abcdef":
+                        return Err(failure(StoreFailure.Integrity, key, "invalid journal address"))
+                return Ok(address)
+        return Err(failure(StoreFailure.Integrity, key, "invalid journal address"))
+
+    def head_key(self) -> str:
+        """Name the only mutable key in this collection's journal."""
+        return self.prefix + "head"
+
+    def batch_key(self, address: str) -> str:
+        """Name one immutable journal batch."""
+        return self.prefix + "batch\t" + address
+
+
+pub class RecordObservations:
+    """One view's observed key selections, coalesced before the store checks its writes."""
+
+    pub keys: set[str] = set()
+    collections: Dict[str, set[str]] = {}
+
+    pub def add(mut self, selections: Borrowed[list[RecordObservation]]) -> None:
+        """Combine scopes without copying any matching record payloads."""
+        for selection in selections:
+            if selection.collection not in self.collections:
+                self.collections[selection.collection] = set()
+            for key in selection.keys:
+                self.keys.add(key)
+                self.collections[selection.collection].add(key)
+
+    pub def journal_writes(
+        self, selected: Snapshot, prior: Borrowed[Dict[str, str]], entries: Borrowed[list[Entry]],
+    ) -> Result[list[Rc[Write]], StoreError]:
+        """
+        Derive journal rows from the exact frames being committed.
+        1. Collect the new revisions for changed, observed keys.
+        2. Append one nonempty batch per collection.
+        """
+        if len(self.keys) == 0:
+            return Ok([])
+        # 1. Reuse the staged locations. Index removals and tombstones have no next live revision.
+        mut revisions: Dict[str, Option[str]] = {}
+        for entry in entries:
+            if entry.key not in self.keys:
+                continue
+            if entry.key in revisions:
+                return Err(failure(StoreFailure.Conflict, entry.key, "one publication has multiple observed revisions"))
+            mut after: Option[str] = None
+            if let Some(location) = entry.location:
+                if not location.tombstone:
+                    after = Some(binding_revision(entry.key, location))
+            revisions[entry.key] = after
+        # 2. Reuse those hashes for each collection observing these keys.
+        mut writes: list[Rc[Write]] = []
+        for collection in sorted([name for name in self.collections.keys()]):
+            mut rows: list[RecordChange] = []
+            for key in sorted([item for item in self.collections[collection] if item in revisions]):
+                change = RecordChange(key=key, before=prior.get(key), after=revisions[key])
+                if change.before != change.after:
+                    rows.append(change)
+            if len(rows) > 0:
+                RecordJournal.open(selected, collection).append(rows, writes)?
+        return Ok(writes)
+
+
+def batch_end(rows: list[RecordChange], start: int) -> int:
+    """End the batch from `start` before it passes `JOURNAL_BATCH_ROWS` changes or `JOURNAL_BATCH_KEY_SCALARS`."""
+    mut end = start + 1
+    mut scalars = len(rows[start].key)
+    while end < len(rows) and end - start < JOURNAL_BATCH_ROWS:
+        scalars += len(rows[end].key)
+        if scalars > JOURNAL_BATCH_KEY_SCALARS:
+            break
+        end += 1
+    return end
+
+
+def journal_prefix(collection: str) -> str:
+    """Keep collection boundaries unambiguous in the store's key space."""
+    return JOURNAL_PREFIX + hexlify(collection.encode("utf-8")) + "\t"
+
+
+def journal_shape() -> StoreRow:
+    """Describe a batch published with an expiry entry in the same selection."""
+    return StoreRow.define(JOURNAL_SELECTOR, JOURNAL_SHAPE, [
+        ("previous", "string"), ("changes", "list<tuple<string,option<string>,option<string>>>"),
+    ])
+
+
+def change_value(change: RecordChange) -> Value:
+    """Encode one changed key with both of its typed optional revisions."""
+    return Value.Tuple([
+        Value.Text(change.key),
+        optional_text_cell(change.before),
+        optional_text_cell(change.after),
+    ])
+
+
+def decode_batch(key: str, data: bytes) -> Result[RecordChangeBatch, StoreError]:
+    """Restore a journal batch from its fixed shape and revalidate each state transition."""
+    fields = journal_shape().decode(key, data)?
+    if let Value.Text(previous) = fields[0]:
+        if let Value.List(entries) = fields[1]:
+            mut changes: list[RecordChange] = []
+            for entry in entries:
+                changes.append(decode_change(key, entry)?)
+            return Ok(RecordChangeBatch(previous=previous, rows=changes))
+    return Err(failure(StoreFailure.Integrity, key, "invalid journal batch"))
+
+
+def decode_change(key: str, value: Value) -> Result[RecordChange, StoreError]:
+    """Restore three matching positions, distinguishing an absent revision from an invalid cell."""
+    if let Value.Tuple(fields) = value:
+        if len(fields) == 3:
+            if let Value.Text(record) = fields[0]:
+                change = RecordChange(
+                    key=record, before=optional_text(key, fields[1])?, after=optional_text(key, fields[2])?,
+                )
+                _ = change.kind().map_err((error) => failure(StoreFailure.Integrity, key, error.detail))?
+                return Ok(change)
+    return Err(failure(StoreFailure.Integrity, key, "invalid journal change row"))

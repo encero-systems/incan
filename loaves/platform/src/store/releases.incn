@@ -77,8 +77,15 @@ pub def prepare_publication(latest: Snapshot, following: Snapshot) -> Result[Non
         return Ok(None)
     recover_releases(latest)?
     mut graph = ReleaseState.open(latest.root)?
-    mut previous = current_selections(latest)
-    mut next = current_selections(following)
+    migrating = latest.layout_protocol < GROUPED_LAYOUT_PROTOCOL
+    if migrating:
+        graph.initialize = not tracked(latest.root)
+    retain(following.root, graph, manifest_reference(following))?
+    update_backings(latest, following, graph, migrating)?
+    mut previous: dict[str, Selection] = {}
+    if migrating:
+        previous = current_selections(latest)
+    mut next: dict[str, Selection] = {}
     history_changes(latest, following, previous, next)?
     for name in next.keys():
         if name not in previous:
@@ -452,6 +459,17 @@ def add_selection(mut graph: ReleaseState, view: Snapshot) -> Result[None, Store
     key = selection_key(view)
     if let Some(item) = graph.reference(key)?:
         graph.set_reference(key, Some(Reference(count=item.count + 1, edges=item.edges)))
+        return Ok(None)
+    if view.layout_protocol >= GROUPED_LAYOUT_PROTOCOL:
+        manifest = manifest_reference(view)
+        retain(view.root, graph, manifest)?
+        backing = backing_roots(view)
+        mut edges = [manifest]
+        if not backing.empty():
+            group = "r:" + backing.identity()
+            retain_group(view.root, graph, group, backing)?
+            edges.append(group)
+        graph.set_reference(key, Some(Reference(count=1, edges=edges)))
         return Ok(None)
     mut edges = [f"m:{view.generation}.{view.digest[:16]}"]
     edges.extend(backing_roots(view).edges())
