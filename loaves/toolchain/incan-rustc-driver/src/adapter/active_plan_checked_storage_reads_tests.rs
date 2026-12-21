@@ -183,7 +183,7 @@ def looped(table: dict[str, list[str]], keys: list[str]) -> int:
 
 def paired(table: dict[int, tuple[str, int]], key: int) -> int:
     match table.get(key):
-        Some(pair) => return pair[1] + 4
+        Some(pair) => return pair[1] + len(pair[0])
         None => return -1
 
 def missing(mut table: dict[str, int], names: dict[str, str], key: str) -> int:
@@ -352,6 +352,64 @@ fn a_list_that_is_handed_on_is_not_copied() -> Result<(), Box<dyn std::error::Er
             ("keyed", 1, 0),
             ("callers", 1, 0),
             ("part", 1, 1),
+        ],
+    )
+}
+
+/// Frames that read a text of a tuple they are lent.
+const TUPLE_TEXTS: &str = r#"
+model Labeled:
+    pub pair: tuple[str, int]
+
+def measured(pair: tuple[str, int]) -> int:
+    return len(pair[0]) + pair[1]
+
+def compared(pair: tuple[str, int], other: str) -> bool:
+    return pair[0] == other
+
+def nested(pair: tuple[tuple[str, int], str]) -> int:
+    return len(pair[0][0]) + len(pair[1])
+
+def looped(pairs: list[tuple[str, list[str]]]) -> int:
+    mut total = 0
+    for pair in pairs:
+        total += len(pair[0]) + len(pair[1])
+    return total
+
+def labeled(item: Labeled) -> int:
+    return len(item.pair[0])
+
+def shown(pair: tuple[str, int]) -> str:
+    return f"{pair[0]}!"
+
+def kept(pair: tuple[str, int]) -> str:
+    return pair[0]
+
+def main() -> int:
+    pair = ("one", 2)
+    assert measured(pair) == 5 and compared(pair, "one") and not compared(pair, "two")
+    assert nested((pair, "four")) == 7
+    assert looped([("a", ["b"]), ("cd", [])]) == 4
+    assert labeled(Labeled(pair=pair)) == 3
+    assert shown(pair) == "one!" and kept(pair) == "one"
+    return 0
+"#;
+
+/// A frame reads a text of a tuple in place. The controls answer with a text of their own: one they return, and one
+/// they format, which also takes a text of its own for each text that it formats.
+#[test]
+fn a_text_of_a_tuple_is_read_in_place() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(TUPLE_TEXTS, "lent-tuple-texts")?;
+    assert_owned_answers(
+        TUPLE_TEXTS,
+        &[
+            ("measured", 1, 0),
+            ("compared", 1, 0),
+            ("nested", 1, 0),
+            ("looped", 1, 0),
+            ("labeled", 1, 0),
+            ("shown", 1, 2),
+            ("kept", 1, 1),
         ],
     )
 }

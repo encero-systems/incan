@@ -735,6 +735,27 @@ def fielded(value: Held) -> Handler:
     return Handler(run=() => reads(value))
 "#;
 
+/// A text that a lent tuple holds is read in place, at any depth and also when the tuple is a loop item.
+#[test]
+fn a_text_of_a_lent_tuple_is_lent() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+def nested(pair: tuple[tuple[str, int], str], other: str) -> bool:
+    return len(pair[0][0]) == len(pair[1]) and pair[1] == other
+
+def looped(pairs: list[tuple[str, int]]) -> int:
+    mut total = 0
+    for pair in pairs:
+        total += len(pair[0]) + pair[1]
+    return total
+"#;
+    let module = settled(source)?;
+    for name in ["nested", "looped"] {
+        let body = body(&module, name)?;
+        assert_eq!(copies(body), 0, "{}", body.render_snapshot());
+    }
+    Ok(())
+}
+
 /// Whether each dictionary lookup of a body, in order, answers with a loan of the value it finds.
 fn lent_lookups(body: &bir::Body) -> Vec<bool> {
     let mut lent = Vec::new();

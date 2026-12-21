@@ -1,0 +1,54 @@
+# behavior: a text or a list inside a tuple can be measured, compared, shown and looped over while the tuple stays whole, and a text that is returned is one of its own (RFC 164)
+# expect-stdout:
+#   5
+#   true
+#   7
+#   4
+#   one: 2
+#   one!
+#   one 2
+#   8
+
+model Labeled:
+    pub pair: tuple[str, int]
+
+
+def measured(pair: tuple[str, int]) -> int:
+    return len(pair[0]) + pair[1]
+
+
+def compared(pair: tuple[str, int], other: str) -> bool:
+    return pair[0] == other
+
+
+def nested(pair: tuple[tuple[str, int], str]) -> int:
+    return len(pair[0][0]) + len(pair[1])
+
+
+def looped(pairs: list[tuple[str, list[str]]]) -> int:
+    mut total = 0
+    for pair in pairs:
+        total += len(pair[0]) + len(pair[1])
+    return total
+
+
+def kept(pair: tuple[str, int]) -> str:
+    return pair[0]
+
+
+def found(table: dict[str, tuple[str, int]], key: str) -> int:
+    match table.get(key):
+        Some(pair) => return len(pair[0]) + pair[1]
+        None => return 0
+
+
+def main() -> None:
+    item = Labeled(pair=("one", 2))
+    println(measured(item.pair))
+    println(compared(item.pair, "one"))
+    println(nested((item.pair, "four")))
+    println(looped([("a", ["b"]), ("cd", [])]))
+    println(f"{item.pair[0]}: {item.pair[1]}")
+    println(kept(item.pair) + "!")
+    println(f"{item.pair[0]} {item.pair[1]}")
+    println(found({"k": ("three", 3)}, "k"))
