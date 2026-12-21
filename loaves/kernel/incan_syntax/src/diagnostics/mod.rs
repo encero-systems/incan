@@ -19,7 +19,7 @@ pub use base::{
 pub use catalog::{errors, lints};
 pub use miette::IncanDiagnostic;
 pub use stable::{
-    DIAGNOSTIC_SCHEMA_VERSION, DiagnosticCatalogEntry, DiagnosticOrigin, DiagnosticPhase, DiagnosticRelatedDeclaration,
-    DiagnosticRelatedSpan, SourcePositionIndex, StableDiagnostic, catalog_entries, code_for_error, explain,
-    phase_for_typecheck_span, position_for_offset, stable_diagnostic,
+    CONSTRAINED_SCALAR_VALUE_CODE, DIAGNOSTIC_SCHEMA_VERSION, DiagnosticCatalogEntry, DiagnosticOrigin,
+    DiagnosticPhase, DiagnosticRelatedDeclaration, DiagnosticRelatedSpan, SourcePositionIndex, StableDiagnostic,
+    catalog_entries, code_for_error, explain, phase_for_typecheck_span, position_for_offset, stable_diagnostic,
 };

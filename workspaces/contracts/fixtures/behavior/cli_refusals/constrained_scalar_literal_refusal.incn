@@ -1,0 +1,16 @@
+# behavior: a literal that fails a constrained scalar's bound reports the conversion diagnostic even when another overload exists (#1033)
+# expect-diagnostic: INCAN-T0149
+
+type Positive = int[gt=0]
+
+
+def charge(value: str) -> None:
+    println(value)
+
+
+def charge(value: Positive) -> None:
+    println(value.0)
+
+
+def main() -> None:
+    charge(-10)

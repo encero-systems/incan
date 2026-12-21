@@ -29,7 +29,7 @@ impl TypeChecker {
     ///
     /// Returning no spelling for an alias-free annotation preserves the existing registry-owned diagnostic names.
     /// The normalized [`ResolvedType`] remains the sole semantic type in either case.
-    pub(super) fn alias_surface_type_name(&self, ty: &Type) -> Option<String> {
+    pub(crate) fn alias_surface_type_name(&self, ty: &Type) -> Option<String> {
         self.source_type_contains_alias(ty).then(|| ty.to_string())
     }
 

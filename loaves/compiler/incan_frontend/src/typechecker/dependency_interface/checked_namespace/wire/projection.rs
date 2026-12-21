@@ -122,6 +122,7 @@ model_with_empty! { ApiFunction {
     params: 0xa20b52fae57c,
     return_type: 0x407ddf95ec74,
     is_async: 0x4e13cb86ec33,
+    return_surface_type_name: 0x3dc821695571,
     ; result_dependency: 0x9045aed7e19c,
 } }
 
@@ -143,6 +144,7 @@ model_with_empty! { ApiMethod {
     is_async: 0x4e13cb86ec33,
     has_body: 0x44aa6cc35675,
     made_private: 0x745f562ac40d,
+    return_surface_type_name: 0x3dc821695571,
     ; read_decorators: 0xdd455b3cb6fd,
 } }
 
@@ -227,6 +229,7 @@ model! { ApiTypeAlias {
     name: 0x82a3537ff0db,
     anchor: 0x79bfb0e2ba76,
     type_alias: 0x28fcea907b58,
+    target_surface_type_name: 0xb920e37e0ffb,
 } }
 
 model! { CanonicalIdentityExport {
@@ -527,6 +530,10 @@ sum! { NewtypeConstraintKeyExport {
     Gt = 0x12b5d558bcfd,
     Le = 0xa2fbc754b9ee,
     Lt = 0xc28e01d09adf,
+    CheckGe = 0xf3e666378dbc,
+    CheckGt = 0xb6ab66b3bfdc,
+    CheckLe = 0x37f04a14ff77,
+    CheckLt = 0xcd6c30306837,
 } }
 
 model! { NominalTypeOriginExport {

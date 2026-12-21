@@ -340,6 +340,13 @@ impl TypeChecker {
     /// its target. A canonical physical module path can also select that exact published declaration without
     /// requiring a consumer import. An unowned module or a non-trait member grants no adoption.
     pub(super) fn package_trait_declaration(&self, module_path: &[String], name: &str) -> Option<CanonicalSymbolId> {
+        self.package_declaration(module_path, name)
+            .filter(|identity| identity.kind == SemanticSourceTargetKind::Trait)
+    }
+
+    /// Return the checked identity of any declaration an admitted package or standard module publishes at
+    /// `module_path`, as its identity graph names it; an alias export retains its target.
+    pub(super) fn package_declaration(&self, module_path: &[String], name: &str) -> Option<CanonicalSymbolId> {
         let (manifest, rest) = match module_path {
             [root, library, rest @ ..] if root == PUBLIC_LIBRARY_NAMESPACE => (self.loaves.manifest(library)?, rest),
             [root, rest @ ..] if root == "std" => (self.loaves.owner_of(module_path)?.artifact.manifest.as_ref(), rest),
@@ -367,7 +374,6 @@ impl TypeChecker {
                         .filter(|identity| identity.declaration_name == name)
                     })
             })
-            .filter(|identity| identity.kind == SemanticSourceTargetKind::Trait)
     }
 
     /// Return the checked identity of the `pub::` package trait an adoption names, from the package module and the

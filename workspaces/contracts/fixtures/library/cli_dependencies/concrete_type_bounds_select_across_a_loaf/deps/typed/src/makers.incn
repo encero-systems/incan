@@ -1,0 +1,18 @@
+"""Overloads whose concrete type bounds map a type argument to its result."""
+
+from kinds import Schema, UserId
+
+
+pub def make[T with int]() -> int:
+    return 10
+
+
+pub def make[T with Schema]() -> Schema:
+    return Schema(name="made")
+
+
+pub def make[T with UserId]() -> str:
+    return "made user id"
+
+
+pub safe_make = alias make

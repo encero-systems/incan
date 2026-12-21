@@ -124,10 +124,10 @@ pub use types::{
     change_through_closure_capture, collection_annotation_requires_type_arguments,
     collection_literal_has_no_one_member, concrete_method_requires_body, conflicting_interop_edge,
     conflicting_method_overload, conflicting_type_argument_bindings, const_reassignment_suggests_static,
-    continue_outside_loop, cross_trait_method_collision, decorator_factory_not_callable, decorator_not_callable,
-    decorator_result_not_callable, decorator_type_argument_not_supported, derive_module_missing_derives,
-    derive_wrong_kind, description_not_supported_on_class, direct_recursive_class_field, duplicate_alias,
-    duplicate_binding, duplicate_call_argument, duplicate_constructor_field, duplicate_definition,
+    constrained_scalar_value, continue_outside_loop, cross_trait_method_collision, decorator_factory_not_callable,
+    decorator_not_callable, decorator_result_not_callable, decorator_type_argument_not_supported,
+    derive_module_missing_derives, derive_wrong_kind, description_not_supported_on_class, direct_recursive_class_field,
+    duplicate_alias, duplicate_binding, duplicate_call_argument, duplicate_constructor_field, duplicate_definition,
     duplicate_field_in_call, duplicate_interop_edge, duplicate_pattern_field, duplicate_rest_parameter,
     duplicate_trait_instantiation, duplicate_trait_requires_field, duplicate_type_token_overload,
     element_has_no_printed_form, empty_alias, empty_field_rename, field_rename_claimed_twice,
@@ -199,4 +199,4 @@ pub use types::{
     writable_binding_of_read_only_place, yield_outside_generator,
 };
 pub use types::{bare_generic_parent_arity, inherited_field_redeclaration, inherited_receiver_requires_parent};
-pub use types::{binding_without_type, expression_without_type};
+pub use types::{binding_without_type, expression_without_type, trait_used_as_type_argument};

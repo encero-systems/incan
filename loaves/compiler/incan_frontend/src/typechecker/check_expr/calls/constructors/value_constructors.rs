@@ -356,6 +356,15 @@ impl TypeChecker {
             ));
             return ResolvedType::Unknown;
         }
+        if newtype
+            .constraints
+            .first()
+            .is_some_and(|constraint| constraint.check_known_values)
+            && let Some(owner) = self.checked_nominal_type_identities().get(type_name)
+        {
+            let owner = owner.clone();
+            self.check_known_scalar_constraints(&newtype.constraints, Some(&owner), value);
+        }
         let mut arguments = Vec::with_capacity(parameters.len());
         for parameter in parameters {
             let Some(argument) = bindings.get(parameter).filter(|ty| self.factory_type_is_bound(ty)) else {

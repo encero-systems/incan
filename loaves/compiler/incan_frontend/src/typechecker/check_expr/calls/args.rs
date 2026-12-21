@@ -23,6 +23,13 @@ enum CallArgumentCompatibility {
     CheckedCIntegerBridge,
 }
 
+/// Evidence contributed by one bound value after checking it against its parameter.
+enum CallArgumentAdjustment {
+    None,
+    ExclusiveLend,
+    ConstrainedScalarConversion,
+}
+
 /// Call-wide facts shared by each argument binding under one compatibility rule.
 ///
 /// Keeping these facts together makes the selected compatibility rule explicit without widening the internal
@@ -120,6 +127,8 @@ struct CallArgumentBindings<'params, 'args, 'call> {
     exclusive_lends: Vec<Span>,
     /// Spans of every argument bound to an exclusive reference parameter, owned or already a reference.
     exclusive_slots: Vec<Span>,
+    /// Whether a bound argument required a constrained scalar conversion for overload selection.
+    constrained_scalar_conversion: bool,
 }
 
 impl<'params, 'args, 'call> CallArgumentBindings<'params, 'args, 'call> {
@@ -139,6 +148,7 @@ impl<'params, 'args, 'call> CallArgumentBindings<'params, 'args, 'call> {
             context,
             exclusive_lends: Vec::new(),
             exclusive_slots: Vec::new(),
+            constrained_scalar_conversion: false,
         }
     }
 
@@ -171,17 +181,19 @@ impl<'params, 'args, 'call> CallArgumentBindings<'params, 'args, 'call> {
                 return;
             }
         }
-        let lends = checker.emit_arg_type_mismatch_if_needed(
+        match checker.emit_arg_type_mismatch_if_needed(
             self.context.callee,
             param.name(),
             &param.ty,
             param.surface_type_name.as_deref(),
             actual,
             span,
+            expression,
             self.context.compatibility,
-        );
-        if lends {
-            self.exclusive_lends.push(span);
+        ) {
+            CallArgumentAdjustment::None => {}
+            CallArgumentAdjustment::ExclusiveLend => self.exclusive_lends.push(span),
+            CallArgumentAdjustment::ConstrainedScalarConversion => self.constrained_scalar_conversion = true,
         }
         if matches!(param.ty, ResolvedType::RefMut(_)) {
             self.exclusive_slots.push(span);
@@ -281,6 +293,7 @@ impl<'params, 'args, 'call> CallArgumentBindings<'params, 'args, 'call> {
                 expected_display.as_deref(),
                 actual,
                 expr.span,
+                Some(expr),
                 self.context.compatibility,
             );
         } else {
@@ -344,6 +357,7 @@ impl<'params, 'args, 'call> CallArgumentBindings<'params, 'args, 'call> {
                 expected_display.as_deref(),
                 actual,
                 expr.span,
+                Some(expr),
                 self.context.compatibility,
             );
         } else {
@@ -738,7 +752,8 @@ impl TypeChecker {
         self.validate_declared_callable_arg_bindings((callee, None), params, args, arg_types, type_bindings, call_span);
     }
 
-    /// Validate argument storage with the exact selected declaration's call-only parameter evidence.
+    /// Validate argument storage with the selected declaration's call-only parameter evidence. Return whether any
+    /// bound value needed a constrained scalar conversion.
     pub(in crate::typechecker) fn validate_declared_callable_arg_bindings(
         &mut self,
         (callee, declaration): (&str, Option<&CanonicalSymbolId>),
@@ -768,7 +783,7 @@ impl TypeChecker {
         arg_types: &[ResolvedType],
         type_bindings: &mut std::collections::HashMap<String, ResolvedType>,
         call_span: Span,
-    ) {
+    ) -> bool {
         self.validate_callable_arg_bindings_with_compatibility(
             slots,
             args,
@@ -780,7 +795,7 @@ impl TypeChecker {
                 call_span,
                 compatibility: CallArgumentCompatibility::Ordinary,
             },
-        );
+        )
     }
 
     /// Validate a checked C call while admitting the bounded ordinary-integer bridge for exact ABI integers.
@@ -807,7 +822,7 @@ impl TypeChecker {
         );
     }
 
-    /// Validate call arguments against callable parameters under one explicitly selected compatibility rule.
+    /// Validate the arguments under one compatibility rule and retain their constrained scalar ranking evidence.
     fn validate_callable_arg_bindings_with_compatibility(
         &mut self,
         slots: &CallParameterSlots<'_>,
@@ -815,7 +830,7 @@ impl TypeChecker {
         arg_types: &[ResolvedType],
         type_bindings: &mut std::collections::HashMap<String, ResolvedType>,
         context: CallArgumentValidationContext<'_>,
-    ) {
+    ) -> bool {
         let context_callee = context.callee;
         let mut bindings = CallArgumentBindings::new(slots, type_bindings, context);
         for (arg, arg_ty) in args.iter().zip(arg_types.iter()) {
@@ -834,6 +849,7 @@ impl TypeChecker {
         }
         let lends = std::mem::take(&mut bindings.exclusive_lends);
         let exclusive_slots = std::mem::take(&mut bindings.exclusive_slots);
+        let constrained_scalar_conversion = bindings.constrained_scalar_conversion;
         bindings.finish(self);
         for arg in args {
             let argument = Self::call_arg_expr(arg);
@@ -848,11 +864,13 @@ impl TypeChecker {
                 self.note_native_borrow_body();
             }
         }
+        constrained_scalar_conversion
     }
 
     /// Validate a source call argument, retaining metadata-selected dereferences and owned target materialization at
     /// this boundary. An owned value at a shared parameter is borrowed by Body IR's retained parameter contract;
     /// assignment compatibility does not acquire these adjustments. RFC 017 coercions stay scoped to this span.
+    #[allow(clippy::too_many_arguments)] // A shaped unpack can supply a span without a source expression.
     fn emit_arg_type_mismatch_if_needed(
         &mut self,
         callee: &str,
@@ -861,11 +879,12 @@ impl TypeChecker {
         expected_display: Option<&str>,
         actual: &ResolvedType,
         span: Span,
+        expression: Option<&Spanned<Expr>>,
         compatibility: CallArgumentCompatibility,
-    ) -> bool {
+    ) -> CallArgumentAdjustment {
         // ---- Native argument adjustments ----
         if self.retain_argument_dereferences(actual, expected, span).is_some() {
-            return false;
+            return CallArgumentAdjustment::None;
         }
 
         // ---- Source compatibility ----
@@ -881,7 +900,7 @@ impl TypeChecker {
 
         // ---- Owned use of a borrowed value (RFC 164) ----
         if compatible && self.refuse_borrowed_value_without_clone(actual, expected, span) {
-            return false;
+            return CallArgumentAdjustment::None;
         }
 
         // ---- Boundary coercions and refusal ----
@@ -889,15 +908,25 @@ impl TypeChecker {
             && !(compatibility == CallArgumentCompatibility::CheckedCIntegerBridge
                 && Self::checked_c_integer_bridge_compatible(actual, expected))
         {
-            if self.record_validated_newtype_coercion_if_possible(actual, expected, span) {
-                return false;
+            if let Some(constrained_scalar) =
+                self.record_validated_newtype_argument_coercion(actual, expected, span, expression)
+            {
+                return if constrained_scalar {
+                    CallArgumentAdjustment::ConstrainedScalarConversion
+                } else {
+                    CallArgumentAdjustment::None
+                };
             }
             let (expected, actual) = self.diagnostic_argument_types(expected, actual, expected_display);
             self.errors.push(errors::call_argument_type_mismatch(
                 callee, parameter, &expected, &actual, span,
             ));
         }
-        lends
+        if lends {
+            CallArgumentAdjustment::ExclusiveLend
+        } else {
+            CallArgumentAdjustment::None
+        }
     }
 
     /// RFC 164: an owned place lent to a `&mut T` (`BorrowedMut[T]`) parameter needs the write access a write through

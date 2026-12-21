@@ -439,6 +439,14 @@ pub enum NewtypeConstraintKeyExport {
     Gt,
     Le,
     Lt,
+    /// Greater than or equal, with static validation of known inputs.
+    CheckGe,
+    /// Greater than, with static validation of known inputs.
+    CheckGt,
+    /// Less than or equal, with static validation of known inputs.
+    CheckLe,
+    /// Less than, with static validation of known inputs.
+    CheckLt,
 }
 
 /// One checked constrained-primitive predicate exported for package consumers.
@@ -452,11 +460,16 @@ pub struct NewtypeConstraintExport {
 impl NewtypeConstraintExport {
     /// Convert a checked frontend predicate into its stable manifest representation.
     pub fn from_checked(constraint: &NewtypePrimitiveConstraint) -> Self {
-        let key = match constraint.key {
-            crate::ast::TypeConstraintKey::Ge => NewtypeConstraintKeyExport::Ge,
-            crate::ast::TypeConstraintKey::Gt => NewtypeConstraintKeyExport::Gt,
-            crate::ast::TypeConstraintKey::Le => NewtypeConstraintKeyExport::Le,
-            crate::ast::TypeConstraintKey::Lt => NewtypeConstraintKeyExport::Lt,
+        use crate::ast::TypeConstraintKey::{Ge, Gt, Le, Lt};
+        let key = match (constraint.key, constraint.check_known_values) {
+            (Ge, false) => NewtypeConstraintKeyExport::Ge,
+            (Gt, false) => NewtypeConstraintKeyExport::Gt,
+            (Le, false) => NewtypeConstraintKeyExport::Le,
+            (Lt, false) => NewtypeConstraintKeyExport::Lt,
+            (Ge, true) => NewtypeConstraintKeyExport::CheckGe,
+            (Gt, true) => NewtypeConstraintKeyExport::CheckGt,
+            (Le, true) => NewtypeConstraintKeyExport::CheckLe,
+            (Lt, true) => NewtypeConstraintKeyExport::CheckLt,
         };
         Self {
             key,
@@ -467,16 +480,22 @@ impl NewtypeConstraintExport {
 
     /// Reconstruct the checked frontend predicate represented by this manifest entry.
     pub fn to_checked(&self) -> NewtypePrimitiveConstraint {
-        let key = match self.key {
-            NewtypeConstraintKeyExport::Ge => crate::ast::TypeConstraintKey::Ge,
-            NewtypeConstraintKeyExport::Gt => crate::ast::TypeConstraintKey::Gt,
-            NewtypeConstraintKeyExport::Le => crate::ast::TypeConstraintKey::Le,
-            NewtypeConstraintKeyExport::Lt => crate::ast::TypeConstraintKey::Lt,
+        use crate::ast::TypeConstraintKey::{Ge, Gt, Le, Lt};
+        let (key, check_known_values) = match self.key {
+            NewtypeConstraintKeyExport::Ge => (Ge, false),
+            NewtypeConstraintKeyExport::Gt => (Gt, false),
+            NewtypeConstraintKeyExport::Le => (Le, false),
+            NewtypeConstraintKeyExport::Lt => (Lt, false),
+            NewtypeConstraintKeyExport::CheckGe => (Ge, true),
+            NewtypeConstraintKeyExport::CheckGt => (Gt, true),
+            NewtypeConstraintKeyExport::CheckLe => (Le, true),
+            NewtypeConstraintKeyExport::CheckLt => (Lt, true),
         };
         NewtypePrimitiveConstraint {
             key,
             value: self.value,
             repr: self.repr.clone(),
+            check_known_values,
         }
     }
 }
