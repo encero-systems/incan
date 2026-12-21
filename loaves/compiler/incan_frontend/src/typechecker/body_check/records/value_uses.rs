@@ -69,6 +69,7 @@ fn value_use_fields(
             }
             .into(),
         );
+        fields.push(input_flow::access_name(access.access).into());
     }
     match &value_use.result_map_err {
         Some(map_err) => fields.extend([
@@ -105,7 +106,7 @@ pub(super) fn restore_pattern_reads(reader: &mut Reader<'_>, graph: &mut Graph) 
     Ok(())
 }
 
-/// Give the graph back its value classifications. Each access takes its place, effect and loan from its node.
+/// Give the graph back its value classifications. Each access takes its place and loan from its node.
 pub(super) fn restore(reader: &mut Reader<'_>, graph: &mut Graph) -> Result<(), NodeBindingError> {
     if !graph.value_uses.is_empty() {
         return Err(NodeBindingError::MissingNode);
@@ -156,11 +157,12 @@ fn restore_access(reader: &mut Reader<'_>, graph: &Graph) -> Result<ValueUseAcce
         "match-payload" => ValueUseRole::MatchPayload,
         _ => return Err(NodeBindingError::MissingNode),
     };
+    let access = reader.access()?;
     match graph.nodes.get(node).map(|node| &node.event) {
-        Some(Event::Access { place, access, through }) => Ok(ValueUseAccess {
+        Some(Event::Access { place, through, .. }) => Ok(ValueUseAccess {
             node,
             place: place.clone(),
-            access: *access,
+            access,
             through: *through,
             role,
         }),

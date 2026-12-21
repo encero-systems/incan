@@ -840,13 +840,7 @@ fn restore(
         previous = Some(row);
         rebound
             .field(checker, current, positions, header, row)
-            .map_err(|error| {
-                if error == NodeBindingError::MissingNode {
-                    NodeBindingError::InvalidField(format!("family={} node={} selector={}", row[0], row[1], row[2]))
-                } else {
-                    error
-                }
-            })?;
+            .map_err(|error| name_unbound_row(error, row))?;
     }
     restore_reflections(positions, &mut rebound.local, &fields.reflections)?;
     if rebound.shadowed_modes != positions.nodes.shadowed_modes() {
@@ -864,6 +858,17 @@ fn restore(
     }
     function_calls::restore(positions, &mut rebound.local)?;
     rebound.finish(&header[3])
+}
+
+/// Name the row whose value nothing in this check binds, with its values.
+fn name_unbound_row(error: NodeBindingError, row: &[String]) -> NodeBindingError {
+    if error != NodeBindingError::MissingNode {
+        return error;
+    }
+    let (family, node, selector, values) = (&row[0], &row[1], &row[2], row[3..].join(" "));
+    NodeBindingError::InvalidField(format!(
+        "family={family} node={node} selector={selector} values={values}"
+    ))
 }
 
 /// Decode a pending owner through the current positions before mutating settlement state.
@@ -917,13 +922,7 @@ fn restore_pending(
             &mut restored.record_identities,
             row,
         )
-        .map_err(|error| {
-            if error == NodeBindingError::MissingNode {
-                NodeBindingError::InvalidField(format!("family={} node={} selector={}", row[0], row[1], row[2]))
-            } else {
-                error
-            }
-        })?;
+        .map_err(|error| name_unbound_row(error, row))?;
     }
     if !pending {
         return Err(NodeBindingError::InvalidField("missing pending status".into()));
@@ -1274,6 +1273,15 @@ fn restored_identity(
             .cloned()
             .ok_or(error)
     })
+}
+
+/// The builtin type's method a key names, while the compiler's registry still holds it.
+fn registry_method(key: &str) -> Option<CanonicalSymbolId> {
+    let (owner, member) = key.strip_prefix("member/method:builtin::")?.split_once('.')?;
+    let builtin = incan_lang::lang::builtins::method_from_parts(owner, member)?;
+    let identity = crate::symbols::canonical_builtin_member_identity(builtin.owner(), builtin.member());
+    let stable = StableDeclarationId::from_canonical(&identity, None, None)?;
+    (stable.render_compact() == key).then_some(identity)
 }
 
 /// Admit a registry-validated builtin method identity for reference fields that follow it in canonical order.

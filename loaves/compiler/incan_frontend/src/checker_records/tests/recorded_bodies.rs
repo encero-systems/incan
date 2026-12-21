@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::{TypeChecker, program, provider_index, selected_graph_record};
+use super::{TypeChecker, installed_provider, program, selected_graph_record};
 use crate::ast::Program;
 use crate::checker_records::checked_graph_record_outputs;
 use crate::checker_records::{CheckedOwnerRecordFields, CheckedOwnerRecordOutput, GraphBodyRecords};
@@ -98,6 +98,11 @@ pub def size(text: str) -> int:
 
 pub def label(text: str) -> Label:
     return Label(text=text)
+
+pub def read(text: str) -> Result[Label, str]:
+    if text == "":
+        return Err("empty")
+    return Ok(Label(text=text))
 "#;
 
 const FORMS: &[Form] = &[
@@ -172,6 +177,18 @@ const FORMS: &[Form] = &[
     Form {
         name: "one of a class's overloaded methods",
         source: "from shapes import Buffer\n\ndef use(mut buffer: Buffer) -> int:\n    buffer.write(1)\n    buffer.write(\"one\")\n    return len(buffer.text)\n",
+    },
+    Form {
+        name: "a value a constructor takes from a local that a match reads",
+        source: "model Request:\n    name: str\n    rest: list[str]\n\ndef use(texts: list[str]) -> Option[Request]:\n    mut found: Option[str] = None\n    mut rest: list[str] = []\n    mut index = 0\n    while index < len(texts):\n        text = texts[index]\n        if text != \"--\":\n            rest.append(text)\n            index += 1\n            continue\n        found = Some(texts[index + 1])\n        index += 2\n    match found:\n        None => return None\n        Some(name) => return Some(Request(name=name, rest=rest))\n",
+    },
+    Form {
+        name: "a builtin type's method that takes a closure",
+        source: "from shapes import Label, read\n\ndef use(seed: Borrowed[int], proof: Owned[int] = 0) -> Result[Label, str]:\n    found = read(\"text\").map_err((reason) => reason + \"!\")?\n    return Ok(found)\n",
+    },
+    Form {
+        name: "a Rust type whose last argument the source leaves out",
+        source: "from rust::demo import Held, hold\n\ndef use() -> None:\n    held = hold()\n",
     },
     Form {
         name: "a guarded match on a borrowed value",
@@ -250,10 +267,9 @@ const CHANGES: &[Change] = &[
     },
 ];
 
-/// The Rust items the cases import: `demo::start<F: Fn() -> i64 + Send>(run: F)`, and a `demo::Message` whose
-/// `header` is a `demo::Header` with a `name`.
+/// The Rust items the cases import: `demo::start<F: Fn() -> i64 + Send>(run: F)`, a `demo::Message` whose `header` is
+/// a `demo::Header` with a `name`, and `demo::hold() -> demo::Held<i64>` for a `demo::Held<T, A = std::alloc::Global>`.
 fn rust_facts() -> BTreeMap<String, RustItemMetadata> {
-    let path = "demo::start";
     let callable = RustTraitBound {
         self_type: "F".into(),
         path: "core::ops::Fn".into(),
@@ -281,40 +297,53 @@ fn rust_facts() -> BTreeMap<String, RustItemMetadata> {
         is_async: false,
         is_unsafe: false,
     };
-    let item = RustItemMetadata {
-        canonical_path: path.into(),
-        definition_path: None,
-        visibility: RustVisibility::Public,
-        kind: RustItemKind::Function(signature),
+    let hold = RustFunctionSig {
+        receiver_contract: None,
+        type_params: Vec::new(),
+        bounds: Vec::new(),
+        params: Vec::new(),
+        return_type: "demo::Held<i64>".into(),
+        is_async: false,
+        is_unsafe: false,
     };
-    let record = |path: &str, field: &str, ty: &str, shape| RustItemMetadata {
-        canonical_path: path.into(),
-        definition_path: None,
-        visibility: RustVisibility::Public,
-        kind: RustItemKind::Type(RustTypeInfo {
+    let record = |field: &str, ty: &str, shape| {
+        RustItemKind::Type(RustTypeInfo {
             fields: vec![RustFieldInfo {
                 name: field.into(),
                 type_display: ty.into(),
                 type_shape: shape,
             }],
             ..RustTypeInfo::default()
-        }),
+        })
     };
     let header = RustTypeShape::RustPath {
         path: "demo::Header".into(),
         args: Vec::new(),
     };
-    BTreeMap::from([
-        (path.into(), item),
-        (
-            "demo::Message".into(),
-            record("demo::Message", "header", "demo::Header", header),
-        ),
-        (
-            "demo::Header".into(),
-            record("demo::Header", "name", "String", RustTypeShape::Str),
-        ),
-    ])
+    let held = RustItemKind::Type(RustTypeInfo {
+        type_params: vec!["T".into(), "A".into()],
+        type_param_defaults: vec![None, Some("std::alloc::Global".into())],
+        ..RustTypeInfo::default()
+    });
+    [
+        ("demo::start", RustItemKind::Function(signature)),
+        ("demo::hold", RustItemKind::Function(hold)),
+        ("demo::Message", record("header", "demo::Header", header)),
+        ("demo::Header", record("name", "String", RustTypeShape::Str)),
+        ("demo::Held", held),
+        ("std::alloc::Global", RustItemKind::Type(RustTypeInfo::default())),
+    ]
+    .into_iter()
+    .map(|(path, kind)| {
+        let item = RustItemMetadata {
+            canonical_path: path.into(),
+            definition_path: None,
+            visibility: RustVisibility::Public,
+            kind,
+        };
+        (path.to_owned(), item)
+    })
+    .collect()
 }
 
 /// Check `source` against `provider`, restoring `records` for the bodies they name.
@@ -330,7 +359,7 @@ fn checked(
     if route == Route::Package {
         let source = source.replace("from shapes import", "from pub::provider import");
         let consumer = program(&source.replace("import shapes\n", "import pub::provider as shapes\n"))?;
-        let (mut loaves, package) = provider_index(provider)?;
+        let (mut loaves, package, _) = installed_provider("demo/provider", provider)?;
         let index = Arc::get_mut(&mut loaves).ok_or("the provider's index has another owner")?;
         index.add_rust_facts(&BTreeSet::new(), rust_facts());
         checker.set_loaves(loaves);

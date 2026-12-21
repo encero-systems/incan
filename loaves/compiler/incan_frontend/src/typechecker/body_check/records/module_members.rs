@@ -90,6 +90,8 @@ impl TypeChecker {
 }
 
 /// Whether a key names a declaration of a source module or package: no member, no local, and nothing Rust or built in.
+/// A member's kind names its namespace, as in `member/field`; a package's name can hold a slash as well.
 fn names_module_declaration(key: &str) -> bool {
-    !key.contains('/') && !key.contains("#in(") && !key.contains(":rust::") && !key.contains(":builtin::")
+    let member = key.split_once(':').is_none_or(|(kind, _)| kind.contains('/'));
+    !member && !key.contains("#in(") && !key.contains(":rust::") && !key.contains(":builtin::")
 }

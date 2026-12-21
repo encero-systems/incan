@@ -11,9 +11,7 @@ impl TypeChecker {
     /// must contribute payload identities at the same structural positions that storage publication retains.
     pub fn record_expr_type(&mut self, span: Span, ty: ResolvedType) {
         self.retain_task_join_carrier(&ty);
-        let mut identities = std::collections::BTreeMap::new();
-        let storage = self.rust_storage_resolved(&ty, &self.native_call_type_parameters());
-        self.collect_expression_type_identities(&storage, &mut Vec::new(), &mut identities);
+        let identities = self.expression_type_identities(&ty);
         if identities.is_empty() {
             self.type_info.expressions.expression_type_identities.remove(&span);
         } else {
@@ -24,6 +22,18 @@ impl TypeChecker {
         }
         self.refuse_unbounded_nominal_expression_type(&ty, span);
         self.type_info.expressions.expr_types.insert(span, ty);
+    }
+
+    /// The identity of each component of `ty` in its native storage, which spells out the defaults a Rust generic
+    /// leaves unwritten.
+    pub(super) fn expression_type_identities(
+        &self,
+        ty: &ResolvedType,
+    ) -> std::collections::BTreeMap<Vec<usize>, CanonicalSymbolId> {
+        let mut identities = std::collections::BTreeMap::new();
+        let storage = self.rust_storage_resolved(ty, &self.native_call_type_parameters());
+        self.collect_expression_type_identities(&storage, &mut Vec::new(), &mut identities);
+        identities
     }
 
     /// Project named leaves through their checked module, provider or native binding. Structured native displays

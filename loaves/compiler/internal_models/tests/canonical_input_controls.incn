@@ -706,8 +706,9 @@ def type_answer_grammar(record: CheckedRecord) -> Result[None, str]:
 
 def value_use_grammar(record: CheckedRecord) -> Result[None, str]:
     """Value classifications and guarded reads name graph nodes; their type, use and source role are closed."""
-    mut values = ["1", "2", "read-anchor", "str", "read", "1", "4", "stored", "none", "scrutinee-anchor", "list", "int"]
-    values += ["move", "2", "7", "match-subject", "9", "match-payload", "some", "call-anchor", "closure-anchor"]
+    mut values = ["1", "2", "read-anchor", "str", "read", "1", "4", "stored", "read", "none"]
+    values += ["scrutinee-anchor", "list", "int", "move", "2", "7", "match-subject", "move", "9", "match-payload", "move"]
+    values += ["some", "call-anchor", "closure-anchor"]
     retained = CheckedRecord(
         profile=record.profile,
         owner=record.owner,
@@ -734,7 +735,8 @@ def value_use_grammar(record: CheckedRecord) -> Result[None, str]:
         ("pattern-reads", ["1", "2", "4", "binding"]),
         ("value-uses", ["2", "1", "anchor", "str", "read", "0", "none"]),
         ("value-uses", ["1", "1", "anchor", "str", "borrow", "0", "none"]),
-        ("value-uses", ["1", "1", "anchor", "str", "read", "1", "4", "elsewhere", "none"]),
+        ("value-uses", ["1", "1", "anchor", "str", "read", "1", "4", "elsewhere", "read", "none"]),
+        ("value-uses", ["1", "1", "anchor", "str", "read", "1", "4", "stored", "none"]),
         ("value-uses", ["1", "1", "anchor", "str", "call-result", "0", "some", "call-anchor"]),
         ("value-uses", ["1", "2", "same", "str", "read", "0", "none", "same", "str", "read", "0", "none"]),
     ]

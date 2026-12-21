@@ -6,7 +6,6 @@ use super::{
     read_number, read_parameters, read_type, read_type_identity_path, restore_identity_context, restored_identity,
     retain_builtin_method_identity, retain_registry_identity, rust_artifacts_generated, rust_members, span_of,
 };
-use crate::symbols::ResolvedType;
 
 /// The remaining typed fields of one local record row, after its kind, span and subkind.
 type Values<'row> = std::slice::Iter<'row, String>;
@@ -490,8 +489,9 @@ fn restore_rust_field_reference(
     Some(field)
 }
 
-/// Restore an unbound Rust item only at the decoded expression's exact type component. The current ABI must
-/// validate its identity. The root of a checked native call can also use the result item that the call witnessed.
+/// Restore an unbound Rust item only at the decoded expression's exact type component, in the native storage that
+/// checking gives the type. The current ABI must validate its identity. The root of a checked native call can also
+/// use the result item that the call witnessed.
 fn restore_native_expression_identity(
     checker: &TypeChecker,
     local: &BodyLocal,
@@ -516,22 +516,5 @@ fn restore_native_expression_identity(
     }
 
     let ty = local.expressions.expr_types.get(&span)?;
-    let leaf = path.iter().try_fold(ty, |ty, &component| match ty {
-        ResolvedType::Generic(_, arguments) | ResolvedType::Tuple(arguments) => arguments.get(component),
-        ResolvedType::Ref(inner)
-        | ResolvedType::RefMut(inner)
-        | ResolvedType::TypeToken(inner)
-        | ResolvedType::FrozenList(inner)
-        | ResolvedType::FrozenSet(inner)
-            if component == 0 =>
-        {
-            Some(inner.as_ref())
-        }
-        ResolvedType::FrozenDict(key, value) => [key.as_ref(), value.as_ref()].get(component).copied(),
-        _ => None,
-    })?;
-    let ResolvedType::RustPath(native) = leaf else {
-        return None;
-    };
-    checker.native_expression_leaf_identity(native).filter(agrees)
+    checker.expression_type_identities(ty).remove(path).filter(agrees)
 }

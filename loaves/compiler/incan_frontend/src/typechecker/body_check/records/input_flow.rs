@@ -380,6 +380,16 @@ fn invocation_fields(
     Ok(())
 }
 
+/// The recorded spelling of an event's effect on its place.
+pub(super) fn access_name(access: Access) -> &'static str {
+    match access {
+        Access::Read => "read",
+        Access::Write => "write",
+        Access::Move => "move",
+        Access::Replace => "replace",
+    }
+}
+
 /// Each flow node's event, successors and anchor.
 fn node_fields(
     positions: &Positions,
@@ -398,15 +408,7 @@ fn node_fields(
             } => {
                 fields.push("access".into());
                 place(positions, source, tuple_slots, fields)?;
-                fields.push(
-                    match access {
-                        Access::Read => "read",
-                        Access::Write => "write",
-                        Access::Move => "move",
-                        Access::Replace => "replace",
-                    }
-                    .into(),
-                );
+                fields.push(access_name(*access).into());
                 loan_option(*through, fields);
             }
         }
@@ -465,12 +467,30 @@ impl<'a> Reader<'a> {
     }
     /// Rebind a canonical declaration rather than recovering identity from its display name.
     pub fn identity(&mut self) -> Result<CanonicalSymbolId, NodeBindingError> {
-        self.positions.canonical(next(&mut self.values)?)
+        let key = next(&mut self.values)?;
+        self.bound(key)
+    }
+    /// The declaration a key names. A builtin type's method has no declaration to bind: the compiler's own registry
+    /// supplies it.
+    fn bound(&self, key: &str) -> Result<CanonicalSymbolId, NodeBindingError> {
+        self.positions
+            .canonical(key)
+            .or_else(|error| super::registry_method(key).ok_or(error))
     }
     /// Rebind a field a place goes through: a declared field, or the public field of a Rust type.
     fn field(&mut self) -> Result<CanonicalSymbolId, NodeBindingError> {
         let key = next(&mut self.values)?;
         rust_members::bound_field(self.positions.checker, key).map_or_else(|| self.positions.canonical(key), Ok)
+    }
+    /// Read the effect an event has on its place.
+    pub(super) fn access(&mut self) -> Result<Access, NodeBindingError> {
+        match self.token()? {
+            "read" => Ok(Access::Read),
+            "write" => Ok(Access::Write),
+            "move" => Ok(Access::Move),
+            "replace" => Ok(Access::Replace),
+            _ => Err(NodeBindingError::MissingNode),
+        }
     }
     /// Resolve a source anchor against current syntax, including expansion provenance.
     pub fn span(&mut self) -> Result<Span, NodeBindingError> {
@@ -696,11 +716,10 @@ impl<'a> Reader<'a> {
     }
     /// The callee of the invocation at `site`: a native call's Rust item, or a bound declaration.
     fn callee(&mut self, site: HirSourceSpan) -> Result<CanonicalSymbolId, NodeBindingError> {
-        let positions = self.positions;
-        let key = self.token()?;
+        let key = next(&mut self.values)?;
         match key.strip_prefix(NATIVE_CALLEE) {
             Some(path) => native_callee(path, site).ok_or(NodeBindingError::MissingNode),
-            None => positions.canonical(key),
+            None => self.bound(key),
         }
     }
     /// An invocation: its callee, receiver loan and arguments, then how its receiver is evaluated, the node that
@@ -794,13 +813,7 @@ impl<'a> Reader<'a> {
             "borrow" => Ok(Event::Borrow(LoanId(self.number()?))),
             "access" => Ok(Event::Access {
                 place: self.place()?,
-                access: match self.token()? {
-                    "read" => Access::Read,
-                    "write" => Access::Write,
-                    "move" => Access::Move,
-                    "replace" => Access::Replace,
-                    _ => return Err(NodeBindingError::MissingNode),
-                },
+                access: self.access()?,
                 through: self.loan_option()?,
             }),
             _ => Err(NodeBindingError::MissingNode),

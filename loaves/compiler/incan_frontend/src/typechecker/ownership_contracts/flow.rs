@@ -243,11 +243,16 @@ pub(in crate::typechecker) enum ValueUseKind {
 }
 
 /// Give a restored graph the classifications its record names, refusing one that no event of the graph implements.
+/// In an ordinary body the stores settle an event's access after its value is classified, so there the two are not
+/// compared, as [`analyze`] does not compare them either.
 pub(in crate::typechecker) fn restore_value_uses(
     graph: &mut Graph,
     value_uses: BTreeMap<HirSourceSpan, ValueUse>,
 ) -> Result<(), InvalidGraph> {
     graph.value_uses = value_uses;
+    if graph.ordinary_place_aliases {
+        return Ok(());
+    }
     validate_value_uses(graph)
 }
 

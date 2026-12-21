@@ -303,14 +303,16 @@ impl<'a> Reader<'a> {
         self.value_type()
     }
 
-    /// How one value uses its storage: its type, its effect, the nodes that carry it out with their source roles, and
-    /// the `map_err` call and callback that take a call's result.
+    /// How one value uses its storage: its type, its effect, the nodes that carry it out with their source roles and
+    /// the access each had when the value was classified, and the `map_err` call and callback that take a call's
+    /// result.
     fn value_use(&mut self) -> Checked<()> {
         self.value_type()?;
         self.tag(&["read", "move", "call-result"])?;
         for _ in 0..self.count()? {
             self.node()?;
             self.tag(&["stored", "match-subject", "match-payload"])?;
+            self.tag(&["read", "write", "move", "replace"])?;
         }
         if self.present()? {
             self.handle()?;
