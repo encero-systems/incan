@@ -95,8 +95,16 @@ def read_sequence(line: str) -> int:
 
 pub def registered(marker: Path) -> Result[list[str], str]:
     """The identities a registration names after its label, with or without a v2 operation order."""
+    _, identities = registration_entry(marker)?
+    return Ok(identities)
+
+
+pub def registration_entry(marker: Path) -> Result[tuple[str, list[str]], str]:
+    """A registration's label and the identities it names, from one read; a missing file has neither."""
     lines = registered_lines(marker)?
-    return Ok([line for line in lines[1:] if unit_identity_line(line)])
+    if len(lines) == 0:
+        return Ok(("", []))
+    return Ok((lines[0], [line for line in lines[1:] if unit_identity_line(line)]))
 
 
 pub def registered_lines(path: Path) -> Result[list[str], str]:

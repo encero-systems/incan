@@ -12,7 +12,7 @@ from std.tempfile import TemporaryDirectory
 from bakery import claim, fact_file, find, seal, staging
 from bakery_records import Fact
 from bakery_registration import Registration
-from unit_registration import registration_label
+from unit_registration import RUST_RECORDS_LABEL, TRANSIENT_RECORDS, registration_label
 from callable_products import rust_record_context, select_graph_rust_facts
 from compiler_rust_witnesses import RustWitnessValues, read_rust_witnesses, rust_replay_demand
 from core_process import CompilerOutput, capture_compiler
@@ -221,9 +221,9 @@ def prepare_rust_records(
         report = response.joinpath("lookup-witnesses.jsonl")
         write(asked, json_text(JsonValue.array([JsonValue.string(path) for path in paths]))?)?
         options.extend(["--rust-lookup-replay", asked.0, report.0])
-    mut mark = "selected-rust-records\t" + registration_label(unit)?
+    mut mark = RUST_RECORDS_LABEL + "\t" + registration_label(unit)?
     if transient:
-        mark += "\ttransient"
+        mark += "\t" + TRANSIENT_RECORDS
     selected = match produce:
         true => Some(obtain_rust_records(
             store, identity, mark, unit, toolchain, native_options, options, own, macros, macro_inputs, test_paths,
