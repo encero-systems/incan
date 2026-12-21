@@ -1,6 +1,6 @@
 """Double-ended and priority queues for `std.collections`."""
 
-from rust::incan_std_primitives::collections import list_get_mut
+from rust::incan_std_primitives::collections import list_get, list_get_mut
 from rust::incan_std_primitives::errors import raise_index_error, raise_list_pop_empty
 from rust::std::mem import take
 from loaf.collections._values import _SnapshotIterator
@@ -112,9 +112,14 @@ pub model Deque[T with (Clone, Eq)]:
         Returns:
             `true` when an equal value is present.
         """
+        # Each slot is borrowed and its value compared in place; reading it through `value_at()` would copy it.
         for position in range(self.size):
-            if self.value_at(position) == value:
-                return true
+            slot: Borrowed[Option[T]] = list_get(self.slots, self.slot_of(position))
+            match slot:
+                Some(stored) =>
+                    if stored == value:
+                        return true
+                None => pass
         return false
 
     pub def push_back(mut self, value: T) -> None:
