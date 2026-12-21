@@ -100,7 +100,7 @@ fn unreferenced(mut ty: &IncanType) -> &IncanType {
 }
 
 /// Whether a type names a type parameter that a call or an instance still closes.
-fn names_type_parameter(ty: &IncanType) -> bool {
+pub(super) fn names_type_parameter(ty: &IncanType) -> bool {
     match ty {
         IncanType::TypeVar(_) => true,
         IncanType::Generic { args, .. } | IncanType::Tuple(args) => args.iter().any(names_type_parameter),

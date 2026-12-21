@@ -1,0 +1,113 @@
+# behavior: a payload handed on for the last time moves out of its Result or Option, also when Rust cannot clone it
+# expect-stdout:
+#   method error late
+#   mapped error late
+#   mapped error value
+#   chained error value
+#   heard late
+#   recovered error late
+#   filled error slot
+#   held held
+#   text TEXT
+
+"""Hand a Rust error, which has no clone, on from every place that takes a Result or an Option apart."""
+
+
+from rust::std::io import Error
+
+
+@derive(Clone)
+model Held:
+    pub name: str
+
+
+def through_method(result: Result[int, Error]) -> Result[int, str]:
+    """Take the error out with the built-in method, from an input this function reads last."""
+    return result.map_err((error) => f"method {told(error)}")
+
+
+def map_error[T, E, F](result: Result[T, E], f: Callable[(E) -> F]) -> Result[T, F]:
+    """Transform the error."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(f(error))
+
+
+def map_value[T, E, F](result: Result[T, E], f: Callable[(T) -> F]) -> Result[F, E]:
+    """Transform the value."""
+    match result:
+        Ok(value) => return Ok(f(value))
+        Err(error) => return Err(error)
+
+
+def chain[T, E, F](result: Result[T, E], f: Callable[(T) -> Result[F, E]]) -> Result[F, E]:
+    """Continue with the value."""
+    match result:
+        Ok(value) => return f(value)
+        Err(error) => return Err(error)
+
+
+def recover[T, E](result: Result[T, E], f: Callable[(E) -> T]) -> T:
+    """Turn the error into a value."""
+    match result:
+        Ok(value) => return value
+        Err(error) => return f(error)
+
+
+def observe[T, E](result: Result[T, E], f: Callable[(E) -> None]) -> Result[T, E]:
+    """Show the error and hand it on."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) =>
+            f(error)
+            return Err(error)
+
+
+def fill[T, F](slot: Option[T], f: Callable[(T) -> F]) -> Option[F]:
+    """Transform the value of an option."""
+    match slot:
+        Some(value) => return Some(f(value))
+        None => return None
+
+
+def told(error: Error) -> str:
+    """Name a Rust error."""
+    return f"error {error}"
+
+
+def heard(error: Error) -> None:
+    """Show a Rust error."""
+    println(f"heard {error}")
+
+
+def failed() -> Result[int, Error]:
+    """Fail with a value that Rust cannot clone."""
+    return Err(Error.other("late"))
+
+
+def found() -> Result[Error, int]:
+    """Succeed with a value that Rust cannot clone."""
+    return Ok(Error.other("value"))
+
+
+def shown(label: str, result: Result[str, str]) -> None:
+    """Print either side of a result."""
+    match result:
+        Ok(text) => println(f"{label} {text}")
+        Err(text) => println(f"{label} {text}")
+
+
+def main() -> None:
+    """Hand each payload on once."""
+    println(recover(through_method(failed()).map((value) => str(value)), (text) => text))
+    println(recover(map_error(failed(), told).map((value) => str(value)), (text) => f"mapped {text}"))
+    shown("mapped", map_value(found(), told).map_err((code) => str(code)))
+    shown("chained", chain(found(), (error) => Ok(told(error))).map_err((code) => str(code)))
+    println(recover(observe(failed(), heard).map((value) => str(value)), (error) => f"recovered {told(error)}"))
+    match fill(Some(Error.other("slot")), told):
+        Some(text) => println(f"filled {text}")
+        None => println("none")
+    held: Result[int, Held] = Err(Held(name="held"))
+    println(recover(map_error(held, (held) => held.name).map((value) => str(value)), (name) => f"held {name}"))
+    text: Result[str, str] = Err("text")
+    shown("text", map_error(text, (text) => text.upper()))
