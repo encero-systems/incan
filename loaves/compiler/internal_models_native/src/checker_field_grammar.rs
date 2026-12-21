@@ -6,6 +6,7 @@ use crate::checker_record_rust_calls::rust_artifact_end;
 pub(crate) use crate::checker_record_types::{checked_type_end as type_end, parameters_end};
 use crate::input_fields::{call_artifact_end, input_field_end};
 use CodecFault::Malformed;
+use incan_lang::lang::types::ownership::OWNERSHIP_MODES;
 
 /// The complete checked identifier classification shared with native record restoration.
 const IDENTIFIER_KINDS: [&str; 8] = [
@@ -18,9 +19,6 @@ const IDENTIFIER_KINDS: [&str; 8] = [
     "rust-value",
     "trait",
 ];
-
-/// The prelude's ownership mode names, in vocabulary order.
-const OWNERSHIP_MODES: [&str; 4] = ["Borrowed", "BorrowedMut", "Owned", "Reference"];
 
 /// Accept only a bounded unsigned canonical decimal spelling, including the one-byte zero.
 pub fn decimal(text: &str) -> Result<i64, CodecFault> {
@@ -80,11 +78,16 @@ fn diagnostic_end(values: &[String]) -> Result<usize, CodecFault> {
     Ok(end + 1 + count * 2)
 }
 
+/// Whether a record value spells one of the prelude's ownership modes exactly.
+fn names_ownership_mode(name: &str) -> bool {
+    OWNERSHIP_MODES.iter().any(|mode| mode.as_str() == name)
+}
+
 /// The ownership modes whose names the owner's module declares for itself: at least one, each once, in vocabulary
 /// order.
 fn shadowed_modes_end(values: &[String]) -> Result<usize, CodecFault> {
     let mut modes = OWNERSHIP_MODES.iter();
-    if values.is_empty() || !values.iter().all(|name| modes.any(|mode| mode == name)) {
+    if values.is_empty() || !values.iter().all(|name| modes.any(|mode| mode.as_str() == name)) {
         return Err(Malformed);
     }
     Ok(values.len())
@@ -101,7 +104,7 @@ fn ownership_end(v: &[String]) -> Result<usize, CodecFault> {
     }
     let mut end = 2;
     for _ in 0..count {
-        if end + 3 >= v.len() || !OWNERSHIP_MODES.contains(&v[end].as_str()) {
+        if end + 3 >= v.len() || !names_ownership_mode(&v[end]) {
             return Err(Malformed);
         }
         if v[end + 1] != "result" {
