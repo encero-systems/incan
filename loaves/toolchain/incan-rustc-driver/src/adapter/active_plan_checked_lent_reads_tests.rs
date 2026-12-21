@@ -96,6 +96,46 @@ def main() -> int:
     return 0
 "#;
 
+/// Names for a borrowed set or dictionary: one no loop polls, one a loop walks, and both in the same frame.
+const NAMED_COLLECTIONS: &str = r#"
+def held(items: Borrowed[Set[str]], name: str) -> int:
+    view: Borrowed[Set[str]] = items
+    if name in view:
+        return 1
+    return 0
+
+def entries(table: Borrowed[Dict[str, int]], name: str) -> int:
+    view: Borrowed[Dict[str, int]] = table
+    return view[name]
+
+def generic[K with (Eq, Hash, Clone)](items: Borrowed[Set[K]], table: Borrowed[Dict[K, int]], key: K) -> int:
+    view: Borrowed[Set[K]] = items
+    other: Borrowed[Dict[K, int]] = table
+    if key in view:
+        return other[key]
+    return 0
+
+def widths(items: Borrowed[Set[str]], table: Borrowed[Dict[str, int]]) -> int:
+    view: Borrowed[Set[str]] = items
+    other: Borrowed[Dict[str, int]] = table
+    mut total = 0
+    total += other["a"]
+    for item in view:
+        total += len(item)
+    for key in table:
+        total += len(key)
+    return total
+
+def main() -> int:
+    items = {"a", "bb"}
+    table = {"a": 1}
+    assert held(items, "bb") == 1
+    assert entries(table, "a") == 1
+    assert generic(items, table, "a") == 1
+    assert widths(items, table) == 5
+    return 0
+"#;
+
 /// Option and Result methods on an item, a payload, an input and a field, with a control that keeps the answer.
 const CARRIER_METHODS: &str = r#"
 model Held:
@@ -465,6 +505,16 @@ fn a_lookup_borrows_the_value_it_looks_for() -> Result<(), Box<dyn std::error::E
 fn a_hashed_loop_lends_its_items() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(HASHED_LOOPS, "lent-hashed-loops")?;
     assert_owned_answers(HASHED_LOOPS, &[("closed", 1, 0), ("generic", 2, 0), ("kept", 1, 2)])
+}
+
+/// A name for a borrowed set or dictionary starts no walk: only a loop polls one, and only its frame has a carrier for
+/// the polled item. The loop next to such a name still copies no item.
+#[test]
+fn a_name_for_a_borrowed_collection_starts_no_walk() -> Result<(), Box<dyn std::error::Error>> {
+    assert_owned_answers(
+        NAMED_COLLECTIONS,
+        &[("held", 1, 0), ("entries", 1, 0), ("generic", 1, 0), ("widths", 1, 0)],
+    )
 }
 
 /// An Option or Result method reads its receiver in place and lends the payload or the default it answers with.

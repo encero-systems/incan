@@ -69,8 +69,12 @@ impl LoopWalk {
 }
 
 /// Start the native iterator over the collection that `iterator` lends, and keep it as that loop's cursor. Returns
-/// false when the loop polls by position instead.
+/// false when the loop polls by position instead, and for a local that only names a borrowed collection: no loop polls
+/// it, so the frame retains no carrier for its items.
 pub(crate) fn start_walk(builder: &mut Builder, iterator: &Place, span: &SourceSpan) -> Result<bool, String> {
+    if !builder.iteration_locals.contains(&iterator.local) {
+        return Ok(false);
+    }
     let Some(walk) = LoopWalk::select(builder, iterator, span)? else {
         return Ok(false);
     };
