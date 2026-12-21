@@ -33,11 +33,8 @@ pub use compiler_containment::{CompilerPipe, ProgramContainment, contained_compi
 mod compiler_containment;
 #[cfg(unix)]
 mod process_boundary;
-mod reader_lease;
 #[cfg(windows)]
 mod windows_pipes;
-
-pub use reader_lease::RetiringReader;
 
 #[cfg(target_os = "macos")]
 type MemoryReader = Option<
