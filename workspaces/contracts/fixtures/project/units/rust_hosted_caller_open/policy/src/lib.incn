@@ -40,6 +40,14 @@ pub model Shelf[T with Clone]:
         """Return the number of payloads."""
         return len(self.items)
 
+    pub def size_with(self, other: Shelf[T]) -> int:
+        """Return the size of both shelves together, only reading the other one."""
+        return len(self.items) + len(other.items)
+
+    pub def growth(self, other: Shelf[T]) -> int:
+        """Lend the other shelf on to `size_with`, as another method of the same library does."""
+        return self.size_with(other) - len(self.items)
+
 
 pub def number_packet(value: int) -> Packet[int]:
     """Keep an integer in the producer's packet."""

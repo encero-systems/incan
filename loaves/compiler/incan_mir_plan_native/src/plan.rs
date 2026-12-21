@@ -89,6 +89,18 @@ pub struct OpenOwner {
     /// Authored defaults shown on the projected native method, empty when all slots are required.
     #[serde(default)]
     pub default_docs: Vec<String>,
+    /// The method that Rust callers call instead of this body, when the body borrows an input that they give away.
+    #[serde(default)]
+    pub forwarder: Option<OpenForwarder>,
+}
+
+/// The public method of a private open body: it takes some inputs by value and lends them to the body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenForwarder {
+    /// Inherent method name exposed to the Rust host.
+    pub method: String,
+    /// Position of each input that the method takes by value and the body borrows.
+    pub owned: Vec<usize>,
 }
 
 /// A declaration and its body, with locals zero through parameter count reserved.

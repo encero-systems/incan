@@ -46,10 +46,12 @@ fn open_items_use_the_provider_body() -> Result<(), Box<dyn std::error::Error>> 
     Reading::advance(&mut reading);
     assert_eq!(read_count(reading)?, 42);
 
-    let shelf = Shelf::of(HostValue(9))?;
-    let mut copied = shelf.copied()?;
-    copied.put(HostValue(10))?;
+    let shelf = Shelf::of(HostValue(9));
+    let mut copied = shelf.copied();
+    copied.put(HostValue(10));
     assert_eq!((shelf.size(), copied.size()), (1, 2));
+    // Both methods only read the other shelf, but a Rust caller gives it away like any other input.
+    assert_eq!((copied.size_with(shelf.copied()), copied.growth(shelf)), (3, 1));
 
     let packet = number_packet(13)?;
     assert_eq!(Packet::<i64>::slots(), 1);
