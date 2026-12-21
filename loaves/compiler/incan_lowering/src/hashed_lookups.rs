@@ -62,6 +62,8 @@ pub(crate) enum HashedLookup {
     Contains,
     /// The stored value as an `Option`, copied out.
     Find,
+    /// The stored value as an `Option` that holds a reference to it.
+    FindLoan,
     /// The stored value, copied out, or the default the call takes.
     FindOr,
     /// The stored value, copied out of a guarded static, or the missing-key error.
@@ -72,8 +74,8 @@ pub(crate) enum HashedLookup {
 
 impl HashedLookup {
     /// Declare the lookup for one checked collection and probe. `result` is the checked `Option` carrier of a
-    /// [`HashedLookup::Find`] or the loan of an [`HashedLookup::EntryMut`]; every other result follows from the
-    /// collection.
+    /// [`HashedLookup::Find`] or a [`HashedLookup::FindLoan`], or the loan of an [`HashedLookup::EntryMut`]; every
+    /// other result follows from the collection.
     pub(crate) fn declare(
         self,
         collection: &PlanType,
@@ -93,6 +95,7 @@ impl HashedLookup {
             (Self::Contains, [], None) => ("incan_std_primitives::collections::set_contains", PlanType::Bool),
             (Self::Contains, [_], None) => ("incan_std_primitives::collections::dict_contains_key", PlanType::Bool),
             (Self::Find, [_], Some(option)) => ("incan_std_primitives::collections::dict_find", option),
+            (Self::FindLoan, [_], Some(option)) => ("std::collections::HashMap::get", option),
             (Self::FindOr, [value], None) => {
                 parameters.push(value.clone());
                 ("incan_std_primitives::collections::dict_find_or", value.clone())
@@ -106,6 +109,10 @@ impl HashedLookup {
         }
         let mut type_arguments = vec![key.clone(), probe.ty.clone()];
         type_arguments.extend(rest.iter().cloned());
+        if self == Self::FindLoan {
+            // The map's own method declares its value before the probe that its call adds.
+            type_arguments.swap(1, 2);
+        }
         Ok(ExternalFunction {
             path: path.into(),
             type_arguments,

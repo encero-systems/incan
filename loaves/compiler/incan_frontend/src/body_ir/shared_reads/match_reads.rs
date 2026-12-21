@@ -63,7 +63,7 @@ pub(super) fn match_bindings_proof(arms: &[bir::MatchArm], context: &ReadContext
 }
 
 /// Whether one arm's guard, body and result only read `context.local`.
-fn arm_only_reads(arm: &bir::MatchArm, context: &ReadContext<'_>) -> bool {
+pub(super) fn arm_only_reads(arm: &bir::MatchArm, context: &ReadContext<'_>) -> bool {
     arm_proof(arm, context, Checks::current(context.candidates)).holds(context.candidates)
 }
 

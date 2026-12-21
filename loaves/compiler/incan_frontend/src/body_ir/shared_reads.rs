@@ -25,6 +25,7 @@ mod consumed_reads;
 mod cursor_reads;
 mod derived_reads;
 mod ended_loans;
+mod lookup_reads;
 mod loop_reads;
 pub(super) mod match_reads;
 mod owned_inputs;
@@ -34,6 +35,7 @@ mod read_rules;
 mod settlement;
 mod stored_walker;
 mod string_parameter_reads;
+mod whole_lists;
 
 use closure_reads::FrameClosures;
 use derived_reads::{
@@ -228,6 +230,8 @@ struct SignatureParameter {
     /// An ordinary ABI may already lend a collection even without an inferred-shared tag.
     transfers: bool,
     callback_does_not_escape: bool,
+    /// Whether the callable takes a list here as a reference to the list, never as a slice of it.
+    whole_list: bool,
     /// Whether the callable's result may hold a loan of this input: a declared returned view or result dependency
     /// names it, the callable is deferred, or no checked frame says otherwise.
     result_holds_loan: bool,
@@ -344,6 +348,12 @@ pub(super) fn retain_modules_with_namespaces(
         &closures,
         &candidates,
     );
+    whole_lists::keep_whole_lists(modules, &signatures, &candidates, &|index, body| {
+        restored.get(index) != Some(&true)
+            && !super::body_is_selected(body, selected)
+            && !body.is_async
+            && fixed.get(index).is_some_and(|fixed| fixed.owns_inputs(body))
+    });
     for (index, module) in modules.iter_mut().enumerate() {
         if restored.get(index) == Some(&true) {
             continue;
@@ -358,6 +368,7 @@ pub(super) fn retain_modules_with_namespaces(
             }
             match_reads::settle_input_payloads(body, &signatures, &field_types, &candidates, closures);
             carrier_reads::lend_results(body, &signatures, &field_types, &candidates);
+            lookup_reads::lend_lookups(body, &signatures, &field_types, &candidates, closures);
             match_reads::retain_borrowed_payload_bindings(body, &signatures, &field_types, &candidates, closures);
             loop_reads::retain_borrowed_loop_items(body, &signatures, &field_types, &candidates, closures);
             retain_body_calls(
@@ -743,6 +754,7 @@ fn loaf_signature(callable: &bir::LoafCallable) -> Signature {
                     transfers: crate::typechecker::settled_call_access(frame, index)
                         == Some(incan_semantics_core::IncanInputAccess::Owned),
                     callback_does_not_escape: only_called_parameter(frame, parameter),
+                    whole_list: parameter.native_vector,
                     result_holds_loan: result_holds_loan(frame, index),
                 })
                 .collect()
@@ -757,6 +769,7 @@ fn loaf_signature(callable: &bir::LoafCallable) -> Signature {
                     candidate: None,
                     transfers: !matches!(ty, IncanType::Ref(_) | IncanType::RefMut(_)),
                     callback_does_not_escape: false,
+                    whole_list: false,
                     result_holds_loan: true,
                 })
                 .collect()
@@ -797,6 +810,7 @@ fn body_signature(body: &bir::Body, owner: Option<(usize, usize)>) -> Option<Sig
                 transfers: crate::typechecker::settled_call_access(body, parameter_index)
                     == Some(incan_semantics_core::IncanInputAccess::Owned),
                 callback_does_not_escape: only_called_parameter(body, parameter),
+                whole_list: parameter.native_vector,
                 result_holds_loan: result_holds_loan(body, parameter_index),
             })
             .collect(),
@@ -1169,6 +1183,21 @@ fn retain_call_loans(
 /// Traverse lexical control flow while leaving closure and generator frames independent.
 pub(super) fn walk(statements: &[bir::Statement], visit: &mut impl FnMut(&bir::Statement)) {
     walk_neighbors(statements, &mut |statement, _next| visit(statement));
+}
+
+/// Visit the statements of a body's own frame, then those of each closure inside it. A closure is a frame of its own,
+/// but its locals live in the body's table.
+pub(super) fn walk_frames<'a>(statements: &'a [bir::Statement], visit: &mut dyn FnMut(&'a [bir::Statement])) {
+    visit(statements);
+    walk_neighbors(statements, &mut |statement, _next| {
+        if let bir::StatementKind::Assign {
+            rvalue: bir::Rvalue::Closure { body, .. },
+            ..
+        } = &statement.kind
+        {
+            walk_frames(&body.stmts, visit);
+        }
+    });
 }
 
 /// Visit each lexical statement with its next sibling, never treating the end of one branch as adjacent to another.

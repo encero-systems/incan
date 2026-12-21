@@ -55,11 +55,13 @@ fn assert_consumes(source: &str, names: &[&str]) -> Result<(), Box<dyn std::erro
 }
 
 /// In a generic frame, a payload handed to a callback for the last time moves out of its carrier: a value of the type
-/// parameter itself, which may be a Rust value without a clone, or one that holds it.
+/// parameter itself, which may be a Rust value without a clone, or one that holds it. A list stays in a carrier that
+/// the caller lends, because a callback only takes a reference to it.
 #[test]
 fn a_payload_handed_to_a_callback_moves_out_of_its_input() -> Result<(), Box<dyn std::error::Error>> {
     let mut source = String::from("model Held[T]:\n    pub value: T\n");
     let mut names = Vec::new();
+    let mut lent = Vec::new();
     for (index, ty) in ["E", "list[E]", "Held[E]"].into_iter().enumerate() {
         source.push_str(&format!(
             r#"
@@ -94,11 +96,32 @@ def handed_on_{index}[E](result: Result[int, {ty}]) -> Result[str, {ty}]:
         Err(error) => return Err(error)
 "#
         ));
-        for name in ["mapped", "mapped_error", "chained", "recovered", "option", "handed_on"] {
-            names.push(format!("{name}_{index}"));
+        for name in ["mapped", "mapped_error", "chained", "recovered", "option"] {
+            if ty == "list[E]" {
+                lent.push(format!("{name}_{index}"));
+            } else {
+                names.push(format!("{name}_{index}"));
+            }
         }
+        names.push(format!("handed_on_{index}"));
     }
-    assert_consumes(&source, &names.iter().map(String::as_str).collect::<Vec<_>>())
+    assert_consumes(&source, &names.iter().map(String::as_str).collect::<Vec<_>>())?;
+    // A callback takes a reference to a list, so the caller can keep the Result or Option that holds it.
+    let module = settled(&source)?;
+    for name in lent {
+        let body = body(&module, &name)?;
+        let shown = body.render_snapshot();
+        assert_eq!(
+            body.params[0].input_access,
+            IncanInputAccess::InferredShared,
+            "{name}: {shown}"
+        );
+        for payload in payloads(body) {
+            assert_eq!(payload, (bir::OwnershipFact::Borrow, true), "{name}: {shown}");
+        }
+        assert_eq!(copies(body), 0, "{name}: {shown}");
+    }
+    Ok(())
 }
 
 /// A callback that observes the payload before the arm hands it on borrows it, so the payload still moves.

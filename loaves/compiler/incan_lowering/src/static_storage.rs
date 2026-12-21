@@ -1,19 +1,18 @@
 //! Computed and literal module statics planned as guarded adapter cells (RFC 052), and their reads.
 
 use incan_mir_plan_native::{
-    Callee, CalleeKind, Constant, EnumDeclaration, ExternalFunction, Function, Local, Operand, OperandKind, Parameter,
-    Place, PlanType, Projection, RvalueKind, SourceSpan, StaticCell, TerminatorKind, Unwind, assign as plan_assign,
-    block as plan_block, place as plan_place,
+    CalleeKind, Constant, EnumDeclaration, ExternalFunction, Function, Local, Operand, OperandKind, Parameter, Place,
+    PlanType, Projection, RvalueKind, SourceSpan, StaticCell, TerminatorKind, assign as plan_assign,
+    place as plan_place,
 };
 use incan_semantics_core::body_ir::{
     AggregateKind, ArgumentElement, Body, BodyIrModule, Constant as SourceConstant, GlobalPlace, GlobalWritePolicy,
     Operand as SourceOperand, OwnershipFact, Place as SourcePlace, PlaceElem, Rvalue, StaticDeclaration,
     StaticInitializer,
 };
-use incan_semantics_core::{IncanInputAccess, IncanType, SemanticSourceTargetKind};
+use incan_semantics_core::{IncanType, SemanticSourceTargetKind};
 
 use crate::assignments::lower_local_assignment;
-use crate::call_arguments::call_argument_operand;
 use crate::carrier_operands::element_operand;
 use crate::checked_values::{line_starts, scalar_operand, target_read};
 use crate::closure_lifting::synthesize;
@@ -34,10 +33,9 @@ use crate::frame_instances::{FunctionNames, append_synthesized, function_names, 
 use crate::frozen_plan::frozen_observation_type;
 use crate::function_frames::{FrameSelection, lower_function};
 use crate::hashed_collections::dictionary_value_read;
-use crate::hashed_lookups::{HashedLookup, KeyProbe};
 use crate::layout_types::{mutable_receiver_type, native_source_type, shared_receiver_type};
 use crate::list_methods::set_list_element;
-use crate::list_values::{list_assignment, list_base_place, list_index_operand, projected_element_read};
+use crate::list_values::{list_assignment, list_index_operand, projected_element_read};
 use crate::lists::list_element;
 use crate::lowering::Inventories;
 use crate::matches::read_generic_decorator;
@@ -48,9 +46,8 @@ use crate::options::none_operand;
 use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
 use crate::runtime_calls::module_original_positions;
-use crate::statements::is_nominal_type;
 use crate::static_field_writer::StaticFieldWriter;
-use crate::static_guards::{FieldCopy, GuardedHashMutation, field_copier, field_copy_name, guarded_dictionary_static};
+use crate::static_guards::{FieldCopy, field_copier, field_copy_name, guarded_element};
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 use crate::type_parameters::merge_instance_requests;
 
@@ -362,9 +359,9 @@ pub fn static_carrier(builder: &Builder, global: &GlobalPlace) -> Result<PlanTyp
 
 /// Read a native guarded static (RFC 052), initializing its module only for a computed value.
 ///
-/// A selected model field is copied or cloned under the actual shared guard, without copying unrelated fields, and a
-/// keyed dictionary entry is cloned alone. Other supported reads use an owned snapshot. Only a collection is borrowed
-/// mutably, by a method that commits its changed copy back.
+/// A selected model field is copied or cloned under the actual shared guard, without copying unrelated fields, and so
+/// is the one element that an index or a key selects. Other supported reads use an owned snapshot. Only a collection is
+/// borrowed mutably, by a method that commits its changed copy back.
 fn read_computed_static(
     builder: &mut Builder,
     value: &SourcePlace,
@@ -390,9 +387,9 @@ fn read_computed_static(
         if !indexed && let Some((field, owned)) = guarded_field(builder, value, slot, &ty, span)? {
             return Ok(read_place(field, owned, span));
         }
-        // A keyed read borrows the stored dictionary under its guard instead of copying it into a snapshot.
-        if let Some(entry) = read_guarded_dictionary_entry(builder, value, slot, &ty, span)? {
-            return projected_element_read(builder, value, entry, 1, span);
+        // An indexed or keyed read borrows the stored collection under its guard instead of copying it into a snapshot.
+        if let Some((element, consumed)) = guarded_element(builder, value, slot, &ty, span)? {
+            return projected_element_read(builder, value, element, consumed, span);
         }
     }
     let snapshot = load_computed_static(builder, slot, &ty, span)?;
@@ -468,133 +465,6 @@ fn guarded_field(
         builder.owned.push(output.local);
     }
     Ok(Some((output, owned)))
-}
-
-/// The guarded lookup helper's name, borrowed receiver, result and selected runtime callee.
-struct StaticReader {
-    name: String,
-    receiver: PlanType,
-    result: PlanType,
-    callee: CalleeKind,
-}
-
-/// Clone the one value a key selects in a guarded dictionary, without copying the dictionary.
-///
-/// Evaluate the key before the accessor takes the shared guard. Only the selected value is cloned under the guard.
-fn read_guarded_dictionary_entry(
-    builder: &mut Builder,
-    value: &SourcePlace,
-    slot: usize,
-    owner: &PlanType,
-    span: &SourceSpan,
-) -> Result<Option<Place>, String> {
-    let Some(PlaceElem::Index(index)) = value.projection.first() else {
-        return Ok(None);
-    };
-    let Some(declaration) = guarded_entry_declaration(owner, span)? else {
-        return Ok(None);
-    };
-    let [reference, key_type, formatter] = declaration.parameters.as_slice() else {
-        return Err("guarded dictionary entry has no key ABI".into());
-    };
-    if is_computed_static(&builder.program.statics[slot]) {
-        let owner_module = static_owner(&builder.program.statics[slot]);
-        initialize_module_statics(builder, &owner_module, span)?;
-    }
-    let key = call_argument_operand(builder, index, key_type, span, false, IncanInputAccess::Inferred)?;
-    let name = crate::static_guards::GuardedReadSignature::dictionary_entry_name(
-        &builder.name,
-        &static_binding_suffix(&builder.program.statics[slot], &builder.program.decorated_bindings),
-    );
-    let result = declaration.return_type.clone();
-    let formatter_operand = crate::dictionary_key_text::dictionary_key_text(builder, &declaration, span)?
-        .ok_or("guarded dictionary entry has no formatter")?;
-    let (receiver, key_type, formatter) = (reference.clone(), key_type.clone(), formatter.clone());
-    let reader = StaticReader {
-        name: name.clone(),
-        receiver,
-        result: result.clone(),
-        callee: builder.claim_declared(declaration, span)?.callee(builder),
-    };
-    if !builder.synthesized.iter().any(|helper| helper.name == name) {
-        builder
-            .synthesized
-            .push(static_entry_reader(reader, &key_type, &formatter, span));
-    }
-    let output = temporary(builder, result.clone(), span);
-    let callee = guarded_static_call(builder, slot, name, false)?;
-    terminate_call(builder, callee, vec![key, formatter_operand], output.clone(), span);
-    // The cloned value is a new owner, as the value a snapshot's lookup clones is.
-    let entry = &result;
-    if *entry == PlanType::String || is_owned_collection(entry) || is_nominal_type(entry) {
-        builder.owned.push(output.local);
-    }
-    Ok(Some(output))
-}
-
-/// Declare the copy-under-guard ABI for a dictionary whose key the runtime can observe. The accessor's frame forwards
-/// the key, which only the lookup reads, as a reference.
-pub(crate) fn guarded_entry_declaration(
-    owner: &PlanType,
-    span: &SourceSpan,
-) -> Result<Option<ExternalFunction>, String> {
-    if !matches!(owner, PlanType::Dict(..)) {
-        return Ok(None);
-    }
-    let types = collection_arguments(owner);
-    let [key, _] = types.as_slice() else {
-        return Ok(None);
-    };
-    HashedLookup::EntryCopy
-        .declare(owner, &KeyProbe::stored(key)?, None, span)
-        .map(Some)
-}
-
-/// Look one key up in the borrowed dictionary while the enclosing StaticMethod accessor keeps its guard alive.
-fn static_entry_reader(reader: StaticReader, key: &PlanType, formatter: &PlanType, span: &SourceSpan) -> Function {
-    let invocation = TerminatorKind::Call(
-        Callee {
-            kind: reader.callee,
-            span: span.clone(),
-        },
-        vec![
-            read_place(plan_place(1, span), false, span),
-            read_place(plan_place(2, span), false, span),
-            read_place(plan_place(3, span), false, span),
-        ],
-        plan_place(0, span),
-        1,
-        Unwind::Continue,
-    );
-    let local = |ty: &PlanType| Local {
-        ty: ty.clone(),
-        span: span.clone(),
-    };
-    let parameter = |name: &str, ty: &PlanType| Parameter {
-        name: name.into(),
-        ty: ty.clone(),
-        span: span.clone(),
-    };
-    Function::new(
-        reader.name,
-        vec![
-            parameter("__incan_receiver", &reader.receiver),
-            parameter("__incan_key", key),
-            parameter("__incan_formatter", formatter),
-        ],
-        reader.result.clone(),
-        vec![
-            local(&reader.result),
-            local(&reader.receiver),
-            local(key),
-            local(formatter),
-        ],
-        vec![
-            plan_block(Vec::new(), invocation, span),
-            plan_block(Vec::new(), TerminatorKind::Return, span),
-        ],
-        span.clone(),
-    )
 }
 
 /// Select the cell operation owned directly by this native unit, independently of its operands.
@@ -722,8 +592,8 @@ fn selected_place(selected: Operand) -> Result<Place, String> {
 
 /// Select a native guarded static's projection, or return None for other storage.
 ///
-/// A model field is copied alone and a keyed dictionary entry read under the storage guard; any other projection is
-/// selected inside a fresh snapshot.
+/// A model field, or the element that an index or a key selects, is copied alone under the storage guard; any other
+/// projection is selected inside a fresh snapshot.
 pub fn computed_static_root(
     builder: &mut Builder,
     value: &SourcePlace,
@@ -745,9 +615,9 @@ pub fn computed_static_root(
         return Ok(Some(field));
     }
     if !value.projection.is_empty()
-        && let Some(entry) = read_guarded_dictionary_entry(builder, value, slot, &ty, span)?
+        && let Some((element, consumed)) = guarded_element(builder, value, slot, &ty, span)?
     {
-        let selected = projected_element_read(builder, value, entry, 1, span)?;
+        let selected = projected_element_read(builder, value, element, consumed, span)?;
         return Ok(Some(selected_place(selected)?));
     }
     let snapshot = load_computed_static(builder, slot, &ty, span)?;
@@ -905,9 +775,6 @@ pub fn write_static(
             && !has_element_steps(builder, ty.clone(), &destination.projection)?
         {
             return write_guarded_static_field(module, builder, destination, global, value, ty, span);
-        }
-        if matches!(ty, PlanType::Dict(..)) && matches!(destination.projection.as_slice(), [PlaceElem::Index(_)]) {
-            return write_static_entry(builder, destination, global, value, span);
         }
         return crate::static_projections::write_projected_static(module, builder, destination, value, span);
     }
@@ -1084,43 +951,6 @@ fn write_guarded_static_field(
     let callee = guarded_static_call(builder, slot, name, true)?;
     terminate_call(builder, callee, vec![read_place(replacement, true, span)], output, span);
     Ok(())
-}
-
-/// Write one static dictionary entry: evaluate the value and then the key, then insert them. A dictionary static's
-/// native cell takes the entry in place under its exclusive guard; any other storage inserts into its current snapshot
-/// and commits that snapshot.
-///
-/// The storage is read only after both are evaluated, so a value that itself changes the static is not overwritten by
-/// a stale copy.
-fn write_static_entry(
-    builder: &mut Builder,
-    destination: &SourcePlace,
-    global: &GlobalPlace,
-    value: &Rvalue,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    if destination.projection.len() != 1 {
-        return Err("unsupported Body IR nested static dictionary mutation".into());
-    }
-    let types = collection_arguments(&static_carrier(builder, global)?);
-    if types.len() != 2 {
-        return Err("unsupported Body IR static set indexing assignment".into());
-    }
-    let Rvalue::Use(operand) = value else {
-        return Err("unsupported Body IR static dictionary indexed rvalue".into());
-    };
-    let argument = element_operand(builder, operand, &types[1], span)?;
-    let PlaceElem::Index(index) = &destination.projection[0] else {
-        return Err("unsupported Body IR static dictionary mutation projection".into());
-    };
-    let key = element_operand(builder, index, &types[0], span)?;
-    // A dictionary static's own cell takes the one entry under its exclusive guard, so nothing else is copied.
-    if let Some((slot, ty)) = guarded_dictionary_static(builder, global)? {
-        return GuardedHashMutation::Insert.emit(builder, slot, &ty, vec![key, argument], span);
-    }
-    let receiver = list_base_place(builder, destination, span)?;
-    insert_collection(builder, &receiver, vec![key, argument], span)?;
-    persist_static_value(builder, global, receiver, span)
 }
 
 /// Commit an evaluated primitive or collection replacement to its exact canonical storage slot.

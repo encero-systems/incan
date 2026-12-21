@@ -32,6 +32,7 @@ use crate::operand_borrows::borrow_text_operand;
 use crate::operators::{binary_operands, scalar_operator_operand};
 use crate::plan_indices::table_position;
 use crate::slice_inputs::{require_viewed_list_shape, slice_argument, slice_length, slice_view};
+use crate::static_projections;
 use crate::static_storage::computed_static_type;
 use crate::text_ownership::drop_borrowed_text_temporaries;
 
@@ -391,6 +392,12 @@ pub fn lower_truth_builtin(
     }
     if is_list(&ty) {
         let (leaf, depth) = require_list_shape(&ty, "unsupported Body IR Bool list")?;
+        if let Some(list) = static_projections::observed_list(builder, arguments)? {
+            let element = list_element(&leaf, depth);
+            let inputs = vec![PlanType::ListRef(leaf, depth)];
+            let declaration = list_declaration("truth_list", element, inputs, PlanType::Bool, span);
+            return static_projections::observe_list(builder, &list, declaration, Vec::new(), output, span);
+        }
         let reference = borrowed_list_argument(builder, arguments, 0, false, span)?;
         list_call(
             builder,

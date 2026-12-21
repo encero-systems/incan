@@ -1,0 +1,28 @@
+# behavior: A class extends a class of a Loaf whose parent is in another module of that Loaf, and answers for each of them (#4021)
+# expect-stdout:
+#   1 says woof
+#   2
+#   2 says woof
+#   8
+#   3 says yip
+#   10
+
+from pub::dogs import Dog
+from puppies import Puppy
+
+
+class Runt extends Puppy:
+    def sound(self) -> str:
+        return "yip"
+
+
+def main() -> None:
+    dog = Dog(id=1, name="Rex")
+    println(dog.speak())
+    println(dog.twice())
+    puppy = Puppy(id=2, name="Bo", age=1)
+    println(puppy.speak())
+    println(puppy.twice())
+    runt = Runt(id=3, name="Al", age=2)
+    println(runt.speak())
+    println(runt.twice())

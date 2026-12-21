@@ -10,6 +10,9 @@ use incan_semantics_core::IncanInputAccess;
 
 use super::program_tests::verify_checked_program;
 
+#[path = "active_plan_checked_storage_reads_tests.rs"]
+mod storage_reads;
+
 /// Each way to look a loop item up, in a closed frame and in a frame instantiated for a text and a tuple.
 const LOOKUPS: &str = r#"
 @derive(Eq, Hash)
@@ -360,6 +363,36 @@ def main() -> int:
     return 0
 "#;
 
+/// Comprehensions in closures, over each collection and over a callback's input, with a control that keeps its items.
+const CLOSURE_LOOPS: &str = r#"
+model Held:
+    pub name: str
+
+def applied(names: list[str], run: Callable[(list[str]) -> list[int]]) -> int:
+    return sum(run(names))
+
+def reads(names: set[str], table: dict[str, int], order: list[str], models: list[Held]) -> int:
+    walked = () => [len(name) for name in names]
+    keyed = () => [len(key) + table[key] for key in table]
+    viewed = () => [len(key) for key in table.keys()]
+    listed = () => [len(name) for name in order]
+    named = () => [len(held.name) for held in models if len(held.name) > 1]
+    return sum(walked()) + sum(keyed()) + sum(viewed()) + sum(listed()) + sum(named())
+
+def handed(names: list[str]) -> int:
+    return applied(names, (given) => [len(name) for name in given])
+
+def kept(names: list[str]) -> list[str]:
+    run = () => [name for name in names]
+    return run()
+
+def main() -> int:
+    assert reads({"a", "bb"}, {"ccc": 1}, ["d"], [Held(name="ee"), Held(name="f")]) == 3 + 4 + 3 + 1 + 2
+    assert handed(["d"]) == 1
+    assert kept(["a", "b"]) == ["a", "b"]
+    return 0
+"#;
+
 /// Loops that match on their item and only read what it holds, with controls that keep a payload.
 const MATCHED_ITEMS: &str = r#"
 model Held:
@@ -697,6 +730,16 @@ fn a_callback_copies_no_value_it_is_lent() -> Result<(), Box<dyn std::error::Err
             ("kept", 1, 2),
             ("kept_model", 1, 2),
         ],
+    )
+}
+
+/// A comprehension in a closure copies no item that it only reads. Its answers are the lists it builds.
+#[test]
+fn a_comprehension_in_a_closure_copies_no_item() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(CLOSURE_LOOPS, "lent-closure-loops")?;
+    assert_owned_answers(
+        CLOSURE_LOOPS,
+        &[("applied", 1, 1), ("reads", 1, 10), ("handed", 1, 3), ("kept", 1, 3)],
     )
 }
 

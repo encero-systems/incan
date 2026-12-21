@@ -699,8 +699,10 @@ pub fn inferred_arguments(
 
 /// Instantiate explicit plan arguments after checking their count against the resolved metadata declaration.
 ///
-/// Trailing parameters the plan omits take the item's own defaults (`HashMap`'s `S = RandomState`, `Arc`'s
-/// `A = Global`), instantiated over the arguments before them, as rustc does for a written path.
+/// Parameters the plan omits take the item's own defaults (`HashMap`'s `S = RandomState`, `Arc`'s `A = Global`),
+/// instantiated over the arguments before them, as rustc does for a written path. They are the trailing ones, or every
+/// parameter with a default when the plan gives one type for each parameter without: `HashMap::get` takes its key,
+/// value and probe, and its hasher and allocator stand between them.
 /// Lifetime parameters receive erased regions and consume no retained type argument. Omitted const parameters use
 /// their declaration's defaults; an explicit const value still requires a retained value contract and is refused.
 pub fn arguments<'tcx>(
@@ -715,23 +717,26 @@ pub fn arguments<'tcx>(
             reason: "generic argument count differs from metadata".into(),
         });
     }
-    let mut types = types.iter();
+    let omits_defaults = types.len() == required_types(tcx, def);
+    let mut types = types.iter().peekable();
     let mut arguments = Vec::new();
     for index in 0..generics.count() {
         let parameter = generics.param_at(index, tcx);
         let argument = match parameter.kind {
             rustc_middle::ty::GenericParamDefKind::Lifetime => tcx.lifetimes.re_erased.into(),
-            rustc_middle::ty::GenericParamDefKind::Type { .. } => match types.next() {
-                Some(ty) => crate::types::native_type(tcx, ty)?.into(),
-                None => parameter
-                    .default_value(tcx)
-                    .map(|default| default.instantiate(tcx, tcx.mk_args(&arguments)).skip_normalization())
-                    .or_else(|| owner_parameter_default(tcx, def, index, &arguments))
-                    .ok_or_else(|| PlanError::Invalid {
-                        function: tcx.def_path_str(def),
-                        reason: "omitted generic argument has no default".into(),
-                    })?,
-            },
+            rustc_middle::ty::GenericParamDefKind::Type { .. } => {
+                match types.next_if(|_| !omits_defaults || !has_default(tcx, def, index)) {
+                    Some(ty) => crate::types::native_type(tcx, ty)?.into(),
+                    None => parameter
+                        .default_value(tcx)
+                        .map(|default| default.instantiate(tcx, tcx.mk_args(&arguments)).skip_normalization())
+                        .or_else(|| owner_parameter_default(tcx, def, index, &arguments))
+                        .ok_or_else(|| PlanError::Invalid {
+                            function: tcx.def_path_str(def),
+                            reason: "omitted generic argument has no default".into(),
+                        })?,
+                }
+            }
             rustc_middle::ty::GenericParamDefKind::Const { .. } => parameter
                 .default_value(tcx)
                 .map(|default| default.instantiate(tcx, tcx.mk_args(&arguments)).skip_normalization())
@@ -843,10 +848,30 @@ fn owner_parameter_default<'tcx>(
         .map(|default| default.instantiate(tcx, owner_arguments).skip_normalization())
 }
 
+/// Whether an item's type parameter has a default of its own, or through the receiver of its impl.
+fn has_default(tcx: TyCtxt<'_>, def: DefId, index: usize) -> bool {
+    tcx.generics_of(def).param_at(index, tcx).default_value(tcx).is_some()
+        || owner_parameter_default(tcx, def, index, &[]).is_some()
+}
+
+/// How many type parameters of an item have no default.
+fn required_types(tcx: TyCtxt<'_>, def: DefId) -> usize {
+    let generics = tcx.generics_of(def);
+    (0..generics.count())
+        .filter(|index| {
+            matches!(
+                generics.param_at(*index, tcx).kind,
+                rustc_middle::ty::GenericParamDefKind::Type { .. }
+            ) && !has_default(tcx, def, *index)
+        })
+        .count()
+}
+
 /// Whether `written` type arguments instantiate `def`: lifetimes consume no slot, omitted types need defaults, and
 /// omitted const parameters need declaration defaults. Written const values require a separate value contract.
 pub fn arity_admits(tcx: TyCtxt<'_>, def: DefId, written: usize) -> bool {
     let generics = tcx.generics_of(def);
+    let omits_defaults = written == required_types(tcx, def);
     let mut supplied = 0;
     for index in 0..generics.count() {
         let parameter = generics.param_at(index, tcx);
@@ -854,10 +879,12 @@ pub fn arity_admits(tcx: TyCtxt<'_>, def: DefId, written: usize) -> bool {
             rustc_middle::ty::GenericParamDefKind::Lifetime => continue,
             rustc_middle::ty::GenericParamDefKind::Const { .. } if parameter.default_value(tcx).is_some() => continue,
             rustc_middle::ty::GenericParamDefKind::Const { .. } => return false,
-            rustc_middle::ty::GenericParamDefKind::Type { .. } if supplied < written => supplied += 1,
             rustc_middle::ty::GenericParamDefKind::Type { .. }
-                if parameter.default_value(tcx).is_some()
-                    || owner_parameter_default(tcx, def, index, &[]).is_some() => {}
+                if supplied < written && !(omits_defaults && has_default(tcx, def, index)) =>
+            {
+                supplied += 1;
+            }
+            rustc_middle::ty::GenericParamDefKind::Type { .. } if has_default(tcx, def, index) => {}
             _ => return false,
         }
     }

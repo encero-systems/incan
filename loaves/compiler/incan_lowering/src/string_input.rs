@@ -140,7 +140,7 @@ pub fn synthetic_builder(program: ProgramContext, frame: SyntheticFrame) -> Buil
         forbidden_reads: Vec::new(),
         moved_tuple_fields: Vec::new(),
         body_identity: None,
-        checked_local_types: Vec::new(),
+        checked_local_types: std::sync::Arc::default(),
         initializing_decorator: None,
         cached_decorator: -1,
         callable_name_dynamic_profile: false,

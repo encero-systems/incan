@@ -40,7 +40,7 @@ pub(crate) fn adapt_item(
 ) -> Result<FunctionItem, String> {
     let Some(IncanType::Function { params, .. }) = builder
         .checked_local_types
-        .get(table_position(destination.local.saturating_sub(1)))
+        .get(table_position(destination.local - builder.local_offset - 1))
         .map(IncanType::callable_view_signature)
     else {
         return Ok(item);
@@ -115,7 +115,7 @@ pub(crate) fn adapt_held(
 ) -> Result<bool, String> {
     let Some(IncanType::Function { params, .. }) = builder
         .checked_local_types
-        .get(table_position(destination.local.saturating_sub(1)))
+        .get(table_position(destination.local - builder.local_offset - 1))
         .map(IncanType::callable_view_signature)
     else {
         return Ok(false);

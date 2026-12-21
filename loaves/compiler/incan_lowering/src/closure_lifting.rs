@@ -15,7 +15,7 @@ use crate::callable_values::{CallableView, owned_callable_value};
 use crate::checked_values::{partial_flags, scalar_place, target_read};
 use crate::closure_constructor::ClosureConstructor;
 use crate::closure_evaluator::ClosureEvaluator;
-use crate::closure_inputs::bind_closure_input;
+use crate::closure_inputs::{bind_closure_input, lay_out_cursors};
 use crate::closures::{
     borrowed_capture, callable_signature, closure_arguments, closure_capture_type, closure_constructor,
     function_assignment, packed_input, reference_capture,
@@ -627,6 +627,7 @@ fn lift_closure(
         lifted.callable_identity = Some(owner.clone());
     }
     lifted.consuming_closure_frame = closure.consumes_environment;
+    lay_out_cursors(&mut lifted, closure.statements)?;
     for (index, captured_local) in closure.capture_locals.iter().enumerate().take(capture_count) {
         let destination = i64::from(captured_local.0) + 1 + count;
         // A borrowed capture retains the reference that the callback lends to this invocation.
@@ -840,7 +841,7 @@ pub fn lifted_frame<'a>(
         forbidden_reads: Vec::new(),
         moved_tuple_fields: Vec::new(),
         body_identity: builder.body_identity.clone(),
-        checked_local_types: Vec::new(),
+        checked_local_types: builder.checked_local_types.clone(),
         initializing_decorator: builder.initializing_decorator.clone(),
         cached_decorator: builder.cached_decorator,
         callable_name_dynamic_profile: builder.callable_name_dynamic_profile,

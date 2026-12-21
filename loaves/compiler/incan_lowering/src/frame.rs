@@ -129,7 +129,7 @@ pub struct Builder {
     pub forbidden_reads: Vec<i64>,
     pub moved_tuple_fields: Vec<(i64, i64)>,
     pub body_identity: Option<CanonicalSymbolId>,
-    pub checked_local_types: Vec<IncanType>,
+    pub checked_local_types: std::sync::Arc<[IncanType]>,
     pub initializing_decorator: Option<CanonicalSymbolId>,
     pub cached_decorator: i64,
     pub callable_name_dynamic_profile: bool,

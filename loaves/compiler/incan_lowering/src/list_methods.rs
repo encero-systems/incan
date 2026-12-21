@@ -8,8 +8,8 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
-    ArgumentElement, Constant as SourceConstant, GlobalPlace, Operand as SourceOperand, OwnershipFact,
-    Place as SourcePlace, PlaceElem, PlaceOperand, Rvalue,
+    ArgumentElement, Constant as SourceConstant, Operand as SourceOperand, OwnershipFact, Place as SourcePlace,
+    PlaceElem, Rvalue,
 };
 
 use crate::builtin_methods::lower_generator_member;
@@ -38,12 +38,11 @@ use crate::operand_borrows::{borrow_slice_operand, list_slice_view, lower_text_h
 use crate::options::none_operand;
 use crate::plan_indices::table_position;
 use crate::sequence_builtins::argument_type;
-use crate::slice_inputs::{lower_slice_method, slice_argument, slice_view, snapshot_slice_place, viewed_list_shape};
-use crate::static_projections;
-use crate::static_storage::{persist_static_value, read_static};
-
-/// A static receiver's identity and the snapshot a method reads or changes before it is committed.
-type StaticReceiver = Option<(GlobalPlace, Place)>;
+use crate::slice_inputs::{
+    declare_slice_method, lower_slice_method, slice_argument, slice_view, snapshot_slice_place, viewed_list_shape,
+};
+use crate::static_projections::{self, ObservedList};
+use crate::static_storage::read_static;
 
 /// Require one retained local receiver before constructing a runtime borrow.
 ///
@@ -415,6 +414,18 @@ pub fn take_ended_list_item(
     Ok(read_place(selected, true, span))
 }
 
+/// Measure a static's list in its storage.
+fn observe_list_length(
+    builder: &mut Builder,
+    list: &ObservedList<'_>,
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let declaration = list_length_declaration(list.leaf.clone(), list.depth, span);
+    let output = call_destination(builder, destination, PlanType::Int, span)?;
+    static_projections::observe_list(builder, list, declaration, Vec::new(), output, span)
+}
+
 /// Lower one checker-selected list operation without interpreting its source or canonical spelling. A lent slice
 /// receiver reads through its slice route (`lower_slice_method`).
 pub fn lower_list_method(
@@ -446,6 +457,24 @@ pub fn lower_list_method(
     }
     if let Some(receiver) = slice_argument(builder, arguments, 0, span)? {
         return lower_slice_method(builder, method, receiver, arguments, destination, span);
+    }
+    if method == ListMethodId::Count
+        && arguments.len() == 1
+        && let Some(list) = static_projections::observed_list(builder, arguments)?
+    {
+        return observe_list_length(builder, &list, destination, span);
+    }
+    if matches!(
+        (method, arguments.len()),
+        (ListMethodId::Count | ListMethodId::Index, 2)
+    ) && let Some(list) = static_projections::searched_list(builder, arguments)?
+        && let Some(declaration) = declare_slice_method(method, arguments.len(), &list.element(), span)?
+        && let Some(value) = arguments[1].as_one()
+    {
+        let needle = &declaration.parameters[1];
+        let needle = call_argument_operand(builder, value, needle, span, false, IncanInputAccess::Inferred)?;
+        let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
+        return static_projections::observe_list(builder, &list, declaration, vec![needle], output, span);
     }
     // A search only reads its value, so it borrows the value and reads the list through a slice.
     if method == ListMethodId::Index || method == ListMethodId::Count && arguments.len() == 2 {
@@ -509,13 +538,9 @@ pub fn lower_list_method(
             },
         );
     }
-    let (reference, cell) = list_method_receiver(builder, arguments, mutable, span)?;
-    let mut all_operands = vec![reference];
+    let mut all_operands = vec![list_method_receiver(builder, arguments, mutable, span)?];
     all_operands.extend(operands);
     crate::builtins::emit_list_declaration(builder, declaration, all_operands, output, span)?;
-    if mutable && let Some((global, receiver)) = cell {
-        persist_static_value(builder, &global, receiver, span)?;
-    }
     Ok(())
 }
 
@@ -558,71 +583,32 @@ fn lower_list_reservation(
             },
         );
     }
-    let (reference, cell) = list_method_receiver(builder, arguments, true, span)?;
+    let reference = list_method_receiver(builder, arguments, true, span)?;
     builder.claim_declared(declaration, span)?.emit_result(
         builder,
         vec![reference, read_place(additional, false, span)],
         output,
         span,
-    )?;
-    if let Some((global, receiver)) = cell {
-        persist_static_value(builder, &global, receiver, span)?;
-    }
-    Ok(())
+    )
 }
 
-/// Borrow ordinary receiver storage or a retained static snapshot after argument evaluation.
+/// Borrow ordinary receiver storage, or the copy of a static that a read-only method takes, after argument evaluation.
 fn list_method_receiver(
     builder: &mut Builder,
     arguments: &[ArgumentElement],
     mutable: bool,
     span: &SourceSpan,
-) -> Result<(Operand, StaticReceiver), String> {
-    let cell = static_collection_receiver(builder, arguments, mutable, span)?;
-    let reference = match &cell {
-        Some((_, receiver)) => list_borrow(builder, receiver.clone(), mutable, span)?,
-        None => borrowed_list_argument(builder, arguments, 0, mutable, span)?,
-    };
-    Ok((reference, cell))
-}
-
-/// Read static storage after method arguments, retaining exclusive-access authority for a subsequent commit.
-pub fn static_collection_receiver(
-    builder: &mut Builder,
-    arguments: &[ArgumentElement],
-    mutable: bool,
-    span: &SourceSpan,
-) -> Result<StaticReceiver, String> {
-    let Some(first) = arguments.first() else {
-        return Err("invalid Body IR static method arity".into());
-    };
-    match first.as_one() {
-        Some(SourceOperand::Place(read)) => static_place_receiver(builder, read, mutable, span),
-        _ => Ok(None),
+) -> Result<Operand, String> {
+    if let Some(SourceOperand::Place(read)) = arguments.first().and_then(ArgumentElement::as_one)
+        && let Some(global) = read.place.global()
+    {
+        let operand = read_static(builder, &read.place, global, read.fact, span)?;
+        let OperandKind::Move(place) = operand.kind else {
+            return Err("unsupported Body IR noncollection static method receiver".into());
+        };
+        return list_borrow(builder, place, mutable, span);
     }
-}
-
-/// Materialize a checked global receiver while retaining its identity for the mutation's commit.
-fn static_place_receiver(
-    builder: &mut Builder,
-    read: &PlaceOperand,
-    mutable: bool,
-    span: &SourceSpan,
-) -> Result<StaticReceiver, String> {
-    if read.place.global().is_none() {
-        return Ok(None);
-    }
-    if mutable && read.fact != OwnershipFact::MutBorrow {
-        return Err("unsupported Body IR static collection method without mutable borrow fact".into());
-    }
-    let Some(global) = read.place.global() else {
-        return Ok(None);
-    };
-    let operand = read_static(builder, &read.place, global, read.fact, span)?;
-    match operand.kind {
-        OperandKind::Move(place) => Ok(Some((global.clone(), place))),
-        _ => Err("unsupported Body IR noncollection static method receiver".into()),
-    }
+    borrowed_list_argument(builder, arguments, 0, mutable, span)
 }
 
 /// Ask the runtime for one frozen collection's length through a shared reference to it.
@@ -681,6 +667,9 @@ pub fn lower_list_builtin(
         let length = crate::slice_inputs::slice_length_declaration(&element, span);
         let output = call_destination(builder, destination, PlanType::Int, span)?;
         return crate::slice_inputs::emit_slice_length(builder, read_place(place, false, span), length, output, span);
+    }
+    if let Some(list) = static_projections::observed_list(builder, arguments)? {
+        return observe_list_length(builder, &list, destination, span);
     }
     // An indexed nested list, such as `len(rows[1])`, is measured through the copy a shared list argument reads.
     if indexes_nested_list(builder, arguments) {
@@ -871,6 +860,13 @@ pub fn lower_list_helper(
     if frozen_sequence_contains(builder, negated, arguments, destination, span)? {
         return Ok(());
     }
+    if let Some(list) = static_projections::searched_list(builder, arguments)? {
+        let (declaration, needle) = membership_needle(builder, list.element(), &arguments[1], span)?;
+        let output = call_destination(builder, destination, PlanType::Bool, span)?;
+        static_projections::observe_list(builder, &list, declaration, vec![needle], output.clone(), span)?;
+        negate_membership(builder, negated, output, span);
+        return Ok(());
+    }
     // A lent slice is probed in place.
     let receiver = match slice_argument(builder, arguments, 0, span)? {
         Some(place) => place,
@@ -879,17 +875,7 @@ pub fn lower_list_helper(
     let (leaf, depth) = viewed_list_shape(&place_type(&builder.locals, &receiver))
         .ok_or("unsupported Body IR membership on non-list")?;
     let element = list_element(&leaf, depth);
-    let declaration = list_contains_declaration(element.clone(), span).map_err(|reason| {
-        format!(
-            "{reason} in {} membership needle at {}:{}",
-            builder.name, span.file, span.line
-        )
-    })?;
-    let needle_type = &declaration.parameters[1];
-    let Some(value) = arguments[1].as_one() else {
-        return Err("unsupported Body IR list membership needle spread".into());
-    };
-    let argument = call_argument_operand(builder, value, needle_type, span, false, IncanInputAccess::Inferred)?;
+    let (declaration, needle) = membership_needle(builder, element.clone(), &arguments[1], span)?;
     let slice_reference = match slice_view(builder, &receiver, span) {
         Some((view, _)) => view,
         None => {
@@ -900,15 +886,41 @@ pub fn lower_list_helper(
     let output = call_destination(builder, destination, PlanType::Bool, span)?;
     builder.claim_declared(declaration, span)?.emit_result(
         builder,
-        vec![slice_reference, argument],
+        vec![slice_reference, needle],
         output.clone(),
         span,
     )?;
+    negate_membership(builder, negated, output, span);
+    Ok(())
+}
+
+/// Declare the membership test for lists of `element` and lend it the value it looks for.
+fn membership_needle(
+    builder: &mut Builder,
+    element: PlanType,
+    argument: &ArgumentElement,
+    span: &SourceSpan,
+) -> Result<(ExternalFunction, Operand), String> {
+    let declaration = list_contains_declaration(element, span).map_err(|reason| {
+        format!(
+            "{reason} in {} membership needle at {}:{}",
+            builder.name, span.file, span.line
+        )
+    })?;
+    let Some(value) = argument.as_one() else {
+        return Err("unsupported Body IR list membership needle spread".into());
+    };
+    let needle = &declaration.parameters[1];
+    let needle = call_argument_operand(builder, value, needle, span, false, IncanInputAccess::Inferred)?;
+    Ok((declaration, needle))
+}
+
+/// Turn the answer of a membership test around for `not in`.
+fn negate_membership(builder: &mut Builder, negated: bool, output: Place, span: &SourceSpan) {
     if negated {
         let value = read_place(output.clone(), false, span);
         builder.emit(plan_assign(output, RvalueKind::Unary(UnaryOp::Not, value), span));
     }
-    Ok(())
 }
 
 /// Declare the native comparison of one shared needle against a slice of the same element type.

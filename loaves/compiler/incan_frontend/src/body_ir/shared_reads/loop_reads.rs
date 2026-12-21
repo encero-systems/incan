@@ -10,7 +10,7 @@ use super::match_reads::{lend_locals, lendable_value};
 use super::{
     Candidate, CollectionTypeId, FieldTypes, HashMap, HashSet, IncanType, ReadContext, Signatures, argument_uses, bir,
     closure_reads, derived_temporaries_are_read_only, operand_type, place_type, read_only_callee, readonly,
-    scalar_projection, uses, walk, walk_neighbors,
+    scalar_projection, uses, walk, walk_frames, walk_neighbors,
 };
 
 /// The collection a builtin loop's iterator lends: its root local, the type of the item each poll binds, and whether
@@ -106,7 +106,8 @@ pub(super) fn polled_items(body: &bir::Body, field_types: &FieldTypes) -> HashSe
 ///
 /// A set or dictionary whose root the body only reads can be walked by one native iterator. The iterator temporary's
 /// type then becomes a reference to the collection, which tells lowering so; any other loop polls by position, because
-/// its body can change what is left to visit.
+/// its body can change what is left to visit. A comprehension in a closure loops in the closure's own frame, by the
+/// same rules.
 ///
 /// This runs on final signatures, so no callable's input changes.
 pub(super) fn retain_borrowed_loop_items(
@@ -131,7 +132,7 @@ pub(super) fn retain_borrowed_loop_items(
     }
     let mut lent = Vec::new();
     let mut walked = HashSet::new();
-    walk(&body.block.stmts, &mut |statement| {
+    let mut settle = |statement: &bir::Statement| {
         let bir::StatementKind::Loop { body: block } = &statement.kind else {
             return;
         };
@@ -178,7 +179,8 @@ pub(super) fn retain_borrowed_loop_items(
         {
             lent.push(poll.item);
         }
-    });
+    };
+    walk_frames(&body.block.stmts, &mut |frame| walk(frame, &mut settle));
     for local in body.locals.iter_mut().filter(|local| walked.contains(&local.id)) {
         if !matches!(local.ty, IncanType::Ref(_)) {
             local.ty = IncanType::Ref(Box::new(local.ty.clone()));
@@ -316,7 +318,7 @@ fn materializes_item(statement: &bir::Statement, context: &ReadContext<'_>, retu
 fn lent_iterables(body: &bir::Body, field_types: &FieldTypes) -> HashMap<bir::LocalId, LentIterable> {
     let locals = &body.locals;
     let mut iterators = HashMap::new();
-    walk(&body.block.stmts, &mut |statement| {
+    let mut lend = |statement: &bir::Statement| {
         if let bir::StatementKind::Assign {
             place,
             rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),
@@ -346,7 +348,8 @@ fn lent_iterables(body: &bir::Body, field_types: &FieldTypes) -> HashMap<bir::Lo
                 },
             );
         }
-    });
+    };
+    walk_frames(&body.block.stmts, &mut |frame| walk(frame, &mut lend));
     iterators
 }
 
@@ -360,15 +363,17 @@ fn walk_keys_in_place(
     closures: &HashSet<bir::LocalId>,
 ) {
     let mut loops = HashMap::new();
-    walk_neighbors(&body.block.stmts, &mut |statement, _next| {
-        if let bir::StatementKind::Loop { body: block } = &statement.kind
-            && let Some(poll) = ItemPoll::of(block)
-        {
-            loops.insert(poll.iterator, poll.body);
-        }
+    walk_frames(&body.block.stmts, &mut |frame| {
+        walk_neighbors(frame, &mut |statement, _next| {
+            if let bir::StatementKind::Loop { body: block } = &statement.kind
+                && let Some(poll) = ItemPoll::of(block)
+            {
+                loops.insert(poll.iterator, poll.body);
+            }
+        });
     });
     let mut views = HashMap::new();
-    walk_neighbors(&body.block.stmts, &mut |statement, next| {
+    let mut view = |statement: &bir::Statement, next: Option<&bir::Statement>| {
         if let Some((table, keys)) = key_list(statement)
             && let Some(iterator) = next.and_then(|next| taken_iterator(next, keys))
             && let Some(statements) = loops.get(&iterator)
@@ -390,7 +395,8 @@ fn walk_keys_in_place(
         {
             views.insert(keys, (iterator, ty));
         }
-    });
+    };
+    walk_frames(&body.block.stmts, &mut |frame| walk_neighbors(frame, &mut view));
     if views.is_empty() {
         return;
     }
@@ -463,10 +469,8 @@ fn iterate_tables(statements: &mut Vec<bir::Statement>, views: &HashMap<bir::Loc
         !matches!(&statement.kind, bir::StatementKind::Drop { local } if views.contains_key(local))
     });
     for statement in statements {
-        for (nested, deferred) in super::ended_loans::nested_lists(&mut statement.kind) {
-            if !deferred {
-                iterate_tables(nested, views);
-            }
+        for (nested, _deferred) in super::ended_loans::nested_lists(&mut statement.kind) {
+            iterate_tables(nested, views);
         }
     }
 }

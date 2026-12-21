@@ -29,6 +29,7 @@ use crate::carrier_reads::{CarrierRead, visit_carrier_reads};
 use crate::checked_values::scalar_place;
 use crate::compiler_record_adapters::{authored_plan_checked_type, native_checked_type};
 use crate::enums::validate_payload_patterns;
+use crate::explicit_arguments::reference_contract;
 use crate::formatting::display_plan_value;
 use crate::frame::{
     Builder, cleanup_exit, dereferenced_place, drop_all_owned, drop_owned, forget_owned, place_type, read_place,
@@ -1118,7 +1119,12 @@ pub(crate) fn carrier_payload_place(
 
 /// Whether a carrier payload owns resources its destination must drop.
 fn payload_owns(ty: &PlanType) -> bool {
-    !numeric_carrier(ty) && *ty != PlanType::Bool && *ty != PlanType::Unit
+    !numeric_carrier(ty) && *ty != PlanType::Bool && *ty != PlanType::Unit && !is_shared_loan(ty)
+}
+
+/// Whether a payload is a shared reference, which the carrier of a lent dictionary lookup hands out as it is.
+pub(crate) fn is_shared_loan(ty: &PlanType) -> bool {
+    matches!(reference_contract(ty), Ok((_, false)))
 }
 
 /// Read the selected payload: a consumed carrier gives it up, and any other carrier keeps it, copied or lent.
@@ -1128,6 +1134,9 @@ fn selected_payload(
     payload: Place,
     span: &SourceSpan,
 ) -> Result<PlanOperand, String> {
+    if is_shared_loan(&place_type(&builder.locals, &payload)) {
+        return Ok(read_place(payload, false, span));
+    }
     match source.payload {
         PayloadAccess::Move => Ok(read_place(payload, true, span)),
         PayloadAccess::Copy => carrier_payload_value(builder, payload, span),
