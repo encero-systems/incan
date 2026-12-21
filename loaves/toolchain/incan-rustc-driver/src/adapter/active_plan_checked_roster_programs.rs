@@ -153,6 +153,27 @@ const TUPLE_RESULT_DISPLAY: &str = concat!(
     "    return 0\n",
 );
 
+/// A guarded static field is read at every value position through the copier or scalar read its declaration selected.
+const GUARDED_FIELD_POSITIONS: &str = concat!(
+    "model Settings:\n",
+    "    count: int\n",
+    "    name: str\n",
+    "    items: list[int]\n",
+    "    flag: bool\n\n",
+    "static SETTINGS: Settings = Settings(count=3, name=\"alpha\", items=[1, 2], flag=True)\n\n",
+    "def show(text: str) -> int:\n",
+    "    return len(text)\n\n",
+    "def main() -> int:\n",
+    "    total = SETTINGS.count + 1\n",
+    "    shown = show(SETTINGS.name)\n",
+    "    pair = (SETTINGS.count, SETTINGS.name)\n",
+    "    names = [SETTINGS.name]\n",
+    "    copied = SETTINGS.items\n",
+    "    assert total == 4 and shown == 5 and pair[0] == 3 and pair[1] == \"alpha\"\n",
+    "    assert names[0] == \"alpha\" and len(copied) == 2\n",
+    "    return 0\n",
+);
+
 /// Reads of a guarded static's fields copy each field through the copier its declaration selected: a plain field by
 /// value, and a text, list or model field by its declared clone.
 const GUARDED_FIELD_COPIES: &str = concat!(
@@ -434,6 +455,12 @@ fn checked_list_literals_copy_element_lists() -> Result<(), Box<dyn std::error::
 #[test]
 fn checked_tuple_results_display_through_their_formatter() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(TUPLE_RESULT_DISPLAY, "tuple-result-display")
+}
+
+/// Guarded static fields are read at every value position through their declared reads.
+#[test]
+fn checked_guarded_field_positions_use_their_declared_reads() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(GUARDED_FIELD_POSITIONS, "guarded-field-positions")
 }
 
 /// A comprehension reads a dictionary by the text keys it iterates.
