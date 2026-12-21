@@ -4,7 +4,7 @@
 use super::manifest_exports::visit_manifest_exports;
 use super::{
     ApiDeclaration, Arc, BTreeMap, CanonicalSymbolId, HashMap, HashSet, LibraryManifest, ManifestExportRef,
-    SemanticSourceTargetKind, SymbolOrigin, TypeChecker,
+    NominalTypeOriginExport, SemanticSourceTargetKind, SymbolOrigin, TypeChecker,
 };
 use crate::library_manifest::CanonicalIdentityExport;
 use crate::library_manifest::install_record::{
@@ -100,6 +100,19 @@ impl TypeChecker {
             .clone()
     }
 
+    /// The foreign types that installing the Loaf needs, in binding-key order: those that its published signatures name
+    /// and the parents of its classes.
+    fn install_type_origins(&self, library: &str, manifest: &LibraryManifest) -> Vec<NominalTypeOriginExport> {
+        let signatures = self.loaf_type_origins(library, manifest);
+        let parents = self.foreign_parent_origins(manifest);
+        if parents.is_empty() {
+            return signatures.values().cloned().collect();
+        }
+        let mut origins = signatures.as_ref().clone();
+        origins.extend(parents.into_iter().map(|origin| (origin.binding_key(), origin)));
+        origins.into_values().collect()
+    }
+
     /// The install record of the compiled Loaf indexed as `library`, whose manifest is `manifest`: its nominal public
     /// types as its canonical type remapping admits them, its root exports by kind and its type origins.
     pub fn loaf_install_record(&self, library: &str, manifest: &LibraryManifest) -> LoafInstallRecord {
@@ -127,7 +140,7 @@ impl TypeChecker {
                 newtypes: exports.newtypes.iter().map(|item| item.name.clone()).collect(),
                 traits: exports.traits.iter().map(|item| item.name.clone()).collect(),
             },
-            type_origins: self.loaf_type_origins(library, manifest).values().cloned().collect(),
+            type_origins: self.install_type_origins(library, manifest),
             modules: install_modules(manifest, self.manifest_declaration_scopes(library, manifest)),
             identity_graph: manifest.contract_metadata.identity_graph.clone(),
             export_kinds: install_export_kinds(manifest),

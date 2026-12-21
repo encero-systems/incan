@@ -1,0 +1,24 @@
+pub trait Loud:
+    def volume(self) -> int
+
+
+pub class Animal with Loud:
+    pub id: int
+
+    def volume(self) -> int:
+        return self.id + 10
+
+    def sound(self) -> str:
+        return "none"
+
+    def __str__(self) -> str:
+        return f"animal {self.id}"
+
+    pub def speak(self) -> str:
+        return f"{self.id} says {self.sound()}"
+
+    pub def feed(self) -> int:
+        return 1
+
+    pub def twice(self) -> int:
+        return self.feed() * 2

@@ -1,6 +1,7 @@
 //! Public library type remapping, type origins, artifact layouts, and nominal identities.
 
 use super::deferred_layouts::DeclaringScopes;
+use super::foreign_parents::published_parent_spelling;
 use super::import_aliases::ImportRemapping;
 use super::{
     Arc, BTreeMap, CanonicalSymbolId, HashMap, HashSet, LibraryManifest, ManifestExportRef, NominalTypeOriginExport,
@@ -367,6 +368,9 @@ impl TypeChecker {
                 self.public_library_type_identities
                     .insert(key.clone(), identity.clone());
                 self.public_library_type_identities.insert(qualified.clone(), identity);
+                if let Some(parent) = published_parent_spelling(&canonical, &qualified) {
+                    remapping.insert(parent, qualified.clone());
+                }
                 remapping.insert(key, qualified);
 
                 if let std::collections::btree_map::Entry::Vacant(vacant) = loaves.entry(provider) {
