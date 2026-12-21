@@ -72,7 +72,7 @@ from project_library import library_key
 from trace_adapter import flush as flush_trace
 from pub::incan_mir_plan import LoweringEvent, LoweringRefusal, encode_lowering_event, encode_lowering_refusal
 from std.fs import Path
-from compiler_body_fallbacks import fallback_reasons, namespace_witnessed_event
+from compiler_body_fallbacks import fallback_reasons, namespace_witnessed_event, retained_namespace_event
 from compiler_source_projection import (
     captured_source_key,
     compiler_generation_record,
@@ -87,6 +87,7 @@ from rust::incan_authority import (
     CanonicalSymbolId as RustCanonicalSymbolId,
     HirSourceSpan as RustHirSourceSpan,
     SemanticSourceTargetKind as RustDeclarationKind,
+    SymbolOrigin,
 )
 from rust::incan_semantics_core import encode_checked_declaration_identity
 from pub::incan_platform.error_text import io_result, store_result
@@ -489,6 +490,19 @@ def check_fallback_lowering(
         RustCanonicalSymbolId.module_declaration(["main"], "main", RustDeclarationKind.Function, RustHirSourceSpan.new(0, 10)),
     )
     assert not namespace_witnessed_event(unit, fallbacks, checked_symbol)?, "a checked owner's plan read its namespace"
+    # A library names its functions under its own package, so its fallback owners have the same witness.
+    mut packaged = RustCanonicalSymbolId.module_declaration(
+        ["main"], "other", RustDeclarationKind.Function, RustHirSourceSpan.new(0, 10),
+    )
+    packaged.origin = SymbolOrigin.Package(library=unit.package, module_path=["main"])
+    own = encode_checked_declaration_identity(packaged)
+    assert namespace_witnessed_event(unit, fallbacks, own)?, "a library's fallback owner has no namespace witness"
+    assert not retained_namespace_event(unit, ["src/main.incn"], own)?, "a checked module's owner counted as restored"
+    assert retained_namespace_event(unit, [], own)?, "a restored module's owner didn't count as restored"
+    packaged.origin = SymbolOrigin.Package(library="elsewhere", module_path=["main"])
+    foreign = encode_checked_declaration_identity(packaged)
+    assert not namespace_witnessed_event(unit, fallbacks, foreign)?, "another library's function took this unit's witness"
+    assert not retained_namespace_event(unit, [], foreign)?, "another library's function counted as this unit's own"
     return Ok(None)
 
 
