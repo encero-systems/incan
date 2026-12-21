@@ -300,6 +300,13 @@ impl FrameSelection<'_> {
         dependencies: &mut FrameDependencies,
     ) -> Result<(), String> {
         let observed = crate::frame_method_arguments::selected_method_receiver(self, call, receiver, intrinsics)?;
+        if crate::method_calls::is_std_primitives_identity(&call.target, "traits", "callable", "__call__")
+            && let Ok(signature) = crate::closures::callable_signature(
+                crate::scalar_reads::implicit_scalar_referent(&observed)?.unwrap_or(&observed),
+            )
+        {
+            return self.declare_callable_bound_operands(call, &signature, intrinsics, &span, dependencies);
+        }
         if self.declare_stored_walk(call, receiver, &observed, intrinsics, &span, dependencies)? {
             return Ok(());
         }
@@ -441,6 +448,39 @@ impl FrameSelection<'_> {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    /// Declare a callable bound's `__call__` on a function or closure value against the value's own signature. Its
+    /// lowering calls the held value with the written operands that follow the receiver, so each operand prepares at
+    /// the parameter it fills there.
+    fn declare_callable_bound_operands(
+        &self,
+        call: &NativeCallFacts,
+        signature: &[PlanType],
+        intrinsics: &[EnumDeclaration],
+        span: &SourceSpan,
+        dependencies: &mut FrameDependencies,
+    ) -> Result<(), String> {
+        let (_, inputs) = signature
+            .split_last()
+            .ok_or("checked callable bound has no result carrier")?;
+        for operand in call.ordinary_operands() {
+            let expected = operand
+                .parameter
+                .checked_sub(1)
+                .and_then(|position| inputs.get(position))
+                .ok_or("checked callable bound lost its written operand slot")?;
+            crate::frame_native_operands::declare_retained_operand(
+                self,
+                operand,
+                expected,
+                intrinsics,
+                span,
+                &mut dependencies.externals,
+                &mut dependencies.calls,
+            )?;
+        }
+        Ok(())
     }
 
     /// Require the implementation a primitive receiver reaches through its source adapter.
