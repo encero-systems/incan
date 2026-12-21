@@ -35,7 +35,7 @@ use crate::function_frames::{FrameSelection, lower_function};
 use crate::hashed_collections::dictionary_value_read;
 use crate::layout_types::{mutable_receiver_type, native_source_type, shared_receiver_type};
 use crate::list_methods::set_list_element;
-use crate::list_values::{list_assignment, list_base_place, list_index_operand, projected_element_read};
+use crate::list_values::{list_assignment, list_index_operand, projected_element_read};
 use crate::lists::list_element;
 use crate::lowering::Inventories;
 use crate::matches::read_generic_decorator;
@@ -47,9 +47,7 @@ use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
 use crate::runtime_calls::module_original_positions;
 use crate::static_field_writer::StaticFieldWriter;
-use crate::static_guards::{
-    FieldCopy, GuardedHashMutation, field_copier, field_copy_name, guarded_dictionary_static, guarded_element,
-};
+use crate::static_guards::{FieldCopy, field_copier, field_copy_name, guarded_element};
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 use crate::type_parameters::merge_instance_requests;
 
@@ -778,9 +776,6 @@ pub fn write_static(
         {
             return write_guarded_static_field(module, builder, destination, global, value, ty, span);
         }
-        if matches!(ty, PlanType::Dict(..)) && matches!(destination.projection.as_slice(), [PlaceElem::Index(_)]) {
-            return write_static_entry(builder, destination, global, value, span);
-        }
         return crate::static_projections::write_projected_static(module, builder, destination, value, span);
     }
     let target = temporary(builder, ty, span);
@@ -956,43 +951,6 @@ fn write_guarded_static_field(
     let callee = guarded_static_call(builder, slot, name, true)?;
     terminate_call(builder, callee, vec![read_place(replacement, true, span)], output, span);
     Ok(())
-}
-
-/// Write one static dictionary entry: evaluate the value and then the key, then insert them. A dictionary static's
-/// native cell takes the entry in place under its exclusive guard; any other storage inserts into its current snapshot
-/// and commits that snapshot.
-///
-/// The storage is read only after both are evaluated, so a value that itself changes the static is not overwritten by
-/// a stale copy.
-fn write_static_entry(
-    builder: &mut Builder,
-    destination: &SourcePlace,
-    global: &GlobalPlace,
-    value: &Rvalue,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    if destination.projection.len() != 1 {
-        return Err("unsupported Body IR nested static dictionary mutation".into());
-    }
-    let types = collection_arguments(&static_carrier(builder, global)?);
-    if types.len() != 2 {
-        return Err("unsupported Body IR static set indexing assignment".into());
-    }
-    let Rvalue::Use(operand) = value else {
-        return Err("unsupported Body IR static dictionary indexed rvalue".into());
-    };
-    let argument = element_operand(builder, operand, &types[1], span)?;
-    let PlaceElem::Index(index) = &destination.projection[0] else {
-        return Err("unsupported Body IR static dictionary mutation projection".into());
-    };
-    let key = element_operand(builder, index, &types[0], span)?;
-    // A dictionary static's own cell takes the one entry under its exclusive guard, so nothing else is copied.
-    if let Some((slot, ty)) = guarded_dictionary_static(builder, global)? {
-        return GuardedHashMutation::Insert.emit(builder, slot, &ty, vec![key, argument], span);
-    }
-    let receiver = list_base_place(builder, destination, span)?;
-    insert_collection(builder, &receiver, vec![key, argument], span)?;
-    persist_static_value(builder, global, receiver, span)
 }
 
 /// Commit an evaluated primitive or collection replacement to its exact canonical storage slot.

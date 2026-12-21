@@ -1,14 +1,11 @@
 //! Reads that run under a guarded static's storage lock (RFC 052) and let only their own result leave it: one field
 //! copied out of a model static, one element copied out of a static's list or dictionary, or one read-only collection
-//! operation on a static's dictionary or set; and one collection mutation under a set or dictionary static’s exclusive
-//! guard.
+//! operation on a static's dictionary or set.
 //!
 //! A read never loads a snapshot of the whole stored value. Its operands are evaluated before the accessor takes the
 //! shared guard, as every guarded accessor's are, and its result is an owned local of the reading frame, so a later
 //! write of the static cannot change a value already read.
 
-use incan_lang::lang::surface::dict_methods::DictMethodId;
-use incan_lang::lang::surface::methods::CLEAR;
 use incan_mir_plan_native::{
     Callee, CalleeKind, ExternalFunction, FieldProjection, Function, Local, Operand, Parameter, Place, PlanType,
     Projection, RvalueKind, SourceSpan, TerminatorKind, Unwind, assign as plan_assign, block as plan_block,
@@ -16,15 +13,12 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
-    ArgumentElement, GlobalPlace, Operand as SourceOperand, OwnershipFact, Place as SourcePlace, PlaceElem,
+    ArgumentElement, Operand as SourceOperand, OwnershipFact, Place as SourcePlace, PlaceElem,
 };
 
 use crate::builtins::list_declaration;
 use crate::call_arguments::call_argument_operand;
-use crate::collections::{
-    collection_arguments, collection_declaration, collection_insert_declaration, collection_reference,
-    is_owned_collection, owned_runtime_operand,
-};
+use crate::collections::{collection_arguments, collection_reference, is_owned_collection, owned_runtime_operand};
 use crate::computed_statics::{
     guarded_static_call, has_native_static_cell, initialize_module_statics, is_computed_static, static_owner,
 };
@@ -496,144 +490,6 @@ fn collection_accessor(
         locals,
         vec![
             plan_block(statements, call(callee, arguments, span), span),
-            plan_block(Vec::new(), TerminatorKind::Return, span),
-        ],
-        span.clone(),
-    )
-}
-
-/// The slot and dictionary type of a dictionary static whose native cell takes a keyed write under its exclusive
-/// guard; None for any other static, which keeps its snapshot write.
-pub fn guarded_dictionary_static(builder: &Builder, global: &GlobalPlace) -> Result<Option<(usize, PlanType)>, String> {
-    Ok(guarded_hashed_static(builder, global)?.filter(|(_, ty)| matches!(ty, PlanType::Dict(..))))
-}
-
-/// Resolve a guarded set or dictionary root by its checked declaration identity.
-fn guarded_hashed_static(builder: &Builder, global: &GlobalPlace) -> Result<Option<(usize, PlanType)>, String> {
-    let slot = static_slot(&builder.program.statics, global)?;
-    if !has_native_static_cell(&builder.program.statics[slot]) {
-        return Ok(None);
-    }
-    let ty = static_carrier(builder, global)?;
-    Ok(matches!(ty, PlanType::Dict(..) | PlanType::Set(_)).then_some((slot, ty)))
-}
-
-/// Resolve a native hashed collection cell when a checked exclusive receiver names the whole static.
-pub fn guarded_hashed_receiver(
-    builder: &Builder,
-    arguments: &[ArgumentElement],
-) -> Result<Option<(usize, PlanType)>, String> {
-    let Some(SourceOperand::Place(read)) = arguments.first().and_then(ArgumentElement::as_one) else {
-        return Ok(None);
-    };
-    let Some(global) = read.place.global() else {
-        return Ok(None);
-    };
-    if !read.place.projection.is_empty() || read.fact != OwnershipFact::MutBorrow {
-        return Ok(None);
-    }
-    guarded_hashed_static(builder, global)
-}
-
-/// Native mutations shared by the checked declaration table and guarded hash emission.
-#[derive(Clone, Copy)]
-pub(crate) enum GuardedHashMutation {
-    /// Insert the selected element or key/value pair.
-    Insert,
-    /// Remove every entry.
-    Clear,
-}
-
-impl GuardedHashMutation {
-    /// Declare the native ABI used inside the selected static's exclusive guard.
-    pub(crate) fn declare(self, ty: &PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
-        match self {
-            Self::Insert => collection_insert_declaration(ty, span),
-            Self::Clear => {
-                collection_declaration(ty, CLEAR, vec![collection_reference(ty, true)], PlanType::Unit, span)
-            }
-        }
-    }
-
-    /// Identify the helper by its selected mutation, enclosing occurrence and guarded cell.
-    pub(crate) fn name(self, owner: &str, suffix: &str) -> String {
-        let operation = match self {
-            Self::Insert => incan_lang::lang::surface::dict_methods::as_str(DictMethodId::Insert),
-            Self::Clear => CLEAR,
-        };
-        format!("{owner}__incan_static_{operation}{suffix}")
-    }
-
-    /// Coerce the evaluated operands before acquiring the guard, then forward the declared operation.
-    pub(crate) fn emit(
-        self,
-        builder: &mut Builder,
-        slot: usize,
-        ty: &PlanType,
-        operands: Vec<Operand>,
-        span: &SourceSpan,
-    ) -> Result<(), String> {
-        let declaration = self.declare(ty, span)?;
-        let (reference, types) = declaration
-            .parameters
-            .split_first()
-            .ok_or("guarded mutation has no receiver")?;
-        if types.len() != operands.len() {
-            return Err("unsupported Body IR guarded collection mutation arity".into());
-        }
-        let mut admitted = Vec::with_capacity(operands.len());
-        for (operand, parameter) in operands.into_iter().zip(types) {
-            match owned_runtime_operand(builder, operand, parameter, span)? {
-                Some(operand) => admitted.push(operand),
-                None => return Err("unsupported Body IR collection element coercion".into()),
-            }
-        }
-        let reference = reference.clone();
-        let types = types.to_vec();
-        let callee = builder.claim_declared(declaration, span)?.callee(builder);
-        let name = self.name(&builder.name, &builder.static_helper_suffix(slot));
-        builder
-            .synthesized
-            .push(write_accessor(name.clone(), reference, callee, &types, span));
-        let storage = &builder.program.statics[slot];
-        if is_computed_static(storage) {
-            let owner_module = static_owner(storage);
-            initialize_module_statics(builder, &owner_module, span)?;
-        }
-        let output = temporary(builder, PlanType::Unit, span);
-        let callee = guarded_static_call(builder, slot, name, true)?;
-        terminate_call(builder, callee, admitted, output, span);
-        Ok(())
-    }
-}
-
-/// Forward a guarded write to the runtime with the collection borrowed exclusively.
-fn write_accessor(
-    name: String,
-    reference: PlanType,
-    callee: CalleeKind,
-    types: &[PlanType],
-    span: &SourceSpan,
-) -> Function {
-    let mut parameters = vec![parameter("__incan_receiver", &reference, span)];
-    let mut locals = vec![local(&PlanType::Unit, span), local(&reference, span)];
-    let mut arguments = vec![read_place(plan_place(1, span), true, span)];
-    for (index, input) in types.iter().enumerate() {
-        parameters.push(parameter(&format!("__incan_argument_{index}"), input, span));
-        locals.push(local(input, span));
-        arguments.push(read_place(
-            plan_place(plan_index(index) + 2, span),
-            snapshot_owns(input),
-            span,
-        ));
-    }
-    Function::new(
-        name,
-        parameters,
-        PlanType::Unit,
-        locals,
-        vec![
-            plan_block(Vec::new(), call(callee, arguments, span), span),
             plan_block(Vec::new(), TerminatorKind::Return, span),
         ],
         span.clone(),

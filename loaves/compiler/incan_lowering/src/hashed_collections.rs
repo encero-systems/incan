@@ -25,7 +25,6 @@ use crate::hashed_lookups::{HashedLookup, KeyProbe};
 use crate::list_iteration::{frozen_dictionary_contains, list_root_place, set_constructor_source};
 use crate::list_methods::{
     argument_value, call_destination, exclusive_receiver_place, lower_list_helper, shared_receiver_place,
-    static_collection_receiver,
 };
 use crate::list_values::{list_base_place, owned_slice_element, projected_element_read, value_operand};
 use crate::lists::{list_element, require_list_shape};
@@ -34,11 +33,9 @@ use crate::options::replace_owned_destination;
 use crate::plan_indices::{plan_index, table_position};
 use crate::sequence_builtins::argument_type;
 use crate::static_guards::{
-    GuardedCollection, GuardedHashMutation, guarded_collection, guarded_collection_call,
-    guarded_collection_declaration, guarded_hashed_receiver,
+    GuardedCollection, guarded_collection, guarded_collection_call, guarded_collection_declaration,
 };
 use crate::static_projections;
-use crate::static_storage::persist_static_value;
 
 /// Materialize a checked collection read while preserving caller-owned bindings.
 ///
@@ -525,20 +522,7 @@ fn clear_collection(
             },
         );
     }
-    if let Some((slot, ty)) = guarded_hashed_receiver(builder, arguments)? {
-        GuardedHashMutation::Clear.emit(builder, slot, &ty, Vec::new(), span)?;
-        builder.emit(plan_assign(
-            output,
-            RvalueKind::Use(literal(Constant::Unit, span)),
-            span,
-        ));
-        return Ok(());
-    }
-    let cell = static_collection_receiver(builder, arguments, true, span)?;
-    let receiver = match &cell {
-        Some((_, receiver)) => receiver.clone(),
-        None => exclusive_receiver_place(builder, arguments, span)?,
-    };
+    let receiver = exclusive_receiver_place(builder, arguments, span)?;
     let ty = place_type(&builder.locals, &receiver);
     let reference = borrow_collection(builder, &receiver, true, span)?;
     collection_call(
@@ -550,18 +534,14 @@ fn clear_collection(
         vec![reference],
         output,
         span,
-    )?;
-    if let Some((global, receiver)) = cell {
-        persist_static_value(builder, &global, receiver, span)?;
-    }
-    Ok(())
+    )
 }
 
 /// Insert the evaluated arguments into a set or dictionary receiver.
 ///
-/// A guarded static is mutated after evaluating the arguments. A legacy static's snapshot is read after the arguments
-/// and committed after insertion. A call retained as an expression initializes its checked Unit destination after the
-/// mutation; an argument that propagated an error has already returned before this call is lowered.
+/// A static is changed in its storage after evaluating the arguments. A call retained as an expression initializes its
+/// checked Unit destination after the change; an argument that propagated an error has already returned before this
+/// call is lowered.
 fn collection_insert_method(
     builder: &mut Builder,
     member: &str,
@@ -603,25 +583,8 @@ fn collection_insert_method(
             },
         );
     }
-    if let Some((slot, ty)) = guarded_hashed_receiver(builder, arguments)? {
-        GuardedHashMutation::Insert.emit(builder, slot, &ty, operands, span)?;
-        builder.emit(plan_assign(
-            output,
-            RvalueKind::Use(literal(Constant::Unit, span)),
-            span,
-        ));
-        return Ok(());
-    }
-    match static_collection_receiver(builder, arguments, true, span)? {
-        Some((global, receiver)) => {
-            insert_collection(builder, &receiver, operands, span)?;
-            persist_static_value(builder, &global, receiver, span)?;
-        }
-        None => {
-            let receiver = exclusive_receiver_place(builder, arguments, span)?;
-            insert_collection(builder, &receiver, operands, span)?;
-        }
-    }
+    let receiver = exclusive_receiver_place(builder, arguments, span)?;
+    insert_collection(builder, &receiver, operands, span)?;
     builder.emit(plan_assign(
         output,
         RvalueKind::Use(literal(Constant::Unit, span)),
