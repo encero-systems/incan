@@ -313,7 +313,6 @@ pub(crate) fn result_expression_type(
     contract: Option<&CheckedOwnershipContract>,
     result: &crate::symbols::ResolvedType,
 ) -> Result<crate::symbols::ResolvedType, &'static str> {
-    use crate::symbols::ResolvedType;
     if let Some(mode) = owned_result(contract)? {
         return Ok(mode.underlying.clone());
     }

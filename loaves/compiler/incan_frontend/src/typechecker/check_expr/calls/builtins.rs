@@ -1,7 +1,7 @@
 //! Builtin, surface-function, and stdlib-module call dispatch.
 
 use super::TypeChecker;
-use crate::ast::{CallArg, Expr, Span, Spanned, Type};
+use crate::ast::{CallArg, Expr, Span, Spanned};
 use crate::diagnostics::errors::{self, HashedCollectionRole};
 use crate::symbols::{CallableParam, ResolvedType};
 use crate::typechecker::derive_requirements::DeriveSupport;

@@ -8,7 +8,7 @@ use crate::diagnostics::errors::TypeArgumentOrigin;
 use crate::diagnostics::{CompileError, errors};
 use crate::resolved_type_subst::substitute_resolved_type;
 use crate::symbols::{
-    CallableParam, FieldInfo, FunctionInfo, FunctionOverloadInfo, ResolvedType, RustItemInfo, SymbolKind, TypeInfo,
+    CallableParam, FunctionInfo, FunctionOverloadInfo, ResolvedType, RustItemInfo, SymbolKind, TypeInfo,
 };
 use crate::typechecker::type_info::{
     CAbiBridgeCall, CAbiOutputSlot, CAbiSpanKind, CBindingRawCall, CBindingSymbol, CBindingType, COutputMode,

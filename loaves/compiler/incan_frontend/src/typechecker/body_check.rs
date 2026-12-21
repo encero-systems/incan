@@ -13,7 +13,7 @@ use super::type_info::{
     RustInteropArtifacts, TraitArtifacts, TypeCheckInfo,
 };
 use super::{TypeChecker, VisibilityPoint, YieldContext};
-use crate::ast::{FunctionDecl, Program, Span, Spanned, Statement};
+use crate::ast::{FunctionDecl, Span, Spanned, Statement};
 use crate::diagnostics::{CompileError, ErrorKind};
 use crate::symbols::ResolvedType;
 use std::collections::BTreeMap;

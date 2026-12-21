@@ -3,8 +3,8 @@
 use super::{
     BuiltinCollectionHelperId, CallArg, CallableParam, CollectionTypeId, CompileError, EnumVariantInstantiation, Expr,
     HashMap, IdentKind, MemberBindingSurface, MethodArgumentContext, MethodCallSite, ResolvedType, ResultMethodId,
-    RustItemKind, RustPathMethodCall, SymbolKind, TypeChecker, TypeInfo, ValueEnumGeneratedCall, bytes_methods,
-    collection_helpers, collection_type_id, errors, list_methods, magic_methods, result_methods, string_methods,
+    RustItemKind, RustPathMethodCall, TypeChecker, TypeInfo, ValueEnumGeneratedCall, bytes_methods, collection_helpers,
+    collection_type_id, errors, list_methods, magic_methods, result_methods, string_methods,
 };
 
 impl TypeChecker {
