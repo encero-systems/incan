@@ -2,6 +2,8 @@
 //! it (RFC 164), and a closure that ends with its frame borrows what it captures (RFC 154).
 
 use super::{bir, shared_reads};
+use incan_lang::lang::surface::dict_methods::DictMethodId;
+use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_semantics_core::IncanInputAccess;
 
 /// Settle every shared read of `source`.
@@ -375,6 +377,146 @@ def stored(slots: list[Option[str]]) -> list[str]:
         );
     }
     Ok(())
+}
+
+/// Bodies that loop over a set, a dictionary, its keys and its values, with the controls that change or keep an item.
+const HASHED_LOOP_SOURCE: &str = r#"
+@derive(Eq, Hash)
+model Key:
+    pub name: str
+
+def seen[K](value: K) -> int:
+    return 1
+
+def names(values: set[str]) -> int:
+    mut found = 0
+    for value in values:
+        found += len(value)
+    return found
+
+def table_keys(table: dict[Key, int]) -> int:
+    mut found = 0
+    for key in table:
+        found += len(key.name) + table[key]
+    return found
+
+def key_view(table: dict[str, int]) -> int:
+    mut found = 0
+    for key in table.keys():
+        found += len(key)
+    return found
+
+def value_view(table: dict[Key, Key]) -> int:
+    mut found = 0
+    for value in table.values():
+        found += len(value.name)
+    return found
+
+def generic[K with (Eq, Hash), V](table: dict[K, V], values: set[K]) -> int:
+    mut found = 0
+    for key in table:
+        found += seen(key)
+    for key in table.keys():
+        found += seen(key)
+    for value in table.values():
+        found += seen(value)
+    for value in values:
+        found += seen(value)
+    return found
+
+def nested(tables: list[dict[str, set[str]]]) -> int:
+    mut found = 0
+    for table in tables:
+        for group in table.values():
+            for value in group:
+                found += len(value)
+    return found
+
+def kept(values: set[str]) -> list[str]:
+    mut found: list[str] = []
+    for value in values:
+        found.append(value)
+    return found
+
+def grown(mut table: dict[str, int]) -> int:
+    for key in table.keys():
+        table[key + "x"] = 1
+    return len(table)
+
+def replaced(mut table: dict[str, int]) -> int:
+    for key in table:
+        table[key] = 2
+    return len(table)
+"#;
+
+/// The collections a body's loops walk with one native iterator, in local order.
+fn walked(body: &bir::Body) -> Vec<String> {
+    body.locals
+        .iter()
+        .filter_map(|local| match &local.ty {
+            super::IncanType::Ref(owner)
+                if local.origin == bir::LocalOrigin::Temporary
+                    && matches!(
+                        owner.collection(),
+                        Some((CollectionTypeId::Set | CollectionTypeId::Dict, _))
+                    ) =>
+            {
+                Some(owner.to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A loop that leaves its set or dictionary unchanged walks it in place and copies no item, and a loop over the keys
+/// builds no list of them.
+#[test]
+fn a_loop_walks_an_unchanged_hashed_collection_in_place() -> Result<(), Box<dyn std::error::Error>> {
+    let module = settled(HASHED_LOOP_SOURCE)?;
+    for (name, loops) in [
+        ("names", 1),
+        ("table_keys", 1),
+        ("key_view", 1),
+        ("value_view", 1),
+        ("generic", 4),
+        ("nested", 2),
+    ] {
+        let body = body(&module, name)?;
+        assert_eq!(copies(body), 0, "{name}: {}", body.render_snapshot());
+        assert_eq!(walked(body).len(), loops, "{name}: {}", body.render_snapshot());
+        assert_eq!(key_lists(body), 0, "{name}: {}", body.render_snapshot());
+    }
+    let kept = body(&module, "kept")?;
+    assert_eq!(copies(kept), 1, "{}", kept.render_snapshot());
+    assert_eq!(walked(kept).len(), 1, "{}", kept.render_snapshot());
+    Ok(())
+}
+
+/// A loop whose body changes its dictionary visits the keys it started with: those of the list `keys()` built, or the
+/// ones it polls by position.
+#[test]
+fn a_loop_that_changes_its_dictionary_keeps_its_own_keys() -> Result<(), Box<dyn std::error::Error>> {
+    let module = settled(HASHED_LOOP_SOURCE)?;
+    let grown = body(&module, "grown")?;
+    assert_eq!(key_lists(grown), 1, "{}", grown.render_snapshot());
+    for name in ["grown", "replaced"] {
+        let body = body(&module, name)?;
+        assert!(walked(body).is_empty(), "{name}: {}", body.render_snapshot());
+    }
+    Ok(())
+}
+
+/// How many lists of dictionary keys a body builds.
+fn key_lists(body: &bir::Body) -> usize {
+    let mut lists = 0;
+    shared_reads::walk(&body.block.stmts, &mut |statement| {
+        lists += usize::from(matches!(
+            &statement.kind,
+            bir::StatementKind::Call { callee: bir::Callee::Method(target), .. }
+                if target.builtin_dict() == Some(DictMethodId::Keys)
+        ));
+    });
+    lists
 }
 
 /// A dictionary entry read borrows its key, whether it is an input, a loop item or a field of one. A store keeps its

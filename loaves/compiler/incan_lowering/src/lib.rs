@@ -103,6 +103,7 @@ mod generic_enums;
 mod generic_layouts;
 mod hashed_collections;
 mod hashed_lookups;
+mod hashed_walks;
 mod helper_sites;
 mod instance_products;
 mod iterator_methods;

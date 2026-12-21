@@ -756,7 +756,7 @@ fn retain_generic_carrier(
     Ok(())
 }
 
-/// Retain the checked result and local carrier types once in the open frame's lexical scope.
+/// Retain the checked result, local and hashed iteration carrier types once in the open frame's lexical scope.
 pub(crate) fn retain_open_frame_carriers(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,
@@ -765,10 +765,18 @@ pub(crate) fn retain_open_frame_carriers(
     file: &str,
 ) -> Result<(), String> {
     let mut inventory = CarrierInventory::default();
+    let mut retain =
+        |ty: &IncanType| retain_carrier_with_inventory(constructors, module, declarations, ty, file, &mut inventory);
     for ty in std::iter::once(&body.return_type).chain(body.locals.iter().map(|local| &local.ty)) {
-        retain_carrier_with_inventory(constructors, module, declarations, ty, file, &mut inventory)?;
+        retain(ty)?;
     }
-    Ok(())
+    visit_carrier_reads(body, &mut |read| match read {
+        CarrierRead::StoredWalk(local) => {
+            let local = body.locals.get(local).ok_or("invalid checked hashed walk")?;
+            crate::stored_collection_abi::retain_walk_carriers(&local.ty, &mut retain)
+        }
+        _ => Ok(()),
+    })
 }
 
 /// Name one private callable object alias for each owning callable a carrier's payloads hold, in payload order.

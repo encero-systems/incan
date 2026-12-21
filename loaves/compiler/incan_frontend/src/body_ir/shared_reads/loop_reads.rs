@@ -1,4 +1,10 @@
-//! Loop items lent to their loop: a builtin list loop whose body only reads its item binds a reference to each element.
+//! Loop items lent to their loop: a builtin loop over a list, a set or a dictionary whose body only reads its item
+//! binds a reference to each element. A set or dictionary that the loop leaves unchanged is walked in place, and so is
+//! the dictionary behind a loop over its keys.
+
+use std::sync::Arc;
+
+use incan_lang::lang::surface::dict_methods::DictMethodId;
 
 use super::match_reads::{lend_locals, lendable_value};
 use super::{
@@ -7,12 +13,84 @@ use super::{
     scalar_projection, uses, walk, walk_neighbors,
 };
 
+/// The collection a builtin loop's iterator lends: its root local, the type of the item each poll binds, and whether
+/// the collection is hashed.
+struct LentIterable {
+    root: bir::LocalId,
+    item: IncanType,
+    hashed: bool,
+}
+
+/// The first statements of a builtin loop over a lent collection, and the item its source body reads.
+struct ItemPoll<'a> {
+    iterator: bir::LocalId,
+    /// The local the iterator's poll binds.
+    polled: bir::LocalId,
+    /// The local the source body reads: the polled one, or the value a loop over `values()` reads by the polled key.
+    item: bir::LocalId,
+    body: &'a [bir::Statement],
+}
+
+impl<'a> ItemPoll<'a> {
+    /// Read the builtin poll that starts a loop, and the entry read that follows it in a loop over `values()`.
+    fn of(block: &'a bir::Block) -> Option<Self> {
+        let (poll, body) = block.stmts.split_first()?;
+        let bir::StatementKind::IterNext {
+            destination,
+            iterator: bir::Operand::Place(cursor),
+            protocol: bir::IterProtocol::Builtin,
+        } = &poll.kind
+        else {
+            return None;
+        };
+        if !destination.projection.is_empty() || !cursor.place.projection.is_empty() {
+            return None;
+        }
+        let (polled, iterator) = (destination.local_id()?, cursor.place.local_id()?);
+        let entry = body.split_first().and_then(|(first, rest)| {
+            let bir::StatementKind::Assign {
+                place,
+                rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),
+            } = &first.kind
+            else {
+                return None;
+            };
+            let [bir::PlaceElem::Index(key)] = read.place.projection.as_slice() else {
+                return None;
+            };
+            let entry = read.fact == bir::OwnershipFact::Borrow
+                && read.place.local_id() == Some(iterator)
+                && place.projection.is_empty()
+                && matches!(key.as_ref(), bir::Operand::Place(key) if key.place == bir::Place::from_local(polled));
+            entry.then_some((place.local_id()?, rest))
+        });
+        let (item, body) = entry.unwrap_or((polled, body));
+        Some(Self {
+            iterator,
+            polled,
+            item,
+            body,
+        })
+    }
+
+    /// Whether the loop binds the value of each entry rather than the element its iterator yields.
+    fn reads_values(&self) -> bool {
+        self.item != self.polled
+    }
+}
+
 /// Bind a plain `for` item by reference to its element when the loop only reads it (#1605), instead of copying each
-/// element out of the list. The loop polls a builtin iterator that lends a list, lowering can lend its item in place
-/// ([`lendable_value`]), and its body only reads both the item and the list's root local, so every element stays in
-/// place while its reference lives. The item's local becomes an inferred loan, which lowering binds through the list's
-/// checked element loan; for a type parameter item, each instance decides that by its argument (RFC 164). This runs on
-/// final signatures, so no callable's input changes.
+/// element out of its collection. The loop polls a builtin iterator that lends a list, a set or a dictionary, lowering
+/// can lend its item in place ([`lendable_value`]), and its body only reads both the item and the collection's root
+/// local, so every element stays in place while its reference lives. The item's local becomes an inferred loan, which
+/// lowering binds through the collection's checked element loan; for a type parameter item, each instance decides that
+/// by its argument (RFC 164).
+///
+/// A set or dictionary whose root the body only reads can be walked by one native iterator. The iterator temporary's
+/// type then becomes a reference to the collection, which tells lowering so; any other loop polls by position, because
+/// its body can change what is left to visit.
+///
+/// This runs on final signatures, so no callable's input changes.
 pub(super) fn retain_borrowed_loop_items(
     body: &mut bir::Body,
     signatures: &Signatures,
@@ -28,40 +106,29 @@ pub(super) fn retain_borrowed_loop_items(
     {
         return;
     }
-    let lent_lists = lent_list_iterators(body, field_types);
-    if lent_lists.is_empty() {
+    walk_keys_in_place(body, signatures, field_types, candidates, closures);
+    let iterables = lent_iterables(body, field_types);
+    if iterables.is_empty() {
         return;
     }
     let mut lent = Vec::new();
+    let mut walked = HashSet::new();
     walk(&body.block.stmts, &mut |statement| {
         let bir::StatementKind::Loop { body: block } = &statement.kind else {
             return;
         };
-        let Some((poll, rest)) = block.stmts.split_first() else {
+        let Some(poll) = ItemPoll::of(block) else { return };
+        let Some(iterable) = iterables.get(&poll.iterator) else {
             return;
         };
-        let bir::StatementKind::IterNext {
-            destination,
-            iterator: bir::Operand::Place(cursor),
-            protocol: bir::IterProtocol::Builtin,
-        } = &poll.kind
-        else {
-            return;
-        };
-        let (Some(item), Some(iterator)) = (destination.local_id(), cursor.place.local_id()) else {
-            return;
-        };
-        let Some((root, element)) = lent_lists.get(&iterator) else {
-            return;
-        };
-        let native = registered_item(element, body, field_types);
-        let lendable = destination.projection.is_empty()
-            && cursor.place.projection.is_empty()
-            && body.locals.get(item.index()).is_some_and(|local| {
-                local.origin == bir::LocalOrigin::UserBinding
-                    && local.ty == *element
+        let native = registered_item(&iterable.item, body, field_types);
+        let binds = |local: bir::LocalId, origin: bir::LocalOrigin| {
+            body.locals.get(local.index()).is_some_and(|local| {
+                local.origin == origin
+                    && (poll.reads_values() || local.ty == iterable.item)
                     && (native || lendable_value(&local.ty, &body.named_type_identities))
-            });
+            })
+        };
         let context = |local| ReadContext {
             locals: &body.locals,
             signatures,
@@ -74,15 +141,31 @@ pub(super) fn retain_borrowed_loop_items(
         };
         let reads = |local, owned_return| {
             if native {
-                native_loop_reads(rest, &context(local), owned_return)
+                native_loop_reads(poll.body, &context(local), owned_return)
             } else {
-                readonly(rest, &context(local))
+                readonly(poll.body, &context(local))
             }
         };
-        if lendable && reads(item, body.returned_view.is_none().then_some(&body.return_type)) && reads(*root, None) {
-            lent.push(item);
+        if !reads(iterable.root, None) {
+            return;
+        }
+        if iterable.hashed {
+            walked.insert(poll.iterator);
+            if poll.reads_values() && binds(poll.polled, bir::LocalOrigin::Temporary) {
+                lent.push(poll.polled);
+            }
+        }
+        if binds(poll.item, bir::LocalOrigin::UserBinding)
+            && reads(poll.item, body.returned_view.is_none().then_some(&body.return_type))
+        {
+            lent.push(poll.item);
         }
     });
+    for local in body.locals.iter_mut().filter(|local| walked.contains(&local.id)) {
+        if !matches!(local.ty, IncanType::Ref(_)) {
+            local.ty = IncanType::Ref(Box::new(local.ty.clone()));
+        }
+    }
     lend_locals(body, &lent, signatures, field_types, candidates);
 }
 
@@ -210,9 +293,9 @@ fn materializes_item(statement: &bir::Statement, context: &ReadContext<'_>, retu
             && context.locals[context.local.index()].ty == *expected)
 }
 
-/// The temporaries initialized by lending a list, each with the list's root local and element type. A builtin loop's
-/// iterator is one of them when the loop neither takes nor changes its items.
-fn lent_list_iterators(body: &bir::Body, field_types: &FieldTypes) -> HashMap<bir::LocalId, (bir::LocalId, IncanType)> {
+/// The temporaries initialized by lending a list, a set or a dictionary. A builtin loop's iterator is one of them when
+/// the loop neither takes nor changes its items.
+fn lent_iterables(body: &bir::Body, field_types: &FieldTypes) -> HashMap<bir::LocalId, LentIterable> {
     let locals = &body.locals;
     let mut iterators = HashMap::new();
     walk(&body.block.stmts, &mut |statement| {
@@ -227,12 +310,145 @@ fn lent_list_iterators(body: &bir::Body, field_types: &FieldTypes) -> HashMap<bi
                 .get(iterator.index())
                 .is_some_and(|local| local.origin == bir::LocalOrigin::Temporary)
             && let Some(ty) = place_type(&read.place, locals, field_types)
-            // A list reached through a reference keeps its elements in place as an owned one does.
+            // A collection reached through a reference keeps its elements in place as an owned one does.
             && let owner = if let IncanType::Ref(inner) = &ty { inner.as_ref() } else { &ty }
-            && let Some([element]) = owner.collection_arguments(CollectionTypeId::List)
+            && let Some((kind, [item, ..])) = owner.collection()
+            && let Some(hashed) = match kind {
+                CollectionTypeId::List => Some(false),
+                CollectionTypeId::Set | CollectionTypeId::Dict => Some(true),
+                _ => None,
+            }
         {
-            iterators.insert(iterator, (root, element.clone()));
+            iterators.insert(
+                iterator,
+                LentIterable {
+                    root,
+                    item: item.clone(),
+                    hashed,
+                },
+            );
         }
     });
     iterators
+}
+
+/// Turn a loop over `table.keys()` into a loop over `table` itself when its body only reads the table's root local. The
+/// loop then sees the same keys, and nothing collects them into a list first.
+fn walk_keys_in_place(
+    body: &mut bir::Body,
+    signatures: &Signatures,
+    field_types: &FieldTypes,
+    candidates: &HashSet<Candidate>,
+    closures: &HashSet<bir::LocalId>,
+) {
+    let mut loops = HashMap::new();
+    walk_neighbors(&body.block.stmts, &mut |statement, _next| {
+        if let bir::StatementKind::Loop { body: block } = &statement.kind
+            && let Some(poll) = ItemPoll::of(block)
+        {
+            loops.insert(poll.iterator, poll.body);
+        }
+    });
+    let mut views = HashMap::new();
+    walk_neighbors(&body.block.stmts, &mut |statement, next| {
+        if let Some((table, keys)) = key_list(statement)
+            && let Some(iterator) = next.and_then(|next| taken_iterator(next, keys))
+            && let Some(statements) = loops.get(&iterator)
+            && let Some(root) = table.local_id()
+            && let Some(ty) = place_type(table, &body.locals, field_types)
+            && readonly(
+                statements,
+                &ReadContext {
+                    locals: &body.locals,
+                    signatures,
+                    field_types,
+                    candidates,
+                    closures,
+                    local: root,
+                    cursor: false,
+                    derived: false,
+                },
+            )
+        {
+            views.insert(keys, (iterator, ty));
+        }
+    });
+    if views.is_empty() {
+        return;
+    }
+    for (iterator, ty) in views.values() {
+        if let Some(local) = body.locals.get_mut(iterator.index()) {
+            local.ty = if let IncanType::Ref(owner) = ty {
+                owner.as_ref().clone()
+            } else {
+                ty.clone()
+            };
+        }
+    }
+    iterate_tables(&mut Arc::make_mut(&mut body.block).stmts, &views);
+}
+
+/// The dictionary and the list temporary of a statement that collects a dictionary's keys.
+fn key_list(statement: &bir::Statement) -> Option<(&bir::Place, bir::LocalId)> {
+    let bir::StatementKind::Call {
+        destination: Some(destination),
+        callee: bir::Callee::Method(target),
+        args,
+        ..
+    } = &statement.kind
+    else {
+        return None;
+    };
+    let [receiver] = args.as_slice() else { return None };
+    let bir::Operand::Place(table) = receiver.as_one()? else {
+        return None;
+    };
+    (target.builtin_dict() == Some(DictMethodId::Keys)
+        && destination.projection.is_empty()
+        && table.fact == bir::OwnershipFact::Borrow)
+        .then_some((&table.place, destination.local_id()?))
+}
+
+/// The iterator a statement starts by taking the whole list `keys`.
+fn taken_iterator(statement: &bir::Statement, keys: bir::LocalId) -> Option<bir::LocalId> {
+    let bir::StatementKind::Assign {
+        place,
+        rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),
+    } = &statement.kind
+    else {
+        return None;
+    };
+    (place.projection.is_empty() && read.fact == bir::OwnershipFact::Move && read.place == bir::Place::from_local(keys))
+        .then_some(place.local_id()?)
+}
+
+/// Start each selected loop's iterator from its table and remove the key list the loop took, with its drop.
+fn iterate_tables(statements: &mut Vec<bir::Statement>, views: &HashMap<bir::LocalId, (bir::LocalId, IncanType)>) {
+    let mut table = None;
+    statements.retain_mut(|statement| {
+        if let Some((place, keys)) = key_list(statement)
+            && views.contains_key(&keys)
+        {
+            table = Some((place.clone(), keys));
+            return false;
+        }
+        if let Some((_, keys)) = &table
+            && taken_iterator(statement, *keys).is_some()
+            && let Some((place, _)) = table.take()
+            && let bir::StatementKind::Assign {
+                rvalue: bir::Rvalue::Use(source),
+                ..
+            } = &mut statement.kind
+        {
+            *source = bir::Operand::place(place, bir::OwnershipFact::Borrow, false);
+        }
+        !matches!(&statement.kind, bir::StatementKind::Drop { local } if views.contains_key(local))
+    });
+    for statement in statements {
+        for (nested, deferred) in super::ended_loans::nested_lists(&mut statement.kind) {
+            if !deferred {
+                iterate_tables(nested, views);
+            }
+        }
+    }
 }
