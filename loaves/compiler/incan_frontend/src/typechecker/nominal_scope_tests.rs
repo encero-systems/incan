@@ -463,3 +463,35 @@ fn dependency_interfaces_preserve_decorated_generic_calls() -> Result<(), Box<dy
     );
     Ok(())
 }
+
+/// Import this many modules, each with its own model and one from a module they all use, and count the entries of the
+/// nominal scope that each import reads or writes.
+fn scope_entries_per_import(modules: usize) -> Result<Vec<usize>, Box<dyn std::error::Error>> {
+    let shared = program("pub model Shared:\n    pub value: int\n\npub type Handle = Shared\n")?;
+    let mut checker = TypeChecker::default();
+    checker.import_module(&shared, "shared");
+    let mut entries = Vec::new();
+    for module in 0..modules {
+        let source = format!(
+            "from shared import Handle, Shared\n\npub model Item{module}:\n    pub held: Shared\n    pub named: Handle\n"
+        );
+        let before = checker.nominal_scope_index.entries_built;
+        checker.import_module(&program(&source)?, &format!("module{module}"));
+        entries.push(checker.nominal_scope_index.entries_built - before);
+    }
+    assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+    assert_current_inventory(&checker);
+    Ok(entries)
+}
+
+/// An import reads the names that it and the import before it bind. The names of earlier imports cost it nothing.
+#[test]
+fn an_import_costs_the_same_after_any_number_of_imports() -> Result<(), Box<dyn std::error::Error>> {
+    let few = scope_entries_per_import(10)?;
+    let many = scope_entries_per_import(20)?;
+    assert_eq!(few, many[..10]);
+    let settled = many[1];
+    assert!(settled > 0);
+    assert_eq!(many[1..], [settled; 19], "every import after the first costs the same");
+    Ok(())
+}

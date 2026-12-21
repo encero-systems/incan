@@ -1,5 +1,6 @@
 //! Dependency member symbol caches, re-export walks, and member resolution.
 
+use super::nominal_names::{DeclarationScope, OutsideTypeParams};
 use super::{
     Arc, CanonicalSymbolId, Declaration, DeclarationCallableTypes, DependencyMemberLinkLocation,
     DependencyMemberReexport, DependencyMemberResolutionFailure, ExportedSymbol, FunctionInfo, HashMap, HashSet,
@@ -235,13 +236,12 @@ impl TypeChecker {
             }
         }
         self.restore_dependency_import_function_views(module_ast, &mut direct_symbols);
-        let scope = self.checked_nominal_type_identities();
-        let remapping = Self::dependency_nominal_remapping(&scope);
+        let scope = self.module_nominal_scope();
         let mut retained_scope = false;
         for (name, kind) in &mut direct_symbols {
             if let Some(identity) = direct_identities.get(name) {
                 retained_scope |= self.retain_declaration_nominal_scope(identity, kind, &scope);
-                self.remap_symbol_kind_with_import_aliases(kind, &remapping);
+                self.remap_symbol_kind_with_import_aliases(kind, scope.as_ref());
                 if let SymbolKind::Type(info) = kind {
                     self.cache_retained_nominal_layout(Some(identity), &TransitiveLayout::ready(info.clone()));
                 }
@@ -253,11 +253,11 @@ impl TypeChecker {
                         retained_scope |= self.retain_declaration_nominal_scope(identity, &member, &scope);
                     }
                 }
-                self.remap_symbol_kind_with_import_aliases(kind, &remapping);
+                self.remap_symbol_kind_with_import_aliases(kind, scope.as_ref());
             }
         }
         if retained_scope {
-            self.retain_nominal_scope_carriers(scope.values());
+            self.retain_module_nominal_carriers();
         }
         for declaration in &module_ast.declarations {
             let Declaration::TypeAlias(alias) = &declaration.node else {
@@ -268,12 +268,11 @@ impl TypeChecker {
             }
             if let Some(target) = self.type_aliases.get(&alias.name) {
                 let mut target = target.clone();
-                let bindings: HashMap<_, _> = remapping
-                    .iter()
-                    .filter(|(name, _)| !target.type_params.contains(*name))
-                    .map(|(name, qualified)| (name.clone(), qualified.clone()))
-                    .collect();
-                Self::remap_resolved_type_with_import_aliases(&mut target.target, &bindings);
+                let names = OutsideTypeParams {
+                    scope: scope.as_ref(),
+                    type_params: &target.type_params,
+                };
+                Self::remap_resolved_type_with_import_aliases(&mut target.target, &names);
                 direct_type_aliases.insert(alias.name.clone(), target);
             }
         }
@@ -362,7 +361,7 @@ impl TypeChecker {
         &mut self,
         identity: &CanonicalSymbolId,
         kind: &SymbolKind,
-        scope: &Arc<std::collections::BTreeMap<String, CanonicalSymbolId>>,
+        scope: &Arc<DeclarationScope>,
     ) -> bool {
         let newly_retained = !self.declaration_nominal_scopes.contains_key(identity);
         let scope = self
@@ -415,34 +414,6 @@ impl TypeChecker {
             }
         }
         newly_retained
-    }
-
-    /// Map signature leaves through the declaring module's checked names on both fresh and restored imports.
-    pub(super) fn dependency_nominal_remapping(
-        scope: &std::collections::BTreeMap<String, CanonicalSymbolId>,
-    ) -> HashMap<String, String> {
-        scope
-            .iter()
-            .filter_map(|(name, identity)| {
-                incan_semantics_core::body_ir::nominal_carrier_key(identity).map(|key| (name.clone(), key))
-            })
-            .collect()
-    }
-
-    /// Index a newly retained immutable scope once, retaining one spelling per canonical nominal. The scope registry
-    /// never removes entries, so no discarded generation or source-scope snapshot is retained by this index.
-    pub(super) fn retain_nominal_scope_carriers<'a>(
-        &mut self,
-        identities: impl IntoIterator<Item = &'a CanonicalSymbolId>,
-    ) {
-        for identity in identities {
-            if self.retained_nominal_carriers.contains_key(identity) {
-                continue;
-            }
-            if let Some(key) = incan_semantics_core::body_ir::nominal_carrier_key(identity) {
-                self.retained_nominal_carriers.insert(identity.clone(), key);
-            }
-        }
     }
 
     /// Return the public member names a module exports only as enum variants or variant aliases, not as declarations.

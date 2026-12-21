@@ -5,6 +5,7 @@ use super::{
     RustItemMetadata, SemanticSourceTargetKind, SurfaceTypeId, SymbolKind, SymbolOrigin, TypeChecker, TypeInfo,
     builtins, errors, stdlib, surface_types,
 };
+use crate::symbols::names_nominal;
 
 /// Rust symbols observed at the header and publication boundaries of one checker activation. The arena contributes
 /// only Rust rows, in definition order. Successful observations are shared; a missing projection can be read again
@@ -484,13 +485,7 @@ impl TypeChecker {
             let Some(identity) = self.symbols.identity_of(id) else {
                 continue;
             };
-            if matches!(
-                identity.kind,
-                SemanticSourceTargetKind::Model
-                    | SemanticSourceTargetKind::Class
-                    | SemanticSourceTargetKind::Enum
-                    | SemanticSourceTargetKind::Newtype
-            ) {
+            if names_nominal(identity) {
                 identities
                     .entry(symbol.name.clone())
                     .or_insert_with(|| identity.clone());
@@ -498,8 +493,7 @@ impl TypeChecker {
         }
         let mut ambiguous = HashSet::new();
         for (name, alias) in &self.type_aliases {
-            let active_alias = self.symbols.lookup(name).and_then(|id| self.symbols.get(id));
-            if !active_alias.is_some_and(|symbol| matches!(symbol.kind, SymbolKind::Type(TypeInfo::TypeAlias))) {
+            if !self.names_type_alias(name) {
                 continue;
             }
             for (leaf, identity) in &alias.nominal_identities {
@@ -514,6 +508,12 @@ impl TypeChecker {
             identities.remove(&name);
         }
         identities
+    }
+
+    /// Whether the current scope selects a type alias under this name, so that the names of its target are in scope.
+    pub(super) fn names_type_alias(&self, name: &str) -> bool {
+        let selected = self.symbols.lookup(name).and_then(|id| self.symbols.get(id));
+        selected.is_some_and(|symbol| matches!(symbol.kind, SymbolKind::Type(TypeInfo::TypeAlias)))
     }
 
     /// Reuse the current scope only while all owning revisions match, including in-place alias target mutations.

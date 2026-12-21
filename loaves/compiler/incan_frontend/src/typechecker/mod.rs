@@ -91,7 +91,9 @@ pub(crate) use native_storage::native_frozen_constructor;
 mod namespace_resolution;
 pub(crate) use namespace_resolution::ResolvedNamespaceMemberKind;
 mod nominal_identities;
+mod nominal_names;
 mod nominal_scope;
+mod nominal_scope_index;
 mod nominal_type_param_bounds;
 mod open_native_owners;
 mod ownership_contracts;
@@ -968,11 +970,13 @@ pub struct TypeChecker {
     /// Nominal bindings captured in a source declaration's own scope before its signature enters a consumer.
     /// Contextual empty values use these bindings rather than the caller's same-spelled declarations. A declaration
     /// and its members share one immutable snapshot instead of retaining a full map for every member.
-    declaration_nominal_scopes: HashMap<CanonicalSymbolId, Arc<std::collections::BTreeMap<String, CanonicalSymbolId>>>,
+    declaration_nominal_scopes: HashMap<CanonicalSymbolId, Arc<nominal_names::DeclarationScope>>,
     /// Carrier contributions of retained declaration scopes, indexed once per immutable scope admission. The owning
     /// scopes are append-only, so this inventory contains one spelling per retained canonical nominal, not
     /// generations.
     retained_nominal_carriers: std::collections::BTreeMap<CanonicalSymbolId, String>,
+    /// The current module's nominal scope, brought up to date by each import with the names that changed.
+    nominal_scope_index: nominal_scope_index::NominalScopeIndex,
     /// Private value-composition snapshot after declaration collection; lexical alias shadows invalidate it.
     checking_nominal_scope: RefCell<Option<CheckingNominalScope>>,
     /// Original callable signatures before receiver or trait arguments replace their declaration-owned binders.

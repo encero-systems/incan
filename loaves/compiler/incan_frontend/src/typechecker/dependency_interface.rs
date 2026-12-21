@@ -244,8 +244,7 @@ pub struct ModuleDependencyInterface {
     /// Bounds of exact nominal declarations, shared from a fresh check or projected from the existing checked API.
     nominal_type_param_bounds: NominalBoundTable,
     /// Provider-owned declaration scopes used to interpret nominal signatures.
-    declaration_nominal_scopes:
-        Arc<HashMap<CanonicalSymbolId, Arc<std::collections::BTreeMap<String, CanonicalSymbolId>>>>,
+    declaration_nominal_scopes: Arc<HashMap<CanonicalSymbolId, Arc<super::nominal_names::DeclarationScope>>>,
     /// Carrier spellings contributed by the retained provider declaration scopes.
     retained_nominal_carriers: Arc<std::collections::BTreeMap<CanonicalSymbolId, String>>,
     /// Original provider callable templates.
@@ -730,6 +729,7 @@ impl TypeChecker {
         self.dependency_direct_member_identities.clear();
         self.declaration_nominal_scopes.clear();
         self.retained_nominal_carriers.clear();
+        self.nominal_scope_index = Default::default();
         self.declaration_callables.clear();
         self.constructor_defaults.clear();
         self.dependency_input_contracts.clear();
@@ -801,12 +801,9 @@ impl TypeChecker {
                 .iter()
                 .map(|(key, value)| (key.clone(), Arc::clone(value))),
         );
-        self.retained_nominal_carriers.extend(
-            interface
-                .retained_nominal_carriers
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone())),
-        );
+        for (identity, key) in interface.retained_nominal_carriers.iter() {
+            self.admit_nominal_carrier(identity, key);
+        }
         self.declaration_callables.extend(
             interface
                 .declaration_callables

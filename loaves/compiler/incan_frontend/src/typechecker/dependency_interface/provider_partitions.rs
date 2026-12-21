@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, ops::Range};
 
+use super::super::nominal_names::DeclarationScope;
 use super::{
     Arc, CanonicalSymbolId, DeclarationCallableTypes, HashMap, MethodReadDecorator, SemanticSourceTargetKind, Symbol,
     SymbolOrigin, TraitInfo, TypeChecker, ownership_contracts,
@@ -14,7 +15,7 @@ pub(super) struct ProviderFacts {
     pub(super) registry_consts: HashMap<CanonicalSymbolId, Result<incan_semantics_core::SemanticRegistryValue, String>>,
     pub(super) const_witnesses: HashMap<CanonicalSymbolId, [u8; 32]>,
     pub(super) member_keys: BTreeMap<CanonicalSymbolId, String>,
-    pub(super) declaration_nominal_scopes: HashMap<CanonicalSymbolId, Arc<BTreeMap<String, CanonicalSymbolId>>>,
+    pub(super) declaration_nominal_scopes: HashMap<CanonicalSymbolId, Arc<DeclarationScope>>,
     pub(super) retained_nominal_carriers: BTreeMap<CanonicalSymbolId, String>,
     pub(super) declaration_callables: HashMap<CanonicalSymbolId, DeclarationCallableTypes>,
     pub(super) constructor_defaults:

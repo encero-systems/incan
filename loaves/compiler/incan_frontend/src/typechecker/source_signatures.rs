@@ -120,7 +120,7 @@ impl TypeChecker {
                     &binders,
                     self.declaration_nominal_scopes
                         .get(canonical)
-                        .map_or(nominals.as_ref(), |scope| scope.as_ref()),
+                        .map_or(nominals.as_ref() as &dyn NominalLookup, |scope| scope.as_ref()),
                     None,
                 ) {
                     identities.insert(canonical.clone(), identity);
@@ -237,7 +237,7 @@ impl TypeChecker {
             &binders,
             self.declaration_nominal_scopes
                 .get(canonical)
-                .map_or(nominals, |scope| scope.as_ref()),
+                .map_or(nominals as &dyn NominalLookup, |scope| scope.as_ref()),
             Some(StableDeclarationContext {
                 owner: owner.clone(),
                 binding_ordinal: 0,
@@ -316,14 +316,14 @@ struct SourceInputs<'a> {
 
 /// The names a source signature can use: the declaration's nominals first, then the Rust items its module imports.
 struct SignatureNames<'a> {
-    nominals: &'a BTreeMap<String, CanonicalSymbolId>,
+    nominals: &'a dyn NominalLookup,
     rust_items: &'a BTreeMap<String, CanonicalSymbolId>,
 }
 
 impl NominalLookup for SignatureNames<'_> {
     /// Borrow the nominal or the Rust item this exact name selects.
     fn binding(&self, name: &str) -> Option<&CanonicalSymbolId> {
-        self.nominals.get(name).or_else(|| self.rust_items.get(name))
+        self.nominals.binding(name).or_else(|| self.rust_items.get(name))
     }
 
     /// Borrow the declaration's nominals; a Rust item is only looked up by name.
@@ -339,7 +339,7 @@ fn source_callable_identity(
     return_type: &ResolvedType,
     is_async: bool,
     binders: &[String],
-    nominals: &BTreeMap<String, CanonicalSymbolId>,
+    nominals: &dyn NominalLookup,
     owner: Option<StableDeclarationContext>,
 ) -> Option<StableDeclarationId> {
     let mut parameters = inputs

@@ -109,6 +109,7 @@ impl SymbolTable {
         self.binding_collisions.extend(candidate.collisions);
         for (id, symbol) in candidate.writes {
             self.note_candidate_symbol_write(id);
+            self.invalidate_nominal_symbol(id);
             self.symbols[id] = symbol;
         }
         self.nominal_revision = candidate.nominal_revision;

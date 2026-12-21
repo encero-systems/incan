@@ -7,7 +7,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use crate::ast::{ParamKind, Receiver, Span, Type, TypeConstraintKey};
-use crate::nominal_inventory::InventoryRevision;
+use crate::nominal_inventory::{ChangedNames, InventoryRevision};
 use incan_lang::interop::RustItemMetadata;
 use incan_lang::lang::builtins::{self, BuiltinFnId};
 use incan_lang::lang::conventions;
@@ -35,6 +35,7 @@ mod lookup;
 mod record_identities;
 mod resolved_types;
 mod symbol_kinds;
+pub(crate) use lookup::names_nominal;
 pub(crate) use symbol_kinds::render_callable_parameters;
 mod table_setup;
 mod type_infos;
@@ -343,6 +344,8 @@ pub(crate) struct PreparedScope(usize);
 pub struct SymbolTable {
     /// Mutation witness for module types and their lexical shadows, independent of ordinary local values.
     nominal_revision: InventoryRevision,
+    /// The module-level names bound differently since the nominal scope last read this table.
+    changed_nominal_bindings: ChangedNames,
     /// Module type spellings whose shadowing can change a nominal or alias contribution.
     nominal_binding_names: HashSet<String>,
     symbols: Vec<Symbol>,

@@ -8,6 +8,7 @@ use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_semantics_core::{CanonicalSymbolId, body_ir::nominal_carrier_key};
 
 use super::{TypeChecker, fill_open_result_parts};
+use crate::typechecker::nominal_names::DeclarationScope;
 
 impl TypeChecker {
     /// Retain nominal leaves of a selected function's declared result before consumer names can replace its scope.
@@ -52,7 +53,7 @@ impl TypeChecker {
         declaration: Option<&CanonicalSymbolId>,
     ) -> Option<ResolvedType> {
         declaration?;
-        let unbound = std::collections::BTreeMap::new();
+        let unbound = DeclarationScope::default();
         let scope = declaration
             .and_then(|identity| self.declaration_nominal_scopes.get(identity))
             .map(AsRef::as_ref)
@@ -149,7 +150,7 @@ impl TypeChecker {
             self.settle_callable_destination(expression.span, expected);
             return;
         }
-        let unbound = std::collections::BTreeMap::new();
+        let unbound = DeclarationScope::default();
         let scope = declaration
             .and_then(|identity| self.declaration_nominal_scopes.get(identity))
             .map(AsRef::as_ref)
@@ -745,11 +746,7 @@ fn same_retained_nominal_head(checker: &TypeChecker, recorded: &str, actual: &st
 
 /// Preserve expected nominal leaves through their declaration's retained bindings. This only projects a
 /// checker-selected destination, never a value's independently owned type or an unproven caller binding.
-fn qualify_contextual_nominals(
-    ty: &mut ResolvedType,
-    template: &ResolvedType,
-    scope: &std::collections::BTreeMap<String, CanonicalSymbolId>,
-) {
+fn qualify_contextual_nominals(ty: &mut ResolvedType, template: &ResolvedType, scope: &DeclarationScope) {
     match ty {
         ResolvedType::Named(name) => {
             let ResolvedType::Named(original) = template else {

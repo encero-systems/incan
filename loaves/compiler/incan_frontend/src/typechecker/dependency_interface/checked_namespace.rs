@@ -13,6 +13,7 @@ use super::{CompileError, ResolvedType};
 use crate::loaf_index::LoafIdentity;
 use crate::numeric_conversions::table_position;
 use crate::typechecker::PUBLIC_LIBRARY_NAMESPACE;
+use crate::typechecker::nominal_names::DeclarationScope;
 use incan_semantics_core::{SemanticRegistrySubjectKind, SemanticRegistryValue};
 
 mod member_identities;
@@ -575,16 +576,17 @@ impl CheckedNamespaceInterface {
         identities: &HashMap<String, CanonicalSymbolId>,
     ) {
         let nominal_scope = &self.nominal_scope;
+        let shared = Arc::new(DeclarationScope::Published(Arc::clone(nominal_scope)));
         let mut retained_scope = false;
         for (name, kind) in symbols {
             if let Some(identity) = identities.get(name) {
-                retained_scope |= converter.retain_declaration_nominal_scope(identity, kind, nominal_scope);
+                retained_scope |= converter.retain_declaration_nominal_scope(identity, kind, &shared);
             }
         }
         if let Some(keys) = &self.provider_carriers {
-            converter
-                .retained_nominal_carriers
-                .extend(keys.iter().map(|key| (nominal_scope[key].clone(), key.clone())));
+            for key in keys {
+                converter.admit_nominal_carrier(&nominal_scope[key], key);
+            }
         } else if retained_scope {
             converter.retain_nominal_scope_carriers(
                 nominal_scope

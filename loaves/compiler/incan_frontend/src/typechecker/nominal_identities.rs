@@ -122,6 +122,7 @@ mod tests {
     use super::{Arc, BTreeMap, CanonicalSymbolId, TypeChecker};
     use crate::ast::{Program, Span};
     use crate::symbols::{ResolvedType, ScopeKind, Symbol, SymbolKind, TypeInfo};
+    use crate::typechecker::nominal_names::DeclarationScope;
     use crate::typechecker::{PublicLibraryTypeIdentity, TypeAliasTarget};
     use incan_semantics_core::{HirSourceSpan, SemanticSourceTargetKind};
 
@@ -262,7 +263,8 @@ mod tests {
             },
         );
         assert_generation(&checker);
-        let scope = Arc::new(BTreeMap::from([("Item".into(), identity.clone())]));
+        let table = BTreeMap::from([("Item".into(), identity.clone())]);
+        let scope = Arc::new(DeclarationScope::Published(Arc::new(table)));
         checker.declaration_nominal_scopes.insert(identity, Arc::clone(&scope));
         checker.retain_nominal_scope_carriers(scope.values());
         assert_generation(&checker);
