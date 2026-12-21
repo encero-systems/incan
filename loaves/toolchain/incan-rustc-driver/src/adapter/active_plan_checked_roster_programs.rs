@@ -204,6 +204,51 @@ const GUARDED_FIELD_COPIES: &str = concat!(
     "    return 0\n",
 );
 
+/// A guarded static's list field is copied into each aggregate, constructor and call argument it is written in.
+const GUARDED_LIST_INPUTS: &str = concat!(
+    "model Settings:\n",
+    "    count: int\n",
+    "    items: list[int]\n\n",
+    "model Holder:\n",
+    "    items: list[int]\n\n",
+    "static SETTINGS: Settings = Settings(count=3, items=[1, 2])\n\n",
+    "def total(values: list[int]) -> int:\n",
+    "    return len(values)\n\n",
+    "def joined(left: list[int], right: list[int]) -> int:\n",
+    "    return len(left) + len(right)\n\n",
+    "def main() -> int:\n",
+    "    pair = (SETTINGS.count, SETTINGS.items)\n",
+    "    nested = ((SETTINGS.items, 1), 2)\n",
+    "    lists = [SETTINGS.items, SETTINGS.items]\n",
+    "    table = {\"k\": SETTINGS.items}\n",
+    "    holder = Holder(items=SETTINGS.items)\n",
+    "    maybe = Some(SETTINGS.items)\n",
+    "    assert len(pair[1]) == 2 and len(nested[0][0]) == 2 and len(lists[1]) == 2\n",
+    "    assert len(table[\"k\"]) == 2 and len(holder.items) == 2 and len(maybe.unwrap()) == 2\n",
+    "    assert total(SETTINGS.items) == 2 and joined(SETTINGS.items, SETTINGS.items) == 4\n",
+    "    if pair[0] == 3:\n",
+    "        assert total(SETTINGS.items) == 2\n",
+    "    return 0\n",
+);
+
+/// A call copies a guarded static's text field through its copier, and a dictionary or set lookup reads the stored
+/// collection under the guard without one. A whole static list is copied into its argument as a field is.
+const GUARDED_FIELD_CALLS: &str = concat!(
+    "model Settings:\n",
+    "    name: str\n",
+    "    table: dict[str, int]\n",
+    "    tags: set[str]\n\n",
+    "static SETTINGS: Settings = Settings(name=\"alpha\", table={\"k\": 1}, tags={\"x\"})\n",
+    "static ITEMS: list[int] = [2, 1]\n\n",
+    "def total(values: list[int], extra: int) -> int:\n",
+    "    return len(values) + extra\n\n",
+    "def main() -> int:\n",
+    "    assert \"x\" in SETTINGS.tags and SETTINGS.table.get(\"k\").unwrap_or(0) == 1\n",
+    "    assert SETTINGS.name.upper() == \"ALPHA\" and SETTINGS.name == \"alpha\"\n",
+    "    assert total(ITEMS, 1) == 3 and total(extra=2, values=ITEMS) == 4\n",
+    "    return 0\n",
+);
+
 /// A comprehension over a dictionary's keys reads the dictionary by each text key.
 const KEYED_COMPREHENSION: &str = concat!(
     "def main() -> int:\n",
@@ -461,6 +506,18 @@ fn checked_tuple_results_display_through_their_formatter() -> Result<(), Box<dyn
 #[test]
 fn checked_guarded_field_positions_use_their_declared_reads() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(GUARDED_FIELD_POSITIONS, "guarded-field-positions")
+}
+
+/// Guarded static list fields are copied into aggregates and arguments through their declared copiers.
+#[test]
+fn checked_guarded_list_inputs_use_their_declared_copiers() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(GUARDED_LIST_INPUTS, "guarded-list-inputs")
+}
+
+/// Calls on guarded static fields read each field through its declared copier or guarded lookup.
+#[test]
+fn checked_calls_on_guarded_fields_use_their_declared_reads() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(GUARDED_FIELD_CALLS, "guarded-field-calls")
 }
 
 /// A comprehension reads a dictionary by the text keys it iterates.

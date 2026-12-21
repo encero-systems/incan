@@ -448,7 +448,7 @@ fn guarded_field(
     let result = last.ty.clone();
     let name = field_copy_name(
         &builder.name,
-        &builder.static_helper_suffix(slot),
+        &builder.static_statement_suffix(slot),
         value.projection.iter().filter_map(|step| match step {
             PlaceElem::Field { name, .. } => Some(name.as_str()),
             _ => None,

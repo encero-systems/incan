@@ -6,8 +6,8 @@ use incan_mir_plan_native::{
     Callee as NativeCallee, CalleeKind, Carrier, EnumDeclaration, ExternalFunction, PlanType, SourceSpan,
 };
 use incan_semantics_core::body_ir::{
-    AggregateKind, ArgumentElement, BinOp, Body, Callee, Constant, FormatStyle, HelperOp, Operand, OwnershipFact,
-    Place, PlaceElem, Rvalue, Statement, StatementKind, StaticDeclaration,
+    ArgumentElement, BinOp, Body, Callee, Constant, DictEntry, FormatStyle, HelperOp, Operand, OwnershipFact, Place,
+    PlaceElem, Rvalue, Statement, StatementKind, StaticDeclaration,
 };
 use incan_semantics_core::{IncanPrimitiveType, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 use internal_models_native::namespace_nominal_records::{
@@ -154,20 +154,42 @@ pub(crate) fn visit_value_reads(
             observe(&variant.payload, field_copy);
         }
         StatementKind::Assign {
-            rvalue: Rvalue::Aggregate(AggregateKind::OptionSome, inputs),
+            rvalue: Rvalue::Aggregate(_, inputs),
             ..
-        } if body.returned_view.is_none() => {
+        } => {
+            let operation = field_copy.filter(|_| body.returned_view.is_none());
             for input in inputs.iter().filter_map(ArgumentElement::as_one) {
-                observe(input, field_copy);
+                observe(input, operation);
             }
         }
         StatementKind::Assign {
-            rvalue: Rvalue::Aggregate(_, inputs),
+            rvalue: Rvalue::Dict(entries),
             ..
+        } => {
+            for entry in entries {
+                match entry {
+                    DictEntry::Pair(key, value) => {
+                        observe(key, field_copy);
+                        observe(value, field_copy);
+                    }
+                    DictEntry::Spread(spread) => observe(&spread.source, field_copy),
+                }
+            }
         }
-        | StatementKind::Call { args: inputs, .. } => {
-            for input in inputs.iter().filter_map(ArgumentElement::as_one) {
-                observe(input, None);
+        // A guarded comparison reads its one static operand under the storage guard.
+        StatementKind::Assign {
+            rvalue: Rvalue::BinaryOp(_, left, right),
+            ..
+        } if checked_static_comparison(source, statement, branches).is_none() => {
+            observe(left, field_copy);
+            observe(right, field_copy);
+        }
+        StatementKind::Call { callee, args, .. } => {
+            let copied = copied_arguments(source, callee, args, statics, statement, branches);
+            for (position, input) in args.iter().enumerate() {
+                if let Some(input) = input.as_one() {
+                    observe(input, field_copy.filter(|_| copied.contains(&position)));
+                }
             }
         }
         StatementKind::If { cond, .. }
@@ -182,6 +204,27 @@ pub(crate) fn visit_value_reads(
         }
         _ => {}
     }
+}
+
+/// The arguments of one call that lowering reads by value. Displayed and compared arguments and the receiver of a
+/// guarded lookup or method have declared reads of their own, which observe the stored field under its guard.
+fn copied_arguments(
+    source: &Statement,
+    callee: &Callee,
+    arguments: &[ArgumentElement],
+    statics: &[StaticDeclaration],
+    statement: usize,
+    branches: &[ClosureBranch],
+) -> std::ops::Range<usize> {
+    let start = source.span.start;
+    if crate::frame_format_uses::displays_arguments(callee)
+        || checked_static_comparison(source, statement, branches).is_some()
+    {
+        return 0..0;
+    }
+    let guarded = checked_read(callee, arguments, None, statics, start, statement, branches).is_some()
+        || crate::frame_static_methods::checked_static_method(callee, arguments, start, statement, branches).is_some();
+    usize::from(guarded)..arguments.len()
 }
 
 /// Select the guarded source and projected read from one reached operand.

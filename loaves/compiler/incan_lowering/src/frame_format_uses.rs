@@ -147,6 +147,15 @@ pub(crate) fn visit_format_operands(
     });
 }
 
+/// Whether a call displays each argument through its formatter instead of reading it by value.
+pub(crate) fn displays_arguments(callee: &Callee) -> bool {
+    matches!(
+        callee,
+        Callee::Function(CallableTarget::Named(call))
+            if matches!(call.builtin, Some(BuiltinFnId::Str | BuiltinFnId::Print))
+    )
+}
+
 /// Raw parts of the existing checked format-input walk.
 enum FormatOperand<'a> {
     Text(usize),
@@ -173,11 +182,7 @@ fn walk_format_inputs<'a>(body: &Body, statement: &'a Statement, mut observe: im
                 }
             }
         }
-        StatementKind::Call {
-            callee: Callee::Function(CallableTarget::Named(call)),
-            args,
-            ..
-        } if matches!(call.builtin, Some(BuiltinFnId::Str | BuiltinFnId::Print)) => {
+        StatementKind::Call { callee, args, .. } if displays_arguments(callee) => {
             for (position, argument) in args.iter().enumerate() {
                 if let Some(operand) = argument.as_one() {
                     observe(FormatOperand::Value(

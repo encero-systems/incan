@@ -253,7 +253,10 @@ impl Builder {
     /// Name the frame and lexical position where an emitted operation found no declared recipe.
     pub(crate) fn missing_recipe(&self, operation: std::fmt::Arguments<'_>) -> String {
         let path: Vec<_> = self.helper_sites.iter().filter_map(|site| site.lexical()).collect();
-        format!("missing native operation recipe for {} at {path:?} {operation}", self.name)
+        format!(
+            "missing native operation recipe for {} at {path:?} {operation}",
+            self.name
+        )
     }
 
     /// Identify a direct call argument without using its source byte offset or a generated helper name.
@@ -333,11 +336,22 @@ impl Builder {
 
     /// Identify a static helper's checked target independently of the unit's joined cell index.
     pub(crate) fn static_helper_suffix(&self, slot: usize) -> String {
-        let storage = &self.program.statics[slot];
-        format!(
-            "{}{}",
-            static_binding_suffix(storage, &self.program.decorated_bindings),
-            self.helper_site_suffix()
-        )
+        format!("{}{}", self.static_binding(slot), self.helper_site_suffix())
+    }
+
+    /// Identify a static helper that every input of one checked statement shares, such as the copier of one field.
+    /// Its declaration knows the statement but not the input, so the input's position is left out.
+    pub(crate) fn static_statement_suffix(&self, slot: usize) -> String {
+        let statement = self
+            .helper_sites
+            .iter()
+            .copied()
+            .filter(|site| site.lexical().is_some());
+        format!("{}{}", self.static_binding(slot), Self::format_helper_sites(statement))
+    }
+
+    /// Name a static by its checked storage and the decorated binding that owns it.
+    fn static_binding(&self, slot: usize) -> String {
+        static_binding_suffix(&self.program.statics[slot], &self.program.decorated_bindings)
     }
 }
