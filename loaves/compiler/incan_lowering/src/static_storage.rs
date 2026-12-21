@@ -52,9 +52,7 @@ use crate::program_context::ProgramContext;
 use crate::runtime_calls::module_original_positions;
 use crate::statements::is_nominal_type;
 use crate::static_field_writer::StaticFieldWriter;
-use crate::static_guards::{
-    FieldCopy, GuardedHashMutation, field_copier, field_copy, field_copy_name, guarded_dictionary_static,
-};
+use crate::static_guards::{FieldCopy, GuardedHashMutation, field_copier, field_copy_name, guarded_dictionary_static};
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 use crate::type_parameters::merge_instance_requests;
 
@@ -449,10 +447,6 @@ fn guarded_field(
         return Ok(None);
     }
     let result = last.ty.clone();
-    let Some(copy) = field_copy(builder, &result, span)? else {
-        return Err(format!("invalid checked static field copy for {result:?}"));
-    };
-    let owned = matches!(copy, FieldCopy::Clone { .. });
     let name = field_copy_name(
         &builder.name,
         &builder.static_helper_suffix(slot),
@@ -461,9 +455,12 @@ fn guarded_field(
             _ => None,
         }),
     );
+    let copy = declared_field_copy(builder, &name, &result, span)?;
+    let owned = matches!(copy.copy, FieldCopy::Clone { .. });
+    builder.externals.extend(copy.declaration);
     synthesize(
         builder,
-        field_copier(name.clone(), receiver, result.clone(), fields, copy, span),
+        field_copier(name.clone(), receiver, result.clone(), fields, copy.copy, span),
     );
     let owner_module = static_owner(&builder.program.statics[slot]);
     initialize_module_statics(builder, &owner_module, span);
@@ -474,6 +471,34 @@ fn guarded_field(
         builder.owned.push(output.local);
     }
     Ok(Some((output, owned)))
+}
+
+/// The copy a field copier's declared header selected. A frame lowered from a declaration reads it from the copier the
+/// declaration lent to it; a builder without a declaration selects it through the same declaration function.
+fn declared_field_copy(
+    builder: &Builder,
+    name: &str,
+    result: &PlanType,
+    span: &SourceSpan,
+) -> Result<crate::static_guards::DeclaredFieldCopy, String> {
+    if builder.operation_cursor.is_none() {
+        let allowed = crate::frame_static_field_copies::enum_field_clone_supported(builder.enums(), result);
+        return crate::frame_static_field_copies::declare_field_copy(result, allowed, span)?
+            .ok_or_else(|| format!("invalid checked static field copy for {result:?}"));
+    }
+    let Some(crate::closure_evaluator::LiftedDeclaration::StaticCollectionRead(header)) = builder.declared_helper(name)
+    else {
+        return Err(format!(
+            "checked static field copier {name} was not declared for {}",
+            builder.name
+        ));
+    };
+    let Some(copy) = header.field_copy.as_ref().filter(|_| header.result == *result) else {
+        return Err(format!(
+            "checked static field copier {name} has a different declared copy"
+        ));
+    };
+    Ok(copy.clone())
 }
 
 /// The guarded lookup helper's name, borrowed receiver, result and selected runtime callee.

@@ -32,132 +32,12 @@ use crate::plan_indices::plan_index;
 use crate::static_storage::{snapshot_owns, static_carrier};
 
 /// How a guarded accessor takes one field's value out of the borrowed static.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub enum FieldCopy {
     /// A plain value, copied out of its place.
     Copy,
     /// An owned value: the field is borrowed as `reference` and `callee` clones it.
     Clone { reference: PlanType, callee: CalleeKind },
-}
-
-/// Select how a field of type `result` is copied under the guard, declaring the runtime clone it calls; None for a
-/// carrier this route does not copy. Intrinsic carriers use the native Clone of their concrete payload layout.
-pub fn field_copy(builder: &mut Builder, result: &PlanType, span: &SourceSpan) -> Result<Option<FieldCopy>, String> {
-    let allowed = enum_field_clone_supported(builder.enums(), result);
-    field_copy_declaration(result, allowed, span, &mut builder.externals)
-}
-
-/// Test the source enum's Clone capability before selecting its exact native operation.
-pub(crate) fn enum_field_clone_supported(
-    enums: &[incan_semantics_core::body_ir::EnumDeclaration],
-    result: &PlanType,
-) -> bool {
-    let PlanType::Enum(index, _) = result else { return true };
-    !usize::try_from(*index)
-        .ok()
-        .and_then(|slot| enums.get(slot))
-        .is_some_and(|declaration| {
-            declaration.native_item.is_empty() && !has_derive(&declaration.derives, DeriveId::Clone)
-        })
-}
-
-/// Select the field copy and its external linkage from the admitted carrier.
-pub(crate) fn field_copy_declaration(
-    result: &PlanType,
-    enum_clone_supported: bool,
-    span: &SourceSpan,
-    externals: &mut Vec<ExternalFunction>,
-) -> Result<Option<FieldCopy>, String> {
-    if !snapshot_owns(result) {
-        return Ok(Some(FieldCopy::Copy));
-    }
-    let (reference, callee) = match result {
-        PlanType::String => {
-            let path = "incan_native_runtime::clone_text";
-            declare(externals, path, Vec::new(), vec![PlanType::StringRef], result, span);
-            (PlanType::StringRef, CalleeKind::External(path.into()))
-        }
-        PlanType::Enum(index, name) => {
-            if !enum_clone_supported {
-                return Ok(None);
-            }
-            let reference = PlanType::EnumRef(*index, name.clone());
-            let path = "core::clone::Clone::clone";
-            declare(
-                externals,
-                path,
-                vec![result.clone()],
-                vec![reference.clone()],
-                result,
-                span,
-            );
-            (reference, CalleeKind::Instantiated(path.into(), vec![result.clone()]))
-        }
-        PlanType::Tuple(elements) => {
-            let reference = PlanType::TupleRef(elements.clone());
-            let path = "core::clone::Clone::clone";
-            declare(
-                externals,
-                path,
-                vec![result.clone()],
-                vec![reference.clone()],
-                result,
-                span,
-            );
-            (reference, CalleeKind::Instantiated(path.into(), vec![result.clone()]))
-        }
-        PlanType::Model(index, name) => (
-            PlanType::ModelRef(*index, name.clone()),
-            CalleeKind::CloneModel(*index, name.clone()),
-        ),
-        PlanType::List(leaf, depth) => {
-            let reference = PlanType::ListRef(leaf.clone(), *depth);
-            let path = "incan_native_runtime::clone_list";
-            let element = list_element(leaf, *depth);
-            declare(
-                externals,
-                path,
-                vec![element.clone()],
-                vec![reference.clone()],
-                result,
-                span,
-            );
-            (reference, CalleeKind::Instantiated(path.into(), vec![element]))
-        }
-        PlanType::Dict(..) | PlanType::Set(..) => {
-            let reference = collection_reference(result, false);
-            let path = format!("incan_native_runtime::{}", collection_name(result, "clone")?);
-            let arguments = collection_arguments(result);
-            declare(
-                externals,
-                &path,
-                arguments.clone(),
-                vec![reference.clone()],
-                result,
-                span,
-            );
-            (reference, CalleeKind::Instantiated(path, arguments))
-        }
-        _ => return Ok(None),
-    };
-    Ok(Some(FieldCopy::Clone { reference, callee }))
-}
-
-/// Declare one external a guarded accessor calls.
-fn declare(
-    externals: &mut Vec<ExternalFunction>,
-    path: &str,
-    type_arguments: Vec<PlanType>,
-    parameters: Vec<PlanType>,
-    result: &PlanType,
-    span: &SourceSpan,
-) {
-    externals.push(ExternalFunction {
-        path: path.into(),
-        type_arguments,
-        parameters,
-        return_type: result.clone(),
-        span: span.clone(),
-    });
 }
 
 /// Name a field copier by its stable static and statement identities and its checked field path.
@@ -368,6 +248,13 @@ pub(crate) fn guarded_collection_declaration(
     crate::collections::collection_declaration(collection, operation, parameters, result.clone(), span)
 }
 
+/// The copy a field copier's declaration selected, with the native declaration the copy calls, if any.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DeclaredFieldCopy {
+    pub(crate) copy: FieldCopy,
+    pub(crate) declaration: Option<ExternalFunction>,
+}
+
 /// The helper signature fixed by a checked guarded read.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct GuardedReadSignature {
@@ -376,6 +263,8 @@ pub(crate) struct GuardedReadSignature {
     pub(crate) result: PlanType,
     pub(crate) span: SourceSpan,
     pub(crate) native_effects: Vec<Callee>,
+    /// The copy a field copier's body is built from, selected once when the copier is declared.
+    pub(crate) field_copy: Option<DeclaredFieldCopy>,
 }
 
 impl GuardedReadSignature {
@@ -400,6 +289,7 @@ impl GuardedReadSignature {
             result,
             span: span.clone(),
             native_effects: Vec::new(),
+            field_copy: None,
         }
     }
 
@@ -423,6 +313,7 @@ impl GuardedReadSignature {
             result,
             span: span.clone(),
             native_effects: Vec::new(),
+            field_copy: None,
         }
     }
 
@@ -455,6 +346,7 @@ impl GuardedReadSignature {
             result,
             span: span.clone(),
             native_effects: Vec::new(),
+            field_copy: None,
         }
     }
 

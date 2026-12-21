@@ -117,6 +117,36 @@ const WHOLE_LIST_LITERAL: &str = concat!(
     "    return 0\n",
 );
 
+/// Reads of a guarded static's fields copy each field through the copier its declaration selected: a plain field by
+/// value, and a text, list or model field by its declared clone.
+const GUARDED_FIELD_COPIES: &str = concat!(
+    "model Inner:\n",
+    "    label: str\n\n",
+    "model Settings:\n",
+    "    count: int\n",
+    "    name: str\n",
+    "    items: list[int]\n",
+    "    inner: Inner\n",
+    "    flag: bool\n\n",
+    "static SETTINGS: Settings = Settings(count=3, name=\"alpha\", items=[1, 2], inner=Inner(label=\"x\"), flag=True)\n\n",
+    "def first_items() -> list[int]:\n",
+    "    return SETTINGS.items\n\n",
+    "def inner_value() -> Inner:\n",
+    "    return SETTINGS.inner\n\n",
+    "def main() -> int:\n",
+    "    count = SETTINGS.count\n",
+    "    copied = SETTINGS.items\n",
+    "    negated = -SETTINGS.count\n",
+    "    maybe = Some(SETTINGS.items)\n",
+    "    if SETTINGS.flag:\n",
+    "        assert count == 3 and len(copied) == 2 and negated == -3\n",
+    "    assert len(first_items()) == 2 and inner_value().label == \"x\"\n",
+    "    match maybe:\n",
+    "        Some(values) => assert len(values) == 2\n",
+    "        None => return 1\n",
+    "    return 0\n",
+);
+
 /// A comprehension over a dictionary's keys reads the dictionary by each text key.
 const KEYED_COMPREHENSION: &str = concat!(
     "def main() -> int:\n",
@@ -350,6 +380,12 @@ fn checked_list_literals_copy_their_list_fields() -> Result<(), Box<dyn std::err
 #[test]
 fn checked_list_literals_copy_their_whole_collections() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(WHOLE_LIST_LITERAL, "whole-list-literal")
+}
+
+/// Guarded static fields are copied through their declared copiers.
+#[test]
+fn checked_guarded_field_copies_use_their_declared_copiers() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(GUARDED_FIELD_COPIES, "guarded-field-copies")
 }
 
 /// A comprehension reads a dictionary by the text keys it iterates.

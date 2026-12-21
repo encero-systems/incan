@@ -229,7 +229,10 @@ impl FrameSelection<'_> {
 
 impl FrameDependencies<'_> {
     /// Register each observed call and retain one helper for a shared reader of the same checked cell.
+    ///
+    /// A field copier is lent to the frame's executable, which builds the copier's body from its declared copy.
     fn retain_static_reader(&mut self, header: GuardedReadSignature, kind: CalleeKind, span: &SourceSpan) -> usize {
+        let copier = header.field_copy.is_some();
         let position = self
             .guarded_helpers
             .iter()
@@ -244,6 +247,9 @@ impl FrameDependencies<'_> {
             kind,
             span: span.clone(),
         });
+        if copier {
+            self.operations.lend_helper(position);
+        }
         position
     }
 }

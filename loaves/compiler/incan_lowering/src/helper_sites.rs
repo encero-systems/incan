@@ -291,6 +291,15 @@ impl Builder {
             .ok_or_else(|| "native operation helper is absent from the declared owner".into())
     }
 
+    /// Borrow a helper declared for this frame by its checked name, when the frame was lowered from a declaration.
+    pub(crate) fn declared_helper(&self, name: &str) -> Option<&crate::closure_evaluator::LiftedDeclaration> {
+        self.operation_helpers
+            .as_deref()?
+            .values()
+            .map(|helper| helper.as_ref())
+            .find(|helper| helper.signature().name == name)
+    }
+
     /// Name a helper by its owner, role and checked position. Native block or local allocation and the order in which
     /// other helpers are requested cannot change the name. An empty path denotes a synthetic frame's own operation.
     pub(crate) fn helper_site_suffix(&self) -> String {

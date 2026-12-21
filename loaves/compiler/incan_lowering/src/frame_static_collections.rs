@@ -879,22 +879,25 @@ fn value_read_signature(
     if !matches!(root, PlanType::Model(..)) || fields.is_empty() {
         return Ok(None);
     }
-    let allowed = crate::static_guards::enum_field_clone_supported(&frame.module.enum_declarations, &selected);
-    let Some(copy) = crate::static_guards::field_copy_declaration(&selected, allowed, span, externals)? else {
+    let allowed =
+        crate::frame_static_field_copies::enum_field_clone_supported(&frame.module.enum_declarations, &selected);
+    let Some(copy) = crate::frame_static_field_copies::declare_field_copy(&selected, allowed, span)? else {
         return Err(format!("invalid checked static field copy for {selected:?}"));
     };
+    externals.extend(copy.declaration.clone());
     let name = crate::static_guards::field_copy_name(owner, suffix, fields.iter().map(|field| field.name.as_str()));
     let mut signature = GuardedReadSignature::new(name, shared_receiver_type(root)?, &[], selected, span);
     if let crate::static_guards::FieldCopy::Clone {
         callee: kind @ CalleeKind::CloneModel(..),
         ..
-    } = copy
+    } = &copy.copy
     {
         signature.native_effects.push(NativeCallee {
-            kind,
+            kind: kind.clone(),
             span: span.clone(),
         });
     }
+    signature.field_copy = Some(copy);
     Ok(Some(signature))
 }
 

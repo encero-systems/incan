@@ -103,6 +103,18 @@ impl OperationClosure {
         );
     }
 
+    /// Lend a compiler-issued helper the frame's executable reads by its checked name, without a call recipe of its
+    /// own.
+    pub(crate) fn lend_helper(&mut self, helper: usize) {
+        let lent = OperationEffect::Helper {
+            position: helper,
+            evaluator: None,
+        };
+        if !self.table.effects.contains(&lent) {
+            self.table.effects.push(lent);
+        }
+    }
+
     /// Close a call through the compiler-issued helper declared at `helper` in the frame's helper inventory. The
     /// helper's own header holds its ABI, so the executable reads it from the declaration instead of selecting it.
     pub(crate) fn declared_helper_call(&mut self, address: OperationAddress, helper: usize) {
