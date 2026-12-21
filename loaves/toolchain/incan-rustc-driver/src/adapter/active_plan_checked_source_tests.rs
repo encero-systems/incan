@@ -18,9 +18,11 @@ use incan_frontend::{lexer, parser, typechecker::TypeChecker};
 use incan_lowering::{
     CheckedExecutableIdentity, ClosureConstructor, NamespaceBodyDemand, NamespaceExecutableSource, PlanAdmissions,
     PreparedOrdinaryFrames, RecordedLayouts, SourceInputs, SpooledExecutables, UnitPlanning, namespace_nominal_frames,
-    unit_plan,
+    reference_contract, unit_plan,
 };
-use incan_mir_plan_native::{Plan, PlanType, PositionedFunction, fold_native_frame, source_span};
+use incan_mir_plan_native::{
+    ListLeaf, Plan, PlanType, PositionedFunction, fold_native_frame, list_leaf_type, source_span,
+};
 use incan_semantics_core::body_ir::{Block, Body, BodyIrModule, DefaultComputation, IdentityScope};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
@@ -166,12 +168,55 @@ impl NativeBodySource for CheckedFrames {
         let function = self.native.claim(position, declarations)?;
         if let Some(types) = &self.local_types[position] {
             assert!(function.locals.len() >= types.len());
-            for (slot, (local, declared)) in function.locals.iter().zip(types).enumerate() {
-                assert_eq!(&local.ty, declared, "native storage at {} slot {slot}", function.name);
-            }
+            check_declared_storage(&function.name, types, function.locals.iter().map(|local| &local.ty));
         }
         self.requested.lock().map_err(|why| why.to_string())?.push(position);
         Ok(function)
+    }
+}
+
+/// Compare a frame's native storage with the types its declaration gave the same slots. Only a loop's site changes a
+/// declared carrier: a declaration types a builtin loop's cursor as a shared reference to its iterable, and its item as
+/// the element, before the body opens.
+fn check_declared_storage<'a>(name: &str, declared: &[PlanType], native: impl Iterator<Item = &'a PlanType> + Clone) {
+    let changed = declared
+        .iter()
+        .zip(native.clone())
+        .filter_map(|(declared, native)| match (declared, native) {
+            (PlanType::ListRef(leaf, depth), PlanType::ListMutRef(..)) => Some(cursor_element(leaf, *depth)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for (slot, (declared, native)) in declared.iter().zip(native).enumerate() {
+        if !settles_cursor(declared, native) && !settles_changed_item(declared, native, &changed) {
+            assert_eq!(native, declared, "native storage at {name} slot {slot}");
+        }
+    }
+}
+
+/// Whether lowering settled a loop's cursor where the loop starts: as a lent list input's own slice, as the exclusive
+/// list of a loop that changes its items in place, or as the characters a text loop draws. Each holds the declared
+/// carrier's own elements, so the native roots read from the declaration still cover it.
+fn settles_cursor(declared: &PlanType, native: &PlanType) -> bool {
+    match (declared, native) {
+        (PlanType::ListRef(leaf, depth), PlanType::SliceRef(elements)) => *elements == [cursor_element(leaf, *depth)],
+        (PlanType::ListRef(leaf, depth), PlanType::ListMutRef(held, held_depth)) => leaf == held && depth == held_depth,
+        (PlanType::StringRef, PlanType::List(ListLeaf::Str, 1)) => true,
+        _ => false,
+    }
+}
+
+/// Whether lowering settled a loop's item as the exclusive reference to its own declared type, in a frame whose loop
+/// changes the items of a list of that type.
+fn settles_changed_item(declared: &PlanType, native: &PlanType, changed: &[PlanType]) -> bool {
+    changed.contains(declared) && reference_contract(native) == Ok((declared.clone(), true))
+}
+
+/// The element a cursor over a list of this layout visits.
+fn cursor_element(leaf: &ListLeaf, depth: i64) -> PlanType {
+    match depth {
+        1 => list_leaf_type(leaf),
+        _ => PlanType::List(leaf.clone(), depth - 1),
     }
 }
 
@@ -581,6 +626,58 @@ fn compare_checked_refusal_order() -> Result<(), Box<dyn std::error::Error>> {
         }
         assert!(checked.requested.lock().map_err(|why| why.to_string())?.is_empty());
     }
+    Ok(())
+}
+
+/// A loop that changes a list's items in place settles its cursor and its item as exclusive references, which the
+/// lowered frame's storage check admits against its declaration. Another element, a shared reference in place of the
+/// exclusive one, and an exclusive item outside such a loop are still storage mismatches.
+#[test]
+fn a_loop_settles_only_its_own_list_storage() -> Result<(), Box<dyn std::error::Error>> {
+    let source = concat!(
+        "model Entry:\n    pub rank: int\n\n",
+        "pub def raised(mut entries: list[Entry], mut rows: list[list[int]]) -> None:\n",
+        "    for entry in entries:\n",
+        "        entry.rank = entry.rank + 1\n",
+        "    for row in rows:\n",
+        "        row.append(9)\n",
+    );
+    let directory = tempfile::tempdir()?;
+    issue_fixture(directory.path(), source)?;
+    let (_, headers, checked) = prepare_frames(directory.path(), "library", &[])?;
+    let position = headers
+        .iter()
+        .position(|header| header.name == "raised")
+        .ok_or("fixture has no in-place loop")?;
+    let mut pending = checked.native.pending.lock().map_err(|why| why.to_string())?;
+    let (mut raised, _, _, _) = pending.lower(
+        position,
+        NamespaceBodyDemand::OrdinaryFrame {
+            page_miss: "checked fixture",
+        },
+    )?;
+    fold_native_frame(&mut raised, checked.native.source_enums)?;
+    let declared = checked.local_types[position]
+        .as_deref()
+        .ok_or("in-place loop has no declared storage")?;
+    check_declared_storage("raised", declared, raised.locals.iter().map(|local| &local.ty));
+    let holds = |settled: fn(&PlanType) -> bool| raised.locals.iter().any(|local| settled(&local.ty));
+    assert!(holds(|ty| matches!(ty, PlanType::ModelMutRef(..))));
+    assert!(holds(|ty| *ty == PlanType::ListMutRef(ListLeaf::Int, 1)));
+
+    let entry = || PlanType::Model(0, "Entry".into());
+    let entries = || PlanType::ListRef(ListLeaf::Model(0, "Entry".into()), 1);
+    assert!(!settles_cursor(&entries(), &PlanType::SliceRef(vec![PlanType::Int])));
+    assert!(!settles_cursor(&entries(), &PlanType::ListMutRef(ListLeaf::Int, 1)));
+    let exclusive = PlanType::ModelMutRef(0, "Entry".into());
+    assert!(settles_changed_item(&entry(), &exclusive, &[entry()]));
+    assert!(!settles_changed_item(&entry(), &exclusive, &[]));
+    assert!(!settles_changed_item(&PlanType::Int, &exclusive, &[PlanType::Int]));
+    assert!(!settles_changed_item(
+        &entry(),
+        &PlanType::ModelRef(0, "Entry".into()),
+        &[entry()]
+    ));
     Ok(())
 }
 
