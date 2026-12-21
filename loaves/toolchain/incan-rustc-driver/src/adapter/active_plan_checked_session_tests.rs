@@ -89,6 +89,7 @@ impl SessionInputs {
             previous_link_locator: None,
             captured: Default::default(),
             project_root: Path::new("."),
+            toolchain_root: None,
         }
     }
 }

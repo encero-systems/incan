@@ -212,6 +212,11 @@ impl Callbacks {
             &selection.host,
         )
         .unwrap_or_else(|error| compiler.sess.dcx().fatal(error));
+        let reach = if expands_macros {
+            reach
+        } else {
+            reach.for_registration(selection.toolchain.as_deref())
+        };
         if selection.retire || !reach.macros.is_empty() {
             self.deferred = Some(reach);
         }

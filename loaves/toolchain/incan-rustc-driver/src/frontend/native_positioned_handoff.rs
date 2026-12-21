@@ -196,6 +196,8 @@ impl PositionedNativeHandoff {
                         ..Default::default()
                     },
                     project_root: &self.project_root,
+                    // A handoff runs after the reach settled, so it selects no macros of its own.
+                    toolchain_root: None,
                 },
                 records,
                 placement,

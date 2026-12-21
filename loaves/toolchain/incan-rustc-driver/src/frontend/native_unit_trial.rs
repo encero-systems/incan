@@ -411,6 +411,7 @@ impl CheckedUnit<'_> {
                     ..Default::default()
                 },
                 project_root: &self.project_root,
+                toolchain_root: self.dependencies.anchors.toolchain.as_deref(),
             },
             records,
             placement,

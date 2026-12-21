@@ -41,6 +41,8 @@ pub(crate) struct CompilationSession<'a> {
     pub(crate) previous_link_locator: Option<&'a Path>,
     pub(crate) captured: crate::spans::CapturedSourceInput,
     pub(crate) project_root: &'a Path,
+    /// The installed toolchain generation Oven names with `--toolchain-root`, when it names one.
+    pub(crate) toolchain_root: Option<&'a Path>,
 }
 
 /// Connect the incoming archive choice to the caller's publication lease.
@@ -236,6 +238,7 @@ impl CompilationSession<'_> {
             external_verification: std::mem::take(&mut *compilation),
             macro_selection: select_macros.then(|| MacroSelection {
                 retire,
+                toolchain: self.toolchain_root.map(Path::to_path_buf),
                 externs: all,
                 search: self.dependency_search_paths.to_vec(),
                 sysroot: self.identity.sysroot.clone(),
@@ -305,6 +308,7 @@ impl CompilationSession<'_> {
                         &self.identity.target,
                     )
                     .map_err(DriverError::Invocation)?
+                    .for_registration(self.toolchain_root)
                     .macros
                     .is_empty();
                 if !governed {

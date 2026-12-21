@@ -289,6 +289,7 @@ fn compile_program(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
         previous_link_locator: None,
         captured: Default::default(),
         project_root: directory,
+        toolchain_root: None,
     }
     .compile_at(&roster, checked, None, NativePlacement::Detached)?;
     assert!(

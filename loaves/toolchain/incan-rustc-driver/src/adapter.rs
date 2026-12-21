@@ -142,6 +142,8 @@ struct NativeTrace {
 /// Candidate bindings and the compiler identity from the same native invocation that will use them.
 struct MacroSelection {
     retire: bool,
+    /// The installed toolchain generation, whose macro libraries a unit may register without a governed compiler.
+    toolchain: Option<PathBuf>,
     externs: Vec<(String, PathBuf)>,
     search: Vec<PathBuf>,
     sysroot: PathBuf,
