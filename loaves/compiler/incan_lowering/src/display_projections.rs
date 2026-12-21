@@ -263,7 +263,7 @@ fn dictionary_probe(
 }
 
 /// Select a borrowed list element through the existing signed-index behavior, including baked lists.
-fn list_element_place(
+pub(crate) fn list_element_place(
     builder: &mut Builder,
     container: Place,
     index: Operand,

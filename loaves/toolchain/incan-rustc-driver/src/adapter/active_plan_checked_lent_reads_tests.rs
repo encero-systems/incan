@@ -10,6 +10,9 @@ use incan_semantics_core::IncanInputAccess;
 
 use super::program_tests::verify_checked_program;
 
+#[path = "active_plan_checked_storage_reads_tests.rs"]
+mod storage_reads;
+
 /// Each way to look a loop item up, in a closed frame and in a frame instantiated for a text and a tuple.
 const LOOKUPS: &str = r#"
 @derive(Eq, Hash)

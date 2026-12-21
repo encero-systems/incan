@@ -1,6 +1,7 @@
 //! Reads that run under a guarded static's storage lock (RFC 052) and let only their own result leave it: one field
-//! copied out of a model static, or one read-only collection operation on a static's dictionary or set; and one
-//! collection mutation under a set or dictionary static’s exclusive guard.
+//! copied out of a model static, one element copied out of a static's list or dictionary, or one read-only collection
+//! operation on a static's dictionary or set; and one collection mutation under a set or dictionary static’s exclusive
+//! guard.
 //!
 //! A read never loads a snapshot of the whole stored value. Its operands are evaluated before the accessor takes the
 //! shared guard, as every guarded accessor's are, and its result is an owned local of the reading frame, so a later
@@ -13,19 +14,28 @@ use incan_mir_plan_native::{
     Projection, RvalueKind, SourceSpan, TerminatorKind, Unwind, assign as plan_assign, block as plan_block,
     place as plan_place,
 };
-use incan_semantics_core::body_ir::{ArgumentElement, GlobalPlace, Operand as SourceOperand, OwnershipFact, PlaceElem};
+use incan_semantics_core::IncanInputAccess;
+use incan_semantics_core::body_ir::{
+    ArgumentElement, GlobalPlace, Operand as SourceOperand, OwnershipFact, Place as SourcePlace, PlaceElem,
+};
 
+use crate::builtins::list_declaration;
+use crate::call_arguments::call_argument_operand;
 use crate::collections::{
-    collection_declaration, collection_insert_declaration, collection_reference, is_owned_collection,
-    owned_runtime_operand,
+    collection_arguments, collection_declaration, collection_insert_declaration, collection_reference,
+    is_owned_collection, owned_runtime_operand,
 };
 use crate::computed_statics::{
     guarded_static_call, has_native_static_cell, initialize_module_statics, is_computed_static, static_owner,
 };
 use crate::decls::static_slot;
 use crate::frame::{Builder, read_place, temporary, terminate_call};
+use crate::hashed_lookups::{HashedLookup, KeyProbe};
+use crate::list_values::list_index_operand;
+use crate::lists::list_element;
 use crate::models::field_path;
 use crate::plan_indices::plan_index;
+use crate::statements::is_nominal_type;
 use crate::static_storage::{snapshot_owns, static_carrier};
 
 /// How a guarded accessor takes one field's value out of the borrowed static.
@@ -146,18 +156,28 @@ pub fn guarded_collection(
     if read.place.projection.is_empty() {
         return Ok(has_guarded_hash_storage(&ty).then(|| GuardedCollection::at_root(slot, ty)));
     }
-    let PlanType::Model(index, name) = &ty else {
+    guarded_field_collection(builder, slot, &ty, &read.place.projection, has_guarded_hash_storage)
+}
+
+/// Resolve the collection that field steps from a model static reach, when `admitted` takes its type.
+fn guarded_field_collection(
+    builder: &Builder,
+    slot: usize,
+    root: &PlanType,
+    steps: &[PlaceElem],
+    admitted: fn(&PlanType) -> bool,
+) -> Result<Option<GuardedCollection>, String> {
+    let PlanType::Model(index, name) = root else {
         return Ok(None);
     };
-    let steps = &read.place.projection;
     if !steps.iter().all(|step| matches!(step, PlaceElem::Field { .. })) {
         return Ok(None);
     }
-    let fields = field_path(builder.tables(), ty.clone(), steps, steps.len())?;
+    let fields = field_path(builder.tables(), root.clone(), steps, steps.len())?;
     let Some(last) = fields.last() else {
         return Ok(None);
     };
-    if fields.iter().any(|field| field.variant >= 0) || !has_guarded_hash_storage(&last.ty) {
+    if fields.iter().any(|field| field.variant >= 0) || !admitted(&last.ty) {
         return Ok(None);
     }
     Ok(Some(GuardedCollection {
@@ -166,6 +186,114 @@ pub fn guarded_collection(
         collection: last.ty.clone(),
         fields,
     }))
+}
+
+/// Copy the one element that an index or a key selects in a guarded list or dictionary, without copying the rest.
+/// Return it with the number of projection steps that reach it.
+///
+/// The collection is the static itself or a field of a model static. The index or key is evaluated before the accessor
+/// takes the shared guard, and only the element is copied under it.
+pub(crate) fn guarded_element(
+    builder: &mut Builder,
+    value: &SourcePlace,
+    slot: usize,
+    root: &PlanType,
+    span: &SourceSpan,
+) -> Result<Option<(Place, usize)>, String> {
+    let steps = &value.projection;
+    let Some(position) = steps.iter().position(|step| !matches!(step, PlaceElem::Field { .. })) else {
+        return Ok(None);
+    };
+    let PlaceElem::Index(index) = &steps[position] else {
+        return Ok(None);
+    };
+    let receiver = if position > 0 {
+        guarded_field_collection(builder, slot, root, &steps[..position], has_guarded_elements)?
+    } else {
+        has_guarded_elements(root).then(|| GuardedCollection {
+            slot,
+            root: guarded_reference(root),
+            fields: Vec::new(),
+            collection: root.clone(),
+        })
+    };
+    let Some(receiver) = receiver else {
+        return Ok(None);
+    };
+    let Some(declaration) = guarded_element_declaration(&receiver.collection, span)? else {
+        return Ok(None);
+    };
+    if is_computed_static(&builder.program.statics[slot]) {
+        let owner_module = static_owner(&builder.program.statics[slot]);
+        initialize_module_statics(builder, &owner_module, span)?;
+    }
+    let mut arguments = Vec::with_capacity(2);
+    if let Some(formatter) = crate::dictionary_key_text::dictionary_key_text(builder, &declaration, span)? {
+        let key = declaration
+            .parameters
+            .get(1)
+            .ok_or("guarded dictionary entry has no key ABI")?;
+        let key = call_argument_operand(builder, index, key, span, false, IncanInputAccess::Inferred)?;
+        arguments.extend([key, formatter]);
+    } else {
+        arguments.push(list_index_operand(builder, value, position, span)?);
+    }
+    let result = declaration.return_type.clone();
+    // Each read has a reader of its own, so a failed lookup names the place in the source that asked for the element.
+    let site = builder.static_helper_suffix(slot);
+    let name = GuardedReadSignature::element_name(&builder.name, &site, &steps[..position]);
+    if !builder.synthesized.iter().any(|helper| helper.name == name) {
+        let inputs = declaration.parameters.get(1..).unwrap_or_default();
+        let signature = GuardedReadSignature::new(name.clone(), receiver.root.clone(), inputs, result.clone(), span);
+        let callee = builder.claim_declared(declaration, span)?.callee(builder);
+        let reference = guarded_reference(&receiver.collection);
+        let accessor = collection_accessor(signature, &receiver, reference, callee);
+        builder.synthesized.push(accessor);
+    }
+    let output = temporary(builder, result.clone(), span);
+    let callee = guarded_static_call(builder, slot, name, false)?;
+    terminate_call(builder, callee, arguments, output.clone(), span);
+    // The copied element is a new owner, as the element that a snapshot's read copies is.
+    if result == PlanType::String || is_owned_collection(&result) || is_nominal_type(&result) {
+        builder.owned.push(output.local);
+    }
+    Ok(Some((output, position + 1)))
+}
+
+/// Whether one element of this storage can be copied out of a static under its guard.
+fn has_guarded_elements(ty: &PlanType) -> bool {
+    matches!(ty, PlanType::Dict(..) | PlanType::List(..))
+}
+
+/// The shared reference to a collection that its element read takes.
+fn guarded_reference(collection: &PlanType) -> PlanType {
+    match collection {
+        PlanType::List(leaf, depth) => PlanType::ListRef(leaf.clone(), *depth),
+        _ => collection_reference(collection, false),
+    }
+}
+
+/// Declare the native read that copies one element of a borrowed collection: the element at a signed index of a list,
+/// or the value of a key that the runtime can observe.
+fn guarded_element_declaration(collection: &PlanType, span: &SourceSpan) -> Result<Option<ExternalFunction>, String> {
+    if let PlanType::List(leaf, depth) = collection {
+        let element = list_element(leaf, *depth);
+        let inputs = vec![guarded_reference(collection), PlanType::Int];
+        return Ok(Some(list_declaration(
+            "get_list",
+            element.clone(),
+            inputs,
+            element,
+            span,
+        )));
+    }
+    let types = collection_arguments(collection);
+    let [key, _] = types.as_slice() else {
+        return Ok(None);
+    };
+    HashedLookup::EntryCopy
+        .declare(collection, &KeyProbe::stored(key)?, None, span)
+        .map(Some)
 }
 
 /// Call one read-only operation on a guarded static collection, writing its result to `destination`. The operands
@@ -281,9 +409,17 @@ impl GuardedReadSignature {
         }
     }
 
-    /// Identify the reader by its native owner and the dictionary supplying its receiver and key ABI.
-    pub(crate) fn dictionary_entry_name(owner: &str, binding: &str) -> String {
-        format!("{owner}__incan_static_entry{binding}")
+    /// Identify the reader of one element by its native owner, the read's site and the fields that reach the
+    /// collection.
+    fn element_name(owner: &str, site: &str, fields: &[PlaceElem]) -> String {
+        let mut name = format!("{owner}__incan_static_entry{site}");
+        for step in fields {
+            if let PlaceElem::Field { name: field, .. } = step {
+                name.push('_');
+                name.push_str(&hex::encode(field));
+            }
+        }
+        name
     }
 
     /// Name the guarded observer and declare its root loan followed by its already evaluated inputs.

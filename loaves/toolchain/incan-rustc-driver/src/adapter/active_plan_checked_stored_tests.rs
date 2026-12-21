@@ -431,7 +431,7 @@ fn verify_frozen_operations(native: &CheckedNativeCompilation) -> Result<(), Box
         native,
         "indexed_frozen_byte_length",
         &[
-            "incan_native_runtime::frozen_list_items",
+            "incan_native_runtime::borrow_frozen_list",
             "incan_native_runtime::length_frozen_bytes",
         ],
     )?;
@@ -440,7 +440,7 @@ fn verify_frozen_operations(native: &CheckedNativeCompilation) -> Result<(), Box
         "const_frozen_lengths",
         &[
             "incan_native_runtime::frozen_list_length_ref",
-            "incan_native_runtime::frozen_list_items",
+            "incan_native_runtime::borrow_frozen_list",
             "incan_native_runtime::length_frozen_bytes",
         ],
     )?;

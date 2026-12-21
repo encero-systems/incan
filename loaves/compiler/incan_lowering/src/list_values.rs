@@ -18,6 +18,7 @@ use crate::checked_values::{
 };
 use crate::closures::callable_copy_type;
 use crate::collections::{borrow_collection, is_collection, is_owned_collection};
+use crate::display_projections::list_element_place;
 use crate::element_borrows::{mutable_element_place, shared_element_place};
 use crate::element_places::is_element_place;
 use crate::explicit_arguments::reference_contract;
@@ -29,9 +30,7 @@ use crate::frame::{
 use crate::frozen_plan::frozen_observation_type;
 use crate::generators::generator_collect;
 use crate::hashed_collections::{cloned_collection, collection_place_value, collection_value, read_dictionary_element};
-use crate::list_iteration::{
-    frozen_dictionary_element, frozen_list_snapshot, frozen_list_snapshot_type, list_root_place, own_frozen_read,
-};
+use crate::list_iteration::{frozen_dictionary_element, frozen_list_snapshot_type, list_root_place, own_frozen_read};
 use crate::list_methods::{materialized_receiver, take_ended_list_item};
 use crate::lists::{is_owned_list, list_element, list_shape, require_list_shape};
 use crate::model_lists::model_list_read;
@@ -443,9 +442,9 @@ fn read_indexed_element(
             if name == "FrozenDict" {
                 return frozen_dictionary_element(builder, place, source, slot, span);
             }
-            let snapshot = frozen_list_snapshot(builder, read_place(place, false, span), span)?;
             let argument = list_index_operand(builder, source, slot, span)?;
-            let selected = read_list_element(builder, snapshot, argument, span)?;
+            let shared = list_element_place(builder, place, argument, span)?;
+            let selected = owned_slice_element(builder, shared, span)?;
             return own_frozen_read(builder, selected, span);
         }
         _ => {}
