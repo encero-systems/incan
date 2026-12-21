@@ -36,8 +36,6 @@ mod selected_body_lease;
 mod static_field_reads;
 pub(crate) mod test_rows;
 
-/// Issue a fixture frame's native calls at its entry site, through the same issuing route a synthetic owner's header
-/// takes, from the compiler's own declarations of those calls.
 /// The calls a stored dictionary's reads and writes declare: its entry copy, default and exclusive loan, its insertion
 /// and empty owner, and the lookup by a literal key that lends the stored value.
 pub(crate) fn dictionary_calls(
@@ -97,6 +95,8 @@ pub(crate) fn with_key_formatters(
     Ok(calls)
 }
 
+/// Issue a fixture frame's native calls at its entry site, through the same issuing route a synthetic owner's header
+/// takes, from the compiler's own declarations of those calls.
 pub(crate) fn issue_calls(builder: &mut crate::frame::Builder, calls: &[incan_mir_plan_native::ExternalFunction]) {
     builder.native_claims = Some(
         crate::operation_cursor::OperationCursor::from_header(calls).expect("a fixture's calls issue at its entry"),
