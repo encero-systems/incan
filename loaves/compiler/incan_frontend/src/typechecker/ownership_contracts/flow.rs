@@ -191,9 +191,9 @@ pub(in crate::typechecker) struct OwnedInitialization {
 
 /// One current-source value classification and the exact graph events that implement it.
 ///
-/// A record names each event by its node, and the restored graph supplies the place, access and loan. The facts the
-/// classification read from the value's type travel with the body's Copy decisions, and a restored body is checked
-/// again when the type's current declaration answers differently.
+/// A record names each event by its node, and the restored graph supplies the place, access and loan. What the
+/// classification asked about the value's type travels with the record, and a restored body is checked again when the
+/// type's current declaration answers differently.
 #[derive(Debug, Clone)]
 pub(in crate::typechecker) struct ValueUse {
     pub value_type: crate::symbols::ResolvedType,

@@ -1,6 +1,5 @@
 //! Invocation projection, argument evaluation order, source accesses, copy evidence and transfer inventories.
 
-use super::super::InputValueFacts;
 use super::{InputFlow, ResolvedType, TypeChecker, checked, flow};
 use crate::test_rows::{SourceMutRow, SourceRow, run_rows, run_source_rows};
 
@@ -508,15 +507,7 @@ const INVOCATIONS_AND_ACCESSES_CHECKED_CASES: &[SourceRow<TypeChecker>] = &[
                             .get_mut(owner)
                             .ok_or("missing decisions")?;
                         decisions.clear();
-                        decisions.insert(
-                            ResolvedType::Str,
-                            InputValueFacts {
-                                copies: true,
-                                clones: true,
-                                holds_borrow: false,
-                                holds_native_loan: false,
-                            },
-                        );
+                        decisions.insert(ResolvedType::Str, true);
                     }
                     _ => {
                         let InputFlow::Checked { graph, analysis } = facts

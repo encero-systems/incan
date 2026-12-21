@@ -287,6 +287,20 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    /// A question about one type whose answer depends on the type's declaration.
+    fn type_question(&mut self) -> Checked<()> {
+        self.tag(&[
+            "copies",
+            "clones",
+            "holds-borrow",
+            "nominal-view",
+            "holds-native-loan",
+            "holds-signature-loan",
+            "holds-storage-loan",
+        ])?;
+        self.value_type()
+    }
+
     /// How one value uses its storage: its type, its effect, the nodes that carry it out with their source roles, and
     /// the `map_err` call and callback that take a call's result.
     fn value_use(&mut self) -> Checked<()> {
@@ -384,7 +398,7 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
     };
     let family = (field.family.as_str(), field.selector.as_str());
     let version = r.tag(match family {
-        ("input-copy", "types") => &["3"],
+        ("input-copy", "types") => &["2"],
         ("input-flow", "graph") => &["5", "6", "7", "8", "9", "10", "11", "12"],
         ("input-call", _) => &["1", "2"],
         _ => &["1"],
@@ -403,12 +417,11 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
     match family {
         ("input-copy", "types") => {
             r.handle()?;
-            r.map(Reader::value_type, |r| {
-                r.flag()?;
-                r.flag()?;
-                r.flag()?;
-                r.flag()
-            })?;
+            r.map(Reader::value_type, Reader::flag)?;
+        }
+        ("input-copy", "answers") => {
+            r.handle()?;
+            r.map(Reader::type_question, Reader::flag)?;
         }
         ("input-call", "contract") => {
             r.tag(&["explicit", "ordinary", "indirect"])?;

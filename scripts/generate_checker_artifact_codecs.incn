@@ -116,6 +116,7 @@ def protocol_fields() -> list[ArtifactField]:
         ArtifactField(name="explicit_input_flow", codec="legacy"),
         ArtifactField(name="mutation_flows", codec="derived"),
         ArtifactField(name="explicit_input_copy", codec="legacy"),
+        ArtifactField(name="explicit_input_type_answers", codec="legacy"),
         ArtifactField(name="body_ir_truthiness_receivers", codec="span-identity"),
         ArtifactField(name="body_ir_iterations", codec="refused"),
         ArtifactField(name="iterations", codec="refused"),
@@ -904,7 +905,7 @@ mod generated_tests {
 
     #[test]
     fn generated_protocol_artifact_schema_and_values_round_trip() -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(PROTOCOL_ARTIFACT_SCHEMA.len(), 14);
+        assert_eq!(PROTOCOL_ARTIFACT_SCHEMA.len(), 15);
         let source = "def owner(value: int) -> bool:\n    return bool(value)\n";
         let (program, checker, owner) = super::super::fixture(source, "owner")?;
         let local = checker.checked_body(owner).ok_or("missing checked body")?.local.as_ref();

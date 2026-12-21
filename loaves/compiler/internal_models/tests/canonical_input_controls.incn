@@ -33,6 +33,7 @@ pub def input_protocol_controls() -> Result[None, str]:
         input_call_classification(record, source, owner)?
         parameter_requirement_grammar(record)?
         input_copy_grammar(record)?
+        type_answer_grammar(record)?
         value_use_grammar(record)?
         input_graph_refusals(record)?
         current = checked_fixture(moved, owner, false)?
@@ -272,8 +273,8 @@ def input_field_refusals(record: CheckedRecord, field: CanonicalField) -> Result
     mut legacy_versions: list[str] = []
     if field.family == "input-flow" and field.selector == "graph":
         legacy_versions = ["1", "2", "3", "4"]
-    elif field.family == "input-copy":
-        legacy_versions = ["1", "2"]
+    elif field.family == "input-copy" and field.selector == "types":
+        legacy_versions = ["1"]
     for version in legacy_versions:
         legacy = CanonicalField(
             family=field.family,
@@ -628,9 +629,8 @@ def closure_capture_grammar(record: CheckedRecord) -> Result[None, str]:
 
 
 def input_copy_grammar(record: CheckedRecord) -> Result[None, str]:
-    """Copy, clone and borrow facts are retained by exact checked type, never inferred from graph event tags."""
-    mut values = ["3", "owner", "4", "int", "true", "true", "false", "false", "str", "false", "true", "false", "false"]
-    values += ["list", "int", "false", "true", "false", "false", "callable", "0", "int", "false", "false", "true", "true"]
+    """Copy decisions are retained by exact checked type, never inferred from graph event tags."""
+    values = ["2", "owner", "4", "int", "true", "str", "false", "list", "int", "false", "callable", "0", "int", "false"]
     retained = CheckedRecord(
         profile=record.profile,
         owner=record.owner,
@@ -644,14 +644,13 @@ def input_copy_grammar(record: CheckedRecord) -> Result[None, str]:
     )?
     assert decoded == retained
     malformed = [
-        ["3", "owner", "2", "str", "false", "true", "false", "false", "int", "true", "true", "false", "false"],
-        ["3", "owner", "2", "int", "true", "true", "false", "false", "int", "false", "true", "false", "false"],
-        ["3", "owner", "1", "int", "true", "true", "false", "maybe"],
-        ["3", "owner", "1", "int", "true", "true", "false"],
-        ["3", "owner", "1", "callable", "00", "int", "false", "false", "false", "false"],
-        ["3", "", "1", "int", "true", "true", "false", "false"],
-        ["3", "owner", "2", "int", "true", "true", "false", "false"],
-        ["3", "owner", "1", "list", "int"],
+        ["2", "owner", "2", "str", "false", "int", "true"],
+        ["2", "owner", "2", "int", "true", "int", "false"],
+        ["2", "owner", "1", "int", "maybe"],
+        ["2", "owner", "1", "callable", "00", "int", "false"],
+        ["2", "", "1", "int", "true"],
+        ["2", "owner", "2", "int", "true"],
+        ["2", "owner", "1", "list", "int"],
     ]
     for payload in malformed:
         broken = CheckedRecord(
@@ -664,6 +663,44 @@ def input_copy_grammar(record: CheckedRecord) -> Result[None, str]:
         match encoded_record(broken):
             Err(CodecFault.Malformed) => pass
             _ => return Err("malformed checked Copy decisions accepted")
+    return Ok(None)
+
+
+def type_answer_grammar(record: CheckedRecord) -> Result[None, str]:
+    """The answers a graph was built from are keyed by a closed question and an exact checked type."""
+    values = ["1", "owner", "3", "holds-borrow", "str", "false", "clones", "int", "true", "clones", "str", "true"]
+    retained = CheckedRecord(
+        profile=record.profile,
+        owner=record.owner,
+        root=record.root,
+        family=record.family,
+        fields=[CanonicalField(family="input-copy", node="owner-node", selector="answers", values=values)],
+    )
+    encoded = encoded_record(retained).map_err((_) => "type answer grammar encode")?
+    decoded = decode_record(encoded, CHECKER_PROFILE, retained.owner, retained.root).map_err(
+        (_) => "type answer grammar decode",
+    )?
+    assert decoded == retained
+    malformed = [
+        ["2", "owner", "1", "clones", "int", "true"],
+        ["1", "", "1", "clones", "int", "true"],
+        ["1", "owner", "1", "moves", "int", "true"],
+        ["1", "owner", "1", "clones", "int", "maybe"],
+        ["1", "owner", "2", "clones", "int", "true"],
+        ["1", "owner", "2", "clones", "int", "true", "holds-borrow", "str", "false"],
+        ["1", "owner", "2", "clones", "int", "true", "clones", "int", "false"],
+    ]
+    for payload in malformed:
+        broken = CheckedRecord(
+            profile=record.profile,
+            owner=record.owner,
+            root=record.root,
+            family=record.family,
+            fields=[CanonicalField(family="input-copy", node="owner-node", selector="answers", values=payload)],
+        )
+        match encoded_record(broken):
+            Err(CodecFault.Malformed) => pass
+            _ => return Err("malformed type answers accepted")
     return Ok(None)
 
 

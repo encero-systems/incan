@@ -563,7 +563,7 @@ impl<'a> Reader<'a> {
             dependent_locals: self.ordered_map(Self::identity, Self::loan_ids)?,
             dependent_values: self.span_set()?,
             owned_locals: self.ordered_map(Self::identity, Self::owned_initialization)?,
-            // Records never supply current-source classifications. A body that needs one follows fresh checking.
+            // The graph's `value-uses` row names nodes, so it restores after them.
             value_uses: BTreeMap::new(),
             operations: self.ordered_map(Self::semantic_span, Self::operation)?,
             invocations: self.invocations(schema)?,

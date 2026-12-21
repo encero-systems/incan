@@ -749,16 +749,11 @@ fn checked_copy_restore_retains_exact_type_decisions() -> Result<(), Box<dyn std
 
     let prefix = row[..5].to_vec();
     for entries in [
-        vec![
-            "2", "str", "false", "true", "false", "false", "int", "true", "true", "false", "false",
-        ],
-        vec![
-            "2", "int", "true", "true", "false", "false", "int", "false", "true", "false", "false",
-        ],
-        vec!["1", "int", "true", "true", "false", "maybe"],
-        vec!["1", "int", "true", "true", "false"],
-        vec!["1", "callable", "00", "int", "false", "true", "false", "false"],
-        vec!["2", "int", "true", "true", "false", "false"],
+        vec!["2", "str", "false", "int", "true"],
+        vec!["2", "int", "true", "int", "false"],
+        vec!["1", "int", "maybe"],
+        vec!["1", "callable", "00", "int", "false"],
+        vec!["2", "int", "true"],
     ] {
         let mut malformed = prefix.clone();
         malformed.extend(entries.into_iter().map(str::to_owned));
@@ -770,11 +765,7 @@ fn checked_copy_restore_retains_exact_type_decisions() -> Result<(), Box<dyn std
         assert!(refused.protocols.explicit_input_copy.is_empty());
     }
     let mut callable = prefix.clone();
-    callable.extend(
-        ["1", "callable", "0", "int", "false", "true", "false", "false"]
-            .into_iter()
-            .map(str::to_owned),
-    );
+    callable.extend(["1", "callable", "0", "int", "false"].into_iter().map(str::to_owned));
     let mut retained_callable = BodyLocal {
         owner,
         ..BodyLocal::default()
@@ -794,6 +785,65 @@ fn checked_copy_restore_retains_exact_type_decisions() -> Result<(), Box<dyn std
     let mut empty_fields = Vec::new();
     super::project(&positions, &retained_empty, &mut empty_fields)?;
     assert_eq!(empty_fields, vec![empty]);
+    Ok(())
+}
+
+/// The answers a graph was built from restore by question and type, and no later row can add to or replace them.
+#[test]
+fn type_answers_restore_by_question_and_type() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def keep(value: Owned[int]) -> int:\n    return value\n";
+    let (program, checker, owner) = fixture(source, "keep")?;
+    let positions = Positions::new(&checker, &program, owner, false)?;
+    let identity = checker
+        .checked_body(owner)
+        .and_then(|view| view.local.protocols.explicit_input_copy.keys().next())
+        .ok_or("missing owner")?;
+    let row = |entries: &[&str]| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let mut row = vec![
+            "input-copy".to_owned(),
+            positions.nodes.anchor(owner)?.path,
+            "answers".into(),
+        ];
+        row.extend(["1".to_owned(), positions.identity(identity)?]);
+        row.extend(entries.iter().map(|&token| token.to_owned()));
+        Ok(row)
+    };
+    let empty = || BodyLocal {
+        owner,
+        ..BodyLocal::default()
+    };
+    let answers = row(&[
+        "3",
+        "holds-borrow",
+        "str",
+        "false",
+        "clones",
+        "int",
+        "true",
+        "clones",
+        "str",
+        "true",
+    ])?;
+    let mut restored = empty();
+    restore(&positions, &mut restored, &answers)?;
+    let mut fields = Vec::new();
+    super::project(&positions, &restored, &mut fields)?;
+    assert_eq!(fields, vec![answers.clone()]);
+    assert!(restore(&positions, &mut restored, &answers).is_err());
+    for entries in [
+        &["1", "moves", "int", "true"][..],
+        &["1", "clones", "int", "maybe"],
+        &["1", "clones", "callable", "00", "int", "false"],
+        &["2", "clones", "int", "true", "holds-borrow", "str", "false"],
+        &["2", "clones", "int", "true", "clones", "int", "false"],
+    ] {
+        let mut refused = empty();
+        assert!(
+            restore(&positions, &mut refused, &row(entries)?).is_err(),
+            "restored {entries:?}"
+        );
+        assert!(refused.protocols.explicit_input_type_answers.is_empty());
+    }
     Ok(())
 }
 
@@ -825,16 +875,14 @@ fn legacy_input_schemas_are_not_restored() -> Result<(), Box<dyn std::error::Err
         assert!(restore(&positions, &mut restored, &legacy).is_err());
         assert!(restored.protocols.explicit_input_flow.is_empty());
     }
+    let mut legacy_copy = copy.clone();
+    legacy_copy[3] = "1".into();
     let mut restored = BodyLocal {
         owner,
         ..BodyLocal::default()
     };
-    for version in ["1", "2"] {
-        let mut legacy_copy = copy.clone();
-        legacy_copy[3] = version.into();
-        assert!(restore(&positions, &mut restored, &legacy_copy).is_err());
-        assert!(restored.protocols.explicit_input_copy.is_empty());
-    }
+    assert!(restore(&positions, &mut restored, &legacy_copy).is_err());
+    assert!(restored.protocols.explicit_input_copy.is_empty());
     restore(&positions, &mut restored, flow)?;
     let mut projected = Vec::new();
     super::project(&positions, &restored, &mut projected)?;

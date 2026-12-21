@@ -33,12 +33,12 @@ pub(super) mod projection;
 mod report;
 mod source;
 mod trait_inputs;
+pub(super) mod type_answers;
 mod view_arguments;
 pub(super) use view_arguments::view_argument_value;
 
 pub(super) use admission::{direct_function_boundary, method_input_header};
 pub(crate) use builtins::{byte_slice_view, carried_view_binding};
-pub(super) use copy::InputValueFacts;
 pub(super) use source::{CallableSource, Unavailable};
 
 use super::{ResolvedOperatorKind, TypeCheckInfo, TypeChecker};
@@ -361,6 +361,13 @@ impl TypeChecker {
         let Some(identity) = self.current_body_identity().cloned() else {
             return;
         };
+        self.collect_type_answers();
+        self.record_input_flow(callable, span, identity.clone());
+        self.retain_type_answers(&identity);
+    }
+
+    /// Build and publish the input flow of the callable `identity`, when its body needs one.
+    fn record_input_flow(&mut self, callable: CallableSource<'_>, span: Span, identity: CanonicalSymbolId) {
         // The declaration span covers only its header; the body is the extent of its statements.
         let body = match (callable.body().first(), callable.body().last()) {
             (Some(first), Some(last)) => Some(Span {

@@ -162,6 +162,7 @@ fn collect_protocol_artifacts(value: &ProtocolArtifacts, refusals: &mut Vec<&'st
         // The mutation record transports this graph's source projection; restore rebuilds it at settlement.
         mutation_flows: _,
         explicit_input_copy: _,
+        explicit_input_type_answers: _,
         body_ir_truthiness_receivers: _,
         body_ir_iterations,
         iterations,

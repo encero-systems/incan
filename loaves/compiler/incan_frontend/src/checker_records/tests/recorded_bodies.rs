@@ -62,6 +62,9 @@ pub model Row:
 pub model Note:
     pub text: str
 
+pub model Excerpt:
+    pub text: Borrowed[str]
+
 pub enum Shape:
     Empty
     Sized(Label, int)
@@ -157,7 +160,13 @@ const CHANGES: &[Change] = &[
         name: "a type starts holding a borrow",
         before: "pub model Note:\n    pub text: str\n",
         after: "pub model Note:\n    pub text: Borrowed[str]\n",
-        source: "from shapes import Note\n\ndef use(notes: list[Note], proof: Owned[int] = 0) -> int:\n    held = notes[0]\n    return len(notes)\n",
+        source: "from shapes import Note\n\ndef use(note: Note, proof: Owned[int] = 0) -> int:\n    held = () => [note]\n    return len(held())\n",
+    },
+    Change {
+        name: "a type stops holding a borrow",
+        before: "pub model Excerpt:\n    pub text: Borrowed[str]\n",
+        after: "pub model Excerpt:\n    pub text: str\n",
+        source: "from shapes import Excerpt\n\ndef use(excerpt: Excerpt, proof: Owned[int] = 0) -> int:\n    held = () => [excerpt]\n    return len(held())\n",
     },
     Change {
         name: "a function starts changing an argument in place",
