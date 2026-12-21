@@ -11,13 +11,14 @@ use crate::typechecker::callable_projection::{CallableHeader, CallableInventory,
 use crate::typechecker::executable_frames::{encode_inline_executable_owner, open_inline_executable_owner};
 use crate::typechecker::{CheckedCellProjection, NamespaceCell};
 use incan_semantics_core::CompilerNodeId;
+use internal_models_native::CheckerFields;
 
 /// The driver supplies the ordinary Incan checker row codec to the already checked frontend.
 pub trait CallableCheckerRows {
     /// Encode the checked fields of one row family as a checker record.
-    fn write(&self, family: CallableRowFamily, fields: &[Vec<String>]) -> Result<Vec<u8>, String>;
+    fn write(&self, family: CallableRowFamily, fields: &CheckerFields) -> Result<Vec<u8>, String>;
     /// Decode the checker record of the callable `owner` back into its fields, refusing a record of another family.
-    fn read(&self, family: CallableRowFamily, value: &[u8], owner: &str) -> Result<Vec<Vec<String>>, String>;
+    fn read(&self, family: CallableRowFamily, value: &[u8], owner: &str) -> Result<CheckerFields, String>;
 }
 
 #[derive(Clone, Copy)]

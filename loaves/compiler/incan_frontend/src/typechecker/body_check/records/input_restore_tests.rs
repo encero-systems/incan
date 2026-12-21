@@ -378,7 +378,11 @@ fn native_call_refinement_types_roundtrip() -> Result<(), Box<dyn std::error::Er
     local.calls.body_ir_native_argument_types.insert(span, native.clone());
     let positions = Positions::for_local(&checker, &program, owner, &local)?;
     let fields = super::super::local_fields(&positions, &local)?;
-    let rows = fields.iter().filter(|row| row[0] == "native-call").collect::<Vec<_>>();
+    let rows = fields
+        .rows
+        .iter()
+        .filter(|row| row[0] == "native-call")
+        .collect::<Vec<_>>();
     assert_eq!(rows.len(), 2);
     let mut restored = BodyLocal {
         owner,
@@ -415,6 +419,7 @@ fn native_value_types_roundtrip_by_local_identity() -> Result<(), Box<dyn std::e
     let positions = Positions::for_local(&checker, &program, owner, &local)?;
     let fields = super::super::local_fields(&positions, &local)?;
     let row = fields
+        .rows
         .iter()
         .find(|row| row[0] == "native-value" && row[2] == "type")
         .ok_or("missing native value type row")?;
@@ -437,6 +442,7 @@ fn ordinary_place_alias_graph_replays_its_local_loan() -> Result<(), Box<dyn std
         .produced_final_record(owner)
         .and_then(|fields| {
             fields
+                .rows
                 .iter()
                 .find(|row| row.first().is_some_and(|family| family == "input-flow"))
         })
@@ -475,6 +481,7 @@ fn invalid_graph_restore_requires_the_exact_analysis_fault() -> Result<(), Box<d
         .cloned()
         .ok_or("missing final record")?;
     let checked = fields
+        .rows
         .into_iter()
         .find(|row| row.first().is_some_and(|family| family == "input-flow"))
         .ok_or("missing projected input-flow row")?;
@@ -531,6 +538,7 @@ fn owned_initializer_restore_requires_the_exact_source_event() -> Result<(), Box
         .cloned()
         .ok_or("missing final record")?;
     let checked = fields
+        .rows
         .into_iter()
         .find(|row| row.first().is_some_and(|family| family == "input-flow"))
         .ok_or("missing owned initializer graph")?;
@@ -587,6 +595,7 @@ fn operation_dependency_restore_requires_its_exact_analysis_fault() -> Result<()
         .cloned()
         .ok_or("missing final record")?;
     let checked = fields
+        .rows
         .into_iter()
         .find(|row| row.first().is_some_and(|family| family == "input-flow"))
         .ok_or("missing observed operation graph")?;
@@ -905,6 +914,7 @@ fn parameter_requirements_preserve_conflicts_and_identity() -> Result<(), Box<dy
         .cloned()
         .ok_or("missing final record")?;
     let row = fields
+        .rows
         .iter()
         .find(|row| row.get(2).is_some_and(|selector| selector == "parameter-requirement"))
         .ok_or("missing parameter requirement")?;

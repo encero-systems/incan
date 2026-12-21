@@ -1,6 +1,6 @@
 //! Diagnostic field projection through the existing recipe and current node bindings.
 
-use super::{CheckedBodyView, DiagnosticPositions, Fields, NodeBindingError, Positions, next};
+use super::{CheckedBodyView, DiagnosticPositions, NodeBindingError, Positions, Rows, next};
 use crate::diagnostics::{CompileError, ErrorKind};
 
 /// Store ordered diagnostic primitives and exact structural ranges. Detached, foreign and relative ranges remain
@@ -9,7 +9,7 @@ pub(super) fn project_diagnostics(
     current: &mut DiagnosticPositions<'_>,
     positions: &Positions,
     view: &CheckedBodyView,
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     for (family, values) in [("error", &view.diagnostics), ("warning", &view.warnings)] {
         for (index, value) in values.iter().enumerate() {

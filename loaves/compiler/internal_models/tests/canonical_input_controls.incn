@@ -4,11 +4,14 @@ from canonical_record_fixture import checked_fixture, encoded_record
 from checker_records import (
     CHECKER_PROFILE,
     CanonicalField,
+    CheckedFamily,
     CheckedRecord,
+    CheckerFields,
     CodecFault,
+    checker_fields,
     decode_record,
+    from_checker_fields,
     from_native_final_fields,
-    native_fields,
 )
 from rust::incan_frontend::checker_records import fixture_record, verify_fixture
 
@@ -17,8 +20,8 @@ pub def input_protocol_controls() -> Result[None, str]:
     """Execute the real Incan codec on checked loans, source conflicts and unsupported-flow refusals."""
     for source, owner in input_sources():
         moved = "# ownership anchors moved\n" + source
-        rows = fixture_record(source, owner, false).map_err((error) => error.to_string())?
-        record = input_record(rows, owner)?
+        fields = fixture_record(source, owner, false).map_err((error) => error.to_string())?
+        record = input_record(fields, owner)?
         encoded = encoded_record(record).map_err((_) => "input encode")?
         decoded = decode_record(encoded, CHECKER_PROFILE, record.owner, record.root).map_err((_) => "input decode")?
         assert decoded == record
@@ -33,7 +36,7 @@ pub def input_protocol_controls() -> Result[None, str]:
         input_graph_refusals(record)?
         current = checked_fixture(moved, owner, false)?
         assert encoded == encoded_record(current).map_err((_) => "input moved encode")?
-        verify_fixture(moved, owner, native_fields(decoded).map_err((_) => "input native fields")?).map_err(
+        verify_fixture(moved, owner, checker_fields(decoded).map_err((_) => "input native fields")?).map_err(
             (error) => error.to_string(),
         )?
         for field in record.fields:
@@ -180,7 +183,7 @@ def input_call_classification(record: CheckedRecord, source: str, owner: str) ->
                 decoded = decode_record(encoded, CHECKER_PROFILE, record.owner, record.root).map_err(
                     (_) => "classification decode",
                 )?
-                match verify_fixture(source, owner, native_fields(decoded).map_err((_) => "classification fields")?):
+                match verify_fixture(source, owner, checker_fields(decoded).map_err((_) => "classification fields")?):
                     Err(_) => pass
                     Ok(_) => return Err("substituted input call classification accepted")
     return Ok(None)
@@ -471,11 +474,12 @@ def input_graph_refusals(record: CheckedRecord) -> Result[None, str]:
     return Ok(None)
 
 
-def input_record(rows: list[list[str]], owner: str) -> Result[CheckedRecord, str]:
+def input_record(fields: CheckerFields, owner: str) -> Result[CheckedRecord, str]:
     """Name the exact refused primitive row when the native and Incan grammars disagree."""
-    match from_native_final_fields(rows):
+    match from_checker_fields(fields, CheckedFamily.Final):
         Ok(record) => return Ok(record)
         Err(refusal) =>
+            rows = fields.rows
             for row in rows[1:]:
                 match from_native_final_fields([rows[0], row]):
                     Ok(_) => pass

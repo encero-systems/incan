@@ -5,6 +5,8 @@ pub from rust::internal_models_native import (
     CodecFault,
     CheckedFamily,
     CheckedRecord,
+    CheckedReflection,
+    CheckerFields,
     GraphBodyValue,
     GraphBodyFields,
     SettledCallRead,

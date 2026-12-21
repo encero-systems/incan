@@ -4,8 +4,8 @@ use super::{
     Arc, BTreeMap, BodyCheckInput, BodyLocal, CheckedBodyView, DiagnosticPositions, Fields, NodeBindingError,
     Positions, Program, SemanticNodeBindings, Span, TypeChecker, call_artifacts_generated, callable_params,
     compare_native, encode_final, final_type_values, function_calls, inputs, install_pending, mutation, next,
-    project_calls, project_expressions, project_references, protocol_artifacts_generated, read_parameters, read_type,
-    restore, restore_pending, rust_artifacts_generated, span_of, type_fields, unsupported,
+    project_calls, project_expressions, project_references, project_reflections, protocol_artifacts_generated,
+    read_parameters, read_type, restore, restore_pending, rust_artifacts_generated, span_of, type_fields, unsupported,
 };
 
 /// Test-sink entry: check a fixture, select one owner, return only its canonical primitives and drop the checker.
@@ -57,7 +57,7 @@ fn verify_checked_fixture(
     checker: TypeChecker,
     owner: Span,
 ) -> Result<Vec<String>, NodeBindingError> {
-    let header = fields.first_mut().ok_or(NodeBindingError::MissingOwner)?;
+    let header = fields.rows.first_mut().ok_or(NodeBindingError::MissingOwner)?;
     if header.is_empty() || header[0] != "header" {
         return Err(NodeBindingError::MissingOwner);
     }
@@ -197,6 +197,7 @@ pub(crate) fn produce_local_record(
 /// subsequently bind the complete identity and syntax root against the freshly collected owner before using it.
 fn projected_checker(name: &str, fields: &Fields) -> Result<TypeChecker, NodeBindingError> {
     let identity = fields
+        .rows
         .first()
         .filter(|header| header.first().is_some_and(|tag| tag == "header"))
         .and_then(|header| header.get(1))
@@ -370,6 +371,7 @@ fn install_environment_declaration(
 ) -> Result<(), NodeBindingError> {
     use crate::symbols::{FunctionInfo, Symbol, SymbolKind};
 
+    let fields = &fields.rows;
     let header = fields
         .first()
         .filter(|row| row.len() == 5 && row[0] == "header" && row[3] == "declaration")
@@ -495,6 +497,7 @@ pub(crate) fn produce_final_record(
 /// Resolve one decoded declaration record to the current revision's source handle without reading checked payloads.
 fn decoded_owner(checker: &TypeChecker, program: &Program, fields: &Fields) -> Result<Span, NodeBindingError> {
     let identity = fields
+        .rows
         .first()
         .filter(|header| header.len() == 5 && header[0] == "header" && header[3] == "declaration")
         .map(|header| header[1].as_str())
@@ -592,5 +595,8 @@ pub(super) fn local_fields(positions: &Positions, local: &BodyLocal) -> Result<F
         fields.push(binding);
     }
     mutation::project(positions, &local.mutation, &mut fields)?;
-    Ok(fields)
+    Ok(Fields {
+        rows: fields,
+        reflections: project_reflections(positions, local)?,
+    })
 }

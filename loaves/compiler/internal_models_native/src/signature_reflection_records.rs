@@ -100,9 +100,8 @@ pub fn decode(row: &[u8]) -> Result<NamespaceAtom, String> {
 }
 
 /// Read only the published documentation witness for an already selected reflection result.
-pub fn published_signature_reflection_read(field: String) -> Result<Option<(String, String, String)>, String> {
-    let row = crate::hex_text::unhexlify(&field)?;
-    let mut bytes = reference_envelope(&row)?;
+pub fn published_signature_reflection_read(record: Vec<u8>) -> Result<Option<(String, String, String)>, String> {
+    let mut bytes = reference_envelope(&record)?;
     let mapping = take_mapped_bytes(&mut bytes)?;
     let view = complete_view(&mapping).ok_or("missing checked signature reflection view")?;
     let reader = READER.as_ref().map_err(Clone::clone)?;
@@ -168,7 +167,8 @@ pub fn parse_read(items: Vec<NamespaceAtom>) -> Result<(String, String, String),
 mod tests {
     use super::{NamespaceAtom as Atom, decode, encode, published_signature_reflection_read};
     use crate::checker_records::{
-        CHECKER_PROFILE, CanonicalField, CheckedFamily, CheckedRecord, decode_owned_record, encode_record,
+        CHECKER_PROFILE, CanonicalField, CheckedFamily, CheckedRecord, CheckedReflection, decode_owned_record,
+        encode_record,
     };
     use crate::namespace_rows::NamespaceField;
 
@@ -178,7 +178,7 @@ mod tests {
         NamespaceField { identity, value }
     }
 
-    /// Read the published edge independently and preserve the original checker row without JSON in the replacement.
+    /// Read the published edge from the typed record, keep the record beside the rows, and refuse it as a row.
     #[test]
     fn typed_signature_reflection_retains_its_published_read() -> Result<(), String> {
         let member = field(b"disply", Atom::Missing).identity;
@@ -205,40 +205,35 @@ mod tests {
         ]);
         let reflection = encode(&value)?;
         assert!(matches!(decode(&reflection)?, Atom::Fields(_)));
-        let typed = crate::hex_text::hexlify(&reflection);
         assert_eq!(
-            published_signature_reflection_read(typed.clone())?,
+            published_signature_reflection_read(reflection.clone())?,
             Some(("dependency".into(), "prices::price".into(), "absent".into())),
         );
-        let mut row = CheckedRecord {
+        let mut record = CheckedRecord {
             profile: CHECKER_PROFILE.into(),
             owner: "probe".into(),
             root: format!("sha256:{}", "a1".repeat(32)),
             family: CheckedFamily::Local,
-            fields: vec![CanonicalField {
-                family: "signature-reflection".into(),
+            fields: Vec::new(),
+            reflections: vec![CheckedReflection {
                 node: "node".into(),
-                selector: "checked".into(),
-                values: vec![r#"{"parameters":[],"returns":{"Display":"int"},"receiver":null,"type_parameters":[],"name":null,"identity":null,"doc":"None","published_read":{"provider":"dependency","anchor":"prices::price","revision":"absent"}}"#.into()],
+                record: reflection,
             }],
         };
-        let predecessor = encode_record(&row).map_err(|error| format!("{error:?}"))?;
-        assert_eq!(
-            decode_owned_record(&predecessor, CHECKER_PROFILE, "probe").map_err(|error| format!("{error:?}"))?,
-            row
-        );
-        row.fields[0].selector = "typed".into();
-        row.fields[0].values = vec![typed];
-        let current = encode_record(&row).map_err(|error| format!("{error:?}"))?;
+        let current = encode_record(&record).map_err(|error| format!("{error:?}"))?;
         assert_eq!(
             decode_owned_record(&current, CHECKER_PROFILE, "probe").map_err(|error| format!("{error:?}"))?,
-            row
+            record
         );
-        println!(
-            "signature reflection checker row bytes {} -> {}",
-            predecessor.len(),
-            current.len()
-        );
+        // A positional row can no longer carry a reflection, in the typed or the older JSON spelling.
+        let reflections = std::mem::take(&mut record.reflections);
+        record.fields = vec![CanonicalField {
+            family: "signature-reflection".into(),
+            node: "node".into(),
+            selector: "typed".into(),
+            values: vec![crate::hex_text::hexlify(&reflections[0].record)],
+        }];
+        assert!(encode_record(&record).is_err());
         Ok(())
     }
 }

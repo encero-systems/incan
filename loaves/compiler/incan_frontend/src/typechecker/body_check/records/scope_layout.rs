@@ -1,6 +1,6 @@
 //! Physical scope handles are allocated by the local checker. Records carry only their owner-relative tree.
 
-use super::{Fields, NodeBindingError};
+use super::{NodeBindingError, Rows};
 use crate::symbols::{ScopeKind, SymbolTable};
 
 #[derive(Clone, Debug)]
@@ -89,11 +89,7 @@ impl CallableScopeLayout {
     /// Decode the single `scope` allocation row into a layout placed at the symbol table's next free scope index.
     /// Returns `None` without a scope row, and refuses a repeated or malformed row or a parent not declared before its
     /// child. Without `active`, the next scope becomes the root and the children follow it.
-    pub(super) fn decode(
-        symbols: &SymbolTable,
-        fields: &Fields,
-        active: bool,
-    ) -> Result<Option<Self>, NodeBindingError> {
+    pub(super) fn decode(symbols: &SymbolTable, fields: &Rows, active: bool) -> Result<Option<Self>, NodeBindingError> {
         let mut rows = fields
             .iter()
             .filter(|row| row.first().is_some_and(|family| family == "scope"));

@@ -2,7 +2,7 @@
 
 use super::{
     BodyLocal, CanonicalSymbolId, CheckedBodyView, DiagnosticPositions, Fields, FinalTypes, NodeBindingError,
-    Positions, Program, SemanticSourceTargetKind, Span, TypeChecker, callable_params, local_fields, ownership,
+    Positions, Program, Rows, SemanticSourceTargetKind, Span, TypeChecker, callable_params, local_fields, ownership,
     parameter_fields, project_diagnostics, type_fields,
 };
 
@@ -19,7 +19,10 @@ pub(crate) fn produce_declaration(
         .checked_declaration(owner)
         .ok_or(NodeBindingError::MissingOwner)?;
     validate(view)?;
-    let mut fields = local_fields(&positions, &view.local)?;
+    let Fields {
+        rows: mut fields,
+        reflections,
+    } = local_fields(&positions, &view.local)?;
     ownership::project(checker, owner, &positions, &mut fields)?;
     project_signature(checker, program, owner, &positions, &mut fields)?;
     project_diagnostics(current, &positions, view, &mut fields)?;
@@ -41,7 +44,10 @@ pub(crate) fn produce_declaration(
             crate::checker_records::GRAPH_BODY_RECORD_PROFILE.into(),
         ],
     );
-    Ok(fields)
+    Ok(Fields {
+        rows: fields,
+        reflections,
+    })
 }
 
 /// Emit one final-family value from the exact settled view supplied by its owner operation. The Incan schema assigns
@@ -70,8 +76,10 @@ pub(super) fn encode_final(
         return Err(NodeBindingError::WrongOwner);
     }
     validate(view).map_err(|error| final_boundary_error("validation", error))?;
-    let mut fields =
-        local_fields(positions, &view.local).map_err(|error| final_boundary_error("local fields", error))?;
+    let Fields {
+        rows: mut fields,
+        reflections,
+    } = local_fields(positions, &view.local).map_err(|error| final_boundary_error("local fields", error))?;
     ownership::project(checker, owner, positions, &mut fields)
         .map_err(|error| final_boundary_error("ownership", error))?;
     project_diagnostics(current, positions, view, &mut fields)
@@ -93,7 +101,10 @@ pub(super) fn encode_final(
             crate::checker_records::GRAPH_BODY_RECORD_PROFILE.into(),
         ],
     );
-    Ok(fields)
+    Ok(Fields {
+        rows: fields,
+        reflections,
+    })
 }
 
 /// Retain the failed final-family boundary when an authenticated owner lacks one required identity binding.
@@ -109,7 +120,7 @@ fn final_boundary_error(boundary: &str, error: NodeBindingError) -> NodeBindingE
 pub(super) fn project_references(
     positions: &Positions,
     local: &BodyLocal,
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     if let Some(returns) = local.references.function_return_values.get(&local.owner) {
         for (&span, name) in returns {
@@ -173,7 +184,7 @@ pub(super) fn project_references(
 pub(super) fn project_calls(
     positions: &Positions,
     local: &BodyLocal,
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     for (span, binding) in &local.calls.constructor_field_bindings {
         let mut row = vec![
@@ -259,23 +270,34 @@ pub(super) fn project_calls(
     Ok(())
 }
 
+/// Carry each checked signature reflection as its typed record at its canonical node, ordered by node.
+pub(super) fn project_reflections(
+    positions: &Positions,
+    local: &BodyLocal,
+) -> Result<Vec<internal_models_native::CheckedReflection>, NodeBindingError> {
+    let mut reflections = local
+        .expressions
+        .signature_reflections
+        .iter()
+        .map(|(span, signature)| {
+            Ok(internal_models_native::CheckedReflection {
+                node: positions.nodes.anchor(*span)?.path,
+                record: signature.encode_record().map_err(NodeBindingError::InvalidField)?,
+            })
+        })
+        .collect::<Result<Vec<_>, NodeBindingError>>()?;
+    reflections.sort_by(|left, right| left.node.cmp(&right.node));
+    Ok(reflections)
+}
+
 /// Select complete supported expression maps. The final type guard's exemptions travel on the classified identifier
 /// or expression-type row for the same node so both facts survive replay without a second row.
 pub(super) fn project_expressions(
     positions: &Positions,
     local: &BodyLocal,
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     let expressions = &local.expressions;
-    for (span, signature) in &expressions.signature_reflections {
-        let value = hex::encode(signature.encode_record().map_err(NodeBindingError::InvalidField)?);
-        fields.push(vec![
-            "signature-reflection".into(),
-            positions.nodes.anchor(*span)?.path,
-            "typed".into(),
-            value,
-        ]);
-    }
     if expressions
         .namespace_name_spans
         .iter()
@@ -357,11 +379,7 @@ pub(super) fn project_expressions(
 }
 
 /// Encode a body's binding types and parameter requirements under their exact checked declaration identities.
-fn project_binding_types(
-    positions: &Positions,
-    local: &BodyLocal,
-    fields: &mut Fields,
-) -> Result<(), NodeBindingError> {
+fn project_binding_types(positions: &Positions, local: &BodyLocal, fields: &mut Rows) -> Result<(), NodeBindingError> {
     let expressions = &local.expressions;
     for (binding, ty) in &expressions.body_ir_binding_types {
         let mut row = vec![
@@ -434,7 +452,7 @@ pub(super) fn project_signature(
     program: &Program,
     owner: Span,
     positions: &Positions,
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     let binding = checker
         .declaration_view()
@@ -506,7 +524,7 @@ pub(super) fn project_final_types(
     checker: &TypeChecker,
     view: &CheckedBodyView,
     positions: &Positions,
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     let values = final_type_values(checker, view);
     if values.expressions.is_empty() && values.bindings.is_empty() {

@@ -27,10 +27,9 @@ from checker_records import (
     decode_record,
     content_digest,
     semantic_digest,
-    from_native_final_fields,
-    from_native_fields,
+    checker_fields,
+    from_checker_fields,
     from_native_local_fields,
-    native_fields,
 )
 from record_scope import (
     MAX_CHECKER_ROW_BYTES,
@@ -165,7 +164,7 @@ pub def canonical_record_controls() -> Result[None, str]:
         decoded = decode_record(before, CHECKER_PROFILE, changed.owner, changed.root).map_err((_) => "decode")?
         assert decoded == base
         if declaration:
-            rows = native_fields(decoded).map_err((_) => "native fields")?
+            rows = checker_fields(decoded).map_err((_) => "native fields")?
             assert rows == fixture_record(moved, "main", declaration).map_err((error) => error.to_string())?
             verify_fixture(moved, "main", rows).map_err((error) => "hello: " + error.to_string())?
         println(f"canonical-record declaration={declaration} fields={len(base.fields)} bytes={len(before)} stable=true")
@@ -184,13 +183,13 @@ pub def canonical_record_controls() -> Result[None, str]:
         + "    return edge.key + edge.domain + edge.target + edge.loaf + edge.version + edge.entry\n"
     )
     member_rows = fixture_record(member_source, "edge_order", false).map_err((error) => error.to_string())?
-    member_record = match from_native_final_fields(member_rows):
+    member_record = match from_checker_fields(member_rows, CheckedFamily.Final):
         Ok(record) => record
         Err(CodecFault.Unsupported(name)) => return Err("unsupported member field: " + name)
         Err(fault) => return Err(f"refused member field: {fault:?}")
 
     assert len([field for field in member_record.fields if field.family == "identity-context"]) == 6
-    member_fields = native_fields(member_record).map_err((_) => "member context fields")?
+    member_fields = checker_fields(member_record).map_err((_) => "member context fields")?
     verify_fixture(member_source, "edge_order", member_fields).map_err(
         (error) => "member context restore: " + error.to_string(),
     )?
@@ -213,16 +212,18 @@ def compiled_output_controls(source: str) -> Result[None, str]:
     local_rows = produce_local_record(
         source,
         "main",
-        native_fields(declaration).map_err((_) => "compiled declaration fields")?,
+        checker_fields(declaration).map_err((_) => "compiled declaration fields")?,
         [],
     ).map_err((error) => error.to_string())?
-    local = from_native_local_fields(local_rows).map_err((_) => "compiled local record")?
+    local = from_checker_fields(local_rows, CheckedFamily.Local).map_err((_) => "compiled local record")?
     local_bytes = encoded_record(local).map_err((_) => "compiled local encode")?
-    local_fields = native_fields(local).map_err((_) => "compiled local fields")?
+    local_fields = checker_fields(local).map_err((_) => "compiled local fields")?
     final_rows = produce_final_record(source, "main", local_fields, []).map_err(
         (error) => error.to_string(),
     )?
-    final_bytes = encoded_record(from_native_final_fields(final_rows).map_err((_) => "compiled final record")?).map_err(
+    final_bytes = encoded_record(
+        from_checker_fields(final_rows, CheckedFamily.Final).map_err((_) => "compiled final record")?,
+    ).map_err(
         (_) => "compiled final encode",
     )?
     value = CompiledBodyValue(
@@ -308,7 +309,9 @@ def compiled_output_controls(source: str) -> Result[None, str]:
         assert row[:4] == b"CRMB"
     check_compiled_output_rows(encoded, namespace, supplied, value, fallback, identityless)?
     compiled_fallback_reason_controls()?
-    compiled_output_size_controls(declaration, local, from_native_final_fields(final_rows).map_err((_) => "final")?)?
+    compiled_output_size_controls(
+        declaration, local, from_checker_fields(final_rows, CheckedFamily.Final).map_err((_) => "final")?,
+    )?
     return Ok(None)
 
 
@@ -480,18 +483,18 @@ def projected_owner_controls() -> Result[None, str]:
     environment = fixture_record(complete, "second", true).map_err(
         (error) => "projected environment declaration: " + error.to_string(),
     )?
-    imported = [("second", environment[0][1], environment)]
+    imported = [("second", environment.rows[0][1], environment)]
     local_rows = produce_local_record(header + owner, "first", declaration, imported).map_err(
         (error) => "projected local: " + error.to_string(),
     )?
-    local = from_native_local_fields(local_rows).map_err((_) => "projected local producer")?
+    local = from_checker_fields(local_rows, CheckedFamily.Local).map_err((_) => "projected local producer")?
     final_rows = produce_final_record(
         header + owner,
         "first",
-        native_fields(local).map_err((_) => "projected local fields")?,
-        [("second", environment[0][1], environment)],
+        checker_fields(local).map_err((_) => "projected local fields")?,
+        [("second", environment.rows[0][1], environment)],
     ).map_err((error) => "projected final: " + error.to_string())?
-    projected = from_native_final_fields(final_rows).map_err((_) => "projected final producer")?
+    projected = from_checker_fields(final_rows, CheckedFamily.Final).map_err((_) => "projected final producer")?
     direct = checked_fixture(complete, "first", false)?
     assert encoded_record(projected).map_err((_) => "projected final encode")? == encoded_record(direct).map_err(
         (_) => "direct projected final encode",
@@ -603,22 +606,24 @@ def local_record_controls(source: str, moved: str) -> Result[None, str]:
     """Pending local fields have their own stage and never masquerade as settled checked-body evidence."""
     declaration = fixture_record(source, "main", true).map_err((error) => error.to_string())?
     moved_declaration = fixture_record(moved, "main", true).map_err((error) => error.to_string())?
-    before = from_native_local_fields(
+    before = from_checker_fields(
         produce_local_record(source, "main", declaration, []).map_err((error) => error.to_string())?,
+        CheckedFamily.Local,
     ).map_err((_) => "local producer")?
-    after = from_native_local_fields(
+    after = from_checker_fields(
         produce_local_record(moved, "main", moved_declaration, []).map_err((error) => error.to_string())?,
+        CheckedFamily.Local,
     ).map_err((_) => "moved local producer")?
     encoded = encoded_record(before).map_err((_) => "local encode")?
     assert encoded == encoded_record(after).map_err((_) => "moved local encode")?
     decoded = decode_record(encoded, CHECKER_PROFILE, after.owner, after.root).map_err((_) => "local decode")?
     assert decoded.family == CheckedFamily.Local
-    local_fields = native_fields(before).map_err((_) => "local fields")?
-    assert native_fields(decoded).map_err((_) => "local fields")? == local_fields
+    local_fields = checker_fields(before).map_err((_) => "local fields")?
+    assert checker_fields(decoded).map_err((_) => "local fields")? == local_fields
     final_rows = produce_final_record(source, "main", local_fields, []).map_err(
         (error) => error.to_string(),
     )?
-    final_record = from_native_final_fields(final_rows).map_err((_) => "final producer")?
+    final_record = from_checker_fields(final_rows, CheckedFamily.Final).map_err((_) => "final producer")?
     direct = checked_fixture(source, "main", false)?
     assert encoded_record(final_record).map_err((_) => "final encode")? == encoded_record(direct).map_err(
         (_) => "direct final encode",
@@ -639,8 +644,8 @@ def graph_transport_controls(local: CheckedRecord, final: CheckedRecord) -> Resu
     selected = decode_graph_body_values(transport).map_err((_) => "graph transport decode")?
     assert len(selected) == 1
     assert selected[0].identity == local.owner
-    assert selected[0].local == native_fields(local).map_err((_) => "graph local fields")?
-    assert selected[0].final_fields == native_fields(final).map_err((_) => "graph final fields")?
+    assert selected[0].local == checker_fields(local).map_err((_) => "graph local fields")?
+    assert selected[0].final_fields == checker_fields(final).map_err((_) => "graph final fields")?
     assert selected[0].body_ir == b"owner-frame"
     pair = encode_graph_checking_pair(local.owner, local_bytes, final_bytes).map_err(
         (_) => "graph checking pair encode",
@@ -657,8 +662,10 @@ def graph_transport_controls(local: CheckedRecord, final: CheckedRecord) -> Resu
     ).map_err((_) => "large graph transport encode")?
     large_selected = decode_graph_body_values(large_transport).map_err((_) => "large graph transport decode")?
     assert large_selected[0].body_ir == large_body_ir
-    selected_local = from_native_local_fields(selected[0].local.clone()).map_err((_) => "selected local re-encode")?
-    selected_final = from_native_final_fields(selected[0].final_fields.clone()).map_err(
+    selected_local = from_checker_fields(selected[0].local, CheckedFamily.Local).map_err(
+        (_) => "selected local re-encode",
+    )?
+    selected_final = from_checker_fields(selected[0].final_fields, CheckedFamily.Final).map_err(
         (_) => "selected final re-encode",
     )?
     assert encoded_record(selected_local).map_err((_) => "selected local bytes")? == local_bytes
@@ -753,7 +760,7 @@ def edited_owner_controls() -> Result[None, str]:
             encoded = encoded_record(before).map_err((_) => "sibling encode")?
             assert encoded == encoded_record(after).map_err((_) => "sibling moved encode")?
             decoded = decode_record(encoded, CHECKER_PROFILE, after.owner, after.root).map_err((_) => "sibling decode")?
-            verify_fixture(moved, name, native_fields(decoded).map_err((_) => "sibling fields")?).map_err(
+            verify_fixture(moved, name, checker_fields(decoded).map_err((_) => "sibling fields")?).map_err(
                 (error) => f"sibling {name} declaration={declaration}: " + error.to_string(),
             )?
     return Ok(None)
@@ -773,7 +780,7 @@ def diagnostic_record_controls() -> Result[None, str]:
             (_) => "diagnostic moved digest",
         )?
         decoded = decode_record(encoded, CHECKER_PROFILE, after.owner, after.root).map_err((_) => "diagnostic decode")?
-        rows = native_fields(decoded).map_err((_) => "diagnostic fields")?
+        rows = checker_fields(decoded).map_err((_) => "diagnostic fields")?
         first = verify_fixture(source, "main", rows).map_err((error) => "diagnostic before: " + error.to_string())?
         second = verify_fixture(moved, "main", rows).map_err((error) => "diagnostic after: " + error.to_string())?
         assert len(first) > 0
@@ -791,7 +798,7 @@ def default_record_controls() -> Result[None, str]:
         encoded = encoded_record(before).map_err((_) => "default encode")?
         assert encoded == encoded_record(after).map_err((_) => "default moved encode")?
         decoded = decode_record(encoded, CHECKER_PROFILE, after.owner, after.root).map_err((_) => "default decode")?
-        verify_fixture(moved, "value", native_fields(decoded).map_err((_) => "default fields")?).map_err(
+        verify_fixture(moved, "value", checker_fields(decoded).map_err((_) => "default fields")?).map_err(
             (error) => "default: " + error.to_string(),
         )?
     return Ok(None)
@@ -816,7 +823,7 @@ def final_value_controls() -> Result[None, str]:
     encoded = encoded_record(before).map_err((_) => "empty-list encode")?
     assert encoded == encoded_record(after).map_err((_) => "empty-list moved encode")?
     decoded = decode_record(encoded, CHECKER_PROFILE, after.owner, after.root).map_err((_) => "empty-list decode")?
-    verify_fixture(moved, "values", native_fields(decoded).map_err((_) => "empty-list fields")?).map_err(
+    verify_fixture(moved, "values", checker_fields(decoded).map_err((_) => "empty-list fields")?).map_err(
         (error) => "empty-list: " + error.to_string(),
     )?
     return Ok(None)
@@ -830,7 +837,7 @@ def ownership_record_controls() -> Result[None, str]:
         record = checked_fixture(source, "view", declaration)?
         encoded = encoded_record(record).map_err((_) => "ownership encode")?
         decoded = decode_record(encoded, CHECKER_PROFILE, record.owner, record.root).map_err((_) => "ownership decode")?
-        verify_fixture(moved, "view", native_fields(decoded).map_err((_) => "ownership native fields")?).map_err(
+        verify_fixture(moved, "view", checker_fields(decoded).map_err((_) => "ownership native fields")?).map_err(
             (error) => error.to_string(),
         )?
         obsolete = CheckedRecord(

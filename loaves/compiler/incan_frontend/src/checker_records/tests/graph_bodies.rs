@@ -95,7 +95,7 @@ fn ordinary_nominal_methods_publish_their_own_checked_records() -> Result<(), Bo
         };
         assert_eq!(owner.identity, stable);
         for fields in [&owner.declaration, &owner.local, &owner.final_value] {
-            assert_eq!(fields[0][1], stable);
+            assert_eq!(fields.rows[0][1], stable);
         }
         assert!(
             owner
@@ -315,6 +315,7 @@ fn restored_nested_scopes_match_fresh_bindings_in_later_owners() -> Result<(), B
     let selected = selected_graph_record(owner.clone())?;
     let allocation = selected
         .local
+        .rows
         .iter()
         .find(|row| row[0] == "scope")
         .ok_or("no lexical scope tree")?;
@@ -335,6 +336,7 @@ fn restored_nested_scopes_match_fresh_bindings_in_later_owners() -> Result<(), B
 
     let mut bad = selected;
     let layout = std::sync::Arc::make_mut(&mut bad.local)
+        .rows
         .iter_mut()
         .find(|row| row[0] == "scope")
         .ok_or("missing scope tree")?;
@@ -648,7 +650,9 @@ fn graph_body_republication_with_a_competing_scalar_product() -> Result<(), Box<
         candidate.physical_inputs = proof;
         record.body_ir = Some(candidate);
         if corrupt_rows {
-            Arc::make_mut(&mut record.final_value).retain(|row| !row.first().is_some_and(|field| field == "scope"));
+            Arc::make_mut(&mut record.final_value)
+                .rows
+                .retain(|row| !row.first().is_some_and(|field| field == "scope"));
         }
         let warm = check(&parsed, vec![record], Some(selection))?;
         let fresh = check(&parsed, vec![], None)?;
@@ -921,6 +925,7 @@ fn loan_free_match_owner_publishes_reusable_value() -> Result<(), Box<dyn std::e
     assert!(
         owner
             .final_value
+            .rows
             .iter()
             .any(|row| row[0] == "artifact-protocol" && row[2] == "loan_free_scrutinees" && row[3] == "true")
     );

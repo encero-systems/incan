@@ -140,19 +140,18 @@ pub use checker_publication::{
     CheckerRecordCounts, checker_report_suffix, decode_checker_counts, encode_checker_counts,
 };
 pub use checker_record_models::{
-    CanonicalField, CheckedFamily, CheckedRecord, CodecFault, CompiledBodyDependencyRead, CompiledBodyFallback,
-    CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue, GraphBodyFields, GraphBodyValue,
-    GraphNamespaceValue, GraphNamespaceView, SettledCallContract, SettledCallRead,
+    CanonicalField, CheckedFamily, CheckedRecord, CheckedReflection, CheckerFields, CodecFault,
+    CompiledBodyDependencyRead, CompiledBodyFallback, CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue,
+    GraphBodyFields, GraphBodyValue, GraphNamespaceValue, GraphNamespaceView, SettledCallContract, SettledCallRead,
 };
 pub use checker_record_rust_calls::rust_artifact_end;
 pub use checker_record_types::{canonical_decimal, checked_type_end, parameters_end};
 pub use checker_records::{
-    CHECKER_PROFILE, CHECKER_SCHEMA, callable_checker_fields, content_digest, decode_graph_body_page,
+    CHECKER_PROFILE, CHECKER_SCHEMA, callable_checker_fields, checker_fields, content_digest, decode_graph_body_page,
     decode_graph_body_values, decode_graph_checking_inputs, decode_graph_namespace_value, decode_graph_namespace_view,
     decode_owned_namespace_view, decode_owned_record, decode_record, encode_graph_body_values,
-    encode_graph_checking_pair, encode_graph_namespace_value, encode_record, from_native_fields,
-    from_native_final_fields, from_native_local_fields, native_fields, record_root, semantic_digest,
-    validate_package_roots,
+    encode_graph_checking_pair, encode_graph_namespace_value, encode_record, from_checker_fields, from_native_fields,
+    from_native_final_fields, from_native_local_fields, record_root, semantic_digest, validate_package_roots,
 };
 pub use compiled_body_rows::{CompiledBodyOutput, decode_compiled_body_row, encode_compiled_body_rows};
 pub use compiler_contributors::{CompilerContributors, decode_compiler_contributors, encode_compiler_contributors};

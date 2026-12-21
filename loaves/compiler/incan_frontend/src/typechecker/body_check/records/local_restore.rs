@@ -99,9 +99,6 @@ pub(super) fn restore_local(
             retain_builtin_method_identity(record_identities, builtin)?;
             local.calls.resolved_builtin_method_calls.insert(span, builtin);
         }
-        "signature-reflection" if matches!(row[2].as_str(), "checked" | "typed") => {
-            restore_signature_reflection(local, span, row[2] == "typed", &mut values)?;
-        }
         "type" | "binding-type" | "parameter" | "native-value" | "native-call" | "signature" => {
             restore_type_fact(positions, local, span, row, &mut values)?;
         }
@@ -126,28 +123,25 @@ pub(super) fn restore_local(
     Ok(())
 }
 
-/// Decode one checked signature reflection at its source expression and refuse duplicate facts.
-fn restore_signature_reflection(
+/// Restore each typed signature reflection at its current source expression and refuse duplicate facts.
+pub(super) fn restore_reflections(
+    positions: &Positions,
     local: &mut BodyLocal,
-    span: Span,
-    typed: bool,
-    values: &mut Values<'_>,
+    reflections: &[internal_models_native::CheckedReflection],
 ) -> Result<(), NodeBindingError> {
-    let value = next(values)?;
-    let description = if typed {
-        let bytes = hex::decode(value).map_err(|error| NodeBindingError::InvalidField(error.to_string()))?;
-        crate::typechecker::signature_reflection::CheckedSignatureReflection::decode_record(&bytes)
-            .map_err(NodeBindingError::InvalidField)?
-    } else {
-        serde_json::from_str(value).map_err(|error| NodeBindingError::InvalidField(error.to_string()))?
-    };
-    if local
-        .expressions
-        .signature_reflections
-        .insert(span, description)
-        .is_some()
-    {
-        return Err(NodeBindingError::InvalidField("duplicate signature reflection".into()));
+    for reflection in reflections {
+        let span = positions.span(&reflection.node)?;
+        let description =
+            crate::typechecker::signature_reflection::CheckedSignatureReflection::decode_record(&reflection.record)
+                .map_err(NodeBindingError::InvalidField)?;
+        if local
+            .expressions
+            .signature_reflections
+            .insert(span, description)
+            .is_some()
+        {
+            return Err(NodeBindingError::InvalidField("duplicate signature reflection".into()));
+        }
     }
     Ok(())
 }

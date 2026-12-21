@@ -1,7 +1,7 @@
 //! Structural admission for Rust interop artifacts and scalar callable native dependencies.
 
 use super::{
-    Fields, NodeBindingError, Positions, Program, Span, TypeChecker, native_types, next, parameter_fields, read_bool,
+    NodeBindingError, Positions, Program, Rows, Span, TypeChecker, native_types, next, parameter_fields, read_bool,
     read_number, read_parameters, read_type, type_fields,
 };
 use crate::typechecker::type_info::{RustCheckedCall, RustCheckedSignature, RustIterationHooks};
@@ -14,7 +14,7 @@ const CHECKED_CALLS: &str = "checked_calls";
 pub(super) fn project_checked_calls(
     positions: &Positions,
     values: &HashMap<Span, RustCheckedCall>,
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     for (span, value) in values {
         let mut row = vec![
@@ -35,7 +35,7 @@ pub(super) fn restore_callable_native_demands(
     checker: &mut TypeChecker,
     program: &Program,
     owner: Span,
-    fields: &Fields,
+    fields: &Rows,
 ) -> Result<(), NodeBindingError> {
     let mut positions = None;
     let mut restored = HashMap::new();
@@ -86,7 +86,7 @@ pub(super) fn restore_checked_calls(
 pub(super) fn project_iteration_hooks(
     positions: &Positions,
     values: &HashMap<Span, RustIterationHooks>,
-    fields: &mut Fields,
+    fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
     for (span, value) in values {
         let mut row = vec![

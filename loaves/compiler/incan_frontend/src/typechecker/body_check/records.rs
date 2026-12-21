@@ -20,7 +20,7 @@ pub(in crate::typechecker) use scope_layout::CallableScopeLayout;
 mod rust_artifacts_generated;
 mod types;
 use diagnostics::{project_diagnostics, read_diagnostic};
-use local_restore::restore_local;
+use local_restore::{restore_local, restore_reflections};
 mod unsupported;
 
 use std::collections::{BTreeMap, HashMap};
@@ -48,11 +48,18 @@ pub(crate) use fixtures::{
 };
 #[cfg(test)]
 pub(crate) use fixtures::{selected_declaration_survives_local_projection, verify_fixture_with_loaves};
-use projections::{encode_final, final_type_values, project_calls, project_expressions, project_references, span_of};
+use projections::{
+    encode_final, final_type_values, project_calls, project_expressions, project_references, project_reflections,
+    span_of,
+};
 pub(crate) use projections::{produce_declaration, produce_final};
 
-/// The native boundary carries only field primitives. The Incan schema owns their versioned encoding.
-pub(crate) type Fields = Vec<Vec<String>>;
+/// The positional rows one projection writes. No field family carries a signature reflection.
+pub(crate) type Rows = Vec<Vec<String>>;
+
+/// One record's transient native form: its rows and its typed signature reflections beside them. The Incan schema
+/// owns their versioned encoding.
+pub(crate) type Fields = internal_models_native::CheckerFields;
 
 /// Emit one pending record from the direct body-check boundary. The native adapter carries only owner/root/profile
 /// metadata and canonical field primitives; the Incan schema assigns and validates the closed family tag.
@@ -66,7 +73,10 @@ fn produce_local(
     if positions.scopes.is_none() {
         return Err(NodeBindingError::Unsupported("callable scope allocation"));
     }
-    let mut fields = local_fields(&positions, local)?;
+    let Fields {
+        rows: mut fields,
+        reflections,
+    } = local_fields(&positions, local)?;
     for (kind, slots, writer) in [
         ("error", &local.diagnostic_slots, &checker.errors),
         ("warning", &local.warning_slots, &checker.warnings),
@@ -87,7 +97,10 @@ fn produce_local(
             crate::checker_records::GRAPH_BODY_RECORD_PROFILE.into(),
         ],
     );
-    Ok(fields)
+    Ok(Fields {
+        rows: fields,
+        reflections,
+    })
 }
 
 impl TypeChecker {
@@ -373,11 +386,11 @@ impl<'a> Positions<'a> {
         active: bool,
     ) -> Result<Self, NodeBindingError> {
         let mut positions = Self::from_nodes(checker, program, owner, false, nodes)?;
-        imported_members::bind_transitive(checker, &mut positions, fields)?;
-        let layout = CallableScopeLayout::decode(&checker.symbols, fields, active)?
+        imported_members::bind_transitive(checker, &mut positions, &fields.rows)?;
+        let layout = CallableScopeLayout::decode(&checker.symbols, &fields.rows, active)?
             .ok_or_else(|| NodeBindingError::InvalidField("callable scope allocation is missing".into()))?;
         let mut nested = Vec::new();
-        for row in fields {
+        for row in &fields.rows {
             if row.len() < 3 || row[0] != "binding" || row[2] != "declaration" {
                 continue;
             }
@@ -471,7 +484,7 @@ impl<'a> Positions<'a> {
         let mut handles = BTreeMap::new();
         let mut type_handles = BTreeMap::new();
         let mut type_names = BTreeMap::new();
-        for cell in records.iter().flat_map(|fields| fields.iter()).flatten() {
+        for cell in records.iter().flat_map(|fields| fields.rows.iter()).flatten() {
             let name = cell.as_str();
             let type_identity = self.bound_type(name);
             if let Some(identity) = self.bound_identity(name)
@@ -509,11 +522,12 @@ impl<'a> Positions<'a> {
             }
         }
         // The store adds the family's selector to each native header and can return canonical rows in codec order.
-        // Hash the completed products' logical rows in their fixed declaration/local/final order.
+        // Hash the completed products' logical rows and node-ordered reflections in their fixed
+        // declaration/local/final order.
         let values = records.map(|fields| {
-            let mut rows = fields.iter().skip(1).collect::<Vec<_>>();
+            let mut rows = fields.rows.iter().skip(1).collect::<Vec<_>>();
             rows.sort_unstable();
-            rows
+            (rows, &fields.reflections)
         });
         let bytes = postcard::to_allocvec(&(
             self.nodes.root(),
@@ -747,9 +761,10 @@ fn restore(
     positions: &Positions,
     current: &mut DiagnosticPositions<'_>,
     owner: Span,
-    fields: &[Vec<String>],
+    fields: &Fields,
 ) -> Result<RestoredOwner, NodeBindingError> {
     let header = fields
+        .rows
         .first()
         .filter(|header| header.len() == 5)
         .ok_or(NodeBindingError::MissingOwner)?;
@@ -776,7 +791,7 @@ fn restore(
         ..Rebinding::default()
     };
     let mut previous: Option<&[String]> = None;
-    for row in &fields[1..] {
+    for row in &fields.rows[1..] {
         if row.len() < 4 || previous.is_some_and(|previous| previous[..3] >= row[..3]) {
             return Err(NodeBindingError::InvalidField(
                 "canonical ordering or field width".into(),
@@ -793,6 +808,7 @@ fn restore(
                 }
             })?;
     }
+    restore_reflections(positions, &mut rebound.local, &fields.reflections)?;
     // Native input calls are not recorded; rebuild them from the restored native calls, as the body proof built them.
     super::super::ownership_contracts::native::restore_native_input_calls(
         &mut rebound.local.protocols,
@@ -811,6 +827,7 @@ fn restore_pending(
     fields: &Fields,
 ) -> Result<Rebinding, NodeBindingError> {
     let header = fields
+        .rows
         .first()
         .filter(|header| header.len() == 5)
         .ok_or(NodeBindingError::MissingOwner)?;
@@ -827,7 +844,7 @@ fn restore_pending(
     restored.local.kind = LocalOwnerKind::Body;
     let mut previous: Option<&[String]> = None;
     let mut pending = false;
-    for row in &fields[1..] {
+    for row in &fields.rows[1..] {
         if row.len() < 4 || previous.is_some_and(|previous| previous[..3] >= row[..3]) {
             return Err(NodeBindingError::InvalidField(
                 "canonical ordering or field width".into(),
@@ -863,6 +880,7 @@ fn restore_pending(
     if !pending {
         return Err(NodeBindingError::InvalidField("missing pending status".into()));
     }
+    restore_reflections(positions, &mut restored.local, &fields.reflections)?;
     restored
         .local
         .mutation

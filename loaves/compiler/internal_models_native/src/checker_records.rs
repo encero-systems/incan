@@ -3,9 +3,9 @@
 pub use crate::checker_field_grammar::{CanonicalField, CodecFault};
 use crate::checker_field_grammar::{allocated_scope_index, decimal, full_digest, validate_field};
 pub use crate::checker_record_models::{
-    CheckedFamily, CheckedRecord, CompiledBodyDependencyRead, CompiledBodyFallback, CompiledBodyOutputs,
-    CompiledBodyValue, CompiledNamespaceValue, GraphBodyFields, GraphBodyValue, GraphNamespaceValue,
-    GraphNamespaceView, SettledCallRead,
+    CheckedFamily, CheckedRecord, CheckedReflection, CheckerFields, CompiledBodyDependencyRead, CompiledBodyFallback,
+    CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue, GraphBodyFields, GraphBodyValue,
+    GraphNamespaceValue, GraphNamespaceView, SettledCallRead,
 };
 use crate::crumb_rows::{
     ModelField, admit_rows_view, decode_rows, encode_rows, model_description, operation_budget, required_value,
@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 pub const CHECKER_SCHEMA: &str = "incan.checker-fields/13";
 /// A checked row containing independently selected typed reflection facts.
 pub const CHECKER_REFLECTION_SCHEMA: &str = "incan.checker-fields/14";
-pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/26";
+pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/27";
 pub(crate) const MAX_FIELDS: usize = 4096;
 const CHECKER_SELECTOR: &[u8] = b"checkr\x00";
 const CHECKER_REFLECTION_SELECTOR: &[u8] = b"chkref\x00";
@@ -56,7 +56,6 @@ const FAMILIES: &[&str] = &[
     "requirement",
     "parameter",
     "signature",
-    "signature-reflection",
     "diagnostic",
     "status",
     "default",
@@ -129,16 +128,7 @@ pub fn semantic_digest(record: &CheckedRecord) -> Result<String, CodecFault> {
 fn record_value(record: &CheckedRecord) -> Result<(&'static [u8], Value), CodecFault> {
     validate(record)?;
     let mut flattened = Vec::with_capacity(record.fields.iter().map(|field| 4 + field.values.len()).sum());
-    let mut reflections = Vec::new();
     for field in &record.fields {
-        if field.family == "signature-reflection" && field.selector == "typed" {
-            let bytes = crate::hex_text::unhexlify(&field.values[0]).map_err(CodecFault::Encoding)?;
-            reflections.push(Value::Tuple(vec![
-                Value::Text(field.node.clone()),
-                Value::Binary(bytes),
-            ]));
-            continue;
-        }
         flattened.extend([
             Value::Text(field.family.clone()),
             Value::Text(field.node.clone()),
@@ -154,10 +144,19 @@ fn record_value(record: &CheckedRecord) -> Result<(&'static [u8], Value), CodecF
         required_value(b"profil", Value::Text(record.profile.clone())),
         required_value(b"root__", Value::Text(record.root.clone())),
     ];
-    let selector = if reflections.is_empty() {
+    let selector = if record.reflections.is_empty() {
         CHECKER_SELECTOR
     } else {
-        fields.push(required_value(SIGNATURE_REFLECTION_FIELD, Value::List(reflections)));
+        let reflections = record.reflections.iter().map(|reflection| {
+            Value::Tuple(vec![
+                Value::Text(reflection.node.clone()),
+                Value::Binary(reflection.record.clone()),
+            ])
+        });
+        fields.push(required_value(
+            SIGNATURE_REFLECTION_FIELD,
+            Value::List(reflections.collect()),
+        ));
         CHECKER_REFLECTION_SELECTOR
     };
     Ok((selector, Value::Record(fields)))
@@ -190,22 +189,19 @@ fn decoded_record(encoded: &[u8]) -> Result<CheckedRecord, CodecFault> {
     }
     let family = text_value(&values[0].value)?;
     let flattened = text_values(&values[1].value)?;
-    let mut fields = decoded_fields(flattened)?;
-    if fields
-        .iter()
-        .any(|field| field.family == "signature-reflection" && (reflections || field.selector == "typed"))
-    {
-        return Err(Malformed);
-    }
-    if reflections {
-        restore_reflection_fields(&values[5].value, &mut fields)?;
-    }
+    let fields = decoded_fields(flattened)?;
+    let reflections = if reflections {
+        decoded_reflections(&values[5].value)?
+    } else {
+        Vec::new()
+    };
     let record = CheckedRecord {
         profile: text_value(&values[3].value)?,
         owner: text_value(&values[2].value)?,
         root: text_value(&values[4].value)?,
         family: read_family(&family)?,
         fields,
+        reflections,
     };
     validate(&record)?;
     Ok(record)
@@ -227,36 +223,27 @@ fn checker_reference_selector(encoded: &[u8]) -> Result<&[u8], CodecFault> {
     }
 }
 
-/// Rejoin reflection nodes with the transient primitive row interface used by native checker restoration.
-fn restore_reflection_fields(value: &Value, fields: &mut Vec<CanonicalField>) -> Result<(), CodecFault> {
+/// Read the typed reflection list of a reflection-bearing row; the row selector requires at least one.
+fn decoded_reflections(value: &Value) -> Result<Vec<CheckedReflection>, CodecFault> {
     let Value::List(reflections) = value else {
         return Err(Malformed);
     };
-    if reflections.is_empty() || reflections.len() > MAX_FIELDS.saturating_sub(fields.len()) {
+    if reflections.is_empty() {
         return Err(Malformed);
     }
-    let mut previous = "";
-    let tail = fields.split_off(fields.partition_point(|field| field.family.as_str() < "signature-reflection"));
-    for reflection in reflections {
-        let Value::Tuple(items) = reflection else {
-            return Err(Malformed);
-        };
-        let [Value::Text(node), Value::Binary(bytes)] = items.as_slice() else {
-            return Err(Malformed);
-        };
-        if node.as_str() <= previous || bytes.is_empty() {
-            return Err(Malformed);
-        }
-        fields.push(CanonicalField {
-            family: "signature-reflection".into(),
-            node: node.clone(),
-            selector: "typed".into(),
-            values: vec![hexlify(bytes)],
-        });
-        previous = node;
-    }
-    fields.extend(tail);
-    Ok(())
+    reflections
+        .iter()
+        .map(|reflection| match reflection {
+            Value::Tuple(items) => match items.as_slice() {
+                [Value::Text(node), Value::Binary(record)] => Ok(CheckedReflection {
+                    node: node.clone(),
+                    record: record.clone(),
+                }),
+                _ => Err(Malformed),
+            },
+            _ => Err(Malformed),
+        })
+        .collect()
 }
 
 /// Restore the ordered checker-field list from the Crumb list payload.
@@ -453,6 +440,16 @@ pub(crate) fn validate(record: &CheckedRecord) -> Result<(), CodecFault> {
     if largest_binding_scope > allocation_count {
         return Err(Malformed);
     }
+    if record.reflections.len() > MAX_FIELDS - record.fields.len() {
+        return Err(Limit);
+    }
+    let mut previous = "";
+    for reflection in &record.reflections {
+        if reflection.node.as_str() <= previous || reflection.record.is_empty() {
+            return Err(Malformed);
+        }
+        previous = &reflection.node;
+    }
     Ok(())
 }
 
@@ -507,6 +504,7 @@ pub fn from_native_fields(rows: &[Vec<String>]) -> Result<CheckedRecord, CodecFa
         root: header[2].clone(),
         family: read_family(&header[3])?,
         fields,
+        reflections: Vec::new(),
     };
     validate(&record)?;
     Ok(record)
@@ -542,13 +540,15 @@ fn from_family_fields(rows: &[Vec<String>], family: CheckedFamily) -> Result<Che
         root: header[2].clone(),
         family,
         fields,
+        reflections: Vec::new(),
     };
     validate(&record)?;
     Ok(record)
 }
 
-/// Project decoded canonical fields for the narrow rebinding adapter, retaining every field and ordered value.
-pub fn native_fields(record: &CheckedRecord) -> Result<Vec<Vec<String>>, CodecFault> {
+/// Project a record's positional fields as rows, retaining every field and ordered value. Its typed reflections
+/// travel beside the rows in [`checker_fields`].
+fn native_fields(record: &CheckedRecord) -> Result<Vec<Vec<String>>, CodecFault> {
     validate(record)?;
     let mut rows = vec![vec![
         "header".to_owned(),
@@ -565,18 +565,41 @@ pub fn native_fields(record: &CheckedRecord) -> Result<Vec<Vec<String>>, CodecFa
     Ok(rows)
 }
 
+/// Convert one checker record's transient native form into the schema for its family. The rows say every positional
+/// field; the typed reflections travel beside them unchanged.
+pub fn from_checker_fields(fields: &CheckerFields, family: CheckedFamily) -> Result<CheckedRecord, CodecFault> {
+    let mut record = match family {
+        CheckedFamily::Declaration => from_native_fields(&fields.rows)?,
+        CheckedFamily::Local | CheckedFamily::Final => from_family_fields(&fields.rows, family)?,
+    };
+    if record.family != family {
+        return Err(Malformed);
+    }
+    record.reflections.clone_from(&fields.reflections);
+    validate(&record)?;
+    Ok(record)
+}
+
+/// Project one decoded record into its transient native form: its positional rows and its typed reflections.
+pub fn checker_fields(record: &CheckedRecord) -> Result<CheckerFields, CodecFault> {
+    Ok(CheckerFields {
+        rows: native_fields(record)?,
+        reflections: record.reflections.clone(),
+    })
+}
+
 /// Restore the scalar capture producer's original implicit local/final header after validating its typed family.
-pub fn callable_checker_fields(record: &CheckedRecord) -> Result<Vec<Vec<String>>, CodecFault> {
-    let mut rows = native_fields(record)?;
+pub fn callable_checker_fields(record: &CheckedRecord) -> Result<CheckerFields, CodecFault> {
+    let mut fields = checker_fields(record)?;
     if record.family != CheckedFamily::Declaration {
-        rows[0] = vec![
+        fields.rows[0] = vec![
             "header".to_owned(),
             record.owner.clone(),
             record.root.clone(),
             record.profile.clone(),
         ];
     }
-    Ok(rows)
+    Ok(fields)
 }
 
 /// Encode graph-selected body pairs independently of the unit description and callable-body product cache.
@@ -638,8 +661,8 @@ pub fn decode_graph_checking_inputs(encoded: &[u8]) -> Result<Vec<GraphBodyField
     )?;
     Ok(vec![GraphBodyFields {
         identity,
-        local: native_fields(&local)?,
-        final_fields: native_fields(&settled)?,
+        local: checker_fields(&local)?,
+        final_fields: checker_fields(&settled)?,
         body_ir: Vec::new(),
     }])
 }
@@ -695,8 +718,8 @@ pub fn decode_graph_body_page(
     let [pending, settled] = checked_pair(identity, local, r#final)?;
     Ok(GraphBodyFields {
         identity: identity.to_owned(),
-        local: native_fields(&pending)?,
-        final_fields: native_fields(&settled)?,
+        local: checker_fields(&pending)?,
+        final_fields: checker_fields(&settled)?,
         body_ir: body_ir.to_vec(),
     })
 }

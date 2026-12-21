@@ -5,7 +5,6 @@ from rust::std::ops import Deref, DerefMut
 from rust::std::rc import Rc
 from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
-from std.json import JsonValue
 from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.store import Snapshot, Transaction, get, keys_with_prefix, stage_delete, stage_put
 from pub::internal_models import CompiledBodyValue
@@ -22,8 +21,6 @@ from compiler_graph_records import REVERSE_EDGE, decode_record_key
 from compiler_source_projection import SourceFamily
 from compiler_prepared_records import PreparedBodyRecordSource
 from compiler_body_projection import add_namespace_read
-from files import parse_json
-from json_fields import required_text
 from store_path_conversion import payload_path
 from unit import UnitDescription
 from unit_freshness import ArtifactIdentities
@@ -162,14 +159,6 @@ def documentation_key(origin: str, provider: str, anchor: str) -> RecordKey:
     )
 
 
-def parse_read(value: JsonValue) -> Result[SignatureDocRead, str]:
-    """Decode a compiler-observed documentation selector and content revision."""
-    return Ok(SignatureDocRead(
-        provider=required_text(value, "provider")?, anchor=required_text(value, "anchor")?,
-        revision=required_text(value, "revision")?,
-    ))
-
-
 pub def read_signature_documentation(path: Path) -> Result[Dict[str, list[SignatureDocRead]], str]:
     """Read the optional bounded proof. A unit that never queried a published docstring has none."""
     if not path.is_file():
@@ -189,27 +178,15 @@ pub def read_signature_documentation(path: Path) -> Result[Dict[str, list[Signat
 
 
 def checked_documentation_keys(fields: bytes, identity: str, origin: str) -> Result[list[RecordKey], str]:
-    """Read selectors from the owner's actual checked signature rows, including documented absence."""
+    """Read selectors from the owner's typed signature reflections, including documented absence."""
     decoded = decode_owned_record(fields, CHECKER_PROFILE, identity).map_err((error) => f"{error:?}")?
     mut keys: list[RecordKey] = []
-    for field in decoded.fields:
-        if field.family != "signature-reflection":
-            continue
-        if let Some(read) = selected_reflection_read(field.selector, field.values[0])?:
-            key = read.key(origin)
+    for reflection in decoded.reflections:
+        if let Some((provider, anchor, revision)) = published_signature_reflection_read(reflection.record)?:
+            key = SignatureDocRead(provider=provider, anchor=anchor, revision=revision).key(origin)
             if key not in keys:
                 keys.append(key)
     return Ok(keys)
-
-
-def selected_reflection_read(selector: str, field: str) -> Result[Option[SignatureDocRead], str]:
-    """Read the typed edge or an earlier checker's published-read property."""
-    if selector == "typed":
-        if let Some((provider, anchor, revision)) = published_signature_reflection_read(field)?:
-            return Ok(Some(SignatureDocRead(provider=provider, anchor=anchor, revision=revision)))
-    elif let Some(value) = parse_json(field)?.get("published_read"):
-        return Ok(Some(parse_read(value)?))
-    return Ok(None)
 
 
 def module_key(origin: str, module: str = "") -> str:
