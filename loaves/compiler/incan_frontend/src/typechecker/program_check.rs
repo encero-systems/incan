@@ -512,7 +512,7 @@ impl TypeChecker {
     pub(super) fn finish_program_check(&mut self, program: &Program) -> Result<(), Vec<CompileError>> {
         self.validate_static_dependencies(program);
         if self.loaves.keys().next().is_some() {
-            for (name, identity) in &self.public_library_type_identities {
+            for (name, identity) in self.public_library_type_identities.iter() {
                 if identity.selected_provider.is_none()
                     && matches!(
                         identity.canonical.as_ref().map(|identity| &identity.origin),

@@ -262,8 +262,8 @@ impl CheckedNamespaceInterface {
     ) -> Result<(Vec<LoafIdentity>, BTreeMap<String, NamespaceCompiledType>), String> {
         let providers: BTreeSet<_> = checker
             .public_library_type_identities
-            .values()
-            .filter_map(|identity| identity.selected_provider.as_ref())
+            .own_rows()
+            .filter_map(|(_, identity)| identity.selected_provider.as_ref())
             .collect();
         let positions = providers
             .iter()
@@ -277,7 +277,7 @@ impl CheckedNamespaceInterface {
             .collect::<Result<BTreeMap<_, _>, String>>()?;
         let bindings = checker
             .public_library_type_identities
-            .iter()
+            .own_rows()
             .map(|(name, identity)| {
                 let scope_binding = scope
                     .get(name)

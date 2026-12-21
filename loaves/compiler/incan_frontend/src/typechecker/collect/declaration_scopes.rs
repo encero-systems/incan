@@ -422,7 +422,7 @@ impl TypeChecker {
                         .and_then(|canonical| record.identity_graph.declaration_source_path(canonical));
                     let identity =
                         self.replayed_type_identity(library, declaration_path.unwrap_or(&source_path), canonical);
-                    self.public_library_type_identities.insert(key.clone(), identity);
+                    self.install_library_type(library, &key, &identity);
                 }
                 if self.transitive_pub_types.contains_key(&key)
                     || self.transitive_pub_traits.contains_key(&key)

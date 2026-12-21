@@ -36,7 +36,7 @@ impl TransitiveMemberBindings {
         }
         let (_, bindings) = self.package.get_or_insert_with(|| {
             let mut bindings = PackageRecordBindings::default();
-            for (name, identity) in &checker.public_library_type_identities {
+            for (name, identity) in checker.public_library_type_identities.iter() {
                 if let Some(owner) = &identity.canonical {
                     if let Some((key, owner)) = super::type_key(owner) {
                         bindings.stable_types.insert(key, owner);

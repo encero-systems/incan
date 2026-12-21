@@ -121,15 +121,6 @@ impl<T> NominalInventory<T> {
     }
 }
 
-impl<T> Extend<(String, T)> for NominalInventory<T> {
-    /// Bind each name, replacing the value it held.
-    fn extend<I: IntoIterator<Item = (String, T)>>(&mut self, bindings: I) {
-        for (name, value) in bindings {
-            self.insert(name, value);
-        }
-    }
-}
-
 impl<T> Deref for NominalInventory<T> {
     type Target = HashMap<String, T>;
 

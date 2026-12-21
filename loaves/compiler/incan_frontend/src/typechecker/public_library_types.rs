@@ -1,8 +1,13 @@
 //! The identity of a type or trait that a compiled public library exports, and the internal name it is spelled with.
 
+use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
+
 use incan_semantics_core::CanonicalSymbolId;
 
+use super::TypeChecker;
 use crate::loaf_index::LoafIdentity;
+use crate::nominal_inventory::{InventoryRevision, NominalInventory};
 
 /// Canonical identity for one type or trait exported through a compiled public-library dependency.
 ///
@@ -83,6 +88,97 @@ impl PublicLibraryTypeIdentity {
     pub(super) fn with_canonical(mut self, canonical: Option<CanonicalSymbolId>) -> Self {
         self.canonical = canonical;
         self
+    }
+}
+
+/// The checker's compiled-library types by name, and which of these rows the module being checked adds itself.
+///
+/// A module's interface publishes only the rows it adds. Its readers install every interface of its dependency
+/// closure and every compiled Loaf those name, so rows from either would only be installed again.
+#[derive(Clone, Debug, Default)]
+pub struct LibraryTypeRows {
+    rows: NominalInventory<PublicLibraryTypeIdentity>,
+    own: HashSet<String>,
+}
+
+impl LibraryTypeRows {
+    /// Bind a name that the module being checked adds.
+    pub fn insert(&mut self, name: String, identity: PublicLibraryTypeIdentity) {
+        self.own.insert(name.clone());
+        self.rows.insert(name, identity);
+    }
+
+    /// Bind a name that a dependency's interface or a compiled Loaf supplies to each of its readers.
+    pub(super) fn install(&mut self, name: String, identity: PublicLibraryTypeIdentity) {
+        self.own.remove(&name);
+        self.rows.insert(name, identity);
+    }
+
+    /// Whether a name is bound to exactly this identity. An insertion makes each reader of the table read the name
+    /// again, so a caller asks this first.
+    pub(super) fn holds(&self, name: &str, identity: &PublicLibraryTypeIdentity) -> bool {
+        self.rows.get(name).is_some_and(|current| current.is_same_row(identity))
+    }
+
+    /// Borrow one name's identity for an in-place change. The row stays the module's own or installed, as it was.
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut PublicLibraryTypeIdentity> {
+        self.rows.get_mut(name)
+    }
+
+    /// Remove one name.
+    pub fn remove(&mut self, name: &str) {
+        self.own.remove(name);
+        self.rows.remove(name);
+    }
+
+    /// Remove every name.
+    pub fn clear(&mut self) {
+        self.own.clear();
+        self.rows.clear();
+    }
+
+    /// Take the names changed since `seen`; see [`crate::nominal_inventory::ChangedNames::follow`].
+    pub(crate) fn follow(&mut self, seen: &mut InventoryRevision) -> Option<HashSet<String>> {
+        self.rows.follow(seen)
+    }
+
+    /// The rows that the module being checked adds.
+    pub(super) fn own_rows(&self) -> impl Iterator<Item = (&String, &PublicLibraryTypeIdentity)> {
+        self.own.iter().filter_map(|name| self.rows.get_key_value(name))
+    }
+
+    /// Copy the rows that the module being checked adds.
+    pub(super) fn published(&self) -> HashMap<String, PublicLibraryTypeIdentity> {
+        self.own_rows()
+            .map(|(name, identity)| (name.clone(), identity.clone()))
+            .collect()
+    }
+}
+
+impl Deref for LibraryTypeRows {
+    type Target = NominalInventory<PublicLibraryTypeIdentity>;
+
+    /// Borrow every row without invalidating any derived facts.
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+impl TypeChecker {
+    /// Bind a name to the identity that the compiled Loaf `library` records for it.
+    ///
+    /// Each reader of this module's interface installs the Loaf itself once the Loaf is among the interface's
+    /// compiled libraries. Until then the row is the module's own.
+    pub(super) fn install_library_type(&mut self, library: &str, name: &str, identity: &PublicLibraryTypeIdentity) {
+        let rows = &mut self.public_library_type_identities;
+        if rows.holds(name, identity) {
+            return;
+        }
+        if self.cached_pub_libraries.contains_key(library) {
+            rows.install(name.to_owned(), identity.clone());
+        } else {
+            rows.insert(name.to_owned(), identity.clone());
+        }
     }
 }
 
