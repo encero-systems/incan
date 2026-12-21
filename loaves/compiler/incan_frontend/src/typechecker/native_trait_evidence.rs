@@ -63,6 +63,8 @@ impl TypeChecker {
             checker: self,
             value,
             visiting: HashSet::new(),
+            settled: HashMap::new(),
+            cycle_cuts: 0,
             missing: None,
         };
         let proof = evidence.prove_reference(ty, path, arguments, &[]);
@@ -140,6 +142,8 @@ struct TraitEvidence<'checker> {
     checker: &'checker TypeChecker,
     value: Option<&'checker Spanned<Expr>>,
     visiting: HashSet<TraitQuery>,
+    settled: HashMap<TraitQuery, Option<bool>>,
+    cycle_cuts: usize,
     missing: Option<String>,
 }
 
@@ -166,7 +170,8 @@ impl TraitEvidence<'_> {
         self.prove_reference(ty, path, &[], &[])
     }
 
-    /// Guard recursive blanket templates while retaining the outcome for the enclosing predicate.
+    /// Share settled subgoals across templates in this proof. A cycle-dependent unknown may be resolved when
+    /// approached from another branch, so only conclusive answers and cycle-free unknowns can be reused.
     fn prove_reference(
         &mut self,
         ty: &ResolvedType,
@@ -180,11 +185,19 @@ impl TraitEvidence<'_> {
             arguments: arguments.to_vec(),
             equalities: equalities.to_vec(),
         };
+        if let Some(answer) = self.settled.get(&query) {
+            return *answer;
+        }
         if !self.visiting.insert(query.clone()) {
+            self.cycle_cuts += 1;
             return None;
         }
+        let cycle_cuts = self.cycle_cuts;
         let answer = self.prove_type(&query, path);
         self.visiting.remove(&query);
+        if !self.visiting.is_empty() && (answer.is_some() || self.cycle_cuts == cycle_cuts) {
+            self.settled.insert(query, answer);
+        }
         answer
     }
 
@@ -756,4 +769,83 @@ fn closed_scalar(ty: &ResolvedType) -> bool {
 /// Whether Rust's standard crates own the identity in this ABI.
 fn standard_native_path(path: &str) -> bool {
     matches!(path.split("::").next(), Some("std" | "core" | "alloc"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use incan_lang::interop::metadata::RustImplPredicateEvidence;
+    use incan_lang::interop::{RustImplTemplate, RustItemMetadata, RustTraitInfo, RustVisibility};
+
+    use super::{RustItemKind, RustTraitBound, TypeChecker};
+    use crate::loaf_index::LoafIndex;
+    use crate::rust_abi_cache::{RustAbiCache, encode_rust_abi_cache};
+
+    /// Each level needs the level below twice, so proving a subgoal again at every use would take 2^40 steps.
+    #[test]
+    fn one_proof_settles_a_shared_subgoal_once() -> Result<(), Box<dyn std::error::Error>> {
+        let level = |index: usize| format!("demo::Level{index}");
+        let complete = RustImplPredicateEvidence {
+            static_types: Vec::new(),
+            native_predicates: Vec::new(),
+            native_reference: None,
+            self_regions: None,
+            complete: true,
+        };
+        let items = (0..=40_usize)
+            .map(|index| {
+                let below = RustTraitBound {
+                    self_type: "u8".into(),
+                    path: level(index.saturating_sub(1)),
+                    type_arguments: Vec::new(),
+                    associated_type_bindings: Vec::new(),
+                };
+                let implementation = RustImplTemplate {
+                    definition: None,
+                    predicate_evidence: Some(complete.clone()),
+                    path: level(index),
+                    mutable_reference: false,
+                    self_type: "u8".into(),
+                    type_params: Vec::new(),
+                    const_params: Vec::new(),
+                    type_arguments: Vec::new(),
+                    bounds: if index == 0 {
+                        Vec::new()
+                    } else {
+                        vec![below.clone(), below]
+                    },
+                    associated_type_bindings: Vec::new(),
+                };
+                let item = RustItemMetadata {
+                    canonical_path: level(index),
+                    definition_path: None,
+                    visibility: RustVisibility::Public,
+                    kind: RustItemKind::Trait(RustTraitInfo {
+                        implementation_templates_complete: true,
+                        is_auto_trait: None,
+                        compiler_provided: false,
+                        is_in_prelude: false,
+                        type_params: Vec::new(),
+                        bounds: Vec::new(),
+                        items: Vec::new(),
+                        implementations: vec![implementation.into()],
+                        derive_macro: None,
+                    }),
+                };
+                (level(index), item)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut loaves = LoafIndex::default();
+        loaves.add_rust_abi_cache(Arc::new(RustAbiCache::decode_owned(encode_rust_abi_cache(&items)?)?));
+        let mut checker = TypeChecker::new();
+        checker.set_loaves(Arc::new(loaves));
+        let subject = checker.native_rust_signature_type("u8", "");
+        for index in [0, 1, 40] {
+            let proof = checker.native_trait_value_proof(&subject, &level(index), &[], None);
+            assert_eq!(proof, Ok(Some(true)), "level {index}");
+        }
+        Ok(())
+    }
 }
