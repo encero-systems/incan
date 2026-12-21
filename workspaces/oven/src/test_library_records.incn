@@ -19,7 +19,7 @@ from engine_programs import prepare_program
 from features import FeatureRequest
 from files import make_directory, read, write
 from freshness_fixtures import make_executable
-from project_library import library_key, shared_library, with_project_library
+from project_library import RootUnit, library_key, shared_library, with_project_library
 from rust_activation import ActivationPurpose
 from scratch import scratch_directory
 from store_path_conversion import snapshot, store_path
@@ -78,7 +78,7 @@ pub def test_a_test_epoch_prepares_its_projects_library_as_the_one_unit() -> Res
     assert captured.project_library, "a test epoch must admit the project's shared library"
     prepared = prepare_program(
         store, captured.epoch, view, scratch.path().joinpath("console").0, Some(captured.selected), "", "",
-        captured.readings, library_only=true,
+        captured.readings, root=RootUnit.TestLibrary,
     )?
     # 2. No whole-unit reason stands between the library and its records.
     library = prepared.unit

@@ -123,14 +123,20 @@ pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
 
 /// Compile through an inherited request stream. One owner holds the exchange directory and supplies exactly one
 /// packet per turn. The OS grants this process the same filesystem and execution authority for its whole lifetime.
+/// `--native-session` names the one directory outside the exchange that this process may write: the unit's scratch,
+/// which stays when the worker retires.
 #[cfg(unix)]
 pub(crate) fn serve_worker(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{BufRead, Write, stdin, stdout};
 
     let [directory, sysroot, options @ ..] = arguments else {
-        return Err("usage: incan-rustc-driver --rustc-handoff-worker EXCHANGE SYSROOT [LINK OPTIONS]".into());
+        return Err(
+            "usage: incan-rustc-driver --rustc-handoff-worker EXCHANGE SYSROOT [--native-session=DIR] [LINK OPTIONS]"
+                .into(),
+        );
     };
     let exchange = std::fs::canonicalize(directory)?;
+    let (session, options) = native_session(options)?;
     let identity = crate::identity::verify(Path::new(sysroot))?;
     let packet = exchange.join("in/request.rustc-handoff");
     let output = exchange.join("out/compiler.stdout");
@@ -142,7 +148,15 @@ pub(crate) fn serve_worker(arguments: &[String]) -> Result<(), Box<dyn std::erro
             return Err("invalid native compiler worker request".into());
         }
         let console = crate::worker::console::Capture::open_current(&output, &errors)?;
-        let result = compile_packet(&packet, Some((&identity, &exchange, options)));
+        let result = compile_packet(
+            &packet,
+            Some(crate::frontend::CheckedWorker {
+                identity: &identity,
+                exchange: &exchange,
+                link_options: options,
+                session: session.as_deref(),
+            }),
+        );
         let status = match result {
             Ok(()) => 0,
             Err(error) => crate::report(error.as_ref()),
@@ -159,10 +173,21 @@ pub(crate) fn serve_worker(arguments: &[String]) -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+/// Separate the granted session from the options that follow it.
+#[cfg(unix)]
+fn native_session(options: &[String]) -> std::io::Result<(Option<PathBuf>, &[String])> {
+    if let [first, rest @ ..] = options
+        && let Some(directory) = first.strip_prefix("--native-session=")
+    {
+        return Ok((Some(std::fs::canonicalize(directory)?), rest));
+    }
+    Ok((None, options))
+}
+
 /// Validate the handoff's own sysroot or require it to match the worker's already authenticated identity.
 fn compile_packet(
     path: &Path,
-    expected: Option<(&DriverIdentity, &Path, &[String])>,
+    worker: Option<crate::frontend::CheckedWorker<'_>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _reading = tracing::trace_span!(
         target: "incan::invocation", "incan_rustc_driver::read_rustc_handoff",
@@ -172,14 +197,9 @@ fn compile_packet(
     if !encoded.starts_with(crate::frontend::POSITIONED_NATIVE_HANDOFF) {
         return Err("unsupported checked native handoff format".into());
     }
-    if expected.is_none() && path.with_extension("rustc-macro-reach").exists() {
+    if worker.is_none() && path.with_extension("rustc-macro-reach").exists() {
         return Err("this native handoff requires its selected macro compiler process".into());
     }
-    let worker = expected.map(|(identity, exchange, link_options)| crate::frontend::CheckedWorker {
-        identity,
-        exchange,
-        link_options,
-    });
     crate::frontend::compile_positioned_handoff(path, encoded, worker)
 }
 

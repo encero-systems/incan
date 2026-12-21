@@ -25,6 +25,8 @@ pub(crate) struct CheckedWorker<'a> {
     pub(crate) identity: &'a crate::identity::DriverIdentity,
     pub(crate) exchange: &'a Path,
     pub(crate) link_options: &'a [String],
+    /// The unit's native state that the worker was granted, when Oven keeps one.
+    pub(crate) session: Option<&'a Path>,
 }
 
 /// Selected rustc inputs and publication handles under the preparing process's descriptor pin.
@@ -65,6 +67,7 @@ struct PositionedPaths {
     objects: Option<PathBuf>,
     body_count_slot: Option<PathBuf>,
     capture: Option<PathBuf>,
+    session: Option<PathBuf>,
 }
 
 impl<P: Serialize, A: Serialize> PositionedNativeHandoff<P, A> {
@@ -126,6 +129,7 @@ impl PositionedNativeHandoff {
                     objects: None,
                     body_count_slot: None,
                     capture: self.capture.take(),
+                    session: None,
                 },
             )
         };
@@ -136,6 +140,7 @@ impl PositionedNativeHandoff {
             objects,
             body_count_slot,
             capture,
+            session,
         } = paths;
         let publication_directory = output.parent().ok_or("native publication has no directory")?;
         if let Some(publication) = &mut self.publication {
@@ -158,6 +163,7 @@ impl PositionedNativeHandoff {
                 carriers,
                 objects: objects.as_deref(),
                 issued_output: Some(original_output),
+                session: session.as_deref(),
             }
         } else {
             NativePlacement::Detached
@@ -257,6 +263,7 @@ impl PositionedNativeHandoff {
             objects,
             body_count_slot: Some(outputs.join("checked-body-counts.crumb")),
             capture,
+            session: worker.session.map(Path::to_path_buf),
         })
     }
 

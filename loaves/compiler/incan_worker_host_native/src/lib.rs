@@ -31,8 +31,8 @@ pub use checked_activation::{ResolvedCheckingActivation, resolve_checking_activa
 pub use checking_preparation::{completed_checker_key, prepare_checking};
 pub use endpoint::{CallerWatch, abandon};
 pub use host::{
-    WorkerActivation, WorkerHost, caller_watch, complete, complete_record, hands_rustc_off, next_activation,
-    next_request, selected_home, start,
+    FOOTPRINT_SETTING, WorkerActivation, WorkerHost, caller_watch, complete, complete_record, footprint_ceiling,
+    hands_rustc_off, next_activation, next_request, selected_home, start,
 };
 pub use lifecycle::ActivationOutcome;
 pub use namespace_frames::{NamespaceFrameReader, namespace_frame_reader, read_namespace_frame};

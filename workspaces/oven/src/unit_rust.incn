@@ -446,9 +446,14 @@ pub def library_is_sealed(library: UnitDescription, toolchain: Toolchain) -> Res
     quiet.console = scratch.path().joinpath("dependencies").0
     ready = with_callable_products(prepare_native(library, quiet)?, quiet)
     key = unit_key(ready, quiet)?
+    return keyed_library_is_sealed(bakery()?, ready, key)
+
+
+pub def keyed_library_is_sealed(store: Path, library: UnitDescription, key: Key) -> Result[bool, str]:
+    """Whether `store` holds the sealed Fact of a prepared library's `key`, with its current documentation."""
     if key.refusal != "":
         return Ok(false)
-    return Ok(current_library_fact(bakery()?, unit_identity(key), ready, SignatureDocSelection())? is not None)
+    return Ok(current_library_fact(store, unit_identity(key), library, SignatureDocSelection())? is not None)
 
 
 pub model LibraryRecords:

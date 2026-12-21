@@ -112,7 +112,15 @@ fn verify_received_selection_refusal(
         fs::rename(products, inputs.join("records"))?;
         let request = inputs.join("request.rustc-handoff");
         fs::rename(packet, &request)?;
-        let refusal = super::compile_packet(&request, Some((identity, &exchange, &[])));
+        let refusal = super::compile_packet(
+            &request,
+            Some(crate::frontend::CheckedWorker {
+                identity,
+                exchange: &exchange,
+                link_options: &[],
+                session: None,
+            }),
+        );
         assert_eq!(fs::read_dir(outputs)?.count(), 0);
         refusal
     } else {
