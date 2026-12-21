@@ -372,6 +372,7 @@ impl TypeChecker {
         self.merge_supertrait_requires_into_traits();
         self.settle_method_scopes(&program.declarations);
         self.settle_stored_borrows(&program.declarations);
+        self.settle_newtype_derives(&program.declarations);
         self.collect_testing_fixture_names(program);
         // Every signature is collected, so the function-typed parameters and returns that hold capturing closures
         // can be decided before any call or body is checked (#1561).

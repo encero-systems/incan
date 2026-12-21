@@ -177,6 +177,7 @@ pub fn newtype_export_from_api(newtype: &ApiNewtype) -> NewtypeExport {
         stored_borrows: newtype.stored_borrows.clone(),
         builtin_derives: newtype.builtin_derives.clone(),
         derive_list_complete: newtype.derive_list_complete,
+        automatic_derives_listed: newtype.automatic_derives_listed,
         is_rusttype: newtype.is_rusttype,
         underlying: newtype.underlying.clone(),
         checked_constructor: newtype.checked_constructor.clone(),

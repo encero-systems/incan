@@ -368,6 +368,7 @@ impl TypeChecker {
                 stored_borrows: None,
                 builtin_derives: Vec::new(),
                 derive_list_complete: false,
+                automatic_derives_listed: false,
                 method_aliases: HashMap::new(),
                 methods: HashMap::new(), // Empty for now
                 method_overloads: HashMap::new(),

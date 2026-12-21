@@ -1,8 +1,12 @@
 //! A declaration's derives answer alike in its own module and in every module that imports it.
 
+use std::sync::Arc;
+
+use super::derive_support::tests::clone_facts;
 use crate::diagnostics::CompileError;
+use crate::loaf_index::LoafIndex;
 use crate::typechecker::TypeChecker;
-use crate::typechecker::ownership_contracts::tests::one_type::consumer_checkers;
+use crate::typechecker::ownership_contracts::tests::one_type::{consumer_checkers, consumer_checkers_with_facts};
 
 /// Types that provide equality by each authored route, and types that lack it by each kind of declaration.
 pub(in crate::typechecker) const PROVIDER: &str = r#"pub model Bare:
@@ -118,9 +122,15 @@ fn messages(checker: &TypeChecker) -> Vec<&str> {
 
 /// Check one module that holds both sources.
 fn checked(source: &str) -> Result<TypeChecker, Box<dyn std::error::Error>> {
+    checked_with_facts(source, LoafIndex::default().into())
+}
+
+/// Check one module with the given Rust facts.
+fn checked_with_facts(source: &str, facts: Arc<LoafIndex>) -> Result<TypeChecker, Box<dyn std::error::Error>> {
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = TypeChecker::default();
+    checker.set_loaves(facts);
     if let Err(errors) = checker.check_test_program(&program) {
         checker.errors = errors;
     }
@@ -247,5 +257,74 @@ fn a_union_takes_equality_from_all_its_members() -> Result<(), Box<dyn std::erro
             .any(|hint| hint.contains("Add @derive(Eq) to the declaration of 'Bare'")),
         "{hints:?}"
     );
+    Ok(())
+}
+
+/// The types that wrap a Rust type with a Clone implementation and one without, each also behind a second newtype.
+const WRAPPERS: &str = r#"from rust::demo import Handle, Open
+
+pub type Token = newtype Handle
+pub type Nested = newtype Token
+pub type Slot = newtype Open
+pub type Outer = newtype Slot
+"#;
+
+/// A model that holds an imported newtype takes the declaring module's answer about its Debug and Clone. A module that
+/// reads a sealed interface has no facts about the Rust type and asks for none, and it reports the same refusal.
+#[test]
+fn a_model_takes_the_derives_of_an_imported_newtype() -> Result<(), Box<dyn std::error::Error>> {
+    let facts = clone_facts(3)?;
+    let model =
+        |held: &str| format!("@derive(Clone, Debug)\nmodel Holder:\n    held: {held}\n    many: list[{held}]\n");
+    for (held, refused) in [("Token", false), ("Nested", false), ("Slot", true), ("Outer", true)] {
+        let declaring = checked_with_facts(&format!("{WRAPPERS}\n{}", model(held)), Arc::clone(&facts))?;
+        let expected = messages(&declaring);
+        assert_eq!(expected.len(), if refused { 2 } else { 0 }, "{held}: {expected:?}");
+        assert!(expected.iter().all(|message| message.contains("Clone")), "{expected:?}");
+        let consumer = format!("from views import {held}\n\n{}", model(held));
+        for (route, checker) in consumer_checkers_with_facts(WRAPPERS, &consumer, [facts.clone(), facts.clone()])? {
+            assert_eq!(messages(&checker), expected, "{held}: {route}");
+            let mut reads = Vec::new();
+            checker.native_queries.rust_record_reads.borrow().project(&mut reads);
+            let proves = reads.iter().flatten().any(|part| part.contains("Clone"));
+            assert!(route == "collected" || !proves, "{held}: {reads:?}");
+        }
+    }
+    Ok(())
+}
+
+/// Every module that constructs a newtype records its construction, and only the declaring module its derives.
+#[test]
+fn only_the_declaring_module_records_the_derives_of_a_newtype() -> Result<(), Box<dyn std::error::Error>> {
+    let facts = clone_facts(3)?;
+    let declaring = checked_with_facts(WRAPPERS, Arc::clone(&facts))?;
+    let recorded = |checker: &TypeChecker| {
+        let derives = checker.type_info.declarations.newtype_automatic_derives.iter();
+        derives
+            .map(|(identity, derives)| (identity.declaration_name.clone(), derives.join(", ")))
+            .collect::<Vec<_>>()
+    };
+    let expected = [
+        ("Token", "Debug, Clone"),
+        ("Nested", "Debug, Clone"),
+        ("Slot", "Debug"),
+        ("Outer", "Debug"),
+    ];
+    let mut found = recorded(&declaring);
+    found.sort_by_key(|(name, _)| expected.iter().position(|(expected, _)| expected == name));
+    assert_eq!(
+        found,
+        expected.map(|(name, derives)| (name.to_owned(), derives.to_owned()))
+    );
+    let consumer = "from views import Token\n\ndef keep(token: Token) -> Token:\n    return token\n";
+    for (route, checker) in consumer_checkers_with_facts(WRAPPERS, consumer, [facts.clone(), facts])? {
+        assert_eq!(messages(&checker), Vec::<&str>::new(), "{route}");
+        let construction = &checker.type_info.declarations.newtype_construction;
+        assert!(
+            construction.keys().any(|identity| identity.declaration_name == "Token"),
+            "{route}"
+        );
+        assert_eq!(recorded(&checker), Vec::new(), "{route}");
+    }
     Ok(())
 }

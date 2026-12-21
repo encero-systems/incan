@@ -496,6 +496,7 @@ fn shape_api_newtype() -> Description {
             ),
             ModelField::new(b"\x26\x27\x27\x72\x2d\xdd", "builtin_derives", "list<string>"),
             ModelField::new(b"\xe2\x6e\x78\xf2\x9e\xae", "derive_list_complete", "boolean"),
+            ModelField::new(b"\x29\x09\xd5\xc5\x14\x27", "automatic_derives_listed", "boolean"),
             ModelField::new(b"\x46\xc9\x03\x9d\x0e\x71", "is_rusttype", "boolean"),
             ModelField::new(b"\x34\x2c\x8c\x61\xe6\x79", "underlying", "enum@20bf1c617420"),
             ModelField::new(b"\x98\x43\xd5\x51\x67\xfc", "checked_constructor", "option<string>"),

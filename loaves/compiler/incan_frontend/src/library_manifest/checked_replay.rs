@@ -30,7 +30,7 @@ use incan_semantics_core::CanonicalSymbolId;
 /// A reconstructed export shape paired with the manifest kind that must match its exact root identity.
 type ReplayShape = (ExportIdentityKind, CheckedExportKind);
 
-const REPLAY_SCHEMA_VERSION: u32 = 4;
+const REPLAY_SCHEMA_VERSION: u32 = 5;
 
 /// Versioned checked export replay, binding each exact public shape to its original checked identity.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -299,6 +299,7 @@ fn append_remaining_replay_shapes(
                 stored_borrows: value.stored_borrows.clone(),
                 builtin_derives: value.builtin_derives.clone(),
                 derive_list_complete: value.derive_list_complete,
+                automatic_derives_listed: value.automatic_derives_listed,
                 is_rusttype: value.is_rusttype,
                 underlying: resolved_type_from_manifest_type_ref(&value.underlying),
                 checked_constructor: value.checked_constructor.clone(),

@@ -7,6 +7,8 @@ use super::{
 };
 use std::sync::Arc;
 
+use crate::loaf_index::LoafIndex;
+
 /// Parse one module's source.
 pub(super) fn parsed(source: &str) -> Result<crate::ast::Program, Box<dyn std::error::Error>> {
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
@@ -30,7 +32,28 @@ pub(in crate::typechecker) fn consumer_checkers(
     provider: &str,
     consumer: &str,
 ) -> Result<Vec<(&'static str, TypeChecker)>, Box<dyn std::error::Error>> {
-    consumer_checkers_with_package_path(provider, consumer, None, vec!["views".to_string()])
+    consumer_checkers_with_facts(
+        provider,
+        consumer,
+        [LoafIndex::default().into(), LoafIndex::default().into()],
+    )
+}
+
+/// Check both dependency routes with the Rust facts of each route's modules: `collected` for the consumer that collects
+/// the provider from source, and `declaring` for the provider that seals its interface. The consumer of a sealed
+/// interface gets no facts, so it can only answer from the interface.
+pub(in crate::typechecker) fn consumer_checkers_with_facts(
+    provider: &str,
+    consumer: &str,
+    [collected, declaring]: [Arc<LoafIndex>; 2],
+) -> Result<Vec<(&'static str, TypeChecker)>, Box<dyn std::error::Error>> {
+    checkers(
+        provider,
+        consumer,
+        None,
+        vec!["views".to_string()],
+        [collected, declaring],
+    )
 }
 
 /// Check both dependency routes inside one real package, so imported sibling-module identities remain Package.
@@ -48,16 +71,35 @@ fn consumer_checkers_with_package_path(
     package: Option<&str>,
     path: Vec<String>,
 ) -> Result<Vec<(&'static str, TypeChecker)>, Box<dyn std::error::Error>> {
+    checkers(
+        provider,
+        consumer,
+        package,
+        path,
+        [LoafIndex::default().into(), LoafIndex::default().into()],
+    )
+}
+
+/// Check the consumer against the provider's source and against its sealed interface.
+fn checkers(
+    provider: &str,
+    consumer: &str,
+    package: Option<&str>,
+    path: Vec<String>,
+    [collected_facts, declaring_facts]: [Arc<LoafIndex>; 2],
+) -> Result<Vec<(&'static str, TypeChecker)>, Box<dyn std::error::Error>> {
     let provider_program = parsed(provider)?;
     let consumer_program = parsed(consumer)?;
     let dependencies = [("views", &provider_program)];
     let mut collected = TypeChecker::default();
+    collected.set_loaves(collected_facts);
     collected.set_current_package_identity(package.map(str::to_owned));
     collected.register_dependency_module_path_segments("views", path.clone());
     if let Err(errors) = collected.check_test_program_with_imports(&consumer_program, &dependencies) {
         collected.errors = errors;
     }
     let mut builder = TypeChecker::default();
+    builder.set_loaves(declaring_facts);
     builder.set_current_package_identity(package.map(str::to_owned));
     builder.set_current_module_path(Some(path.clone()));
     builder
