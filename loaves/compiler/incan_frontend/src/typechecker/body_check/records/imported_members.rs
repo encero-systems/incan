@@ -6,7 +6,7 @@ use std::sync::Arc;
 use super::{
     CanonicalSymbolId, NodeBindingError, Positions, Rows, SemanticSourceTargetKind, TypeChecker, stable_member_identity,
 };
-use crate::symbols::{MethodInfo, SymbolKind, TraitInfo, TypeInfo};
+use crate::symbols::{CallableParam, MethodInfo, SymbolKind, TraitInfo, TypeInfo};
 use incan_semantics_core::SymbolOrigin;
 
 /// The same checked package inventory supplies exact type keys and qualified member owners.
@@ -83,10 +83,29 @@ pub(super) fn published_key(checker: &TypeChecker, member: &CanonicalSymbolId) -
     })
 }
 
+/// One checked layout of a type or trait.
 #[derive(Clone, Copy)]
 enum Nominal<'a> {
     Type(&'a TypeInfo),
     Trait(&'a TraitInfo),
+}
+
+impl<'a> Nominal<'a> {
+    /// Every method the layout declares under `name`, overloads included.
+    fn methods(self, name: &str) -> impl Iterator<Item = &'a MethodInfo> {
+        let (methods, overloads) = match self {
+            Self::Type(TypeInfo::Model(info)) => (Some(&info.methods), Some(&info.method_overloads)),
+            Self::Type(TypeInfo::Class(info)) => (Some(&info.methods), Some(&info.method_overloads)),
+            Self::Type(TypeInfo::Newtype(info)) => (Some(&info.methods), Some(&info.method_overloads)),
+            Self::Type(TypeInfo::Enum(info)) => (Some(&info.methods), Some(&info.method_overloads)),
+            Self::Type(TypeInfo::Builtin | TypeInfo::TypeAlias) => (None, None),
+            Self::Trait(info) => (Some(&info.methods), None),
+        };
+        methods
+            .and_then(|methods| methods.get(name))
+            .into_iter()
+            .chain(overloads.and_then(|groups| groups.get(name)).into_iter().flatten())
+    }
 }
 
 /// Named members requested for each checked nominal owner. Only a matching stable key can bind a record.
@@ -177,21 +196,59 @@ fn bind_package_members(
     requested: &MemberRequests<'_>,
     members: &mut Vec<(String, CanonicalSymbolId)>,
 ) {
-    let bindings = &bindings.package_bindings(checker).qualified_names;
+    let bindings = bindings.package_bindings(checker);
     for (owner, requests) in &requested.0 {
-        for binding in bindings.get(owner).into_iter().flatten() {
-            if let Some(types) = checker.transitive_pub_types.get(binding) {
-                for info in types.iter().filter_map(|layout| layout.get(checker)) {
-                    collect(checker, owner, Nominal::Type(info), requests, members);
-                }
-            }
-            if let Some(traits) = checker.transitive_pub_traits.get(binding) {
-                for info in traits.iter().filter_map(|layout| layout.get(checker)) {
-                    collect(checker, owner, Nominal::Trait(info), requests, members);
-                }
-            }
+        for nominal in package_layouts(checker, bindings, owner) {
+            collect(checker, owner, nominal, requests, members);
         }
     }
+}
+
+/// The layouts the installed packages publish for the nominal `owner`.
+fn package_layouts<'a>(
+    checker: &'a TypeChecker,
+    bindings: &'a PackageRecordBindings,
+    owner: &CanonicalSymbolId,
+) -> impl Iterator<Item = Nominal<'a>> {
+    let names = bindings.qualified_names.get(owner).into_iter().flatten();
+    names.flat_map(|name| {
+        let types = checker.transitive_pub_types.get(name).into_iter().flatten();
+        let traits = checker.transitive_pub_traits.get(name).into_iter().flatten();
+        types
+            .filter_map(|layout| layout.get(checker).map(Nominal::Type))
+            .chain(traits.filter_map(|layout| layout.get(checker).map(Nominal::Trait)))
+    })
+}
+
+/// The parameters of a method of the package nominal `owner`, as the layout this check reads declares them.
+pub(in crate::typechecker) fn package_method_parameters(
+    checker: &TypeChecker,
+    owner: &CanonicalSymbolId,
+    method: &CanonicalSymbolId,
+) -> Option<Vec<CallableParam>> {
+    if !matches!(method.origin, SymbolOrigin::Package { .. }) {
+        return None;
+    }
+    let bindings = Arc::clone(
+        checker
+            .transitive_member_bindings
+            .borrow_mut()
+            .package_bindings(checker),
+    );
+    let imported = checker
+        .symbols
+        .record_member_owners(owner)
+        .filter_map(|symbol| match &symbol.kind {
+            SymbolKind::Type(info) => Some(Nominal::Type(info)),
+            SymbolKind::Trait(info) => Some(Nominal::Trait(info)),
+            _ => None,
+        });
+    imported
+        .chain(package_layouts(checker, &bindings, owner))
+        .find_map(|nominal| {
+            let mut methods = nominal.methods(&method.declaration_name);
+            methods.find_map(|info| (info.identity.as_ref() == Some(method)).then(|| info.params.clone()))
+        })
 }
 
 /// Bind the members of each requested sibling-module nominal that the checker reaches only transitively, as a
@@ -285,7 +342,7 @@ fn collect(
                 identities.push((key, member.clone()));
             }
         };
-        let (methods, overloads) = match nominal {
+        match nominal {
             Nominal::Type(TypeInfo::Model(info)) => {
                 record(
                     info.fields.get(name).and_then(|field| field.identity.as_ref()),
@@ -297,7 +354,6 @@ fn collect(
                         .and_then(|property| property.identity.as_ref()),
                     SemanticSourceTargetKind::Property,
                 );
-                (&info.methods, Some(&info.method_overloads))
             }
             Nominal::Type(TypeInfo::Class(info)) => {
                 record(
@@ -310,29 +366,19 @@ fn collect(
                         .and_then(|property| property.identity.as_ref()),
                     SemanticSourceTargetKind::Property,
                 );
-                (&info.methods, Some(&info.method_overloads))
             }
-            Nominal::Type(TypeInfo::Newtype(info)) => (&info.methods, Some(&info.method_overloads)),
-            Nominal::Trait(info) => {
-                record(
-                    info.properties
-                        .get(name)
-                        .and_then(|property| property.identity.as_ref()),
-                    SemanticSourceTargetKind::Property,
-                );
-                (&info.methods, None)
-            }
+            Nominal::Trait(info) => record(
+                info.properties
+                    .get(name)
+                    .and_then(|property| property.identity.as_ref()),
+                SemanticSourceTargetKind::Property,
+            ),
             Nominal::Type(TypeInfo::Enum(info)) => {
                 record(info.variant_identities.get(name), SemanticSourceTargetKind::Variant);
-                (&info.methods, Some(&info.method_overloads))
             }
-            _ => continue,
-        };
-        let methods = methods
-            .get(name)
-            .into_iter()
-            .chain(overloads.and_then(|groups| groups.get(name)).into_iter().flatten());
-        identities.extend(method_keys(checker, owner, methods, keys));
+            Nominal::Type(TypeInfo::Newtype(_) | TypeInfo::Builtin | TypeInfo::TypeAlias) => {}
+        }
+        identities.extend(method_keys(checker, owner, nominal.methods(name), keys));
     }
 }
 

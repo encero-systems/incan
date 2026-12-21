@@ -1,0 +1,303 @@
+//! A checked body comes back from its published record after an edit it does not depend on, and is checked again after
+//! a change of a declaration it does depend on. Each case changes the provider its body imports, and each runs with
+//! that provider's source in the check, with its published interface alone, and with it installed as a package.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use super::{TypeChecker, program, provider_index, selected_graph_record};
+use crate::ast::Program;
+use crate::checker_records::checked_graph_record_outputs;
+use crate::checker_records::{CheckedOwnerRecordFields, CheckedOwnerRecordOutput, GraphBodyRecords};
+use crate::diagnostics::CompileError;
+
+/// How a check reads the provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    Sources,
+    Interface,
+    Package,
+}
+
+/// One consumer checked against its provider, with the installed package the check read.
+struct Checked {
+    consumer: Program,
+    checker: TypeChecker,
+    errors: Vec<CompileError>,
+    _package: Option<tempfile::TempDir>,
+}
+
+/// A module whose bodies' records need facts of the provider it imports.
+struct Form {
+    name: &'static str,
+    source: &'static str,
+}
+
+/// The provider every case imports, spelled `shapes` in their sources.
+const PROVIDER: &str = r#"pub trait Titled:
+    def title(self) -> str:
+        return "untitled"
+
+@derive(Copy)
+pub model Point:
+    pub x: int
+
+pub model Label with Titled:
+    pub text: str
+
+pub model Row:
+    pub point: Point
+    pub label: Label
+    pub items: list[int]
+
+    pub def measure(self, mut values: list[int]) -> int:
+        return len(values)
+
+    pub def total(self, values: list[int]) -> int:
+        return len(values)
+
+    pub def fill(self, mut values: list[int]) -> None:
+        values.append(1)
+
+pub model Note:
+    pub text: str
+
+pub enum Shape:
+    Empty
+    Sized(Label, int)
+
+pub def measure(mut values: list[int]) -> int:
+    return len(values)
+
+pub def fill(mut values: list[int]) -> None:
+    values.append(1)
+
+pub def size(text: str) -> int:
+    return len(text)
+
+pub def label(text: str) -> Label:
+    return Label(text=text)
+"#;
+
+const FORMS: &[Form] = &[
+    Form {
+        name: "a caller-visible argument",
+        source: "from shapes import fill\n\ndef use() -> int:\n    mut values = [1]\n    fill(values)\n    return len(values)\n",
+    },
+    Form {
+        name: "a caller-visible method argument",
+        source: "from shapes import Row\n\ndef use(row: Row) -> int:\n    mut values = [1]\n    row.fill(values)\n    return len(values)\n",
+    },
+    Form {
+        name: "a temporary argument",
+        source: "from shapes import measure\n\ndef use() -> int:\n    return measure([1, 2])\n",
+    },
+    Form {
+        name: "a forwarded parameter",
+        source: "from shapes import fill\n\ndef use(mut values: list[int]) -> None:\n    fill(values)\n",
+    },
+    Form {
+        name: "a function reached through a local",
+        source: "from shapes import fill\n\ndef use() -> int:\n    selected = fill\n    mut values = [1]\n    selected(values)\n    return len(values)\n",
+    },
+    Form {
+        name: "a loop variable, an element and an immutable binding passed to a callee that only reads them",
+        source: "def measure(mut values: list[int]) -> int:\n    return len(values)\n\ndef use(rows: list[list[int]]) -> int:\n    held = [1, 2]\n    mut total = measure(held) + measure(rows[0])\n    for row in rows:\n        total += measure(row)\n    return total\n",
+    },
+];
+
+/// A change of the provider that a body in `source` depends on.
+struct Change {
+    name: &'static str,
+    before: &'static str,
+    after: &'static str,
+    source: &'static str,
+}
+
+const CHANGES: &[Change] = &[
+    Change {
+        name: "a function starts changing an argument in place",
+        before: "pub def size(text: str)",
+        after: "pub def size(mut text: str)",
+        source: "from shapes import size\n\ndef use(text: str) -> int:\n    return size(text)\n",
+    },
+    Change {
+        name: "a function stops marking an argument",
+        before: "pub def measure(mut values: list[int])",
+        after: "pub def measure(values: list[int])",
+        source: "from shapes import measure\n\ndef use() -> int:\n    mut values = [1]\n    return measure(values)\n",
+    },
+    Change {
+        name: "a method starts changing an argument in place",
+        before: "pub def total(self, values: list[int])",
+        after: "pub def total(self, mut values: list[int])",
+        source: "from shapes import Row\n\ndef use(row: Row, values: list[int]) -> int:\n    return row.total(values)\n",
+    },
+    Change {
+        name: "a method stops marking an argument",
+        before: "pub def measure(self, mut values: list[int])",
+        after: "pub def measure(self, values: list[int])",
+        source: "from shapes import Row\n\ndef use(row: Row) -> int:\n    mut values = [1]\n    return row.measure(values)\n",
+    },
+];
+
+/// Check `source` against `provider`, restoring `records` for the bodies they name.
+fn checked(
+    source: &str,
+    provider: &str,
+    route: Route,
+    records: GraphBodyRecords,
+) -> Result<Checked, Box<dyn std::error::Error>> {
+    let mut checker = TypeChecker::new();
+    checker.set_current_module_path(Some(vec!["main".into()]));
+    checker.set_graph_body_records(records);
+    if route == Route::Package {
+        let consumer = program(&source.replace("from shapes import", "from pub::provider import"))?;
+        let (loaves, package) = provider_index(provider)?;
+        checker.set_loaves(loaves);
+        let errors = checker.check_test_program(&consumer).err().unwrap_or_default();
+        return Ok(Checked {
+            consumer,
+            checker,
+            errors,
+            _package: Some(package),
+        });
+    }
+
+    let (consumer, provider) = (program(source)?, program(provider)?);
+    let module_path = vec!["shapes".to_owned()];
+    checker.register_dependency_module_path_segments("shapes", module_path.clone());
+    if route == Route::Interface {
+        let mut module = TypeChecker::new();
+        module.set_current_module_path(Some(module_path.clone()));
+        module.register_dependency_module_path_segments("shapes", module_path);
+        module
+            .check_test_program(&provider)
+            .map_err(|errors| format!("the provider is refused: {errors:?}"))?;
+        let exported = Arc::from(crate::module::exported_symbols(&provider));
+        checker.select_dependency_interfaces(vec![
+            module.seal_current_module_dependency_interface("shapes", &provider, exported, true),
+        ]);
+    }
+    let result = checker.check_test_program_with_imports(&consumer, &[("shapes", &provider)]);
+    Ok(Checked {
+        consumer,
+        checker,
+        errors: result.err().unwrap_or_default(),
+        _package: None,
+    })
+}
+
+/// The records of every body the check checked or restored, refusing a body that has none.
+fn records(checked: &Checked) -> Result<Vec<CheckedOwnerRecordFields>, String> {
+    checked_graph_record_outputs(&checked.consumer, &checked.checker, &["main".into()])
+        .map_err(|error| format!("{error:?}"))?
+        .into_iter()
+        .map(|output| match output {
+            CheckedOwnerRecordOutput::Value(owner) => Ok(owner),
+            CheckedOwnerRecordOutput::Fallback(owner) => Err(format!("{} fell back: {}", owner.name, owner.reason)),
+        })
+        .collect()
+}
+
+/// Publish the bodies of `source` as a build does, so that a later check can restore them.
+fn published(source: &str, route: Route) -> Result<GraphBodyRecords, Box<dyn std::error::Error>> {
+    let checked = checked(source, PROVIDER, route, GraphBodyRecords::default())?;
+    if !checked.errors.is_empty() {
+        return Err(format!("the first check refuses the source: {:?}", checked.errors).into());
+    }
+    let owners = records(&checked)?
+        .into_iter()
+        .map(selected_graph_record)
+        .collect::<Result<_, _>>()?;
+    Ok(GraphBodyRecords::new(owners)?)
+}
+
+/// Require a check that restored bodies to answer exactly as one that restored none, and return how many bodies it
+/// checked again.
+fn rechecked(
+    source: &str,
+    provider: &str,
+    route: Route,
+    records: GraphBodyRecords,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let warm = checked(source, provider, route, records)?;
+    let cold = checked(source, provider, route, GraphBodyRecords::default())?;
+    if warm.errors != cold.errors {
+        return Err(format!("restored: {:?}\nfresh: {:?}", warm.errors, cold.errors).into());
+    }
+    let snapshot = |checked: &Checked| {
+        checked
+            .checker
+            .type_info()
+            .semantic_fact_store(&["main".into()])
+            .render_snapshot()
+    };
+    if snapshot(&warm) != snapshot(&cold) {
+        return Err("a restored body has other facts than a fresh check".into());
+    }
+    if cold.errors.is_empty() {
+        let rows = |checked: &Checked| -> Result<BTreeSet<String>, Box<dyn std::error::Error>> {
+            Ok(self::records(checked)?
+                .into_iter()
+                .flat_map(|owner| owner.local.rows.into_iter().chain(owner.final_value.rows))
+                .filter(|row| row[0] != "header")
+                .map(|row| row.join(" "))
+                .collect())
+        };
+        let (restored, fresh) = (rows(&warm)?, rows(&cold)?);
+        if restored != fresh {
+            let only = |left: &BTreeSet<String>, right| left.difference(right).cloned().collect::<Vec<_>>();
+            let (extra, missing) = (only(&restored, &fresh), only(&fresh, &restored));
+            return Err(format!("only in the restored records: {extra:?}\nonly in fresh ones: {missing:?}").into());
+        }
+    }
+    let work = warm.checker.check_work();
+    Ok(work.function_bodies + work.method_bodies)
+}
+
+/// Run one case on every route, naming the case and the route of a failure.
+fn each_route(name: &str, case: impl Fn(Route) -> Result<(), Box<dyn std::error::Error>>) -> Vec<String> {
+    [Route::Sources, Route::Interface, Route::Package]
+        .into_iter()
+        .filter_map(|route| case(route).err().map(|error| format!("{name} ({route:?}): {error}")))
+        .collect()
+}
+
+/// An edit that only moves declarations checks no body again.
+#[test]
+fn bodies_restore_after_an_unrelated_edit() {
+    let failures = FORMS.iter().flat_map(|form| {
+        each_route(form.name, |route| {
+            let selected = published(form.source, route)?;
+            let provider = format!("# Move every declaration by one line.\n{PROVIDER}");
+            let source = format!("# Move every body by one line.\n{}", form.source);
+            match rechecked(&source, &provider, route, selected)? {
+                0 => Ok(()),
+                bodies => Err(format!("checked {bodies} bodies again").into()),
+            }
+        })
+    });
+    let failures = failures.collect::<Vec<_>>();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A body whose provider declaration changed is checked again, and gets the errors and facts of a fresh check.
+#[test]
+fn bodies_are_checked_again_after_a_change_they_depend_on() {
+    let failures = CHANGES.iter().flat_map(|change| {
+        each_route(change.name, |route| {
+            let selected = published(change.source, route)?;
+            let changed = PROVIDER.replacen(change.before, change.after, 1);
+            if changed == PROVIDER {
+                return Err("the change names no provider source".into());
+            }
+            match rechecked(change.source, &changed, route, selected)? {
+                0 => Err("the body was restored".into()),
+                _ => Ok(()),
+            }
+        })
+    });
+    let failures = failures.collect::<Vec<_>>();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

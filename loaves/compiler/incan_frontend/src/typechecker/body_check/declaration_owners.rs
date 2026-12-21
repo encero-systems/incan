@@ -258,7 +258,9 @@ impl TypeChecker {
     /// Callable-only flow finalization stays outside this property boundary, matching the original checker.
     pub(super) fn check_property_body_in_frame(&mut self, body: &[Spanned<Statement>]) {
         let previous_async = std::mem::replace(&mut self.in_async_body, false);
+        let previous_function_values = self.mutation.replace_function_values(Default::default());
         self.check_statement_block(body);
+        self.mutation.replace_function_values(previous_function_values);
         self.in_async_body = previous_async;
     }
 }

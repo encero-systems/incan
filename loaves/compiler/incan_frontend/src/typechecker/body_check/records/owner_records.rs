@@ -268,6 +268,10 @@ impl TypeChecker {
                 "body record carried declaration output".into(),
             ));
         }
+        let local = &restored.view.local;
+        if !self.recorded_mut_arguments_hold(&local.mutation, &local.expressions) {
+            return Err(NodeBindingError::BaselineDifference("mut argument inputs".into()));
+        }
         let canonical = self
             .declaration_view()
             .callable(owner)

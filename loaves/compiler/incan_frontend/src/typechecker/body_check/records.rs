@@ -123,6 +123,10 @@ impl TypeChecker {
         {
             return Err(NodeBindingError::BaselineDifference("declaration inputs".into()));
         }
+        let local = &restored.view.local;
+        if !self.recorded_mut_arguments_hold(&local.mutation, &local.expressions) {
+            return Err(NodeBindingError::BaselineDifference("mut argument inputs".into()));
+        }
         let identity = binding.identity.as_ref().ok_or(NodeBindingError::MissingOwner)?;
         self.reuse_checked_declaration(Arc::new(restored.view), current)
             .map_err(|_| NodeBindingError::ChangedBody)?;
@@ -809,6 +813,9 @@ fn restore(
             })?;
     }
     restore_reflections(positions, &mut rebound.local, &fields.reflections)?;
+    if rebound.marked_callees != mutation::marked_callees(positions, &rebound.local, &rebound.mutation) {
+        return Err(NodeBindingError::BaselineDifference("callee mut markers".into()));
+    }
     // Native input calls are not recorded; rebuild them from the restored native calls, as the body proof built them.
     super::super::ownership_contracts::native::restore_native_input_calls(
         &mut rebound.local.protocols,
@@ -938,6 +945,7 @@ struct Rebinding {
     defaults: BTreeMap<Span, (Span, String)>,
     final_types: FinalTypes,
     ownership: Option<crate::ownership_metadata::CheckedOwnershipContract>,
+    marked_callees: super::super::ownership_contracts::mutation::MarkedCallees,
 }
 
 impl Rebinding {
@@ -956,6 +964,9 @@ impl Rebinding {
             }
             "effect" if row[1].is_empty() && row[3] == "checked" && row.len() == 4 => {
                 self.mutation.bodies.insert(positions.canonical(&row[2])?);
+            }
+            "mutation" if row[2] == "marked-callees" && row[1] == positions.nodes.anchor(self.local.owner)?.path => {
+                self.marked_callees = mutation::read_marked_callees(positions, &row[3..])?;
             }
             "mutation" => mutation::restore(positions, &mut self.mutation, row)?,
             "ownership" if row[2] == "contract" => {
@@ -1050,6 +1061,7 @@ impl Rebinding {
 
     /// Finish one independently settled owner; pending producer values are never decoded by this adapter.
     fn finish(mut self, stage: &str) -> Result<RestoredOwner, NodeBindingError> {
+        mutation::ordered_arguments(&mut self.mutation)?;
         self.local.mutation =
             super::super::ownership_contracts::mutation::MutationLocal::from_record_projection(self.mutation);
         self.local.mutation.restore_flow_graphs(&mut self.local.protocols);
@@ -1057,8 +1069,8 @@ impl Rebinding {
         let warnings = ordered_diagnostics(self.warnings, "warning")?;
         let rust_layouts = std::mem::take(&mut self.local.rust.checked_layouts);
         let view = CheckedBodyView {
+            effect_reads: self.local.mutation.accepted_effect_reads(),
             local: Arc::new(self.local),
-            effect_reads: Default::default(),
             diagnostics,
             warnings,
             mutation: Vec::new(),

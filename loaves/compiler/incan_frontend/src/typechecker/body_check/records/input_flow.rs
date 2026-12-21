@@ -601,7 +601,7 @@ impl<'a> Reader<'a> {
         Ok(set)
     }
     /// An item written after `some`, or nothing after `none`.
-    fn optional<T>(
+    pub fn optional<T>(
         &mut self,
         item: impl FnOnce(&mut Self) -> Result<T, NodeBindingError>,
     ) -> Result<Option<T>, NodeBindingError> {

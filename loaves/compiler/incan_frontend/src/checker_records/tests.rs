@@ -21,6 +21,7 @@ use crate::typechecker::TypeChecker;
 
 mod call_artifacts;
 mod graph_bodies;
+mod recorded_bodies;
 
 #[test]
 fn scalar_scope_requires_checked_types_and_a_closed_return() -> Result<(), Box<dyn std::error::Error>> {

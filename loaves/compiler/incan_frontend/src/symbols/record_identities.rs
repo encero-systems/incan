@@ -4,7 +4,10 @@ use std::collections::{BTreeSet, HashMap};
 
 use incan_semantics_core::stable_identity::StableDeclarationId;
 
-use super::{CanonicalSymbolId, SemanticSourceTargetKind, Span, Symbol, SymbolId, SymbolOrigin, SymbolTable};
+use super::{
+    CanonicalSymbolId, FunctionInfo, SemanticSourceTargetKind, Span, Symbol, SymbolId, SymbolKind, SymbolOrigin,
+    SymbolTable,
+};
 
 /// Stable lexical keys and parameter declaration sites carry handles into the table's canonical identity arena.
 #[derive(Debug, Default)]
@@ -90,6 +93,17 @@ impl SymbolTable {
             .into_iter()
             .flatten()
             .filter_map(|id| Some((self.identity_of(*id)?, self.get(*id)?)))
+    }
+
+    /// Read the checked signature of one function from the symbol that carries its exact identity.
+    pub(crate) fn record_function(&self, function: &CanonicalSymbolId) -> Option<&FunctionInfo> {
+        let key = StableDeclarationId::from_canonical(function, None, None)?.render_compact();
+        self.record_symbols(&key)
+            .filter(|(identity, _)| *identity == function)
+            .find_map(|(_, symbol)| match &symbol.kind {
+                SymbolKind::Function(info) => Some(info),
+                _ => None,
+            })
     }
 
     /// Look up the indexed providers of one member owner, borrowing their current payloads from the arena.

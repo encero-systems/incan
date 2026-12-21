@@ -409,7 +409,93 @@ fn signature_end(values: &[String], selector: &str) -> Result<usize, CodecFault>
     }
 }
 
-/// What a node changes: `reassigned` is just `true`; `changed` counts the names it changes, strictly sorted.
+/// Read past `none`, or past `some` and one value that `present` accepts.
+fn optional_end(values: &[String], index: usize, present: impl Fn(&str) -> bool) -> Result<usize, CodecFault> {
+    match at(values, index)? {
+        "none" => Ok(index + 1),
+        "some" if present(at(values, index + 1)?) => Ok(index + 2),
+        _ => Err(Malformed),
+    }
+}
+
+/// An owner's counted forwards: each passes a named parameter on to a callee's, directly or through a local.
+fn mutation_forwards_end(values: &[String]) -> Result<usize, CodecFault> {
+    let named = |value: &str| !value.is_empty();
+    if !named(at(values, 0)?) {
+        return Err(Malformed);
+    }
+    let count = number(at(values, 1)?)?;
+    if count == 0 || count > values.len() {
+        return Err(Malformed);
+    }
+    let mut end = 2;
+    for _ in 0..count {
+        for part in 0..3 {
+            if !named(at(values, end + part)?) {
+                return Err(Malformed);
+            }
+        }
+        end = optional_end(values, end + 3, named)?;
+    }
+    Ok(end)
+}
+
+/// The markers of the callables a body names: each callable's marked parameters by position and name. A parameter
+/// known only by its type has no name.
+fn mutation_marked_callees_end(values: &[String]) -> Result<usize, CodecFault> {
+    let mut end = 1;
+    let callees = number(at(values, 0)?)?;
+    if callees == 0 || callees > values.len() {
+        return Err(Malformed);
+    }
+    for _ in 0..callees {
+        let parameters = number(at(values, end + 1)?)?;
+        if at(values, end)?.is_empty() || parameters == 0 || parameters > values.len() {
+            return Err(Malformed);
+        }
+        end += 2;
+        let mut previous = None;
+        for _ in 0..parameters {
+            let position = number(at(values, end)?)?;
+            at(values, end + 1)?;
+            if previous.is_some_and(|previous| position <= previous) {
+                return Err(Malformed);
+            }
+            previous = Some(position);
+            end += 2;
+        }
+    }
+    Ok(end)
+}
+
+/// One undecided argument for a `mut` parameter: its callee, the parameter's name and position, the place it comes
+/// from, the type that cannot be copied, whether it borrows a native field and the local it was called through. The
+/// parameter of a callable known only by its type has no name.
+fn mutation_argument_end(values: &[String]) -> Result<usize, CodecFault> {
+    let named = |value: &str| !value.is_empty();
+    let flag = |value: &str| matches!(value, "true" | "false");
+    let mut end = optional_end(values, 0, named)?;
+    if !named(at(values, end)?) || decimal(at(values, end + 2)?)? == 0 {
+        return Err(Malformed);
+    }
+    end += 3;
+    end = match at(values, end)? {
+        "temporary" | "element" | "static" => end + 1,
+        "mutable" | "immutable" => optional_end(values, end + 1, named)?,
+        "captured" if named(at(values, end + 1)?) => end + 2,
+        "loop-variable" if named(at(values, end + 1)?) && flag(at(values, end + 2)?) => end + 3,
+        _ => return Err(Malformed),
+    };
+    end = optional_end(values, end, named)?;
+    if !flag(at(values, end)?) {
+        return Err(Malformed);
+    }
+    optional_end(values, end + 1, named)
+}
+
+/// What a node changes: `reassigned` is just `true`; `changed` counts the names it changes, strictly sorted;
+/// `forwards` and `argument:` keep what only the module's effects decide, and `marked-callees` which arguments a
+/// callee can change.
 fn mutation_end(field: &CanonicalField) -> Result<usize, CodecFault> {
     let values = field.values.as_slice();
     if field.node.is_empty() {
@@ -438,7 +524,14 @@ fn mutation_end(field: &CanonicalField) -> Result<usize, CodecFault> {
             }
             Ok(values.len())
         }
-        _ => Err(Malformed),
+        "forwards" => mutation_forwards_end(values),
+        "marked-callees" => mutation_marked_callees_end(values),
+        selector => match selector.strip_prefix("argument:") {
+            Some(order) if order.len() == 8 && order.bytes().all(|byte| byte.is_ascii_digit()) => {
+                mutation_argument_end(values)
+            }
+            _ => Err(Malformed),
+        },
     }
 }
 
