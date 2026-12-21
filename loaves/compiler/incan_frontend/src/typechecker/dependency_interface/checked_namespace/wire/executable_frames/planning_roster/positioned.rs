@@ -1,6 +1,6 @@
 //! Request-owned declaration ranges shared by receiver checking and native planning.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use incan_semantics_core::body_ir::{Body, BodyIrModule, ClassInheritance, LoafCallable, NominalDeclaration};
@@ -10,6 +10,7 @@ use internal_models_native::namespace_rows::{IndexedCheckedItems, IndexedChecked
 
 use crate::checker_records::{NamespacePlanningError, NamespaceReceiverDemand, NamespaceReceiverRow};
 
+use super::super::super::executable::decorated::{self, DecoratedBindingRow, DecoratedPositions};
 use super::super::super::executable::restore_module_shell;
 use super::super::super::{Project, to_cell};
 
@@ -18,6 +19,7 @@ const CLASS_FIELD: &[u8] = b"\x3a\x2f\x9f\xd2\xcf\x05";
 const CALLABLE_FIELD: &[u8] = b"\x50\xaf\x4d\x6d\x0e\x2d";
 const CANONICAL_FIELD: &[u8] = b"\x0d\xee\xb8\xfa\x1d\xbb";
 const INHERITANCE_FIELD: &[u8] = b"\xa9\x79\xb0\x14\x16\x76";
+const DECORATED_FIELD: &[u8] = b"\x68\xa7\x53\xa7\x1d\x25";
 
 /// One selected namespace and the exact declaration positions already opened by this request.
 pub struct PositionedDeclarations {
@@ -25,6 +27,7 @@ pub struct PositionedDeclarations {
     positions: DeclarationPositions,
     classes: Option<IndexedCheckedItems>,
     callable_rows: Option<IndexedCheckedItems>,
+    decorated: Option<(IndexedCheckedItems, DecoratedPositions)>,
     opened: BTreeMap<DeclarationPosition, Arc<NamespaceReceiverRow>>,
 }
 
@@ -66,6 +69,7 @@ impl PositionedDeclarations {
             positions: DeclarationPositions::default(),
             classes: None,
             callable_rows: None,
+            decorated: None,
             opened: BTreeMap::new(),
         })
     }
@@ -98,6 +102,7 @@ impl PositionedDeclarations {
         let row = match position {
             DeclarationPosition::Body(position) => {
                 let body = Body::restore(to_cell(self.records.item(position)?)?)?;
+                let body = Self::decorated_frame(&self.records, &mut self.decorated, position, body)?;
                 if body.canonical.as_ref() != Some(identity) || !super::is_projected(&body) {
                     return Err("indexed receiver body differs from its checked declaration".into());
                 }
@@ -124,6 +129,29 @@ impl PositionedDeclarations {
         let row = Arc::new(row);
         self.opened.insert(position, Arc::clone(&row));
         Ok(Some(row))
+    }
+
+    /// Rebuild a decorated binding's wrapper from the original its frame position holds in the roster.
+    fn decorated_frame(
+        records: &IndexedCheckedList,
+        decorated: &mut Option<(IndexedCheckedItems, DecoratedPositions)>,
+        position: usize,
+        body: Body,
+    ) -> Result<Body, String> {
+        if decorated.is_none() {
+            let rows = records.sibling(DECORATED_FIELD)?;
+            let positions = DecoratedPositions::read(rows.len(), |binding, field| rows.item_field(binding, field))?;
+            *decorated = Some((rows, positions));
+        }
+        let Some((rows, positions)) = decorated.as_ref() else {
+            return Err("missing decorated binding rows".into());
+        };
+        match positions.binding_at(position) {
+            Some(binding) => Ok(DecoratedBindingRow::restore(to_cell(rows.item(binding)?)?)?
+                .rebuild(&body)?
+                .wrapper),
+            None => Ok(body),
+        }
     }
 
     /// Index a sibling list against the same immutable checked projection at first demand.
@@ -156,16 +184,21 @@ impl PositionedDeclarations {
             callable_rows,
             ..
         } = self;
-        let mut module = restore_module_shell(|field| Ok(to_cell(records.field(true, field)?)?))?;
+        let (mut module, decorated_rows) = restore_module_shell(|field| Ok(to_cell(records.field(true, field)?)?))?;
+        let decorated_frames: BTreeSet<usize> = decorated_rows.iter().map(|row| row.frame).collect();
         let mut bodies = BTreeMap::new();
         let mut nominals = BTreeMap::new();
         let mut callables = BTreeMap::new();
         for (position, row) in opened {
             let row = Arc::try_unwrap(row).map_err(|_| "receiver declaration is still borrowed")?;
             match (position, row) {
-                (DeclarationPosition::Body(position), NamespaceReceiverRow::Body(body)) => {
+                // A decorated frame was opened as its wrapper; the roster row holds its original.
+                (DeclarationPosition::Body(position), NamespaceReceiverRow::Body(body))
+                    if !decorated_frames.contains(&position) =>
+                {
                     bodies.insert(position, body);
                 }
+                (DeclarationPosition::Body(_), NamespaceReceiverRow::Body(_)) => {}
                 (DeclarationPosition::Class(position), NamespaceReceiverRow::Extension(class)) => {
                     nominals.insert(position, class);
                 }
@@ -183,6 +216,7 @@ impl PositionedDeclarations {
         for class in &module.nominal_declarations {
             Self::validate_class(class)?;
         }
+        decorated::expand(&mut module, decorated_rows)?;
         Ok(module)
     }
 

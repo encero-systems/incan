@@ -28,7 +28,7 @@ const COMPACT_SCOPE_VERSION: u32 = 3;
 const DECORATED_SCOPE_VERSION: u32 = 4;
 const STATIC_ROLE_VERSION: u32 = 5;
 const DECORATED_EXECUTION_VERSION: u32 = 6;
-const TYPED_ROSTER_VERSION: u32 = 7;
+const TYPED_ROSTER_VERSION: u32 = 8;
 
 /// Publish the planner's frame order and layout tables under the kernel's versioned
 /// checked-module codec. Keep executable statements and full nominal environments with their own graph records.

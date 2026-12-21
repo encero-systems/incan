@@ -1,6 +1,7 @@
 //! Checked executable Body IR uses the same explicit typed projection as declaration rows.
 
 use super::{Cell, CheckedNamespaceError, NamespaceCell, Project, read_fields};
+use crate::body_ir::DecoratorApplication;
 use incan_lang::errors::ErrorKind;
 use incan_lang::lang::builtins::{BuiltinFnId, BuiltinMethodId};
 use incan_lang::lang::surface::methods::bytes_methods::BytesMethodId;
@@ -24,7 +25,7 @@ use incan_semantics_core::body_ir::{
     CallableParam, CallableParamDefault, CallableRepresentation, CallableTarget, Callee, CheckedBridgeCall,
     CheckedBridgeOperation, CheckedForeignCall, CheckedInputParameter, CheckedInputProfile, CheckedOwnedInitializer,
     ClassInheritance, ClassMethodImplementation, ClosureBody, Constant, ConstantDeclaration, ConstructorTarget,
-    DecoratedBinding, DecoratedInitialization, DefaultComputation, DictEntry, EntrypointEffect, EnumDeclaration,
+    DefaultComputation, DictEntry, EntrypointEffect, EnumDeclaration,
     EnumVariantDeclaration, EnumVariantTarget, ExplicitInputBinding, FieldMetadata, FieldlessEnumDeclaration,
     FieldlessEnumVariantDeclaration, FieldlessEnumVariantTarget, FormatPart, FormatStyle, GeneratorBody, GlobalPlace,
     GlobalWritePolicy, HelperOp, ImplementedTrait, IsInstanceRvalue, IsInstanceTarget, IterProtocol,
@@ -42,6 +43,9 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::record_identity::{CheckedRename, RecordIdentityAbsence, RecordPackageIdentity};
 use incan_semantics_core::{AbiV0RuntimeRequirement, CompilerNodeKind};
+
+pub(super) mod decorated;
+use decorated::{DecoratedBindingRow, DecoratedLayout};
 
 /// Implement [`Project`] for a model that persists only some of its fields: the listed fields travel under their
 /// member identities, and the `default [...]` fields are not written and restored as `Default::default()`.
@@ -82,16 +86,48 @@ macro_rules! model_with_omissions {
     };
 }
 
-/// Keep the selective module reader on the same field identities as the complete projection.
+/// Project a module with its decorated bindings as [`DecoratedBindingRow`]s, and keep the selective module reader on
+/// the same field identities as the complete projection.
+///
+/// Each binding's original travels at its wrapper's position in `bodies`, and its module storage is left out of
+/// `static_declarations`; [`decorated::expand`] rebuilds both when the module is restored. The schema lists
+/// `decorated_bindings` first.
 macro_rules! module_projection {
-    (BodyIrModule { $($field:ident : $id:literal),* $(,)? } default [$($omitted:ident),+]) => {
-        model_with_omissions! { BodyIrModule { $($field : $id),* } default [$($omitted),+] }
+    (BodyIrModule {
+        decorated_bindings : $decorated:literal,
+        $($field:ident : $id:literal),* $(,)?
+    } default [$($omitted:ident),+]) => {
+        /// Project every persisted field, taking the frames, storage and binding rows from the decorated layout.
+        fn project_module(module: &BodyIrModule, layout: &DecoratedLayout) -> Cell {
+            let BodyIrModule { decorated_bindings: _, $($field),*, $($omitted: _),+ } = module;
+            let mut fields = vec![($decorated, layout.rows())];
+            $(fields.push(($id, match stringify!($field) {
+                "bodies" => layout.bodies(module),
+                "static_declarations" => layout.statics(module),
+                _ => $field.project(),
+            }));)*
+            Cell::Record(fields)
+        }
+
+        /// Restore the persisted fields and return the binding rows that complete the frames and storage.
+        fn restore_module(value: Cell) -> Result<(BodyIrModule, Vec<DecoratedBindingRow>), String> {
+            let Cell::Record(fields) = value else {
+                return Err("expected checked executable BodyIrModule".into());
+            };
+            let [decorated, $($field),*] = read_fields(fields, [$decorated, $($id),*])?;
+            let module = BodyIrModule {
+                decorated_bindings: Vec::new(),
+                $($field: Project::restore($field)?,)*
+                $($omitted: Default::default(),)+
+            };
+            Ok((module, Vec::restore(decorated)?))
+        }
 
         /// Read the module shell without the three declaration lists supplied by indexed row selection.
         pub(super) fn restore_module_shell(
             mut read: impl FnMut(&[u8]) -> Result<Cell, String>,
-        ) -> Result<BodyIrModule, String> {
-            let fields: [(&str, u64); 16] = [$( (stringify!($field), $id), )*];
+        ) -> Result<(BodyIrModule, Vec<DecoratedBindingRow>), String> {
+            let fields: [(&str, u64); 16] = [("decorated_bindings", $decorated), $( (stringify!($field), $id), )*];
             let cells = fields.into_iter().map(|(name, identity)| {
                 let cell = match name {
                     "bodies" | "nominal_declarations" | "loaf_callables" => Cell::List(Vec::new()),
@@ -99,7 +135,7 @@ macro_rules! module_projection {
                 };
                 Ok((identity, cell))
             }).collect::<Result<_, String>>()?;
-            BodyIrModule::restore(Cell::Record(cells))
+            restore_module(Cell::Record(cells))
         }
     };
 }
@@ -173,13 +209,17 @@ pub fn restore_executable_body_value(value: NamespaceCell) -> Result<Body, Check
 }
 
 /// Project the completed module's executable fields under the graph Body IR contract.
-pub fn executable_module_value(module: &BodyIrModule) -> NamespaceCell {
-    module.project()
+///
+/// A decorated binding that its original and application do not rebuild exactly is refused.
+pub fn executable_module_value(module: &BodyIrModule) -> Result<NamespaceCell, CheckedNamespaceError> {
+    let layout = DecoratedLayout::of(module).map_err(CheckedNamespaceError::Invalid)?;
+    Ok(project_module(module, &layout))
 }
 
 /// Restore an admitted checked module with fresh defaults for invocation-only state.
 pub fn restore_executable_module_value(value: NamespaceCell) -> Result<BodyIrModule, CheckedNamespaceError> {
-    let module = BodyIrModule::restore(value).map_err(CheckedNamespaceError::Restore)?;
+    let (mut module, rows) = restore_module(value).map_err(CheckedNamespaceError::Restore)?;
+    decorated::expand(&mut module, rows).map_err(CheckedNamespaceError::Restore)?;
     for nominal in &module.nominal_declarations {
         for adoption in &nominal.trait_adoptions {
             incan_semantics_core::executable_representation::validate_required_trait_fields(nominal, &adoption.fields)?;
@@ -198,7 +238,7 @@ pub(crate) fn verify_executable_codec(mut expected: BodyIrModule) -> Result<(), 
         .find_map(|nominal| nominal.trait_adoptions.first())
         .ok_or("missing checked adoption")?;
     assert_eq!(adoption.fields.len(), 1);
-    let bytes = internal_models::encode_executable_module(&to_atom(executable_module_value(&expected)))?;
+    let bytes = internal_models::encode_executable_module(&to_atom(executable_module_value(&expected)?))?;
     assert!(bytes.starts_with(b"CRMB"));
     let reopened = restore_executable_module_value(to_cell(internal_models::decode_executable_module(&bytes)?)?)?;
     let reopened_adoption = reopened
@@ -210,7 +250,7 @@ pub(crate) fn verify_executable_codec(mut expected: BodyIrModule) -> Result<(), 
     expected.published_callables.clear();
     assert_eq!(reopened, expected);
     assert_eq!(
-        internal_models::encode_executable_module(&to_atom(executable_module_value(&reopened)))?,
+        internal_models::encode_executable_module(&to_atom(executable_module_value(&reopened)?))?,
         bytes
     );
     assert!(internal_models::decode_executable_body(&bytes).is_err());
@@ -238,7 +278,7 @@ pub(crate) fn verify_executable_codec(mut expected: BodyIrModule) -> Result<(), 
         .find_map(|adoption| adoption.fields.first_mut())
         .ok_or("missing required-field witness to damage")?;
     invalid_field.implementation.declaration_name = "unrelated".into();
-    let rejected = internal_models::encode_executable_module(&to_atom(executable_module_value(&invalid)))?;
+    let rejected = internal_models::encode_executable_module(&to_atom(executable_module_value(&invalid)?))?;
     let decoded = to_cell(internal_models::decode_executable_module(&rejected)?)?;
     assert_eq!(
         restore_executable_module_value(decoded)

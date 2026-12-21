@@ -586,6 +586,31 @@ pub fn decode_checked_projection_view(reader: &PreparedWireReader, view: &Mapped
     decode_admitted_executable(&row)
 }
 
+/// Index a list beside an already indexed one, under the same decode allowances.
+///
+/// `indexed_sibling!(rows, name, bytes, elements, depth)` evaluates to `Result<IndexedCheckedItems, String>` whose
+/// items and item fields are read from `rows`' backing.
+macro_rules! indexed_sibling {
+    ($rows:expr, $name:expr, $bytes:expr, $elements:expr, $depth:expr) => {
+        $rows
+            .index_sibling($name, $bytes, $elements, $depth)
+            .map_err(indexed_row_error)
+            .map(|index| {
+                let index = Arc::new(index);
+                let fields = Arc::clone(&index);
+                IndexedCheckedItems {
+                    count: index.len(),
+                    item: Box::new(move |position| {
+                        restore_indexed_cell(index.read_item(position, $bytes, $elements, $depth))
+                    }),
+                    item_field: Box::new(move |position, field| {
+                        restore_indexed_cell(fields.read_item_field(position, field, $bytes, $elements, $depth))
+                    }),
+                }
+            })
+    };
+}
+
 /// One bounded list and its enclosing fields in an authenticated checked projection.
 pub struct IndexedCheckedList {
     count: usize,
@@ -649,22 +674,7 @@ impl IndexedCheckedList {
             item_field: Box::new(move |position, field| {
                 restore_indexed_cell(item_fields.read_item_field(position, field, bytes, elements, depth))
             }),
-            sibling: Box::new(move |name| {
-                let index = Arc::new(
-                    rows.index_sibling(name, bytes, elements, depth)
-                        .map_err(indexed_row_error)?,
-                );
-                let fields = Arc::clone(&index);
-                Ok(IndexedCheckedItems {
-                    count: index.len(),
-                    item: Box::new(move |position| {
-                        restore_indexed_cell(index.read_item(position, bytes, elements, depth))
-                    }),
-                    item_field: Box::new(move |position, field| {
-                        restore_indexed_cell(fields.read_item_field(position, field, bytes, elements, depth))
-                    }),
-                })
-            }),
+            sibling: Box::new(move |name| indexed_sibling!(rows, name, bytes, elements, depth)),
         })
     }
 
@@ -733,8 +743,9 @@ pub struct ExecutableBodyRows {
     /// Number of original executable frames in this namespace.
     pub body_count: usize,
     read_body: Box<dyn Fn(usize) -> Result<NamespaceAtom, String> + Send + Sync>,
-    read_static: Box<dyn Fn(usize) -> Result<NamespaceAtom, String> + Send + Sync>,
-    read_decorator: Box<dyn Fn(usize, &[u8]) -> Result<NamespaceAtom, String> + Send + Sync>,
+    open_sibling: Box<dyn Fn(&[u8]) -> Result<IndexedCheckedItems, String> + Send + Sync>,
+    statics: OnceLock<Result<IndexedCheckedItems, String>>,
+    decorators: OnceLock<Result<IndexedCheckedItems, String>>,
 }
 
 /// The metadata admitted beside the indexed bodies, in the same immutable namespace frame.
@@ -757,17 +768,25 @@ impl ExecutableBodyRows {
 
     /// Select only the initializer field of the named static declaration, preserving its typed alternative.
     pub fn static_initializer(&self, position: usize) -> Result<NamespaceAtom, String> {
-        (self.read_static)(position)
+        self.sibling(&self.statics, b"\x96\x95\xe4\x9e\x53\xd4")?
+            .item_field(position, b"\xac\x1b\x5c\x09\x61\xa7")
     }
 
-    /// Read one decorator's original body field at its checked declaration position.
-    pub fn decorator_original(&self, position: usize) -> Result<NamespaceAtom, String> {
-        (self.read_decorator)(position, b"\xff\x77\x55\xc9\x33\x4b")
+    /// Index the published decorated bindings once; the caller reads their fields one at a time.
+    pub fn decorators(&self) -> Result<&IndexedCheckedItems, String> {
+        self.sibling(&self.decorators, b"\x68\xa7\x53\xa7\x1d\x25")
     }
 
-    /// Read the optional generic initializer of one decorator, independently of its original body.
-    pub fn decorator_initializer(&self, position: usize) -> Result<NamespaceAtom, String> {
-        (self.read_decorator)(position, b"\xf9\xd7\xa7\x92\xac\x66")
+    /// Index one sibling list of the body list at its first demand.
+    fn sibling<'a>(
+        &self,
+        cached: &'a OnceLock<Result<IndexedCheckedItems, String>>,
+        list: &[u8],
+    ) -> Result<&'a IndexedCheckedItems, String> {
+        cached
+            .get_or_init(|| (self.open_sibling)(list))
+            .as_ref()
+            .map_err(Clone::clone)
     }
 }
 
@@ -796,37 +815,13 @@ pub fn index_executable_body_rows(
         slots: field(false, b"slots_")?,
     };
     let rows = Arc::new(rows);
-    let static_rows = Arc::clone(&rows);
-    let decorator_rows = Arc::clone(&rows);
-    let statics = OnceLock::new();
-    let decorators = OnceLock::new();
+    let siblings = Arc::clone(&rows);
     let bodies = ExecutableBodyRows {
         body_count: rows.len(),
         read_body: Box::new(move |position| restore_indexed_cell(rows.read_item(position, bytes, elements, depth))),
-        read_static: Box::new(move |position| {
-            let selected = statics.get_or_init(|| {
-                static_rows
-                    .index_sibling(b"\x96\x95\xe4\x9e\x53\xd4", bytes, elements, depth)
-                    .map_err(indexed_row_error)
-            });
-            let selected = selected.as_ref().map_err(Clone::clone)?;
-            restore_indexed_cell(selected.read_item_field(
-                position,
-                b"\xac\x1b\x5c\x09\x61\xa7",
-                bytes,
-                elements,
-                depth,
-            ))
-        }),
-        read_decorator: Box::new(move |position, field| {
-            let selected = decorators.get_or_init(|| {
-                decorator_rows
-                    .index_sibling(b"\x68\xa7\x53\xa7\x1d\x25", bytes, elements, depth)
-                    .map_err(indexed_row_error)
-            });
-            let selected = selected.as_ref().map_err(Clone::clone)?;
-            restore_indexed_cell(selected.read_item_field(position, field, bytes, elements, depth))
-        }),
+        open_sibling: Box::new(move |list| indexed_sibling!(siblings, list, bytes, elements, depth)),
+        statics: OnceLock::new(),
+        decorators: OnceLock::new(),
     };
     Ok((bodies, directory))
 }
