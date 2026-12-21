@@ -51,7 +51,7 @@ struct LoopWalk {
 
 impl LoopWalk {
     /// Select the walk for the collection behind `iterator`, or nothing when the loop polls by position. A shared
-    /// reference that no loop polls is an ordinary alias of its collection, which walks nothing.
+    /// reference that no loop polls is an ordinary alias of its collection: the frame retains no carrier for its items.
     fn select(builder: &Builder, iterator: &Place, span: &SourceSpan) -> Result<Option<Self>, String> {
         if !builder.iteration_locals.contains(&iterator.local) {
             return Ok(None);
@@ -73,12 +73,8 @@ impl LoopWalk {
 }
 
 /// Start the native iterator over the collection that `iterator` lends, and keep it as that loop's cursor. Returns
-/// false when the loop polls by position instead, and for a local that only names a borrowed collection: no loop polls
-/// it, so the frame retains no carrier for its items.
+/// false when the loop polls by position instead, and for a local that only names a borrowed collection.
 pub(crate) fn start_walk(builder: &mut Builder, iterator: &Place, span: &SourceSpan) -> Result<bool, String> {
-    if !builder.iteration_locals.contains(&iterator.local) {
-        return Ok(false);
-    }
     let Some(walk) = LoopWalk::select(builder, iterator, span)? else {
         return Ok(false);
     };
