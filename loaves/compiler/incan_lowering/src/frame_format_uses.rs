@@ -263,6 +263,22 @@ pub(crate) fn declare_format_carrier(
     if projected && matches!(ty, PlanType::FrozenCollection(..) | PlanType::FrozenCollectionRef(..)) {
         return crate::formatting::borrowed_format_type(ty).map(|view| Some(CalleeKind::FormatValue(view, true)));
     }
+    // A tuple displays with its debug spelling: a flat tuple element by element, any other through a shared loan.
+    if !debug {
+        match &ty {
+            PlanType::Tuple(_) if crate::tuples::flat_tuple_display(&ty) => {
+                externals.extend(crate::tuples::declare_tuple_display(&ty, span)?);
+                return Ok(None);
+            }
+            PlanType::Tuple(elements) | PlanType::TupleRef(elements) | PlanType::TupleMutRef(elements) => {
+                return Ok(Some(CalleeKind::FormatValue(
+                    PlanType::TupleRef(elements.clone()),
+                    true,
+                )));
+            }
+            _ => {}
+        }
+    }
     if !debug && let Some(borrow) = crate::formatting::borrowed_collection_display(&ty) {
         let carrier = if borrow { shared_receiver_type(ty)? } else { ty };
         return Ok(Some(CalleeKind::FormatValue(carrier, true)));

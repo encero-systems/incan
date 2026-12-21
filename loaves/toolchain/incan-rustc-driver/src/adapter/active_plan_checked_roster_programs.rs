@@ -131,6 +131,28 @@ const ELEMENT_LIST_LITERAL: &str = concat!(
     "    return 0\n",
 );
 
+/// A tuple displays with its debug spelling through the formatters its declaration selected: a flat tuple element by
+/// element, and a tuple holding a list through a shared loan, whether it is a call result, a parameter or a field.
+const TUPLE_RESULT_DISPLAY: &str = concat!(
+    "model Holder:\n",
+    "    pair: tuple[list[str], int]\n\n",
+    "def pairs(row: list[str]) -> tuple[list[str], int]:\n",
+    "    return (row, 1)\n\n",
+    "def show(pair: tuple[list[str], int]) -> str:\n",
+    "    return f\"{pair}\"\n\n",
+    "def main() -> int:\n",
+    "    text = f\"{pairs([\"a\"])}\"\n",
+    "    assert text == \"([\\\"a\\\"], 1)\"\n",
+    "    kept = pairs([\"b\"])\n",
+    "    assert f\"{kept}\" == \"([\\\"b\\\"], 1)\" and kept[1] == 1\n",
+    "    assert show(([\"c\"], 2)) == \"([\\\"c\\\"], 2)\"\n",
+    "    holder = Holder(pair=([\"d\"], 3))\n",
+    "    assert f\"{holder.pair}\" == \"([\\\"d\\\"], 3)\"\n",
+    "    flat = (\"e\", 4)\n",
+    "    assert f\"{flat}\" == \"(\\\"e\\\", 4)\"\n",
+    "    return 0\n",
+);
+
 /// Reads of a guarded static's fields copy each field through the copier its declaration selected: a plain field by
 /// value, and a text, list or model field by its declared clone.
 const GUARDED_FIELD_COPIES: &str = concat!(
@@ -406,6 +428,12 @@ fn checked_guarded_field_copies_use_their_declared_copiers() -> Result<(), Box<d
 #[test]
 fn checked_list_literals_copy_element_lists() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(ELEMENT_LIST_LITERAL, "element-list-literal")
+}
+
+/// A tuple result is displayed through its declared formatter.
+#[test]
+fn checked_tuple_results_display_through_their_formatter() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(TUPLE_RESULT_DISPLAY, "tuple-result-display")
 }
 
 /// A comprehension reads a dictionary by the text keys it iterates.

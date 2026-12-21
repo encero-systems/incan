@@ -33,14 +33,14 @@ use crate::model_construction::lower_string_field_assignment;
 use crate::model_values::{debug_model_operand, display_model_place};
 use crate::numerics::{has_sized_numeric, numeric_carrier};
 use crate::option_tests::is_union_carrier;
-use crate::options::{clone_tuple_operand, format_carrier};
+use crate::options::format_carrier;
 use crate::plan_indices::{plan_index, table_position};
 use crate::slice_inputs::slice_element;
 use crate::static_observations::{StaticObservation, borrow_observed_place};
 use crate::text_plan::{
     clone_text, clone_text_reference, format_parts, owned_borrowed_text, owned_literal, owned_slice_text,
 };
-use crate::tuples::{display_tuple, flat_tuple_display, tuple_debug_formatted};
+use crate::tuples::{display_tuple, flat_tuple_display};
 use crate::validation_errors::{display_validation_error, validation_error_reference};
 use crate::value_enum_methods::{select_value_enum_raw, value_enum_raw_type};
 
@@ -638,10 +638,6 @@ fn display_structured_place(
             native_format_text(builder, read_place(source.clone(), false, span), false, span)?
         }
         PlanType::Tuple(_) if flat_tuple_display(ty) => display_tuple(builder, source.clone(), span)?,
-        PlanType::Tuple(_) if whole.is_some() && tuple_debug_formatted(ty) => {
-            let snapshot = clone_tuple_operand(builder, source.clone(), span)?;
-            debug_plan_operand(builder, snapshot, span)?
-        }
         PlanType::FrozenCollection(..)
             if whole.is_some_and(|fact| !matches!(fact, OwnershipFact::Clone | OwnershipFact::Borrow)) =>
         {
