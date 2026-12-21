@@ -23,6 +23,17 @@ const ROOT_TEXT: str = "\"\"\"A project's shared library: its source-root module
 const ROOT_ENTRIES: FrozenList[str] = ["main.incn", "lib.incn"]
 
 
+pub enum RootUnit:
+    """Which unit a records request compiles for the one source it names."""
+
+    # The source's own program or library.
+    Own
+    # The shared library that the test module it names links.
+    TestLibrary
+    # The shared library that the program it names links, compiled before that program.
+    ProgramLibrary
+
+
 pub def with_project_library(unit: UnitDescription, captured: Option[list[str]] = None) -> Result[UnitDescription, str]:
     """
     A test or program unit of a project, set to link its project's shared library, and every other unit as it was.
@@ -172,18 +183,29 @@ pub def shared_library(unit: UnitDescription, key: str) -> Result[UnitDescriptio
     return Ok(library)
 
 
-pub def tested_library(unit: UnitDescription, captured: Option[list[str]] = None) -> Result[UnitDescription, str]:
+pub def root_library(
+    unit: UnitDescription, root: RootUnit, captured: Option[list[str]] = None,
+) -> Result[UnitDescription, str]:
     """
-    The shared library a test module's unit links, described from that module as `oven test` describes it, so the
-    records engine compiles exactly the library the test unit then reuses. `unit` is the module described for the Test
-    purpose; `captured` lists its project's captured sources.
+    The shared library that `unit`, a program or a test module, links, described as that unit describes it when it is
+    compiled itself, so the records engine compiles exactly the library the unit then reuses. A test module is
+    described for the Test purpose; `captured` lists the project's captured sources.
     """
-    mut tested = unit.clone()
-    tested.kind = "test"
-    linked = with_project_library(tested, captured)?
+    mut linking = unit.clone()
+    if root == RootUnit.TestLibrary:
+        linking.kind = "test"
+    linked = with_project_library(linking, captured)?
     match linked.project_library:
         Some(key) => return shared_library(linked, key)
         None => return Err(f"{unit.source} links no shared project library")
+
+
+pub def without_project_library(unit: UnitDescription) -> UnitDescription:
+    """A program whose shared library is refused: it compiles its own source reach and reports what that reaches."""
+    mut own = unit.clone()
+    own.project_library = None
+    own.excluded_sources = []
+    return own
 
 
 pub def library_output(unit: UnitDescription, key: str, native_name: str) -> Path:

@@ -70,7 +70,9 @@ from compiler_signature_documentation import (
     SIGNATURE_DOCUMENTATION_FILE, SignatureDocSelection, read_signature_documentation,
 )
 from observation import file_digest, trace, trace_launch
-from project_library import library_loaf, library_output, program_executable_name, shared_library
+from project_library import (
+    library_loaf, library_output, program_executable_name, shared_library, without_project_library,
+)
 from provider_body_work import ProviderBodyWork
 from scratch import scratch_directory
 from verification_execution_layout import require_short_test_path, selected_test_directory, verification_execution_root
@@ -320,8 +322,7 @@ pub def prepare_project_library(
                 described.shared_provider_paths = Some(paths)
                 described.excluded_sources = [path for path in unit.excluded_sources if path not in paths]
         elif program:
-            described.project_library = None
-            described.excluded_sources = []
+            described = without_project_library(described)
         else:
             _ = record_compiler_refusal(
                 unit.preparation, PreparationCause.DependencyLibrary,

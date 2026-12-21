@@ -42,8 +42,8 @@ from resident_endpoints import prepare_directory
 from incan_units import (
     Made, check_prepared, executable_view, obtain_executable, place_executable, prepare_project_library, program_binary,
 )
-from engine_library_records import library_archive, recorded_library
-from project_library import planned_program, tested_library
+from engine_library_records import LinkedLibrary, library_archive, recorded_library
+from project_library import RootUnit, planned_program, root_library, without_project_library
 from provider_body_work import ProviderBodyTotal, ProviderBodyWork
 from selected_provider_call_shapes import ProviderCallShapeSelection
 from pub::incan_platform.store import (
@@ -63,7 +63,7 @@ from unit_compiler import (
     graph_body_output_path,
     plan_record_report_path,
 )
-from unit_rust import compile_library_unit, prepare_native
+from unit_rust import compile_library_unit, keyed_library_is_sealed, prepare_native
 from unit_transport import CompilerSourceCapture
 from callable_products import desugared_by_a_dependency, select_graph_rust_facts
 from compiler_rust_records import bind_program_rust_records, needs_program_rust_records, supports_rust_records
@@ -303,11 +303,13 @@ pub def obtain(
     prepared: Option[PreparedProgram] = None,
     report_lowering: bool = false,
     for_execution: bool = false,
-    library_only: bool = false,
+    root: RootUnit = RootUnit.Own,
+    linked: LinkedLibrary = LinkedLibrary(),
 ) -> Result[ProgramOutcome, str]:
     """
-    Ask for a unit record, using the existing RFC 124 producer on a miss. With `library_only` the unit is the shared
-    library of the project the root test module belongs to (`tested_library`), which selects no program.
+    Ask for a unit record, using the existing RFC 124 producer on a miss. `root` can select the shared library that
+    the root source links (`root_library`), which selects no program; `linked` is what compiling it left for the
+    program that links it.
 
     1. Restore an already settled native selection without preparing frozen inputs again.
     2. Otherwise read the captured epoch, bind the program's shared provider and finalize its RFC 124 identity.
@@ -316,6 +318,7 @@ pub def obtain(
     5. A unit baked here is returned unviewed: the caller commits the request and then calls `view_sealed`.
     """
     listing_refusals = get_or("OVEN_BODY_REFUSALS", "default") == "list"
+    library_only = root != RootUnit.Own
     request_view = program_view(handle)?
     # The project descriptor, standalone index and checked graph select their own current view in this request.
     # Refusal diagnosis must reach the checker: an earlier successful descriptor contains no refusal evidence.
@@ -369,8 +372,10 @@ pub def obtain(
         Some(found) => found
         None => prepare_program(
             store, epoch, request_view, console, selected_home, unit_options, scheduled_origin, source_readings,
-            count_providers=report_lowering, library_only=library_only,
+            count_providers=report_lowering, root=root, linked=linked,
         )?
+    if root == RootUnit.ProgramLibrary and left_to_program(store, preparation)?:
+        return Ok(ProgramOutcome(code=0, library=true, console=console, whole_unit=preparation.whole))
     ready = preparation.unit
     toolchain = preparation.toolchain
     if preparation.whole != "":
@@ -378,6 +383,7 @@ pub def obtain(
             store, selector, ready, toolchain, console, preparation.whole, epoch_reads, view_retry, indexed_retry,
             report_lowering, for_execution,
         )?
+        linked.add_to(outcome)
         return Ok(finish_prepared_program(outcome, preparation.provider_bodies, preparation.diagnostics))
     compiled_key = match preparation.key:
         Some(key) => key
@@ -390,7 +396,21 @@ pub def obtain(
         rust_graph=preparation.rust_graph,
     )
     mut outcome = retried_record_program(request, epoch, admission, previous_view, view_retry, indexed_retry, receipts)?
+    linked.add_to(outcome)
     return Ok(finish_prepared_program(outcome, preparation.provider_bodies, preparation.diagnostics))
+
+
+def left_to_program(store: Path, library: Borrowed[PreparedProgram]) -> Result[bool, str]:
+    """
+    Whether a program's shared library needs no records request of its own: it is compiled whole, or its Fact is
+    already sealed. The program's own preparation then obtains it.
+    """
+    if library.whole != "":
+        return Ok(true)
+    let prepared: Borrowed[Option[Key]] = library.key
+    match prepared:
+        Some(key) => return keyed_library_is_sealed(store, library.unit, key)
+        None => return Ok(true)
 
 
 def finish_prepared_program(
@@ -721,19 +741,19 @@ def graph_transactions(
 pub def prepare_program(
     store: Path, epoch: Borrowed[BuildEpoch], view: str, console: str, selected_home: Option[SelectedHome],
     unit_options: str, scheduled_origin: str, source_readings: Option[Rc[Dict[str, SourceReading]]],
-    count_providers: bool = false, library_only: bool = false,
+    count_providers: bool = false, root: RootUnit = RootUnit.Own, linked: LinkedLibrary = LinkedLibrary(),
 ) -> Result[PreparedProgram, str]:
     """
-    Prepare the unit once against the request store, pinned compiler and private source lease. With `library_only` the
-    unit is the shared library of the project the root test module belongs to, not the root's own unit.
+    Prepare the unit once against the request store, pinned compiler and private source lease. `root` selects the
+    root's own unit or the shared library it links. A program whose library was refused (`linked`) links none.
     """
     preparing = begin_work()
     home = program_home(selected_home)?
     mut toolchain = home.toolchain.clone()
     toolchain.console = console
-    purpose = match library_only:
-        true => ActivationPurpose.Test
-        false => ActivationPurpose.Normal
+    purpose = match root:
+        RootUnit.TestLibrary => ActivationPurpose.Test
+        _ => ActivationPurpose.Normal
     mut asked = requested_unit(
         Path(epoch.roots[0]), epoch.selection.profile, unit_options, toolchain, home.standard, purpose,
     )?
@@ -743,15 +763,19 @@ pub def prepare_program(
     verify_scheduled_origin(asked, scheduled_origin)?
     asked.unattended = is_editor_view(view)
     captured = epoch.project_sources(asked.source_root)
-    planned = match library_only:
-        true => tested_library(asked, captured)?
-        false => match captured:
+    mut planned = match root:
+        RootUnit.Own => match captured:
             Some(files) => planned_program(asked, false, Some(files))?
             None => asked
+        _ => root_library(asked, root, captured)?
     shared = planned.project_library is not None
+    if linked.refused:
+        planned = without_project_library(planned)
     work = match count_providers:
         true => Some(ProviderBodyWork(supported=toolchain.supports_provider_body_count))
         false => None
+    if let Some(providers) = work:
+        linked.record(providers)
     preparation_console = f"{console}.preparation"
     toolchain.request_console = Some(console)
     toolchain.console = preparation_console

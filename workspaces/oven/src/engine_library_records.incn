@@ -5,13 +5,41 @@ from compiler_body_values import SelectedBodyPage
 from compiler_plan_reads import PlanReads
 from compiler_ranked_build import RankedBuildInputs
 from compiler_signature_documentation import SignatureDocSelection
+from engine_program_records import ProgramOutcome
 from engine_program_staging import RecordProgramRequest
 from home import dependency_artifact_dir
 from incan_units import Made
+from provider_body_work import ProviderBodyCount, ProviderBodyWork
 from unit import UnitDescription
 from unit_compiler import crate_name
 from unit_freshness import Key
 from unit_rust import LibraryRecords, obtain_recorded_library
+
+
+pub model LinkedLibrary:
+    """What compiling a program's shared library through its records left for the program: a refusal, or its work."""
+
+    # The compiler refused the library, so the program compiles its own source reach.
+    pub refused: bool = false
+    # The bodies it checked and the Rust units its dependencies built, which are part of the program's request.
+    pub bodies: ProviderBodyCount = ProviderBodyCount()
+    pub rust_units: int = 0
+    # The bodies it restored from records, and the functions it lowered and restored.
+    pub body_reuses: int = 0
+    pub lowered: int = 0
+    pub lowering_reuses: int = 0
+
+    pub def record(self, work: ProviderBodyWork) -> None:
+        """Count what the library checked and built with the program's other providers."""
+        work.record("shared project library", self.bodies)
+        for _ in range(self.rust_units):
+            work.record_rust_unit()
+
+    pub def add_to(self, mut program: BorrowedMut[ProgramOutcome]) -> None:
+        """Add what the library reused and lowered to the counts of the program that links it."""
+        program.body_reuses += self.body_reuses
+        program.plan_function_evaluations += self.lowered
+        program.plan_function_reuses += self.lowering_reuses
 
 
 pub def library_archive(unit: Borrowed[UnitDescription]) -> Path:

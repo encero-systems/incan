@@ -3,6 +3,9 @@
 from rust::incan_semantics_core::source_modules import is_incan_source_name
 from bakery_registration import Registration
 from unit_rust import view_library
+from engine_library_records import LinkedLibrary
+from project_library import RootUnit
+from provider_body_work import ProviderBodyCount
 from std.fs import Path
 from request_environment import get_or
 from std.primitives.locking import LockGuard
@@ -30,8 +33,8 @@ from engine_capture import CaptureCounters, InputRole
 from engine_faults import FaultBoundary, fault_at
 from engine_proofs import retain, prepare_report
 from pub::incan_platform.store import (
-    Publication, PublicationOrder, Snapshot, SnapshotAdmission, Transaction, begin as begin_selection, commit,
-    read_counts, measure_frame_reads, finish_frame_reads, begin_request_reads, end_request_reads,
+    HOME_VIEW, Publication, PublicationOrder, Snapshot, SnapshotAdmission, Transaction, begin as begin_selection,
+    commit, read_counts, measure_frame_reads, finish_frame_reads, begin_request_reads, end_request_reads,
 )
 from observation import FileDigest, trace
 from jec import begin, record
@@ -62,6 +65,9 @@ pub model Pending:
     pub records: str = ""
     # This request's exclusive source-record authority, as classified before capture.
     pub origin: str = ""
+    # The unit to compile for the root, and what its shared library left for a program that links one.
+    pub root: RootUnit = RootUnit.Own
+    pub linked: LinkedLibrary = LinkedLibrary()
 
 
 pub model ExecutionLease:
@@ -118,18 +124,26 @@ def settled_request(
     """
     Settle one request without executing user code in the engine.
 
-    1. Ask for the captured unit record, activating its epoch only on a miss.
-    2. Return library builds or failed programs without selecting a native descriptor.
-    3. Select successful results in the caller's virtual view and hold an execution lease before replying. A request
+    1. Compile the shared library a changed program links through its own records.
+    2. Ask for the captured unit record, activating its epoch only on a miss.
+    3. Return library builds or failed programs without selecting a native descriptor.
+    4. Select successful results in the caller's virtual view and hold an execution lease before replying. A request
        that read a record another request changed in the shared graph view meanwhile runs again on the new view.
     """
-    # 1. The compiler owns whole-unit production; the engine holds no semantic closure after this activation.
     run = hexlify(pending.request)
     console = request_console(store, pending.request)
     Path(console).parent().mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
     if pending.command == "check":
         announce_capture(pending, channel)?
         return settled_check(store, admission, pending, console)
+    # 1. The program's preparation then reuses the library this sealed.
+    if pending.command == "test":
+        pending.root = RootUnit.TestLibrary
+    elif links_changed_library(pending.capture):
+        match settled_program_library(store, admission, pending, run, f"{console}-library", channel, receipts):
+            Ok(linked) => pending.linked = linked
+            Err(reason) => trace(f"records library of {pending.capture.epoch.roots[0]} unavailable: {reason}")
+    # 2. The compiler owns whole-unit production; the engine holds no semantic closure after this activation.
     mut attempts = GraphAttempts()
     # Each retry starts from at least the revision that changed an input. Unrelated or equal writes settle under the
     # publication lock; when the other requests stop changing actual inputs there is no further retry.
@@ -141,7 +155,7 @@ def settled_request(
         produced.graph_conflict_reruns = attempts.reruns
         produced.graph_view_moves = attempts.moves
         produced.graph_view_validations = attempts.validations
-        # 2. Return library builds or failed programs without selecting a native descriptor.
+        # 3. Return library builds or failed programs without selecting a native descriptor.
         if produced.library and produced.code == 0:
             if let Some(ready) = settled_library(store, admission, pending, run, counters, produced, attempts)?:
                 return Ok(ready)
@@ -152,9 +166,69 @@ def settled_request(
                     selected = selected_program(store, admission, pending, run, counters, produced, unit, attempts)?
                     if let Some(ready) = selected:
                         return Ok(ready)
-        discard_file(Path(f"{console}.out"))
-        discard_file(Path(f"{console}.err"))
+        discard_console(console)
         attempts.reruns += 1
+
+
+def links_changed_library(capture: Borrowed[CapturedRequest]) -> bool:
+    """
+    Whether the request captured a shared library's members for its program, in a capture that publishes. Unchanged
+    inputs publish none, because their program and its library are already settled.
+    """
+    if capture.commits == 0:
+        return false
+    return len([item for item in capture.epoch.inputs if item.role == InputRole.ProjectMember]) > 0
+
+
+def settled_program_library(
+    store: Path, mut admission: SnapshotAdmission, program: Borrowed[Pending], run: str, console: str,
+    mut channel: BorrowedMut[Channel], mut receipts: BorrowedMut[ReceiptProjectionCache],
+) -> Result[LinkedLibrary, str]:
+    """
+    Compile the shared library that `program` links through its own records, as a tested project's library is, so an
+    edit checks and lowers only what it changed. Its records and Fact are published in the home graph before the
+    program is prepared; the capture stays the program's to publish. What it prints is dropped: the program replays the
+    warnings of an accepted library, and reports only what it reaches of a refused one.
+    """
+    mut library = program.clone()
+    library.root = RootUnit.ProgramLibrary
+    library.view = str(HOME_VIEW)
+    library.capture.transaction = None
+    library.capture.commits = 0
+    library.capture.refresh_compiler_inputs = false
+    settled = library_attempts(store, admission, library, run, console, channel, receipts)
+    discard_console(console)
+    return settled
+
+
+def library_attempts(
+    store: Path, mut admission: SnapshotAdmission, mut library: Pending, run: str, console: str,
+    mut channel: BorrowedMut[Channel], mut receipts: BorrowedMut[ReceiptProjectionCache],
+) -> Result[LinkedLibrary, str]:
+    """Settle a program's shared library, again while another request changes a record it read."""
+    mut attempts = GraphAttempts()
+    while true:
+        mut counters = CaptureCounters()
+        mut produced = measured_program(store, admission, library, console, channel, receipts, counters, false)?
+        if produced.code != 0:
+            return Ok(LinkedLibrary(refused=true))
+        linked = LinkedLibrary(
+            bodies=ProviderBodyCount(
+                observed=Some(produced.body_evaluations), incomplete=produced.incomplete_provider_proof,
+            ),
+            rust_units=produced.rust_unit_builds, body_reuses=produced.body_reuses,
+            lowered=produced.plan_function_evaluations, lowering_reuses=produced.plan_function_reuses,
+        )
+        if settled_library(store, admission, library, run, counters, produced, attempts)? is not None:
+            return Ok(linked)
+        discard_console(console)
+        attempts.reruns += 1
+
+
+def discard_console(console: str) -> None:
+    """Remove both streams an attempt printed that no caller receives."""
+    discard_file(Path(f"{console}.out"))
+    discard_file(Path(f"{console}.err"))
 
 
 def measured_program(
@@ -389,7 +463,7 @@ def produce_program(
         store, admission, pending.capture.revision, pending.handle, console, receipts, pending.capture.epoch,
         pending.producer, Some(pending.capture.selected), pending.unit_options, pending.records, pending.origin,
         pending.capture.readings, prepared, report_lowering=pending.proofs, for_execution=pending.command == "run",
-        library_only=pending.command == "test",
+        root=pending.root, linked=pending.linked,
     )
 
 
@@ -406,7 +480,7 @@ def prepare_captured_program(
     })
     prepared = prepare_program(
         store, captured.epoch, pending.view, console, Some(captured.selected), pending.unit_options, pending.origin,
-        captured.readings, count_providers=pending.proofs, library_only=pending.command == "test",
+        captured.readings, count_providers=pending.proofs, root=pending.root, linked=pending.linked,
     )
     mut observations = finish_compiler_observations()
     ready = prepared?
@@ -421,8 +495,8 @@ def prepare_initial_program(
     let captured: Borrowed[CapturedRequest] = pending.capture
     if not captured.first or captured.reach is not None or len(captured.epoch.declarations) == 0:
         return Ok(None)
-    # A test request's unit is its project's shared library, whose reach is the project's own capture.
-    if pending.command == "test":
+    # A shared library's reach is the project's own capture.
+    if pending.root != RootUnit.Own:
         return Ok(None)
     if pending.unit_options != "" or is_editor_view(pending.view) or get_or("OVEN_BODY_REFUSALS", "default") == "list":
         return Ok(None)
@@ -492,7 +566,8 @@ pub def settled_library(
         committed.commit(produced.retained)?
     mut observation = ""
     mut incomplete = ""
-    if pending.proofs:
+    # The work of a library compiled for its program belongs to that program's proof.
+    if pending.proofs and pending.root != RootUnit.ProgramLibrary:
         match retain(store, run, counters, produced):
             Ok(handle) => observation = handle
             Err(reason) => incomplete = reason
