@@ -394,6 +394,82 @@ fn an_import_reads_a_loafs_recorded_declarations_once() -> TestResult {
     Ok(())
 }
 
+/// A module's interface, sealed or reopened from its namespace record, publishes the compiled type names that the
+/// module itself binds. Its readers install the Loaf and the rest of the module's dependency closure on their own, so a
+/// module at the end of a chain publishes as much as the first one.
+#[test]
+fn an_interface_publishes_only_the_compiled_types_its_module_binds() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let loaves = shapes(root.path())?;
+    let cache = DependencyInterfacePreparationCache::default();
+    let names = ["first", "second", "third"];
+    let mut programs = Vec::new();
+    let mut routes = [Vec::new(), Vec::new()];
+    for (index, name) in names.into_iter().enumerate() {
+        let program = parse(&match index {
+            0 => {
+                "from pub::shapes import Outer as Shape0\n\npub def make0(shape: Shape0) -> Shape0:\n    return shape\n"
+                    .to_owned()
+            }
+            _ => format!(
+                "from {before} import make{last}\nfrom pub::shapes import Outer as Shape{index}\n\npub def make{index}(shape: Shape{index}) -> Shape{index}:\n    return make{last}(shape)\n",
+                before = names[index - 1],
+                last = index - 1,
+            ),
+        })?;
+        let dependencies = programs
+            .iter()
+            .map(|(name, program)| (*name, program))
+            .collect::<Vec<_>>();
+        let mut published = Vec::new();
+        for route in &routes {
+            let mut module = checker(name, &loaves, &cache);
+            module.select_dependency_interfaces(route.clone());
+            module
+                .check_test_program_with_imports(&program, &dependencies)
+                .map_err(|errors| format!("{name}: {errors:?}"))?;
+            published.push(module);
+        }
+        let exports: Arc<[_]> = crate::module::exported_symbols(&program).into();
+        let sealed = published[0].seal_current_module_dependency_interface(name, &program, exports, true);
+        let reopened = CheckedNamespaceInterface::from_checked(name, &[name.to_owned()], &program, &published[1])?
+            .ok_or("the namespace has no record")?
+            .installable()?;
+        for (route, interface) in routes.iter_mut().zip([sealed, reopened]) {
+            let rows = interface
+                .snapshot()
+                .tables
+                .iter()
+                .find(|table| table.name == "public_library_type_identities")
+                .map(|table| table.entries.len());
+            assert_eq!(rows, Some(1), "{name}");
+            route.push(interface);
+        }
+        programs.push((name, program));
+    }
+    let consumer = parse("from third import make2\n\ndef main() -> int:\n    return 0\n")?;
+    let dependencies = programs
+        .iter()
+        .map(|(name, program)| (*name, program))
+        .collect::<Vec<_>>();
+    for route in routes {
+        let mut reader = checker("consumer", &loaves, &cache);
+        reader.select_dependency_interfaces(route);
+        reader
+            .check_test_program_with_imports(&consumer, &dependencies)
+            .map_err(|errors| format!("consumer: {errors:?}"))?;
+        for name in [
+            "pub::shapes::Outer",
+            "pub::shapes::Unused",
+            "pub::base::Inner",
+            "Shape0",
+        ] {
+            assert!(reader.public_library_type_identities.contains_key(name), "{name}");
+        }
+    }
+    Ok(())
+}
+
 /// Installing a compiled Loaf keys its root exports' layouts by the names its install record lists: given a record
 /// that omits one root model, that model gets no root-name entry while the others do.
 #[test]

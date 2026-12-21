@@ -631,6 +631,8 @@ pub struct CheckedNewtypeExport {
     pub builtin_derives: Vec<String>,
     /// Whether an unlisted builtin derive is known to be absent.
     pub derive_list_complete: bool,
+    /// Whether `builtin_derives` also lists the derives that the compiler adds.
+    pub automatic_derives_listed: bool,
     pub is_rusttype: bool,
     pub underlying: ResolvedType,
     pub checked_constructor: Option<String>,

@@ -99,6 +99,9 @@ pub struct NewtypeInfo {
     pub builtin_derives: Vec<String>,
     /// Whether an unlisted builtin derive is known to be absent.
     pub derive_list_complete: bool,
+    /// Whether `builtin_derives` also lists the `Debug` and `Clone` that the compiler adds to a newtype. The declaring
+    /// module proves them once its declarations are collected; until then the underlying type answers.
+    pub automatic_derives_listed: bool,
     pub method_aliases: HashMap<String, String>,
     pub methods: HashMap<String, MethodInfo>,
     /// All newtype/rusttype method declarations grouped by name for trait-backed overload resolution.

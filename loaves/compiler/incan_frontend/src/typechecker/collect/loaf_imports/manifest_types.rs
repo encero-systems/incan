@@ -471,6 +471,7 @@ impl TypeChecker {
             stored_borrows: export.stored_borrows.clone(),
             builtin_derives: export.builtin_derives.clone(),
             derive_list_complete: export.derive_list_complete,
+            automatic_derives_listed: export.automatic_derives_listed,
             method_aliases: Self::method_aliases_from_manifest(&export.methods),
             methods: self.methods_from_manifest(&export.methods, Some(&export.name)),
             method_overloads: self.method_overloads_from_manifest(&export.methods, Some(&export.name)),

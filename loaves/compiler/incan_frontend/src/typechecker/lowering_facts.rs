@@ -293,7 +293,6 @@ impl TypeChecker {
             let checked_constructor_identity = checked_constructor_binding
                 .as_ref()
                 .and_then(|binding| binding.identity.clone());
-            let automatic_derives = self.newtype_automatic_derive_names(&name, &info);
             // The selection itself is not retained; whether native derives cover every `@rust.derive` is.
             let mut derives = info.derives;
             Self::append_implied_derives(&mut derives);
@@ -306,7 +305,6 @@ impl TypeChecker {
             self.type_info.declarations.newtype_construction.insert(
                 identity,
                 crate::typechecker::type_info::NewtypeConstructionInfo {
-                    automatic_derives,
                     type_params: info.type_params,
                     underlying: info.underlying,
                     checked_constructor,

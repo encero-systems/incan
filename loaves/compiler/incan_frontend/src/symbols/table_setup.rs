@@ -16,6 +16,7 @@ impl SymbolTable {
             changed_nominal_bindings: Default::default(),
             nominal_binding_names: HashSet::new(),
             symbols: Vec::new(),
+            rust_items: Default::default(),
             scopes: vec![Scope::new(None, ScopeKind::Module)],
             current_scope: 0,
             current_scope_binding_transaction: None,

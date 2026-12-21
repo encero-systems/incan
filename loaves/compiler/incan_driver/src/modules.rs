@@ -1168,4 +1168,4 @@ mod retained_namespace_tests {
 }
 
 #[cfg(test)]
-mod source_surface_tests;
+pub(crate) mod source_surface_tests;

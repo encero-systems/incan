@@ -111,7 +111,7 @@ impl TypeChecker {
     ///
     /// Canonical Rust metadata item keys are crate-rooted paths (`crate_name::...`), so compatibility checks and
     /// metadata lookups should normalize away the language surface namespace first.
-    pub(super) fn normalize_rust_namespace_path(path: &str) -> &str {
+    pub(crate) fn normalize_rust_namespace_path(path: &str) -> &str {
         path.strip_prefix("rust::").unwrap_or(path)
     }
 
@@ -246,17 +246,9 @@ impl TypeChecker {
     /// Return already-attached or cache-only metadata for one canonical Rust identity path.
     pub(super) fn known_rust_metadata_for_path(&self, canonical_path: &str) -> Option<Arc<RustItemMetadata>> {
         let canonical_path = Self::normalize_rust_namespace_path(canonical_path);
-        if let Some(metadata) = self.symbols.all_symbols().iter().find_map(|sym| {
-            let SymbolKind::RustItem(info) = &sym.kind else {
-                return None;
-            };
-            if Self::normalize_rust_namespace_path(info.path.as_str()) != canonical_path {
-                return None;
-            }
-            info.metadata.clone()
-        }) {
-            self.observe_attached_rust_metadata(canonical_path, &metadata);
-            return Some(metadata);
+        if let Some(metadata) = self.symbols.attached_rust_metadata(canonical_path) {
+            self.observe_attached_rust_metadata(canonical_path, metadata);
+            return Some(Arc::clone(metadata));
         }
         self.rust_item_metadata_for_path(canonical_path)
     }
@@ -267,15 +259,7 @@ impl TypeChecker {
     /// entire type surface merely to learn whether it has an alias target.
     pub(super) fn known_rust_type_alias_for_path(&self, canonical_path: &str) -> Option<RustTypeAliasLookup> {
         let canonical_path = Self::normalize_rust_namespace_path(canonical_path);
-        if let Some(metadata) = self.symbols.all_symbols().iter().find_map(|sym| {
-            let SymbolKind::RustItem(info) = &sym.kind else {
-                return None;
-            };
-            if Self::normalize_rust_namespace_path(info.path.as_str()) != canonical_path {
-                return None;
-            }
-            info.metadata.as_deref()
-        }) {
+        if let Some(metadata) = self.symbols.attached_rust_metadata(canonical_path) {
             self.observe_attached_rust_metadata(canonical_path, metadata);
             return Some(RustTypeAliasLookup::from_item(metadata));
         }

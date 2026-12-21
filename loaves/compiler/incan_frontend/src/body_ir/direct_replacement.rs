@@ -316,7 +316,6 @@ pub fn is_direct_replacement_checked_newtype(
         && selections
             .into_iter()
             .flatten()
-            .chain(facts.automatic_derives.iter())
             .any(|selection| selection == "serde::Deserialize")
         && checked_json::checked_deserialize_selection(newtype, identity, type_info).is_none()
     {

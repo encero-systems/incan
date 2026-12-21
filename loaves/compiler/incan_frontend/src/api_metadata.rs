@@ -220,11 +220,14 @@ impl ApiDeclaration {
                 &mut item.builtin_derives,
                 &mut item.derive_list_complete,
             ),
-            Self::Newtype(item) => (
-                &mut item.stored_borrows,
-                &mut item.builtin_derives,
-                &mut item.derive_list_complete,
-            ),
+            Self::Newtype(item) => {
+                item.automatic_derives_listed = false;
+                (
+                    &mut item.stored_borrows,
+                    &mut item.builtin_derives,
+                    &mut item.derive_list_complete,
+                )
+            }
             _ => return,
         };
         *stored = None;
@@ -411,6 +414,9 @@ pub struct ApiNewtype {
     /// Whether an unlisted builtin derive is known to be absent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub derive_list_complete: bool,
+    /// Whether `builtin_derives` also lists the derives that the compiler adds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic_derives_listed: bool,
     pub is_rusttype: bool,
     pub underlying: TypeRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]

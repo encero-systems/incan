@@ -6,7 +6,8 @@ use super::{
     collection_type_id, derives, is_relation_derive, magic_methods, needs_total_comparison, numerics,
     payload_defaults_equality, surface_types,
 };
-use crate::symbols::UNION_TYPE_NAME;
+use crate::ast::Declaration;
+use crate::symbols::{SymbolKind, UNION_TYPE_NAME};
 use crate::typechecker::derive_contract::standard_comparison_signature;
 use incan_lang::lang::magic_methods::ComparisonDunderId;
 
@@ -548,7 +549,8 @@ impl TypeChecker {
 
     /// Whether a non-`rusttype` newtype implements `derive`: its explicit derives first, then what lowering adds.
     ///
-    /// An omitted derive is known to be absent only when the producer classified the entire selection.
+    /// The underlying type decides what lowering adds only until the declaring module has listed it. An omitted derive
+    /// is known to be absent only when the producer classified the entire selection.
     pub(super) fn newtype_derive(
         &self,
         name: &str,
@@ -562,7 +564,7 @@ impl TypeChecker {
         }
         match derive {
             DeriveId::Copy if Self::newtype_underlying_is_copy(&info.underlying) => Some(true),
-            DeriveId::Clone | DeriveId::Debug => {
+            DeriveId::Clone | DeriveId::Debug if !info.automatic_derives_listed => {
                 if self.newtype_automatic_derive(name, info, derive, visiting) {
                     return Some(true);
                 }
@@ -720,16 +722,48 @@ impl TypeChecker {
         !facts.has_unclassified_rust_derive
     }
 
-    /// Return the derive names lowering adds to a newtype automatically, in emission order (`Debug`, then `Clone`).
+    /// Prove which derives lowering adds to each newtype among `declarations`, and list them with the type. Call once
+    /// its declarations are collected and before any body is checked.
     ///
-    /// Recorded for lowering with the newtype's construction facts, so lowering and this relation agree on what a
-    /// newtype implements.
-    pub(in crate::typechecker) fn newtype_automatic_derive_names(&self, name: &str, info: &NewtypeInfo) -> Vec<String> {
-        [DeriveId::Debug, DeriveId::Clone]
-            .into_iter()
-            .filter(|derive| self.newtype_automatic_derive(name, info, *derive, &mut Vec::new()))
-            .map(|derive| derives::as_str(derive).to_string())
-            .collect()
+    /// Lowering takes them in emission order (`Debug`, then `Clone`). Every other reader of the type, here or in
+    /// another module, takes this answer instead of proving the underlying type again.
+    pub(in crate::typechecker) fn settle_newtype_derives(&mut self, declarations: &[Spanned<Declaration>]) {
+        for declaration in declarations {
+            let Declaration::Newtype(newtype) = &declaration.node else {
+                continue;
+            };
+            let Some(id) = self.symbols.lookup(&newtype.name) else {
+                continue;
+            };
+            let info = match self.symbols.get(id) {
+                Some(symbol) if symbol.span == declaration.span => match &symbol.kind {
+                    SymbolKind::Type(TypeInfo::Newtype(info)) if !info.is_rusttype => info,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let derives = [DeriveId::Debug, DeriveId::Clone]
+                .into_iter()
+                .filter(|derive| self.newtype_automatic_derive(&newtype.name, info, *derive, &mut Vec::new()))
+                .map(|derive| derives::as_str(derive).to_string())
+                .collect::<Vec<_>>();
+            if let Some(symbol) = self.symbols.get_mut(id)
+                && let SymbolKind::Type(TypeInfo::Newtype(info)) = &mut symbol.kind
+            {
+                for derive in &derives {
+                    if !info.builtin_derives.contains(derive) {
+                        info.builtin_derives.push(derive.clone());
+                    }
+                }
+                info.automatic_derives_listed = true;
+            }
+            if let Some(identity) = self.symbols.identity_of(id).cloned() {
+                self.type_info
+                    .declarations
+                    .newtype_automatic_derives
+                    .insert(identity, derives);
+            }
+        }
     }
 
     /// Return the stdlib surface type a type name refers to, unless a source declaration owns the spelling.
@@ -746,7 +780,7 @@ impl TypeChecker {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::typechecker) mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
@@ -762,44 +796,50 @@ mod tests {
     /// How many types the deepest nested type holds one inside the other.
     const DEPTH: usize = 40;
 
-    /// Checked Rust facts where `demo::Handle` and `others` more types implement Clone, and `demo::Open` doesn't.
-    /// `demo::Nested1` and up implement it when the type one level down does, which each of them requires twice.
-    fn clone_facts(others: usize) -> Result<Arc<LoafIndex>, Box<dyn std::error::Error>> {
-        let clone = "std::clone::Clone";
-        let nested = |level: usize| format!("demo::Nested{level}");
-        let implementations = (0..others)
-            .map(|index| (format!("demo::Other{index}"), None))
-            .chain([("demo::Handle".to_owned(), None), (nested(0), None)])
-            .chain((1..=DEPTH).map(|level| (nested(level), Some(nested(level - 1)))))
-            .map(|(self_type, held)| {
-                let bound = held.map(|self_type| RustTraitBound {
-                    self_type,
-                    path: clone.into(),
+    /// The trait that the recorded implementations supply.
+    const CLONE: &str = "std::clone::Clone";
+
+    /// An implementation of `path` for `self_type`, whose parameters `params` and `consts` declare, on the condition
+    /// that each of `bounds` implements the trait named beside it.
+    fn implementation(
+        path: &str,
+        self_type: &str,
+        params: &[&str],
+        consts: &[&str],
+        bounds: &[(&str, &str)],
+    ) -> RustImplTemplate {
+        let owned = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+        RustImplTemplate {
+            definition: None,
+            predicate_evidence: Some(RustImplPredicateEvidence {
+                static_types: Vec::new(),
+                native_predicates: Vec::new(),
+                native_reference: None,
+                self_regions: None,
+                complete: true,
+            }),
+            path: path.into(),
+            mutable_reference: false,
+            self_type: self_type.into(),
+            type_params: owned(params),
+            const_params: owned(consts),
+            type_arguments: Vec::new(),
+            bounds: bounds
+                .iter()
+                .map(|(self_type, path)| RustTraitBound {
+                    self_type: (*self_type).into(),
+                    path: (*path).into(),
                     type_arguments: Vec::new(),
                     associated_type_bindings: Vec::new(),
-                });
-                RustImplTemplate {
-                    definition: None,
-                    predicate_evidence: Some(RustImplPredicateEvidence {
-                        static_types: Vec::new(),
-                        native_predicates: Vec::new(),
-                        native_reference: None,
-                        self_regions: None,
-                        complete: true,
-                    }),
-                    path: clone.into(),
-                    mutable_reference: false,
-                    self_type,
-                    type_params: Vec::new(),
-                    const_params: Vec::new(),
-                    type_arguments: Vec::new(),
-                    bounds: [bound.clone(), bound].into_iter().flatten().collect(),
-                    associated_type_bindings: Vec::new(),
-                }
-                .into()
-            })
-            .collect();
-        let relation = RustItemKind::Trait(RustTraitInfo {
+                })
+                .collect(),
+            associated_type_bindings: Vec::new(),
+        }
+    }
+
+    /// The record of a trait with these implementations, which may not be all of them.
+    fn relation(implementations: Vec<RustImplTemplate>) -> RustItemKind {
+        RustItemKind::Trait(RustTraitInfo {
             implementation_templates_complete: false,
             is_auto_trait: None,
             compiler_provided: false,
@@ -807,19 +847,60 @@ mod tests {
             type_params: Vec::new(),
             bounds: Vec::new(),
             items: Vec::new(),
-            implementations,
+            implementations: implementations.into_iter().map(Into::into).collect(),
             derive_macro: None,
-        });
-        let nominals = ["demo::Handle".to_owned(), "demo::Open".to_owned()]
-            .into_iter()
-            .chain((0..=DEPTH).map(nested))
-            .map(|path| (path, RustItemKind::Type(RustTypeInfo::default())));
+        })
+    }
+
+    /// Checked Rust facts where `demo::Handle` and `others` more types implement Clone, and `demo::Open` doesn't.
+    /// `demo::NestedN` implements it when `demo::NestedN-1` does, a condition stated twice as for a generic field used
+    /// twice. The implementations without a name of their own cover `demo::Marked` through the trait it implements,
+    /// references, pairs and arrays, and `demo::Renamed` publishes `demo::inner::Original`. Of the primitives, only
+    /// `str` implements it.
+    pub(in crate::typechecker) fn clone_facts(others: usize) -> Result<Arc<LoafIndex>, Box<dyn std::error::Error>> {
+        let nested = |level: usize| format!("demo::Nested{level}");
+        let mut clones = (0..others)
+            .map(|index| implementation(CLONE, &format!("demo::Other{index}"), &[], &[], &[]))
+            .collect::<Vec<_>>();
+        clones.push(implementation(CLONE, "demo::Handle", &[], &[], &[]));
+        clones.push(implementation(CLONE, "demo::inner::Original", &[], &[], &[]));
+        clones.push(implementation(CLONE, &nested(0), &[], &[], &[]));
+        clones.extend((1..=DEPTH).map(|level| {
+            let held = nested(level - 1);
+            implementation(CLONE, &nested(level), &[], &[], &[(&held, CLONE), (&held, CLONE)])
+        }));
+        clones.push(implementation(CLONE, "T", &["T"], &[], &[("T", "demo::Mark")]));
+        clones.push(implementation(CLONE, "&T", &["T"], &[], &[]));
+        clones.push(implementation(
+            CLONE,
+            "(A, B)",
+            &["A", "B"],
+            &[],
+            &[("A", CLONE), ("B", CLONE)],
+        ));
+        clones.push(implementation(CLONE, "[T; N]", &["T"], &["N"], &[("T", CLONE)]));
+        clones.push(implementation(CLONE, "str", &[], &[], &[]));
+        let marks = vec![implementation("demo::Mark", "demo::Marked", &[], &[], &[])];
+        let nominals = [
+            "demo::Handle",
+            "demo::Open",
+            "demo::Marked",
+            "demo::Renamed",
+            "demo::inner::Original",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .chain((0..=DEPTH).map(nested))
+        .map(|path| (path, RustItemKind::Type(RustTypeInfo::default())));
         let items = nominals
-            .chain([(clone.to_owned(), relation)])
+            .chain([
+                (CLONE.to_owned(), relation(clones)),
+                ("demo::Mark".to_owned(), relation(marks)),
+            ])
             .map(|(path, kind)| {
                 let item = RustItemMetadata {
                     canonical_path: path.clone(),
-                    definition_path: None,
+                    definition_path: (path == "demo::Renamed").then(|| "demo::inner::Original".to_owned()),
                     visibility: RustVisibility::Public,
                     kind,
                 };
@@ -831,33 +912,69 @@ mod tests {
         Ok(Arc::new(loaves))
     }
 
-    /// A proof reads the type's own Clone implementation, however many other types implement Clone. Only a type
-    /// without a proof is compared with every implementation, because any of them could be the one it needs. A nested
-    /// type's proof settles each type it holds once, or its 40 levels would take 2^40 steps.
+    /// The Clone support of a Rust type, and the names of the records that the answer read.
+    fn ask(loaves: &Arc<LoafIndex>, ty: &ResolvedType) -> (DeriveSupport, Vec<Vec<String>>) {
+        let mut checker = TypeChecker::new();
+        checker.set_loaves(Arc::clone(loaves));
+        let support = checker.native_derive_support(ty, DeriveId::Clone);
+        let mut reads = Vec::new();
+        checker.native_queries.rust_record_reads.borrow().project(&mut reads);
+        (support, reads)
+    }
+
+    /// A proof reads a handful of implementations, however many other types implement Clone, and so does the answer
+    /// for a type without a proof: an implementation for another named type can't be the one it needs. A nested type's
+    /// proof settles each type it holds once, or its 40 levels would take 2^40 steps.
     #[test]
     fn a_native_clone_proof_reads_only_the_types_own_implementation() -> Result<(), Box<dyn std::error::Error>> {
-        let mut proved = Vec::new();
+        let mut read = Vec::new();
         for others in [10, 20] {
             let loaves = clone_facts(others)?;
-            let ask = |name: &str| {
-                let mut checker = TypeChecker::new();
-                checker.set_loaves(Arc::clone(&loaves));
-                let support = checker.native_derive_support(&ResolvedType::RustPath(name.into()), DeriveId::Clone);
-                let mut reads = Vec::new();
-                checker.native_queries.rust_record_reads.borrow().project(&mut reads);
-                (support, reads)
-            };
-            let (support, reads) = ask("demo::Handle");
+            let ask = |name: &str| ask(&loaves, &ResolvedType::RustPath(name.into()));
+            let (support, handle) = ask("demo::Handle");
             assert_eq!(support, DeriveSupport::Supported);
-            assert!(reads.len() <= 2, "{reads:?}");
-            let (support, nested_reads) = ask(&format!("demo::Nested{DEPTH}"));
+            assert!(handle.len() <= 2, "{handle:?}");
+            let (support, nested) = ask(&format!("demo::Nested{DEPTH}"));
             assert_eq!(support, DeriveSupport::Supported);
-            proved.push((reads, nested_reads));
-            let (support, reads) = ask("demo::Open");
+            let (support, open) = ask("demo::Open");
             assert_eq!(support, DeriveSupport::Unknown);
-            assert!(reads.len() > others, "{reads:?}");
+            assert!(open.len() <= 3, "{open:?}");
+            read.push([handle, nested, open]);
         }
-        assert_eq!(proved[0], proved[1]);
+        assert_eq!(read[0], read[1]);
+        Ok(())
+    }
+
+    /// An implementation that doesn't spell the type's own name still proves it: a blanket one, one on a reference, a
+    /// tuple or an array, and one of a type that is reached through a re-export under another name. The same shapes
+    /// over a type without a Clone implementation stay unproved.
+    #[test]
+    fn an_implementation_under_another_name_proves_clone() -> Result<(), Box<dyn std::error::Error>> {
+        let loaves = clone_facts(3)?;
+        let native = |path: &str| ResolvedType::RustPath(path.into());
+        let pair = |second: &str| ResolvedType::Tuple(vec![native("demo::Handle"), native(second)]);
+        for (closed, open) in [
+            (native("demo::Marked"), native("demo::Open")),
+            (native("demo::Renamed"), native("demo::Open")),
+            (native("[demo::Handle; 2]"), native("[demo::Open; 2]")),
+            (pair("demo::Renamed"), pair("demo::Open")),
+        ] {
+            assert_eq!(ask(&loaves, &closed).0, DeriveSupport::Supported, "{closed:?}");
+            assert_eq!(ask(&loaves, &open).0, DeriveSupport::Unknown, "{open:?}");
+        }
+        // A reference needs nothing of the type that it names.
+        let reference = ResolvedType::Ref(Box::new(native("demo::Open")));
+        assert_eq!(ask(&loaves, &reference).0, DeriveSupport::Supported);
+        Ok(())
+    }
+
+    /// A primitive is proved by an implementation that names it, beside those that name a declared type.
+    #[test]
+    fn a_primitive_is_proved_by_the_implementation_that_names_it() -> Result<(), Box<dyn std::error::Error>> {
+        let loaves = clone_facts(3)?;
+        let primitive = |name: &str| ask(&loaves, &ResolvedType::RustPath(name.into())).0;
+        assert_eq!(primitive("str"), DeriveSupport::Supported);
+        assert_eq!(primitive("char"), DeriveSupport::Unknown);
         Ok(())
     }
 }

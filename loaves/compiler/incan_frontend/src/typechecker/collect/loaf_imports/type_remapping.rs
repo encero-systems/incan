@@ -62,7 +62,10 @@ impl TypeChecker {
         for (public_name, local_names) in local_names_by_public_export {
             if let Some(identity) = self.public_library_nominal_type_identity(library, manifest, &public_name) {
                 for local_name in &local_names {
-                    self.install_type_identity(local_name, &identity);
+                    if !self.public_library_type_identities.holds(local_name, &identity) {
+                        self.public_library_type_identities
+                            .insert(local_name.clone(), identity.clone());
+                    }
                 }
             }
             if let Some(local_name) = local_names.into_iter().next() {
@@ -94,23 +97,13 @@ impl TypeChecker {
         let table = self.public_library_type_identities.revision();
         if !self.registered_libraries.holds_canonical_types(library, &table) {
             for entry in &prepared.entries {
-                self.install_type_identity(&entry.canonical_name, &entry.identity);
+                self.install_library_type(library, &entry.canonical_name, &entry.identity);
             }
             let table = self.public_library_type_identities.revision();
             self.registered_libraries.installed_canonical_types(library, table);
         }
         let foreign = self.public_library_foreign_type_remapping(library, record);
         ImportRemapping::compiled(Arc::clone(&prepared.spellings), foreign)
-    }
-
-    /// Bind a type name to its published identity. An insertion makes each reader of the table read the name again, so
-    /// only a row that differs is written.
-    fn install_type_identity(&mut self, name: &str, identity: &PublicLibraryTypeIdentity) {
-        let current = self.public_library_type_identities.get(name);
-        if !current.is_some_and(|current| current.is_same_row(identity)) {
-            self.public_library_type_identities
-                .insert(name.to_owned(), identity.clone());
-        }
     }
 
     /// One compiled library's nominal public types, read once from its install record for the fresh checkers of one
@@ -226,7 +219,7 @@ impl TypeChecker {
             return Arc::clone(remapping);
         }
         let prepared = self.prepared_foreign_remapping(library, record);
-        self.install_prepared_foreign_remapping(&prepared);
+        self.install_prepared_foreign_remapping(library, &prepared);
         self.foreign_pub_type_remappings
             .insert(library.to_string(), Arc::clone(&prepared.remapping));
         Arc::clone(&prepared.remapping)
@@ -266,7 +259,7 @@ impl TypeChecker {
             builder.build_foreign_remapping(library, record);
         let mut replacing_identities = HashMap::new();
         let mut preserving_identities = HashMap::new();
-        for (name, identity) in &builder.public_library_type_identities {
+        for (name, identity) in builder.public_library_type_identities.iter() {
             if preserving_identity_keys.contains(name) {
                 preserving_identities.insert(name.clone(), identity.clone());
             } else {
@@ -295,18 +288,16 @@ impl TypeChecker {
     /// Replay one prepared compiled dependency under the receiving checker's existing collision rules.
     fn install_prepared_foreign_remapping(
         &mut self,
+        library: &str,
         prepared: &crate::typechecker::dependency_interface::PreparedForeignRemapping,
     ) {
-        self.public_library_type_identities.extend(
-            prepared
-                .replacing_identities
-                .iter()
-                .map(|(name, identity)| (name.clone(), identity.clone())),
-        );
+        for (name, identity) in prepared.replacing_identities.iter() {
+            self.install_library_type(library, name, identity);
+        }
         for (name, identity) in prepared.preserving_identities.iter() {
-            self.public_library_type_identities
-                .entry(name.clone())
-                .or_insert_with(|| identity.clone());
+            if !self.public_library_type_identities.contains_key(name) {
+                self.install_library_type(library, name, identity);
+            }
         }
         for (name, values) in prepared.appending_types.iter() {
             self.transitive_type_entry(name.clone())
@@ -508,10 +499,8 @@ impl TypeChecker {
                 selected_provider: selected_provider.clone(),
             };
             if reexported {
-                if let std::collections::hash_map::Entry::Vacant(vacant) =
-                    self.public_library_type_identities.entry(qualified.clone())
-                {
-                    vacant.insert(identity);
+                if !self.public_library_type_identities.contains_key(&qualified) {
+                    self.public_library_type_identities.insert(qualified.clone(), identity);
                     preserving_keys.insert(qualified.clone());
                 }
             } else {

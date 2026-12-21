@@ -105,7 +105,7 @@ impl ProducerAttempt {
             origin,
             channel: directory.join(format!("engine-producers-{}.jsonl", std::process::id())),
             producer: actor.to_owned(),
-            address: format!("{family}\t{identity}\t{detail}"),
+            address: shortened(format!("{family}\t{identity}\t{detail}")),
         };
         attempt.event("producer_attempt", "entered");
         Some(attempt)
@@ -147,6 +147,20 @@ impl ProducerAttempt {
             append(&self.channel, &line);
         }
     }
+}
+
+/// The text itself when it fits `MAX_TEXT` bytes. A longer text keeps its start, cut at a character, and ends with a
+/// note of how many bytes it had, as the platform's trace shortens a key; the whole fits the bound.
+fn shortened(text: String) -> String {
+    if text.len() <= MAX_TEXT {
+        return text;
+    }
+    let note = format!(" ... [shortened from {} bytes]", text.len());
+    let mut end = MAX_TEXT - note.len();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{note}", &text[..end])
 }
 
 /// Validate and encode a span as the platform's bounded wire record, newline included.
@@ -263,6 +277,15 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&directory);
         Ok(())
+    }
+
+    #[test]
+    fn an_address_over_the_bound_is_shortened_with_a_note() {
+        let address = super::shortened(format!("plan-function\tpub::app::main\t{}", "é".repeat(3000)));
+        assert!(address.len() <= super::MAX_TEXT, "{} bytes", address.len());
+        assert!(address.starts_with("plan-function\tpub::app::main\té"), "{address}");
+        assert!(address.ends_with(" ... [shortened from 6029 bytes]"), "{address}");
+        assert_eq!(super::shortened("short".to_owned()), "short");
     }
 
     #[test]

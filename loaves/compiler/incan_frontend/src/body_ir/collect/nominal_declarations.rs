@@ -504,7 +504,11 @@ pub(super) fn collect_plain_newtype(
             .map(|constraint| super::super::newtype_constraints::checked_predicate(constraint, float))
             .collect()
     });
-    let mut derives = facts.automatic_derives.clone();
+    let mut derives = type_info
+        .declarations
+        .newtype_automatic_derives
+        .get(&canonical)?
+        .clone();
     if matches!(
         underlying,
         IncanType::Primitive(IncanPrimitiveType::Int | IncanPrimitiveType::Float | IncanPrimitiveType::Bool)

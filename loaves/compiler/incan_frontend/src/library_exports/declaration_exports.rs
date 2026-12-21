@@ -333,6 +333,7 @@ pub(super) fn checked_newtype_export(
         stored_borrows: info.stored_borrows.clone(),
         builtin_derives: sorted_vec(info.builtin_derives.clone()),
         derive_list_complete: info.derive_list_complete,
+        automatic_derives_listed: info.automatic_derives_listed,
         is_rusttype: *is_rusttype,
         underlying: underlying.clone(),
         checked_constructor: checker.validated_newtype_ctor_name(&newtype_decl.name, info),

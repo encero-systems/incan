@@ -129,7 +129,7 @@ pub struct DeclarationArtifacts {
     /// Declaration spans of functions that apply exported attribute macros through their decorators, with each
     /// application in written order. The providing Loaf's facts select the macro; the written arguments are kept.
     pub native_attribute_applications: HashMap<crate::ast::Span, Vec<incan_semantics_core::body_ir::NativeAttribute>>,
-    /// Canonical explicit native derives selected for newtypes; automatic derives remain construction facts.
+    /// Canonical explicit native derives selected for newtypes; the automatic ones are in `newtype_automatic_derives`.
     pub body_ir_newtype_derives: HashMap<String, Vec<String>>,
     /// The same native derive selection for source classes, whose automatic derives match a model's.
     pub class_derives: HashMap<String, Vec<String>>,
@@ -169,6 +169,12 @@ pub struct DeclarationArtifacts {
     /// elsewhere can never answer. Lowering consumes this snapshot instead of rediscovering newtypes from
     /// tuple-struct shape or raw decorators.
     pub newtype_construction: BTreeMap<CanonicalSymbolId, NewtypeConstructionInfo>,
+    /// Derives lowering adds to this module's own newtypes, beyond `Copy` for a `Copy` underlying type: `Debug` unless
+    /// the underlying type is known to lack it, and `Clone` when the underlying type implements it (#1754).
+    ///
+    /// The checker's derive relation decides both, so a newtype implements what the checker says it does. Only the
+    /// module that emits the declaration reads them, so a newtype of another module has none here.
+    pub newtype_automatic_derives: BTreeMap<CanonicalSymbolId, Vec<String>>,
     /// Module-local function declarations keyed by source name after annotation resolution.
     ///
     /// Lowering consumes this instead of re-lowering raw AST annotations so aliases such as `type Expr = Union[...]`

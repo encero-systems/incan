@@ -26,6 +26,8 @@ use incan_frontend::{diagnostics, typechecker};
 use incan_lang::lang::standard_packages::StandardPackageNamespacePolicy;
 use incan_semantics_core::SymbolOrigin;
 
+#[cfg(test)]
+mod collection_tests;
 pub(crate) mod receiver_inheritance;
 use receiver_inheritance::SourceReceivers;
 
@@ -445,14 +447,15 @@ impl CheckContext<'_> {
         // Parser warnings were already rendered at parse time; collect them here so both warning classes reach
         // machine-readable reports from one deterministic sweep.
         products.warnings.extend(parser_warning_diagnostics(module));
+        // The members of an import cycle read each other's interfaces, so those come before the first member's check.
+        if !self.cycle_peers[idx].is_empty() && products.dependency_interfaces[idx].is_none() {
+            self.build_component_interfaces(products, idx, dep_indexes, &deps_for_module);
+        }
         let checked = self.checked_module(products, idx, dep_indexes, &deps_for_module, visit, retained.is_some());
         match checked {
             Ok((checker, interface, warnings)) => {
                 if let Some(interface) = interface {
                     products.dependency_interfaces[idx] = Some(interface);
-                }
-                if products.dependency_interfaces[idx].is_none() {
-                    self.build_component_interfaces(products, idx, dep_indexes, &deps_for_module);
                 }
                 visit(module, &checker, products.dependency_interfaces[idx].as_deref());
                 let mut input_checks = checker.callable_input_checks();
@@ -475,6 +478,11 @@ impl CheckContext<'_> {
                 products.namespace_bodies.push(None);
             }
             Err(errs) => {
+                // A module with errors still declares what its readers import. Without an interface, each of them would
+                // collect every module it depends on from source.
+                if products.dependency_interfaces[idx].is_none() {
+                    self.build_component_interfaces(products, idx, dep_indexes, &deps_for_module);
+                }
                 products.type_infos.push(Arc::default());
                 products.namespace_bodies.push(None);
                 products.diagnostics.extend(errs.into_iter().map(|error| CliDiagnostic {

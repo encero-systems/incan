@@ -74,7 +74,7 @@ impl SymbolTable {
     pub(crate) fn detach_candidate_allocations(&mut self, mark: CandidateAllocationMark) -> CandidateAllocations {
         debug_assert_eq!(self.current_scope, mark.enclosing_scope);
         let scopes = self.scopes.split_off(mark.scope_start);
-        let symbols = self.symbols.split_off(mark.symbol_start);
+        let symbols = self.take_symbols_from(mark.symbol_start);
         debug_assert!(symbols.iter().all(|symbol| symbol.scope >= mark.scope_start));
         let metadata = (mark.symbol_start..mark.symbol_start + symbols.len())
             .map(|id| CandidateSymbol {
@@ -105,7 +105,9 @@ impl SymbolTable {
     pub(crate) fn publish_candidate_allocations(&mut self, candidate: CandidateAllocations) {
         let start = self.symbols.len();
         self.scopes.extend(candidate.scopes);
-        self.symbols.extend(candidate.symbols);
+        for symbol in candidate.symbols {
+            self.push_symbol(symbol);
+        }
         self.binding_collisions.extend(candidate.collisions);
         for (id, symbol) in candidate.writes {
             self.note_candidate_symbol_write(id);

@@ -34,6 +34,7 @@ mod definitions;
 mod lookup;
 mod record_identities;
 mod resolved_types;
+mod rust_items;
 mod symbol_kinds;
 pub(crate) use lookup::names_nominal;
 pub(crate) use symbol_kinds::render_callable_parameters;
@@ -349,6 +350,7 @@ pub struct SymbolTable {
     /// Module type spellings whose shadowing can change a nominal or alias contribution.
     nominal_binding_names: HashSet<String>,
     symbols: Vec<Symbol>,
+    rust_items: rust_items::RustItems,
     scopes: Vec<Scope>,
     current_scope: usize,
     current_scope_binding_transaction: Option<BindingTransaction>,

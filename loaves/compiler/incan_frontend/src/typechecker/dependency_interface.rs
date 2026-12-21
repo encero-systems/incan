@@ -283,7 +283,8 @@ pub struct ModuleDependencyInterface {
     transitive_public_traits: Arc<HashMap<String, Vec<TransitiveLayout<TraitInfo>>>>,
     /// Compiled libraries whose semantic interfaces provider signatures reference.
     compiled_libraries: Arc<[String]>,
-    /// Checked identities for compiled-library types referenced by provider signatures.
+    /// Checked identities for compiled-library types referenced by provider signatures, other than those that the
+    /// provider's own dependencies or a library in [`Self::compiled_libraries`] supply.
     public_library_type_identities: Arc<HashMap<String, PublicLibraryTypeIdentity>>,
     /// Historical provider symbols retained in declaration order for checker-wide semantic scans.
     symbol_rows: Arc<[(Symbol, Option<CanonicalSymbolId>)]>,
@@ -428,7 +429,7 @@ impl TypeChecker {
                 "transitive_public_traits",
                 &built_table(&self.transitive_pub_traits, self),
             ),
-            map_table("public_library_type_identities", &*self.public_library_type_identities),
+            map_table("public_library_type_identities", &**self.public_library_type_identities),
             DependencyInterfaceTableSnapshot {
                 name: "symbol_rows",
                 entries: self
@@ -534,11 +535,7 @@ impl TypeChecker {
                     layouts,
                     symbol_range: start..self.symbols.all_symbols().len(),
                     compiled_libraries,
-                    public_library_type_identities: self
-                        .public_library_type_identities
-                        .iter()
-                        .map(|(name, identity)| (name.clone(), identity.clone()))
-                        .collect(),
+                    public_library_type_identities: self.public_library_type_identities.published(),
                 });
             }
         }
@@ -615,14 +612,9 @@ impl TypeChecker {
             None => {
                 let mut libraries = self.cached_pub_libraries.keys().cloned().collect::<Vec<_>>();
                 libraries.sort();
-                let identities = self
-                    .public_library_type_identities
-                    .iter()
-                    .map(|(name, identity)| (name.clone(), identity.clone()))
-                    .collect();
                 (
                     libraries,
-                    identities,
+                    self.public_library_type_identities.published(),
                     provider_layouts(&direct_member_symbols, &direct_member_identities),
                 )
             }
@@ -883,12 +875,10 @@ impl TypeChecker {
         for library in interface.compiled_libraries.iter() {
             self.cache_transitive_pub_export_semantics(library);
         }
-        self.public_library_type_identities.extend(
-            interface
-                .public_library_type_identities
-                .iter()
-                .map(|(name, identity)| (name.clone(), identity.clone())),
-        );
+        for (name, identity) in interface.public_library_type_identities.iter() {
+            self.public_library_type_identities
+                .install(name.clone(), identity.clone());
+        }
     }
 
     /// Install selected interfaces without collecting any provider declaration from source again.
