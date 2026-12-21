@@ -1,8 +1,8 @@
 //! Resolve module call spellings once, then check the selected declaration or value.
 
 use super::{
-    CallableParam, CanonicalSymbolId, Expr, IdentKind, PublicModuleConstructorContext, ResolvedCallSite, ResolvedType,
-    RustItemInfo, RustItemKind, Span, Spanned, SurfaceTypeId, SymbolKind, TypeChecker, TypeInfo,
+    CallableParam, CanonicalSymbolId, Expr, PublicModuleConstructorContext, ResolvedCallSite, ResolvedType,
+    RustItemInfo, RustItemKind, Spanned, SurfaceTypeId, SymbolKind, TypeChecker, TypeInfo,
     canonical_public_library_type_name, errors, surface_types,
 };
 use crate::typechecker::ResolvedNamespaceMemberKind;

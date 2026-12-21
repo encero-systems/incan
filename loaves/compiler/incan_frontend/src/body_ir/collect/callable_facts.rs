@@ -1,9 +1,8 @@
 //! Function default sources, published callable returns and defaults, and local function declarations.
 
 use super::{
-    CanonicalSymbolId, FunctionDefaultSource, FunctionDefaultSources, HashMap, HashSet, IncanType,
-    LocalFunctionDeclarations, SemanticSourceTargetKind, TypeCheckInfo, ast, bir,
-    is_direct_replacement_checked_newtype,
+    CanonicalSymbolId, FunctionDefaultSource, FunctionDefaultSources, HashSet, IncanType, LocalFunctionDeclarations,
+    SemanticSourceTargetKind, TypeCheckInfo, ast, bir, is_direct_replacement_checked_newtype,
 };
 
 /// The key under which a method's parameter defaults are recorded beside the function and constructor ones. A type
