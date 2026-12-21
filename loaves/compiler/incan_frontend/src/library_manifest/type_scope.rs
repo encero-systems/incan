@@ -56,7 +56,6 @@ pub fn module_type_scopes(
             .collect::<Vec<_>>()
     };
     let mut routes = NominalRoutes::new(api, package);
-    let canonical = graph.indexed_public_identities();
     api.modules
         .iter()
         .map(|module| {
@@ -66,10 +65,10 @@ pub fn module_type_scopes(
                 let Some((declaring, declared)) = routes.resolve(&module.module_path, spelling) else {
                     continue;
                 };
-                let published = canonical(&public_path(declaring, declared));
+                let published = graph.canonical_for_public_path(&public_path(declaring, declared));
                 let scoped = !is_package_root_module(declaring)
                     && published.is_some()
-                    && canonical(&public_path(&[], spelling)) != published;
+                    && graph.canonical_for_public_path(&public_path(&[], spelling)) != published;
                 names.insert(
                     spelling.to_owned(),
                     DeclaredType {

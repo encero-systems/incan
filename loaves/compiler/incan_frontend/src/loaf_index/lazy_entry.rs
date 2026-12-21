@@ -411,9 +411,8 @@ impl IndexedLoaf {
         if root != "rust" || alias.projected_function.is_some() || alias.projected_type.is_some() {
             return Ok(None);
         }
-        let mut roots = record.identity_graph.exports.iter().filter(|entry| {
-            matches!(entry.public_path.as_slice(), [package, member] if package == &self.name && member == name)
-        });
+        let public_path = [self.name.clone(), name.to_owned()];
+        let mut roots = record.identity_graph.entries_at_public_path(&public_path);
         let (Some(identity), None) = (roots.next(), roots.next()) else {
             return Ok(None);
         };

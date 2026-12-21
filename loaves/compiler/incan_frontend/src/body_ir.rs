@@ -647,6 +647,7 @@ mod canonical_rebinding;
 mod carrier_projection;
 mod collect;
 mod collection_context;
+mod context_declarations;
 mod context_modules;
 mod decorated_bindings;
 pub(crate) use decorated_bindings::{DecoratorApplication, replacement_storage, wrapper as decorated_wrapper};

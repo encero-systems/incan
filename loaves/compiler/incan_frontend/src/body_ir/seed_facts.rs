@@ -33,7 +33,13 @@ impl<'a> DependencySeedIndex<'a> {
 
     /// Share the loaded declaration indexes across every source component and worker in this unit.
     pub(super) fn facts(&self) -> &SeedFacts<'a> {
-        self.facts.get_or_init(|| SeedFacts::index(self.modules.iter()))
+        self.facts.get_or_init(|| {
+            let mut facts = SeedFacts::index(self.modules);
+            for module in self.modules {
+                facts.declarations.add_module(module);
+            }
+            facts
+        })
     }
 }
 
@@ -102,6 +108,8 @@ pub(super) struct SeedFacts<'a> {
     methods: HashMap<&'a CanonicalSymbolId, Vec<MethodReturn<'a>>>,
     runtime_conflicts: bool,
     published_methods: HashMap<&'a CanonicalSymbolId, Vec<super::published_methods::BorrowedMethod<'a>>>,
+    /// The declarations that settling a module's types reads by identity. Only the shared loaded roster fills it.
+    pub(super) declarations: super::context_declarations::DeclarationTable<'a>,
 }
 
 impl<'a> SeedFacts<'a> {

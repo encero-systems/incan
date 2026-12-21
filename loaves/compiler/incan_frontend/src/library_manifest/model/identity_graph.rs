@@ -1,7 +1,7 @@
 //! The library identity graph, export identities, canonical identity exports, and the Rust ABI record.
 
 use super::{
-    CanonicalSymbolId, CheckedApiMetadataPackage, CheckedNamedExport, Deserialize, HirSourceSpan,
+    CanonicalSymbolId, CheckedApiMetadataPackage, CheckedNamedExport, Deserialize, ExportIdentities, HirSourceSpan,
     LibraryContractMetadata, LibraryManifestError, PartialTargetKindExport, RUST_ABI_SCHEMA_VERSION, RustItemMetadata,
     SemanticSourceTargetKind, Serialize, SymbolNamespace, SymbolOrigin, export_identity_from_checked,
 };
@@ -28,14 +28,14 @@ pub struct LibraryIdentityGraph {
     pub schema_version: u32,
     /// Public export entries keyed by public spelling, semantic source path, and projection metadata.
     #[serde(default)]
-    pub exports: Vec<ExportIdentity>,
+    pub exports: ExportIdentities,
 }
 
 impl Default for LibraryIdentityGraph {
     fn default() -> Self {
         Self {
             schema_version: LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION,
-            exports: Vec::new(),
+            exports: ExportIdentities::default(),
         }
     }
 }
@@ -48,7 +48,8 @@ impl LibraryIdentityGraph {
             exports: exports
                 .iter()
                 .map(|export| export_identity_from_checked(package_name, export))
-                .collect(),
+                .collect::<Vec<_>>()
+                .into(),
         };
         graph.sort_and_deduplicate();
         graph
@@ -135,14 +136,22 @@ impl LibraryIdentityGraph {
         self.exports.is_empty()
     }
 
+    /// The entries that publish this canonical declaration, at whichever public paths.
+    pub(crate) fn entries_for_declaration<'a>(
+        &'a self,
+        canonical: &CanonicalSymbolId,
+    ) -> impl Iterator<Item = &'a ExportIdentity> {
+        self.exports.of_declaration(canonical)
+    }
+
+    /// The entries published at one exact package-visible path.
+    pub(crate) fn entries_at_public_path(&self, public_path: &[String]) -> impl Iterator<Item = &ExportIdentity> {
+        self.exports.at_path(public_path)
+    }
+
     /// Whether the graph publishes this canonical declaration through any of its public paths.
     pub(crate) fn publishes(&self, canonical: &CanonicalSymbolId) -> bool {
-        self.exports.iter().any(|export| {
-            export
-                .canonical
-                .as_ref()
-                .is_some_and(|identity| identity.represents(canonical))
-        })
+        self.exports.of_declaration(canonical).next().is_some()
     }
 
     /// Resolve a retained type to the provider's current declaration. Module-level nominals have a stable identity
@@ -159,7 +168,7 @@ impl LibraryIdentityGraph {
         );
         let mut candidates = self
             .exports
-            .iter()
+            .declared_as(&recorded.declaration_name)
             .filter_map(|export| export.canonical.as_ref())
             .filter(|identity| {
                 if position_independent {
@@ -179,13 +188,7 @@ impl LibraryIdentityGraph {
     ) -> Result<Option<&DeclarationSignature>, ()> {
         let mut signatures = self
             .exports
-            .iter()
-            .filter(|export| {
-                export
-                    .canonical
-                    .as_ref()
-                    .is_some_and(|identity| identity.represents(canonical))
-            })
+            .of_declaration(canonical)
             .filter_map(|export| export.source_signature.as_ref());
         let Some(selected) = signatures.next() else {
             return Ok(None);
@@ -200,7 +203,7 @@ impl LibraryIdentityGraph {
     /// The shortest public path of a nominal type, breaking ties by the path's spelling.
     pub(crate) fn public_nominal(&self, canonical: &CanonicalSymbolId) -> Option<&ExportIdentity> {
         self.exports
-            .iter()
+            .of_declaration(canonical)
             .filter(|export| {
                 matches!(
                     export.kind,
@@ -208,10 +211,7 @@ impl LibraryIdentityGraph {
                         | ExportIdentityKind::Class
                         | ExportIdentityKind::Enum
                         | ExportIdentityKind::Newtype
-                ) && export
-                    .canonical
-                    .as_ref()
-                    .is_some_and(|identity| identity.represents(canonical))
+                )
             })
             .min_by(|left, right| {
                 left.public_path
@@ -224,18 +224,14 @@ impl LibraryIdentityGraph {
     /// Return the first identity entry for a public export name, which represents the shared projection for overload
     /// sets.
     pub fn entry_for_public_name(&self, name: &str) -> Option<&ExportIdentity> {
-        self.exports
-            .iter()
-            .find(|entry| entry.public_path.len() == 2 && entry.public_name == name)
+        self.exports.at_root(name).next()
     }
 
     /// Return every canonical overload identity published for one public function spelling, in declaration order.
     pub fn function_identities_for_public_name(&self, name: &str) -> Vec<Option<CanonicalSymbolId>> {
         self.exports
-            .iter()
-            .filter(|entry| {
-                entry.public_path.len() == 2 && entry.public_name == name && entry.kind == ExportIdentityKind::Function
-            })
+            .at_root(name)
+            .filter(|entry| entry.kind == ExportIdentityKind::Function)
             .map(|entry| entry.canonical.as_ref().and_then(CanonicalIdentityExport::hydrate))
             .collect()
     }
@@ -245,25 +241,12 @@ impl LibraryIdentityGraph {
     /// Multiple distinct identities are ambiguous and therefore produce no aggregate identity. Overload consumers
     /// use [`Self::function_identities_for_public_name`] instead.
     pub fn canonical_for_public_name(&self, name: &str) -> Option<CanonicalSymbolId> {
-        unique_canonical_identity(
-            self.exports
-                .iter()
-                .filter(|entry| entry.public_path.len() == 2 && entry.public_name == name),
-        )
+        unique_canonical_identity(self.exports.at_root(name))
     }
 
     /// Return the one canonical identity published at one exact package-visible path.
     pub fn canonical_for_public_path(&self, public_path: &[String]) -> Option<CanonicalSymbolId> {
-        unique_canonical_identity(self.exports.iter().filter(|entry| entry.public_path == public_path))
-    }
-
-    /// Index exact public paths for a batch of lookups, keeping the same ambiguity rule as a single graph query.
-    pub(crate) fn indexed_public_identities(&self) -> impl Fn(&[String]) -> Option<CanonicalSymbolId> + '_ {
-        let mut paths = std::collections::BTreeMap::<&[String], Vec<&ExportIdentity>>::new();
-        for entry in &self.exports {
-            paths.entry(&entry.public_path).or_default().push(entry);
-        }
-        move |path| unique_canonical_identity(paths.get(path)?.iter().copied())
+        unique_canonical_identity(self.exports.at_path(public_path))
     }
 
     /// Retain identities from the declaration source the checked namespace selected. A module's own member can
@@ -276,11 +259,11 @@ impl LibraryIdentityGraph {
     ) -> Vec<Option<CanonicalSymbolId>> {
         let exact_source = self
             .exports
-            .iter()
-            .any(|entry| entry.public_path == public_path && entry.source_path == source_path);
+            .at_path(public_path)
+            .any(|entry| entry.source_path == source_path);
         self.exports
-            .iter()
-            .filter(|entry| entry.public_path == public_path && (!exact_source || entry.source_path == source_path))
+            .at_path(public_path)
+            .filter(|entry| !exact_source || entry.source_path == source_path)
             .map(|entry| entry.canonical.as_ref().and_then(CanonicalIdentityExport::hydrate))
             .collect()
     }
@@ -288,34 +271,16 @@ impl LibraryIdentityGraph {
     /// Every distinct function identity published from one declaring source path, in graph order, whichever public
     /// paths expose it: the identities a consumer's call to that function can select.
     pub fn function_identities_for_source_path(&self, source_path: &[String]) -> Vec<CanonicalSymbolId> {
-        let mut identities = Vec::new();
-        for identity in self
-            .exports
-            .iter()
-            .filter(|entry| entry.source_path == source_path && entry.kind == ExportIdentityKind::Function)
-            .filter_map(|entry| entry.canonical.as_ref()?.hydrate())
-        {
-            if !identities.contains(&identity) {
-                identities.push(identity);
-            }
-        }
-        identities
+        distinct_canonical_identities(
+            self.exports
+                .from_source(source_path)
+                .filter(|entry| entry.kind == ExportIdentityKind::Function),
+        )
     }
 
     /// Return every canonical identity published at one exact package-visible path, in graph order.
     pub fn canonicals_at_public_path(&self, public_path: &[String]) -> Vec<CanonicalSymbolId> {
-        let mut canonicals = Vec::new();
-        for canonical in self
-            .exports
-            .iter()
-            .filter(|entry| entry.public_path == public_path)
-            .filter_map(|entry| entry.canonical.as_ref()?.hydrate())
-        {
-            if !canonicals.contains(&canonical) {
-                canonicals.push(canonical);
-            }
-        }
-        canonicals
+        distinct_canonical_identities(self.exports.at_path(public_path))
     }
 
     /// Return the source path of the declaration `canonical` identifies, as the declaration's direct entry publishes
@@ -326,7 +291,7 @@ impl LibraryIdentityGraph {
     /// `source_path` names the hop it forwards through. Only a direct entry's `source_path` is the declaration's own.
     pub fn declaration_source_path(&self, canonical: &CanonicalSymbolId) -> Option<&[String]> {
         self.exports
-            .iter()
+            .declared_as(&canonical.declaration_name)
             .find(|entry| {
                 entry.projection == ExportIdentityProjection::Direct
                     && entry
@@ -336,6 +301,17 @@ impl LibraryIdentityGraph {
             })
             .map(|entry| entry.source_path.as_slice())
     }
+}
+
+/// Hydrate each distinct canonical identity of `entries` once, in their order.
+fn distinct_canonical_identities<'a>(entries: impl Iterator<Item = &'a ExportIdentity>) -> Vec<CanonicalSymbolId> {
+    let mut identities = Vec::new();
+    for identity in entries.filter_map(|entry| entry.canonical.as_ref()?.hydrate()) {
+        if !identities.contains(&identity) {
+            identities.push(identity);
+        }
+    }
+    identities
 }
 
 /// Return one unambiguous canonical export while hydrating only the identity that escapes the graph.
@@ -359,7 +335,7 @@ pub(super) fn default_identity_graph_schema_version() -> u32 {
 pub(super) fn legacy_library_identity_graph() -> LibraryIdentityGraph {
     LibraryIdentityGraph {
         schema_version: LEGACY_LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION,
-        exports: Vec::new(),
+        exports: ExportIdentities::default(),
     }
 }
 
@@ -749,9 +725,9 @@ mod tests {
             canonical: Some(canonical.clone()),
             source_signature: None,
         };
-        let graph = LibraryIdentityGraph {
+        let mut graph = LibraryIdentityGraph {
             schema_version: LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION,
-            exports: vec![direct],
+            exports: vec![direct.clone()].into(),
         };
         let hydrated = canonical.hydrate().ok_or("canonical identity did not hydrate")?;
 
@@ -762,9 +738,41 @@ mod tests {
             Some(["records".to_string(), "load".to_string()].as_slice())
         );
 
-        let mut scoped = hydrated;
+        let mut scoped = hydrated.clone();
         scoped.scope_discriminant = Some(incan_semantics_core::ScopeDiscriminant(1));
         assert!(!canonical.represents(&scoped));
+
+        // Rows added after a lookup take part in the next one, and rows with one key stay in graph order.
+        let facade = ExportIdentity {
+            public_path: vec!["pkg".to_string(), "api".to_string(), "load".to_string()],
+            source_path: vec!["api".to_string(), "load".to_string()],
+            projection: ExportIdentityProjection::Reexport {
+                target_path: direct.source_path.clone(),
+            },
+            ..direct.clone()
+        };
+        let mut overload = direct;
+        if let Some(canonical) = &mut overload.canonical {
+            canonical.declaration_span.start = 20;
+            canonical.declaration_span.end = 32;
+        }
+        let second = overload.canonical.as_ref().and_then(CanonicalIdentityExport::hydrate);
+        graph.exports.splice(0..0, [facade.clone()]);
+        graph.exports.push(overload);
+        assert_eq!(graph.canonical_for_public_path(&public_path), None);
+        assert_eq!(
+            graph.function_identities_for_public_name("load"),
+            [Some(hydrated.clone()), second]
+        );
+        assert_eq!(
+            graph.canonical_for_public_path(&facade.public_path),
+            Some(hydrated.clone())
+        );
+        assert_eq!(graph.entries_for_declaration(&hydrated).next(), Some(&facade));
+        assert_eq!(
+            graph.declaration_source_path(&hydrated),
+            Some(["records".to_string(), "load".to_string()].as_slice())
+        );
         Ok(())
     }
 }

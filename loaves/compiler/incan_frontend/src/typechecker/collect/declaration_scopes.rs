@@ -18,6 +18,7 @@ use crate::library_manifest::install_record::{
     InstallDeclaration, InstallDeclarationKind, InstallScopeTarget, LoafInstallRecord,
 };
 use crate::library_manifest::{CanonicalIdentityExport, LibraryManifest, resolved_type_from_manifest_type_ref};
+use crate::nominal_inventory::InventoryRevision;
 use crate::symbols::SymbolKind;
 use crate::typechecker::transitive_layouts::{LayoutDeclaration, LayoutRecipe};
 use crate::typechecker::{TypeChecker, canonical_public_library_type_name};
@@ -28,6 +29,8 @@ use incan_semantics_core::CanonicalSymbolId;
 #[derive(Debug, Default)]
 pub(in crate::typechecker) struct RegisteredLibraries {
     names: HashSet<String>,
+    /// The state of the identity table after each library's canonical type rows were last installed in it.
+    canonical_types: HashMap<String, InventoryRevision>,
     /// How many recorded declarations registration has read.
     #[cfg(test)]
     pub(in crate::typechecker) declarations_read: usize,
@@ -37,6 +40,16 @@ impl RegisteredLibraries {
     /// Register every library again at its next lookup.
     pub(in crate::typechecker) fn forget(&mut self) {
         self.names.clear();
+    }
+
+    /// Whether the identity table still is as the last installation of the library's canonical type rows left it.
+    pub(super) fn holds_canonical_types(&self, library: &str, table: &InventoryRevision) -> bool {
+        self.canonical_types.get(library) == Some(table)
+    }
+
+    /// Record the state in which the identity table holds the library's canonical type rows.
+    pub(super) fn installed_canonical_types(&mut self, library: &str, table: InventoryRevision) {
+        self.canonical_types.insert(library.to_owned(), table);
     }
 }
 

@@ -418,6 +418,7 @@ pub(super) fn retain_module_representations(
     retain_checked_standard_dispatch(module, type_info);
     source_comparison::retain_equality_witnesses(module, declared_slots);
     let opaque_carriers = opaque_returns::collect(module, type_info);
+    let context = &super::context_declarations::ContextDeclarations::select(context);
     // Retain source trait annotations before local opaque propagation replaces return types with model witnesses.
     trait_values::retain_inputs(module, program, type_info, context, selected);
     trait_returns::retain_returns(module, program, type_info, context, selected);

@@ -69,50 +69,61 @@ impl TypeChecker {
         if let Some(entry) = self.loaves.entry(library) {
             let manifest = std::sync::Arc::clone(&entry.artifact.manifest);
             // A provider's checked contracts govern calls to its callables exactly as a local declaration's do.
-            if manifest.manifest_format == crate::library_manifest::OWNERSHIP_MANIFEST_FORMAT {
-                match crate::library_manifest::ownership::exported_contracts(&manifest) {
-                    Ok(contracts) => {
-                        let root_remapping = self.public_library_canonical_type_remapping(library);
-                        self.register_pub_library_declarations(library, &root_remapping);
-                        for (identity, mut contract) in contracts {
-                            let mut type_remapping = root_remapping.clone();
-                            if let SymbolOrigin::Package { module_path, .. } = &identity.origin {
-                                type_remapping = type_remapping.with_spelling(self.pub_library_declaration_scope(
-                                    library,
-                                    &manifest,
-                                    module_path,
-                                ));
-                            }
-                            for mode in &mut contract.modes {
-                                Self::remap_resolved_type_with_import_aliases(&mut mode.underlying, &type_remapping);
-                            }
-                            self.type_info
-                                .declarations
-                                .ownership_contracts
-                                .entry(identity)
-                                .or_insert(contract);
-                        }
-                    }
-                    Err(error) => {
-                        self.errors.push(
-                            crate::diagnostics::CompileError::type_error(
-                                format!(
-                                    "Provider '{library}' publishes an ownership contract this compiler cannot read"
-                                ),
-                                span,
-                            )
-                            .with_stable_code("INCAN-T0123")
-                            .with_note(error.to_string()),
-                        );
-                        return None;
-                    }
-                }
+            if manifest.manifest_format == crate::library_manifest::OWNERSHIP_MANIFEST_FORMAT
+                && let Err(error) = self.install_exported_contracts(library, &manifest)
+            {
+                self.errors.push(
+                    crate::diagnostics::CompileError::type_error(
+                        format!("Provider '{library}' publishes an ownership contract this compiler cannot read"),
+                        span,
+                    )
+                    .with_stable_code("INCAN-T0123")
+                    .with_note(error),
+                );
+                return None;
             }
             return Some(manifest);
         }
         let known = self.loaves.keys().map(str::to_owned).collect::<Vec<_>>();
         self.errors.push(errors::unknown_pub_library(library, &known, span));
         None
+    }
+
+    /// Add a provider's ownership contracts to the checked facts that its callables' calls read. The checkers of a
+    /// build read them from the manifest once, and each table of declarations receives them once.
+    fn install_exported_contracts(&mut self, library: &str, manifest: &LibraryManifest) -> Result<(), String> {
+        let root_remapping = self.public_library_canonical_type_remapping(library);
+        self.register_pub_library_declarations(library, &root_remapping);
+        if self.type_info.declarations.libraries_with_contracts.contains(library) {
+            return Ok(());
+        }
+        let published = crate::typechecker::dependency_interface::prepare_loaf_value(
+            &self.dependency_interface_preparation_cache.exported_contracts,
+            library,
+            || {
+                let contracts = crate::library_manifest::ownership::exported_contracts(manifest);
+                std::sync::Arc::new(contracts.map_err(|error| error.to_string()))
+            },
+        );
+        for (identity, contract) in published.as_ref().as_ref().map_err(Clone::clone)? {
+            if self.type_info.declarations.ownership_contracts.contains_key(identity) {
+                continue;
+            }
+            let mut type_remapping = root_remapping.clone();
+            if let SymbolOrigin::Package { module_path, .. } = &identity.origin {
+                let scope = self.pub_library_declaration_scope(library, manifest, module_path);
+                type_remapping = type_remapping.with_spelling(scope);
+            }
+            let mut contract = contract.clone();
+            for mode in &mut contract.modes {
+                Self::remap_resolved_type_with_import_aliases(&mut mode.underlying, &type_remapping);
+            }
+            let contracts = &mut self.type_info.declarations.ownership_contracts;
+            contracts.insert(identity.clone(), contract);
+        }
+        let libraries = &mut self.type_info.declarations.libraries_with_contracts;
+        libraries.insert(library.to_owned());
+        Ok(())
     }
 
     /// Whether unattended preparation explicitly withheld this dependency's compiled interface.
