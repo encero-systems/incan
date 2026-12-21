@@ -93,6 +93,8 @@ pub struct DeclarationArtifacts {
     pub record_renames: HashMap<Span, incan_semantics_core::record_identity::CheckedRename>,
     /// Explicit callable contracts keyed by the checked declaring identity, including refused executable declarations.
     pub ownership_contracts: BTreeMap<CanonicalSymbolId, crate::ownership_metadata::CheckedOwnershipContract>,
+    /// The compiled libraries whose published contracts are all in `ownership_contracts`.
+    pub(in crate::typechecker) libraries_with_contracts: HashSet<String>,
     /// Checked source-signature identities published before body checks or native representation selection.
     pub source_identities: BTreeMap<CanonicalSymbolId, incan_semantics_core::stable_identity::StableDeclarationId>,
     /// The trait instantiations each source method implements, as checking paired it with the methods of the traits

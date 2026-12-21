@@ -50,6 +50,9 @@ pub const MODULE_DEPENDENCY_INTERFACE_SNAPSHOT_VERSION: u32 = 6;
 /// One immutable preparation per Loaf key. The entry handle keeps the map lock outside the preparation itself.
 type LoafPreparations<T> = Arc<std::sync::Mutex<HashMap<String, Arc<std::sync::OnceLock<Arc<T>>>>>>;
 
+/// A compiled library's published ownership contracts by callable, or why its manifest supplies none.
+type ExportedContracts = Result<Vec<(CanonicalSymbolId, crate::ownership_metadata::CheckedOwnershipContract)>, String>;
+
 /// Build-scoped immutable preparations shared by the fresh checkers of one collected module graph.
 ///
 /// The cache contains only manifest-derived dependency facts. It never stores local declarations, lexical imports,
@@ -64,6 +67,8 @@ pub struct DependencyInterfacePreparationCache {
         Arc<std::sync::Mutex<HashMap<String, Arc<crate::library_manifest::install_record::LoafInstallRecord>>>>,
     /// Exact imported function signatures reached by this build, including missing or conflicting evidence.
     pub(super) imported_function_signatures: Arc<std::sync::Mutex<ImportedFunctionSignatures>>,
+    /// Each compiled library's published ownership contracts, or why its manifest supplies none.
+    pub(super) exported_contracts: LoafPreparations<ExportedContracts>,
     /// Each compiled Loaf's nominal type origins, by Loaf key, for the foreign preparations that reach it.
     pub(super) type_origins: LoafPreparations<LoafTypeOrigins>,
     /// How often each compiled library's canonical type remapping was evaluated by the checkers sharing this cache.

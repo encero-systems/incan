@@ -61,8 +61,7 @@ impl TypeChecker {
         for (public_name, local_names) in local_names_by_public_export {
             if let Some(identity) = self.public_library_nominal_type_identity(library, manifest, &public_name) {
                 for local_name in &local_names {
-                    self.public_library_type_identities
-                        .insert(local_name.clone(), identity.clone());
+                    self.install_type_identity(local_name, &identity);
                 }
             }
             if let Some(local_name) = local_names.into_iter().next() {
@@ -90,17 +89,27 @@ impl TypeChecker {
         record: &Arc<LoafInstallRecord>,
     ) -> ImportRemapping {
         let prepared = self.prepared_canonical_type_remapping(library, record);
-        for entry in &prepared.entries {
-            // Every member lookup replays these rows, and an insertion makes each reader of the table read the name
-            // again, so only a row that differs is written.
-            let current = self.public_library_type_identities.get(&entry.canonical_name);
-            if !current.is_some_and(|current| current.is_same_row(&entry.identity)) {
-                self.public_library_type_identities
-                    .insert(entry.canonical_name.clone(), entry.identity.clone());
+        // Every member lookup asks for this mapping, so the rows are read again only after the table changed.
+        let table = self.public_library_type_identities.revision();
+        if !self.registered_libraries.holds_canonical_types(library, &table) {
+            for entry in &prepared.entries {
+                self.install_type_identity(&entry.canonical_name, &entry.identity);
             }
+            let table = self.public_library_type_identities.revision();
+            self.registered_libraries.installed_canonical_types(library, table);
         }
         let foreign = self.public_library_foreign_type_remapping(library, record);
         ImportRemapping::compiled(Arc::clone(&prepared.spellings), foreign)
+    }
+
+    /// Bind a type name to its published identity. An insertion makes each reader of the table read the name again, so
+    /// only a row that differs is written.
+    fn install_type_identity(&mut self, name: &str, identity: &PublicLibraryTypeIdentity) {
+        let current = self.public_library_type_identities.get(name);
+        if !current.is_some_and(|current| current.is_same_row(identity)) {
+            self.public_library_type_identities
+                .insert(name.to_owned(), identity.clone());
+        }
     }
 
     /// One compiled library's nominal public types, read once from its install record for the fresh checkers of one
