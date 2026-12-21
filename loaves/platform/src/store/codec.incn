@@ -3,12 +3,12 @@
 from rust::std::rc import Rc
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
-from crate.store.bytes import append_bytes, append_u64
-from crate.store.index import Entry, Location
-from crate.store.files import StoreError, failure
-from crate.store.failure_kind import StoreFailure
-from crate.store.segment_data import SegmentData, SegmentFrame
-pub from crate.store.segment_data import Write
+from loaf.store.bytes import append_bytes, append_u64
+from loaf.store.index import Entry, Location
+from loaf.store.files import StoreError, failure
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.segment_data import SegmentData, SegmentFrame
+pub from loaf.store.segment_data import Write
 
 const LOCATOR_BYTES: int = 32
 const DIGEST_BYTES: int = 32

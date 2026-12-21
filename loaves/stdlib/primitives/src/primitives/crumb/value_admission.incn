@@ -1,13 +1,13 @@
 """Validate logical input before projection, including values a canonical digest will omit."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.values import MapEntry, Projection, Value, ValueField
-from crate.primitives.crumb.native_numbers import normalize_decimal
-from crate.primitives.crumb.scalars import float64_bits
-from crate.primitives.crumb.spelling import selector_spelling
-from crate.primitives.crumb.ordering import compare, order_values, order_entries
-from crate.primitives.hex import hexlify
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.values import MapEntry, Projection, Value, ValueField
+from loaf.primitives.crumb.native_numbers import normalize_decimal
+from loaf.primitives.crumb.scalars import float64_bits
+from loaf.primitives.crumb.spelling import selector_spelling
+from loaf.primitives.crumb.ordering import compare, order_values, order_entries
+from loaf.primitives.hex import hexlify
 
 
 pub def validate(value: Value, mut budget: Budget) -> Result[None, CrumbError]:

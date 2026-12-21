@@ -1,9 +1,9 @@
 """Low-level value and host primitives, independent of other standard packages."""
 
-pub from crate.primitives.fs import Path
-pub from crate.primitives.hex import hexlify
-pub from crate.primitives.locking import LockGuard
-pub from crate.primitives._logging import (
+pub from loaf.primitives.fs import Path
+pub from loaf.primitives.hex import hexlify
+pub from loaf.primitives.locking import LockGuard
+pub from loaf.primitives._logging import (
     ColorPolicy,
     Level,
     LogFormat,
@@ -17,7 +17,7 @@ pub from crate.primitives._logging import (
     get_logger,
     log,
 )
-pub from crate.primitives._telemetry import (
+pub from loaf.primitives._telemetry import (
     Attributes,
     InstrumentationScope,
     Resource,

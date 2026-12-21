@@ -993,7 +993,7 @@ pub model Measurements:
 #[test]
 fn checked_api_metadata_extracts_public_import_alias_targets() -> Result<(), String> {
     let source = r#"
-pub from crate.widgets import Widget as PublicWidget
+pub from loaf.widgets import Widget as PublicWidget
 "#;
     let metadata = metadata_for_src_lib(source).map_err(|errs| format!("{errs:?}"))?;
     let alias = metadata
@@ -1017,7 +1017,7 @@ pub from crate.widgets import Widget as PublicWidget
 
 #[test]
 fn checked_api_metadata_marks_implementation_imports_private() -> Result<(), String> {
-    let source = "from crate.widgets import Widget\n";
+    let source = "from loaf.widgets import Widget\n";
     let metadata = metadata_for_src_lib(source).map_err(|errs| format!("{errs:?}"))?;
     let alias = metadata
         .declarations
@@ -1149,7 +1149,7 @@ fn standard_validation_fixture()
         (vec!["reflection".to_owned()], VALIDATED_MODEL),
         (
             vec!["primitives".to_owned(), "reflection".to_owned()],
-            "pub from crate.reflection import Checked\n",
+            "pub from loaf.reflection import Checked\n",
         ),
     ] {
         let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;

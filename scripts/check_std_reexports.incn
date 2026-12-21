@@ -3,7 +3,7 @@ Refuse a standard package's public re-export of its own function spelled from `s
 
 The build toolchain's seed driver gives an alias whose target is spelled `std.` no callable projection when the target
 is a function of the package being built, so the release's source closure refuses that package. Types, traits and
-other packages' functions are unaffected. A package re-exports its own function from `crate.`, as it imports its own
+other packages' functions are unaffected. A package re-exports its own function from `loaf.`, as it imports its own
 modules elsewhere.
 
 A module's functions are the ones it defines and the ones it re-exports from its own package, so a function reached
@@ -21,10 +21,10 @@ const ROOT_ARGUMENT: int = 2
 
 
 pub model Reexport:
-    """One `pub from std.MODULE import` or `pub from crate.MODULE import` statement and each name it binds."""
+    """One `pub from std.MODULE import` or `pub from loaf.MODULE import` statement and each name it binds."""
 
     pub line: int
-    # `std` or `crate`.
+    # `std` or an explicit source root.
     pub root: str
     pub module: str
     pub names: list[str]
@@ -99,7 +99,7 @@ def package_findings(root: Path, source: Path) -> Result[list[str], str]:
             for name in statement.names:
                 if name in functions[statement.module]:
                     findings.append(
-                        f"{relative}:{statement.line}: `pub from std.{statement.module} import {name}` re-exports this package's own function; spell it `pub from crate.{statement.module} import {name}`",
+                        f"{relative}:{statement.line}: `pub from std.{statement.module} import {name}` re-exports this package's own function; spell it `pub from loaf.{statement.module} import {name}`",
                     )
     return Ok(findings)
 
@@ -146,7 +146,7 @@ pub def defined_functions(source: str) -> Result[list[str], str]:
 
 
 pub def reexports(source: str) -> Result[list[Reexport], str]:
-    """Each top-level `pub from std.` or `pub from crate.` import, a parenthesized list included, with its line."""
+    """Each top-level `pub from std.` or `pub from loaf.` import, a parenthesized list included, with its line."""
     lines = source_lines(source)?
     mut found: list[Reexport] = []
     mut index = 0
@@ -155,7 +155,7 @@ pub def reexports(source: str) -> Result[list[Reexport], str]:
         mut statement = lines[index].clone()
         index += 1
         mut root = ""
-        for candidate in ["std", "crate"]:
+        for candidate in ["std", "loaf", "crate"]:
             if statement.startswith(f"pub from {candidate}."):
                 root = candidate
         if root == "" or " import " not in statement:

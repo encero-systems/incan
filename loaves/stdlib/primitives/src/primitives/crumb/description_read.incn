@@ -1,18 +1,18 @@
 """Read exact inline/reference dictionaries and recover complete declaration-order descriptions."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.registrations import KindRegistry
-from crate.primitives.crumb.encoding_cursor import EncodingCursor, copied
-from crate.primitives.crumb.descriptions import Description, DescriptionMode, admit
-from crate.primitives.crumb.description_dictionary import Dictionary, admit_dictionary
-from crate.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, failure, primitive
-from crate.primitives.crumb.metadata_values import get, binary, text, items, charge_copy
-from crate.primitives.crumb.metadata_read import read_metadata
-from crate.primitives.crumb.selectors import parse_key, parse_type
-from crate.primitives.crumb.types import NominalKind
-from crate.primitives.crumb.values import Metadata, MetadataEntry
-from crate.primitives.hex import hexlify
-from crate.primitives.views import MappedView
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.registrations import KindRegistry
+from loaf.primitives.crumb.encoding_cursor import EncodingCursor, copied
+from loaf.primitives.crumb.descriptions import Description, DescriptionMode, admit
+from loaf.primitives.crumb.description_dictionary import Dictionary, admit_dictionary
+from loaf.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, failure, primitive
+from loaf.primitives.crumb.metadata_values import get, binary, text, items, charge_copy
+from loaf.primitives.crumb.metadata_read import read_metadata
+from loaf.primitives.crumb.selectors import parse_key, parse_type
+from loaf.primitives.crumb.types import NominalKind
+from loaf.primitives.crumb.values import Metadata, MetadataEntry
+from loaf.primitives.hex import hexlify
+from loaf.primitives.views import MappedView
 
 
 pub def read_dictionary(

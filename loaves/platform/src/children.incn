@@ -49,7 +49,7 @@ from rust::libc import (
     SIGXCPU,
     SIGXFSZ,
 )
-from crate.probes import TreeUsage, process_tree_usage
+from loaf.probes import TreeUsage, process_tree_usage
 
 pub from rust::incan_platform_clock import CompilerPipe
 

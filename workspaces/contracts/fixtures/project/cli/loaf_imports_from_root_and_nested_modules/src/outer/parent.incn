@@ -1,0 +1,3 @@
+pub def adjustment() -> int:
+    """Return the adjustment from the nested module's parent directory."""
+    return 2

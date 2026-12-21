@@ -332,6 +332,10 @@ const NUMS: FrozenList[int] = [1, 2, 3]
 
 `Dict` and `Set` annotations become `FrozenDict` and `FrozenSet` the same way.
 
+### Use `loaf.` for source-root imports
+
+Incan now refuses `crate.` and `crate::` as import roots. Replace `from crate.config import setting` with `from loaf.config import setting`, or `import crate::config` with `import loaf.config`. Both replacements resolve from your project's [source root](../../language/reference/imports_and_modules.md#module-paths).
+
 ### A Rust crate import names its version
 
 A Rust crate import in a standalone file names the crate's version when the installed standard packages supply no default. A project can supply its version and features through the dependency in `loaf.toml`.

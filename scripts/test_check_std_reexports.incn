@@ -10,14 +10,14 @@ from check_test_support import write
 
 
 def test_refuses_a_packages_own_function_spelled_from_std() -> Result[None, str]:
-    """A function of the same package, re-exported from `std.`, is named with its line and the `crate.` spelling."""
+    """A function of the same package, re-exported from `std.`, is named with its line and the source-root spelling."""
     temporary = package()?
     root = temporary.path()
     write(root, "loaves/stdlib/system/src/fs/path.incn", "pub from std.fs.locking import exclusive as lock_exclusive\n")?
     findings = check(root)?
     assert len(findings) == 1
     assert findings[0].startswith("loaves/stdlib/system/src/fs/path.incn:1: ")
-    assert "spell it `pub from crate.fs.locking import exclusive`" in findings[0]
+    assert "spell it `pub from loaf.fs.locking import exclusive`" in findings[0]
     return Ok(None)
 
 
@@ -37,25 +37,25 @@ def test_refuses_a_function_inside_a_parenthesized_list() -> Result[None, str]:
 
 
 def test_refuses_a_function_the_package_reexports_from_another_module() -> Result[None, str]:
-    """A function one module re-exports from `crate.` is that module's function too, so a `std.` re-export of it is named."""
+    """A function re-exported from the source root is that module's function too, so a `std.` re-export of it is named."""
     temporary = package()?
     root = temporary.path()
-    write(root, "loaves/stdlib/system/src/fs/path.incn", "pub from crate.fs.locking import shared as lock_shared\n")?
+    write(root, "loaves/stdlib/system/src/fs/path.incn", "pub from loaf.fs.locking import shared as lock_shared\n")?
     write(root, "loaves/stdlib/system/src/tempfile.incn", "pub from std.fs.path import lock_shared\n")?
     findings = check(root)?
     assert findings == [
-        "loaves/stdlib/system/src/tempfile.incn:1: `pub from std.fs.path import lock_shared` re-exports this package's own function; spell it `pub from crate.fs.path import lock_shared`",
+        "loaves/stdlib/system/src/tempfile.incn:1: `pub from std.fs.path import lock_shared` re-exports this package's own function; spell it `pub from loaf.fs.path import lock_shared`",
     ]
     return Ok(None)
 
 
-def test_accepts_crate_spelling_types_other_packages_and_private_imports() -> Result[None, str]:
-    """`crate.`, a type, another package's function and a non-public import pass."""
+def test_accepts_source_root_spelling_types_other_packages_and_private_imports() -> Result[None, str]:
+    """An explicit source root, a type, another package's function and a non-public import pass."""
     temporary = package()?
     root = temporary.path()
     write(root, "loaves/stdlib/async/loaf.toml", "[project]\nname = \"incan_stdlib_async\"\nversion = \"0.5.0\"\n")?
     write(root, "loaves/stdlib/async/src/time.incn", "pub def sleep(seconds: float) -> None:\n    pass\n")?
-    mut text = "pub from crate.fs.locking import exclusive\npub from std.fs.locking import FileLock\n"
+    mut text = "pub from loaf.fs.locking import exclusive\npub from std.fs.locking import FileLock\n"
     text += "pub from std.time import sleep\nfrom std.fs.locking import shared\n"
     write(root, "loaves/stdlib/system/src/fs/path.incn", text)?
     assert check(root)? == []
@@ -85,7 +85,7 @@ def package() -> Result[TemporaryDirectory, str]:
     mut locking = "pub model FileLock:\n    pub path: str\n\n\npub def exclusive(path: str) -> FileLock:\n"
     locking += "    return FileLock(path=path)\n\n\npub def shared(path: str) -> FileLock:\n    return FileLock(path=path)\n"
     write(root, "loaves/stdlib/system/src/fs/locking.incn", locking)?
-    write(root, "loaves/stdlib/system/src/lib.incn", "pub from crate.fs.locking import exclusive\n")?
+    write(root, "loaves/stdlib/system/src/lib.incn", "pub from loaf.fs.locking import exclusive\n")?
     return Ok(temporary)
 
 
@@ -100,17 +100,17 @@ def require_structural_inventory() -> Result[None, str]:
     fenced = sections[1].split("```")
     assert len(fenced) > 2 and fenced[1].startswith("awk\n")
     write(root, "incan_structure.awk", fenced[1][4:])?
-    mut fixture = "\"\"\"An example in the module docstring.\npub from crate.example import DocOnly\n\"\"\"\n"
-    fixture += "from std.fs import Path\npub from crate.example import Early\npub def sample() -> None:\n"
-    fixture += "    \"\"\"An example in the function docstring.\npub from crate.example import StillDocOnly\n"
+    mut fixture = "\"\"\"An example in the module docstring.\npub from loaf.example import DocOnly\n\"\"\"\n"
+    fixture += "from std.fs import Path\npub from loaf.example import Early\npub def sample() -> None:\n"
+    fixture += "    \"\"\"An example in the function docstring.\npub from loaf.example import StillDocOnly\n"
     fixture += "    \"\"\"\n    pass\ndef quoted_text() -> str:\n    return '''An example in a fixture string.\n"
     fixture += "from std.fs import FixtureOnly\n\"\"\"\nfrom std.fs import NestedExample\n\"\"\"\n"
-    fixture += "pub from crate.example import StillFixtureOnly\n'''\n"
-    fixture += "pub from crate.example import Late\nfrom std.fs import File\n"
+    fixture += "pub from loaf.example import StillFixtureOnly\n'''\n"
+    fixture += "pub from loaf.example import Late\nfrom std.fs import File\n"
     write(root, "sample.incn", fixture)?
     findings = inventory_findings(root, ["sample.incn"])?
     assert findings == [
-        "lateimport\tsample.incn:19:pub from crate.example import Late",
+        "lateimport\tsample.incn:19:pub from loaf.example import Late",
         "lateimport\tsample.incn:20:from std.fs import File",
     ], "\n".join(findings)
 

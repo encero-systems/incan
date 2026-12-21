@@ -706,7 +706,7 @@ pub def test_import_refusal_names_the_requested_entry_after_replay() -> Result[N
     ))?
     write(project.joinpath("src/main.incn"), "def main() -> None:\n    pass\n")?
     write(project.joinpath("src/report_again.incn"), 'pub const message: str = "source root"\n')?
-    source = "from crate.report_again import missing_name\n\ndef main() -> None:\n    pass\n"
+    source = "from loaf.report_again import missing_name\n\ndef main() -> None:\n    pass\n"
     first = project.joinpath("examples/tools/first.incn")
     second = project.joinpath("examples/tools/second.incn")
     write(first, source)?

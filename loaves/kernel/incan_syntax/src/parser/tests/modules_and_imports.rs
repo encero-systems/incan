@@ -54,6 +54,50 @@ fn test_parse_relative_import_levels() -> Result<(), Vec<CompileError>> {
     Ok(())
 }
 
+/// An explicit source root needs a separator and leaves other uses of `loaf` as ordinary identifiers.
+#[test]
+fn test_parse_loaf_import_root() -> Result<(), Vec<CompileError>> {
+    for (source, absolute, segments) in [
+        ("from loaf.config import setting\n", true, vec!["config"]),
+        ("from loaf::loaf import setting\n", true, vec!["loaf"]),
+        ("from loaf import setting\n", false, vec!["loaf"]),
+        ("from package.loaf import setting\n", false, vec!["package", "loaf"]),
+    ] {
+        let program = parse_str(source)?;
+        let Some(Declaration::Import(import)) = program.declarations.first().map(|decl| &decl.node) else {
+            return Err(test_failure(format!("{source}: expected an import")));
+        };
+        let ImportKind::From { module, .. } = &import.kind else {
+            return Err(test_failure(format!("{source}: expected a from-import")));
+        };
+        assert_eq!(module.is_absolute, absolute, "{source}");
+        assert_eq!(module.segments, segments, "{source}");
+    }
+    assert!(parse_str("from loaf. import setting\n").is_err());
+    for (source, root, replacement) in [
+        ("import crate.config\n", 7, "loaf.config"),
+        ("from crate::config::nested import setting\n", 5, "loaf.config.nested"),
+    ] {
+        let errors = match parse_str(source) {
+            Ok(_) => {
+                return Err(test_failure(format!(
+                    "{source}: expected the old source root to be refused"
+                )));
+            }
+            Err(errors) => errors,
+        };
+        assert!(
+            errors.iter().any(|error| {
+                error.span.start == root
+                    && error.span.end == root + 5
+                    && error.hints().iter().any(|hint| hint.contains(replacement))
+            }),
+            "{source}: {errors:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn test_parse_pub_from_in_src_lib_is_public_reexport() -> Result<(), Vec<CompileError>> {
     let source = "pub from widgets import Widget, Layout as UiLayout\n";
