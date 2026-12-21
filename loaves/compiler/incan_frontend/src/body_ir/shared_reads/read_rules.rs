@@ -6,9 +6,9 @@ use super::call_proofs::{Checks, Conjunction, Proof};
 use super::match_reads::{match_bindings_proof, pattern_is_read_only, pattern_selects_shared_carrier};
 use super::place_reads::{entry_read, independent_access, independent_value, projection_takes};
 use super::{
-    IncanType, ReadContext, argument_type, argument_uses, bir, borrowed, borrowed_temporary, closure_reads,
-    collection_argument_requires_owned, derived_reads, observed_argument, operand_type, place_uses, read_only_callee,
-    scalar_projection, through_payload, uses, walk_neighbors, whole_type,
+    IncanType, ReadContext, argument_type, argument_uses, bir, borrowed, borrowed_temporary, carrier_reads,
+    closure_reads, collection_argument_requires_owned, derived_reads, observed_argument, operand_type, place_uses,
+    read_only_callee, scalar_projection, through_payload, uses, walk_neighbors, whole_type,
 };
 
 /// Prove all uses in this frame against the current callable signatures.
@@ -22,16 +22,14 @@ pub(super) fn readonly_proof(statements: &[bir::Statement], context: &ReadContex
         let mut conditions = Conjunction::default();
         walk_neighbors(statements, &mut |statement, next| {
             if !conditions.refused() {
-                conditions.add(closure_reads::statement_proof(statement, next, context, checks));
+                conditions.add(
+                    carrier_reads::method_call_proof(statements, statement, context, checks)
+                        .unwrap_or_else(|| closure_reads::statement_proof(statement, next, context, checks)),
+                );
             }
         });
         conditions.finish()
     })
-}
-
-/// Check a statement outside an immediate callback assignment against the current callable signatures.
-pub(super) fn shared_statement(statement: &bir::Statement, context: &ReadContext<'_>) -> bool {
-    statement_proof(statement, context, Checks::current(context.candidates)).holds(context.candidates)
 }
 
 /// Admit observations, shared calls and local reference bindings; consuming, exclusive and escaping operations keep

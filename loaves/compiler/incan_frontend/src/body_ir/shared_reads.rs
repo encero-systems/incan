@@ -19,6 +19,7 @@ use incan_lang::lang::types::collections::CollectionTypeId;
 mod call_copies;
 mod call_proofs;
 mod callable_slots;
+mod carrier_reads;
 mod closure_reads;
 mod consumed_reads;
 mod cursor_reads;
@@ -41,7 +42,7 @@ use derived_reads::{
 use match_reads::pattern_is_read_only;
 pub(super) use owned_inputs::plain_collection_input;
 use place_reads::{argument_uses, borrowed, place_uses, projection_uses, scalar_projection, uses};
-use read_rules::{readonly, shared_statement};
+use read_rules::readonly;
 use string_parameter_reads::retain_shared_call_temporaries;
 
 type Candidate = (usize, usize, usize);
@@ -669,6 +670,7 @@ fn retain_body_calls(
     closures: &HashSet<bir::LocalId>,
     facts: Option<&TypeCheckInfo>,
 ) {
+    carrier_reads::lend_results(body, signatures, field_types, candidates);
     closure_reads::retain(body, signatures, field_types, candidates, closures);
     retain_shared_call_temporaries(body, signatures, field_types, candidates, facts);
     let locals = &mut body.locals;
@@ -992,7 +994,7 @@ fn borrowed_temporary(
     matches!(value, bir::Operand::Place(read)
         if matches!(read.fact, bir::OwnershipFact::Borrow | bir::OwnershipFact::Clone)
             || (read.fact == bir::OwnershipFact::Move
-                && *source == IncanType::Primitive(IncanPrimitiveType::Str)))
+                && (*source == IncanType::Primitive(IncanPrimitiveType::Str) || carrier_reads::is_carrier(source))))
         && whole_type(destination, locals) == Some(source)
         && destination
             .local_id()

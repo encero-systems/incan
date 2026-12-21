@@ -7,13 +7,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::call_proofs::{Checks, Proof};
+use super::carrier_reads;
 use super::read_rules;
 use super::{
     Candidate, FieldTypes, IncanType, ReadContext, Signatures, argument_type, bir, call_input, call_parameter,
     derived_temporaries_are_read_only, lend_temporaries, observing_temporaries, scalar_projection, uses, walk,
     walk_mut, walk_neighbors,
 };
-use incan_lang::lang::surface::result_methods::ResultMethodId;
 
 /// Every body's closures that never leave their frame ([`frame_closures`]), found once per settlement.
 pub(super) struct FrameClosures {
@@ -189,18 +189,7 @@ fn immediate_proof(
     if matching.next().is_some() {
         return false.into();
     }
-    let built_in = matches!(callee, bir::Callee::Method(target) if matches!(
-        target.builtin_result(),
-        Some(
-            ResultMethodId::Map
-                | ResultMethodId::MapErr
-                | ResultMethodId::AndThen
-                | ResultMethodId::OrElse
-                | ResultMethodId::Inspect
-                | ResultMethodId::InspectErr
-        )
-    ) && args.len() == 2 && index == 1);
-    if built_in {
+    if carrier_reads::takes_callback(callee) && args.len() == 2 && index == 1 {
         true.into()
     } else {
         checks.immediate(context.signatures, callee, index)
@@ -469,12 +458,14 @@ pub(super) fn retain(
 ) {
     // ---- Prove capture loans against final callable signatures ----
     let mut loans = HashSet::new();
+    let mut readers = HashSet::new();
     let mut observed = HashSet::new();
     walk_neighbors(&body.block.stmts, &mut |statement, next| {
         let bir::StatementKind::Assign {
             place,
             rvalue:
                 bir::Rvalue::Closure {
+                    params,
                     captured_operands,
                     body: closure,
                     ..
@@ -499,6 +490,17 @@ pub(super) fn retain(
         let Some(destination) = place.local_id() else { return };
         let kept = closures.contains(&destination);
         let immediate = immediate_callback(place, next, &context(destination));
+        if immediate && let Some(input) = lent_payload(params, closure, next, &context(destination)) {
+            readers.insert(destination);
+            observed.extend(observing_temporaries(
+                &closure.stmts,
+                &body.locals,
+                input,
+                signatures,
+                field_types,
+                candidates,
+            ));
+        }
         for (index, (operand, local)) in captured_operands.iter().zip(&closure.capture_locals).enumerate() {
             let context = context(*local);
             if !capture_is_read_only(closure, *local, &context) {
@@ -523,7 +525,7 @@ pub(super) fn retain(
             }
         }
     });
-    if loans.is_empty() && observed.is_empty() {
+    if loans.is_empty() && readers.is_empty() && observed.is_empty() {
         return;
     }
 
@@ -534,6 +536,7 @@ pub(super) fn retain(
             place,
             rvalue:
                 bir::Rvalue::Closure {
+                    params,
                     captured_operands,
                     body: closure,
                     ..
@@ -541,6 +544,11 @@ pub(super) fn retain(
         } = &mut statement.kind
             && let Some(destination) = place.local_id()
         {
+            if readers.contains(&destination)
+                && let [input] = params.as_mut_slice()
+            {
+                input.input_access = incan_semantics_core::IncanInputAccess::InferredShared;
+            }
             // An environment holding a loan never promises an auto trait, so the checked storage has nothing to add.
             if loans.iter().any(|(lent, _)| *lent == destination) {
                 closure.native_storage = None;
@@ -558,6 +566,35 @@ pub(super) fn retain(
     if !observed.is_empty() {
         lend_temporaries(statements, &mut body.locals, &observed);
     }
+    // The callable value names its evaluator's input, so both publish the loan.
+    for closure in readers {
+        if let Some(local) = body.locals.get_mut(closure.index())
+            && let IncanType::Function { params, .. } = &mut local.ty
+            && let [input] = params.as_mut_slice()
+        {
+            input.input_access = incan_semantics_core::IncanInputAccess::InferredShared;
+        }
+    }
+}
+
+/// The input of a callback that only reads the payload a Result method calls it with, when that payload can be lent to
+/// it. The method calls it at most once and keeps nothing, so the payload stays in its carrier for the whole call.
+fn lent_payload(
+    params: &[bir::CallableParam],
+    closure: &bir::ClosureBody,
+    next: Option<&bir::Statement>,
+    context: &ReadContext<'_>,
+) -> Option<bir::LocalId> {
+    let bir::StatementKind::Call { callee, .. } = &next?.kind else {
+        return None;
+    };
+    let [input] = params else { return None };
+    (carrier_reads::takes_callback(callee)
+        && input.input_access == incan_semantics_core::IncanInputAccess::Inferred
+        && !input.mutable
+        && input.ty.lends_in_place()
+        && capture_is_read_only(closure, input.local, context))
+    .then_some(input.local)
 }
 
 /// Whether a closure that never leaves its frame can borrow this capture: its owner is lent to the frame, which then

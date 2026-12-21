@@ -541,6 +541,15 @@ impl IncanType {
         self.has_shared_executable_form() && !self.abi_v0_facts().ownership.is_trivially_copy()
     }
 
+    /// Whether a local can be lent a value of this type that something else keeps, such as a loop item or a payload: a
+    /// type an instance lends ([`Self::lends_as_type_argument`]) that isn't a Rust item. A Rust item can change behind
+    /// a shared reference while the local is still read, so such a local keeps its own copy.
+    pub fn lends_in_place(&self) -> bool {
+        self.lends_as_type_argument()
+            && !matches!(self, Self::Named(path) | Self::Generic { base: path, .. }
+                if crate::body_ir::rust_item_identity(path).is_some())
+    }
+
     /// Whether a static literal may be stored in this primitive carrier, alone or as a collection element. Body IR's
     /// static initializers and their validation both read this rule.
     pub fn static_literal_carrier(&self) -> bool {

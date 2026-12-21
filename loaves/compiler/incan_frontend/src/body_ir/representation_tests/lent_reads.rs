@@ -23,24 +23,31 @@ fn body<'module>(module: &'module bir::BodyIrModule, name: &str) -> Result<&'mod
         .ok_or_else(|| format!("missing body {name}"))
 }
 
-/// How many reads of a body and its closures copy a value: a clone, or an owned temporary that takes a part of its
-/// source. A builtin operation reads its inputs in place, so the ownership its call names for them copies nothing.
+/// How many reads of a body and its closures copy a value: a clone, an owned temporary that takes a part of its source,
+/// or an owned loop item. A builtin operation reads its inputs in place, so the ownership its call names for them
+/// copies nothing.
 fn copies(body: &bir::Body) -> usize {
     let mut statements = body.block.stmts.to_vec();
     let mut copies = 0;
+    let owns = |place: &bir::Place| {
+        place
+            .local_id()
+            .and_then(|local| body.locals.get(local.index()))
+            .is_some_and(|local| {
+                !local.inferred_loan
+                    && !matches!(local.ty, super::IncanType::Ref(_))
+                    && !local.ty.abi_v0_facts().ownership.is_trivially_copy()
+            })
+    };
     shared_reads::walk_calls_mut(&mut statements, &mut |statement| {
-        if let bir::StatementKind::Assign {
-            place,
-            rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),
-        } = &statement.kind
-            && read.fact == bir::OwnershipFact::Borrow
-            && !read.place.projection.is_empty()
-            && let Some(local) = place.local_id().and_then(|local| body.locals.get(local.index()))
-            && !matches!(local.ty, super::IncanType::Ref(_))
-            && !local.inferred_loan
-        {
-            copies += 1;
-        }
+        copies += usize::from(match &statement.kind {
+            bir::StatementKind::Assign {
+                place,
+                rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),
+            } => read.fact == bir::OwnershipFact::Borrow && !read.place.projection.is_empty() && owns(place),
+            bir::StatementKind::IterNext { destination, .. } => owns(destination),
+            _ => false,
+        });
         if matches!(
             &statement.kind,
             bir::StatementKind::Call {
@@ -284,6 +291,90 @@ def carriers(slots: list[Option[str]], outcomes: list[Result[str, str]]) -> int:
             ("carriers", 0),
         ],
     )
+}
+
+/// An Option or Result method reads a lent carrier in place, hands its callback the payload in place and answers with a
+/// loan when the answer is only read. An answer the body stores is copied once.
+#[test]
+fn a_carrier_method_reads_its_receiver_in_place() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+model Held:
+    pub name: str
+
+def reads(held: Held) -> int:
+    return len(held.name)
+
+def seen[K](value: K) -> int:
+    return 1
+
+def defaulted(slots: list[Option[str]], other: str) -> int:
+    mut found = 0
+    for slot in slots:
+        found += len(slot.unwrap_or(other))
+    return found
+
+def unwrapped(slots: list[Option[Held]]) -> int:
+    mut found = 0
+    for slot in slots:
+        found += reads(slot.unwrap())
+    return found
+
+def generic[T](slots: list[Option[T]], other: T) -> int:
+    mut found = 0
+    for slot in slots:
+        found += seen(slot.unwrap_or(other)) + seen(slot.unwrap())
+    return found
+
+def mapped(slots: list[Result[Held, str]]) -> int:
+    mut found = 0
+    for slot in slots:
+        found += slot.map((held) => len(held.name)).unwrap_or(0)
+    return found
+
+def refused(slots: list[Result[int, Held]]) -> int:
+    mut found = 0
+    for slot in slots:
+        if slot.map_err(reads).is_err():
+            found += 1
+    return found
+
+def input(slot: Option[str]) -> int:
+    return len(slot.unwrap_or("b"))
+
+def built() -> Option[str]:
+    return Some("a")
+
+def owned(other: str) -> int:
+    return len(built().unwrap_or(other)) + len(other)
+
+def stored(slots: list[Option[str]]) -> list[str]:
+    mut found: list[str] = []
+    for slot in slots:
+        found.append(slot.unwrap_or("b"))
+    return found
+"#;
+    assert_copies(
+        source,
+        &[
+            ("defaulted", 0),
+            ("unwrapped", 0),
+            ("generic", 0),
+            ("mapped", 0),
+            ("refused", 0),
+            ("input", 0),
+            ("owned", 0),
+            ("stored", 1),
+        ],
+    )?;
+    let module = settled(source)?;
+    for name in ["input", "owned"] {
+        assert_eq!(
+            body(&module, name)?.params[0].input_access,
+            IncanInputAccess::InferredShared,
+            "{name}"
+        );
+    }
+    Ok(())
 }
 
 /// A dictionary entry read borrows its key, whether it is an input, a loop item or a field of one. A store keeps its

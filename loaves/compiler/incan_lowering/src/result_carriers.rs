@@ -15,6 +15,7 @@ use incan_semantics_core::body_ir::{
 };
 
 use crate::assignments::assignment_place;
+use crate::call_arguments::call_argument_operand;
 use crate::carrier_operands::boundary_operand;
 use crate::checked_values::{scalar_place, target_read};
 use crate::element_borrows::indexed_reference_operand;
@@ -25,12 +26,14 @@ use crate::formatting::display_plan_operand;
 use crate::frame::{Builder, dereferenced_place, place_type, read_place, temporary, track_rvalue_moves, value_type};
 use crate::frozen_plan::frozen_literal;
 use crate::layout_types::{carrier_name, shared_receiver_type};
+use crate::list_iteration::list_root_place;
 use crate::list_methods::{argument_place, call_destination};
 use crate::list_values::{indexed_read, value_operand};
 use crate::lists::is_exclusive_borrow;
 use crate::model_lists::structural_prefix;
 use crate::options::{
-    CarrierSource, carrier_layout, lower_carrier_method_plan, none_operand, propagate_result, replace_owned_destination,
+    CarrierSource, PayloadAccess, carrier_layout, lower_carrier_method_plan, none_operand, propagate_result,
+    replace_owned_destination,
 };
 use crate::plan_indices::{plan_index, table_position};
 use crate::statements::{carrier_payload, is_nominal_type};
@@ -368,7 +371,7 @@ pub fn lower_carrier_method(
                 let target = temporary(frame, PlanType::Bool, span);
                 let source = CarrierSource {
                     place: source,
-                    consumed: false,
+                    payload: PayloadAccess::Copy,
                 };
                 lower_carrier_method_plan(frame, option_method, result_method, source, target.clone(), None, span)?;
                 Ok(read_place(target, false, span))
@@ -416,18 +419,47 @@ pub fn lower_carrier_method(
     if arguments.len() != arity {
         return Err("unsupported Body IR intrinsic carrier method arity".into());
     }
+    let lent = match destination {
+        Some(place) if unwrap => lent_payload(builder, place, &ty, span)?,
+        _ => None,
+    };
     if arity == 2 {
         let Some(value) = arguments[1].as_one() else {
             return Err("unsupported Body IR carrier fallback spread".into());
         };
-        fallback = Some(boundary_operand(builder, value, &ty, span)?);
+        // A lent result borrows the default from storage this scope keeps.
+        fallback = Some(match &lent {
+            Some(reference) => {
+                call_argument_operand(builder, value, reference, span, false, IncanInputAccess::Inferred)?
+            }
+            None => boundary_operand(builder, value, &ty, span)?,
+        });
     }
-    let target = call_destination(builder, destination, ty, span)?;
-    let source = CarrierSource {
-        consumed: unwrap && consumes_owned_carrier(builder, arguments, &source),
-        place: source,
+    let payload = if lent.is_some() {
+        PayloadAccess::Lend
+    } else if unwrap && consumes_owned_carrier(builder, arguments, &source) {
+        PayloadAccess::Move
+    } else {
+        PayloadAccess::Copy
     };
+    let target = call_destination(builder, destination, lent.unwrap_or(ty), span)?;
+    let source = CarrierSource { place: source, payload };
     lower_carrier_method_plan(builder, option_method, result_method, source, target, fallback, span)
+}
+
+/// The shared reference a method's destination holds when the checked body only reads the payload it asks for.
+fn lent_payload(
+    builder: &mut Builder,
+    destination: &SourcePlace,
+    payload: &PlanType,
+    span: &SourceSpan,
+) -> Result<Option<PlanType>, String> {
+    let place = list_root_place(builder, destination, span)?;
+    let held = place_type(&builder.locals, &place);
+    Ok(
+        (held != *payload && shared_receiver_type(payload.clone()).is_ok_and(|reference| reference == held))
+            .then_some(held),
+    )
 }
 
 /// Whether the checked body reads a whole carrier this frame owns for the last time, so the read may consume it.

@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use super::call_proofs::{Checks, Conjunction, Proof};
+use super::carrier_reads;
 use super::place_reads::independent_value;
 use super::read_rules::statement_proof;
 use super::{
-    Candidate, FieldTypes, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures, argument_uses, bir,
-    borrowed_temporary, operand_type, place_type, shared_statement, uses, walk, walk_calls_mut,
+    Candidate, FieldTypes, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures, bir, borrowed_temporary,
+    operand_type, place_type, uses, walk, walk_calls_mut,
 };
 
 /// Check derived temporaries against a settled call hypothesis before retaining loop item loans.
@@ -24,6 +25,7 @@ pub(super) fn derived_temporaries_proof(
     checks: Checks<'_>,
 ) -> Proof {
     let mut temporaries = Vec::new();
+    let mut receivers = Vec::new();
     walk(statements, &mut |statement| {
         let bir::StatementKind::Assign {
             place,
@@ -38,7 +40,13 @@ pub(super) fn derived_temporaries_proof(
             && borrowed_temporary(source, place, &source_type, context.locals)
             && let Some(local) = place.local_id()
         {
-            temporaries.push(local);
+            // A carrier handed over whole stays in place only as the receiver of its own methods.
+            let handed_over = matches!(source, bir::Operand::Place(read) if read.fact == bir::OwnershipFact::Move);
+            if handed_over && carrier_reads::is_carrier(&source_type) {
+                receivers.push(local);
+            } else {
+                temporaries.push(local);
+            }
         }
     });
     Proof::all(
@@ -46,6 +54,17 @@ pub(super) fn derived_temporaries_proof(
             .into_iter()
             .map(|temporary| derived_temporary_proof(statements, temporary, context, checks)),
     )
+    .and(|| {
+        Proof::all(receivers.into_iter().map(|local| {
+            let receiver = ReadContext {
+                local,
+                cursor: false,
+                derived: true,
+                ..*context
+            };
+            carrier_reads::receiver_proof(statements, &receiver, checks)
+        }))
+    })
 }
 
 /// Publish the reference carrier for compiler temporaries that observe a lent source: its whole text, or a text field
@@ -131,7 +150,21 @@ pub(super) fn observing_temporaries(
         };
         *loan || temporary_is_read_only(statements, &context)
     });
-    retained.into_iter().map(|(local, _)| local).collect()
+    let mut lent = retained.into_iter().map(|(local, _)| local).collect::<HashSet<_>>();
+    lent.extend(carrier_reads::observing_carriers(
+        statements,
+        &ReadContext {
+            locals,
+            signatures,
+            field_types,
+            candidates,
+            closures: &HashSet::new(),
+            local: source,
+            cursor: false,
+            derived: false,
+        },
+    ));
+    lent
 }
 
 /// Give each selected temporary, one of a closure's frame included, a reference to its type and make its one
@@ -143,7 +176,12 @@ pub(super) fn lend_temporaries(
 ) {
     for local in retained {
         if let Some(declaration) = locals.get_mut(local.index()) {
-            declaration.ty = IncanType::Ref(Box::new(declaration.ty.clone()));
+            if matches!(declaration.ty, IncanType::TypeVar(_)) {
+                // Only an instance knows whether its argument is lent.
+                declaration.inferred_loan = true;
+            } else {
+                declaration.ty = IncanType::Ref(Box::new(declaration.ty.clone()));
+            }
         }
     }
     walk_calls_mut(statements, &mut |statement| {
@@ -171,7 +209,12 @@ pub(super) fn temporary_is_read_only(statements: &[bir::Statement], context: &Re
         } if place.local_id() == Some(context.local) && place.projection.is_empty() => initializations += 1,
         bir::StatementKind::Assign { place, .. } if place.local_id() == Some(context.local) => accepted = false,
         bir::StatementKind::Drop { local } if *local == context.local => {}
-        _ => accepted &= shared_statement(statement, context),
+        _ => {
+            let checks = Checks::current(context.candidates);
+            accepted &= carrier_reads::method_call_proof(statements, statement, context, checks)
+                .unwrap_or_else(|| statement_proof(statement, context, checks))
+                .holds(context.candidates);
+        }
     });
     accepted && initializations == 1
 }
@@ -213,7 +256,8 @@ fn derived_temporary_proof(
                 iteration_item_proof(statements, destination.local_id(), context, checks)
             }
             bir::StatementKind::Drop { local } if *local == temporary => true.into(),
-            _ => statement_proof(statement, &temporary_context, checks),
+            _ => carrier_reads::method_call_proof(statements, statement, &temporary_context, checks)
+                .unwrap_or_else(|| statement_proof(statement, &temporary_context, checks)),
         };
         conditions.add(proof);
     });

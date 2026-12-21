@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use crate::typechecker::LendingSlot;
 
 use super::call_proofs::{Checks, Proof};
+use super::carrier_reads;
 use super::closure_reads::{self, FrameClosures};
 use super::{Candidate, FieldTypes, ReadContext, Signatures, bir, pattern_is_read_only, walk_neighbors};
 
@@ -19,8 +20,8 @@ enum Use<'a> {
 
 /// Direct consumption facts gathered once for an executable frame. Ordinary storage is indexed by root, and
 /// checked aliases keep their projected place for the checker's overlap test.
-#[derive(Default)]
 struct FrameMoves<'a> {
+    statements: &'a [bir::Statement],
     by_root: HashMap<LendingSlot<'a>, Vec<Use<'a>>>,
     aliases: HashMap<bir::LocalId, Vec<Use<'a>>>,
     moved_temporaries: HashMap<bir::LocalId, HashSet<bir::LocalId>>,
@@ -29,7 +30,12 @@ struct FrameMoves<'a> {
 impl<'a> FrameMoves<'a> {
     /// Walk lexical statements once, collecting only transfers and the temporary roots that can carry them.
     fn collect(body: &'a bir::Body, field_types: &FieldTypes) -> Self {
-        let mut moves = Self::default();
+        let mut moves = Self {
+            statements: &body.block.stmts,
+            by_root: HashMap::new(),
+            aliases: HashMap::new(),
+            moved_temporaries: HashMap::new(),
+        };
         let mut alias_roots = HashMap::new();
         walk_neighbors(&body.block.stmts, &mut |statement, next| {
             if let Some((source, temporary)) = moved_temporary(statement, &body.locals) {
@@ -117,7 +123,8 @@ impl<'a> FrameMoves<'a> {
                         if !seen.insert(std::ptr::from_ref(statement)) {
                             continue;
                         }
-                        closure_reads::statement_proof(statement, next, &read, checks)
+                        carrier_reads::method_call_proof(self.statements, statement, &read, checks)
+                            .unwrap_or_else(|| closure_reads::statement_proof(statement, next, &read, checks))
                     }
                 };
                 if !record(proof) {

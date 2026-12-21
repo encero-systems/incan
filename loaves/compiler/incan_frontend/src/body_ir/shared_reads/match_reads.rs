@@ -5,8 +5,8 @@ use std::sync::Arc;
 use super::call_proofs::{Checks, Proof};
 use super::read_rules::readonly_proof;
 use super::{
-    Candidate, FieldTypes, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures, bir, borrowed,
-    retain_shared_temporaries, scalar_projection, uses, walk, walk_mut,
+    Candidate, FieldTypes, HashSet, IncanType, ReadContext, Signatures, bir, borrowed, retain_shared_temporaries,
+    scalar_projection, uses, walk, walk_mut,
 };
 use crate::body_ir::SemanticSourceTargetKind;
 use crate::body_ir::match_::visit_pattern_bindings;

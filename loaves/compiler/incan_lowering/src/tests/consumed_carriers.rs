@@ -1,4 +1,5 @@
-//! A carrier read for the last time gives its present payload up; any other read copies the payload out of it.
+//! A carrier read for the last time gives its present payload up. Any other read copies the payload out of it, or lends
+//! it when the result is only read.
 
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_lang::lang::surface::option_methods::OptionMethodId;
@@ -12,7 +13,7 @@ use incan_semantics_core::body_ir::BodyIrModule;
 
 use crate::frame::Builder;
 use crate::native_type_identity::ConstructorIndex;
-use crate::options::{CarrierSource, lower_carrier_method_plan};
+use crate::options::{CarrierSource, PayloadAccess, lower_carrier_method_plan};
 use crate::program_context::synthetic_program_context;
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 
@@ -24,8 +25,8 @@ fn bytes() -> PlanType {
     PlanType::List(ListLeaf::U8, 1)
 }
 
-/// A frame whose local 1 owns an `Option[bytes]` and whose local 2 receives the unwrapped payload.
-fn option_builder() -> Builder {
+/// A frame whose local 1 owns an `Option[bytes]` and whose local 2, of type `result`, receives the unwrapped payload.
+fn option_builder(result: PlanType) -> Builder {
     let span = source_span("consumed_carriers.incn", 1, 1);
     let mut option = EnumDeclaration::new(
         "__IncanCarrier0".into(),
@@ -47,7 +48,7 @@ fn option_builder() -> Builder {
     let locals = [
         PlanType::Unit,
         PlanType::Enum(carrier_index(0), "__IncanCarrier0".into()),
-        bytes(),
+        result,
     ]
     .into_iter()
     .map(|ty| Local { ty, span: span.clone() })
@@ -71,10 +72,14 @@ fn option_builder() -> Builder {
     builder
 }
 
-/// Unwrap local 1 into local 2 and return how the payload store reads it, with the native calls the frame declared.
-fn unwrapped(consumed: bool) -> Result<(OperandKind, Vec<String>), String> {
+/// Unwrap local 1 into local 2 and return how the payload store reads it, with the native calls the frame declared and
+/// the locals it still owns.
+fn unwrapped(payload: PayloadAccess) -> Result<(OperandKind, Vec<String>, Vec<i64>), String> {
     let span = source_span("consumed_carriers.incn", 2, 5);
-    let mut builder = option_builder();
+    let mut builder = option_builder(match payload {
+        PayloadAccess::Lend => PlanType::ListRef(ListLeaf::U8, 1),
+        PayloadAccess::Move | PayloadAccess::Copy => bytes(),
+    });
     let place = |local| Place {
         local,
         projection: Projection::Whole,
@@ -82,7 +87,7 @@ fn unwrapped(consumed: bool) -> Result<(OperandKind, Vec<String>), String> {
     };
     let source = CarrierSource {
         place: place(CARRIER),
-        consumed,
+        payload,
     };
     lower_carrier_method_plan(
         &mut builder,
@@ -106,24 +111,37 @@ fn unwrapped(consumed: bool) -> Result<(OperandKind, Vec<String>), String> {
         return Err(format!("expected one payload store, found {stores:?}"));
     };
     let externals = builder.externals.iter().map(|external| external.path.clone()).collect();
-    Ok((operand.kind.clone(), externals))
+    Ok((operand.kind.clone(), externals, builder.owned))
 }
 
 /// `Some(held()).unwrap()` and an owned local's last `unwrap()` move the payload out; a carrier read again keeps it.
 #[test]
 fn a_consumed_carrier_gives_up_its_payload() -> Result<(), String> {
-    let (moved, externals) = unwrapped(true)?;
+    let (moved, externals, _) = unwrapped(PayloadAccess::Move)?;
     let OperandKind::Move(payload) = moved else {
         return Err(format!("a consumed carrier's payload was read as {moved:?}"));
     };
     assert_eq!(payload.local, CARRIER);
     assert!(matches!(payload.projection, Projection::VariantField(1, 0, _)));
     assert_eq!(externals, ["incan_native_runtime::unwrap_none"]);
-    let (kept, externals) = unwrapped(false)?;
+    let (kept, externals, _) = unwrapped(PayloadAccess::Copy)?;
     let OperandKind::Move(copy) = kept else {
         return Err(format!("a kept carrier's payload copy was read as {kept:?}"));
     };
     assert_ne!(copy.local, CARRIER, "a carrier read again must keep its payload");
     assert_eq!(externals.len(), 2, "a kept carrier copies its payload: {externals:?}");
+    Ok(())
+}
+
+/// A result that is only read borrows the payload: nothing is cloned, and the carrier stays the only owner.
+#[test]
+fn a_lent_payload_stays_in_its_carrier() -> Result<(), String> {
+    let (lent, externals, owned) = unwrapped(PayloadAccess::Lend)?;
+    assert!(
+        matches!(lent, OperandKind::Copy(_)),
+        "a lent payload was read as {lent:?}"
+    );
+    assert_eq!(externals, ["incan_native_runtime::unwrap_none"]);
+    assert_eq!(owned, [CARRIER]);
     Ok(())
 }
