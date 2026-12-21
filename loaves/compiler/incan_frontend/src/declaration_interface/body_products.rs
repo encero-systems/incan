@@ -18,6 +18,7 @@ use incan_lang::lang::types::numerics::{self, NumericTypeId};
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::stable_identity::StableIdentityProjection;
 use incan_semantics_core::{CanonicalStableDeclarationContext, CanonicalSymbolId};
+use internal_models_native::CheckerFields;
 use serde::{Deserialize, Serialize};
 
 use super::callable_module::{CheckedCallableModule, CheckedCallableRead, current_candidates_match};
@@ -59,9 +60,9 @@ struct BodyInput {
     header_source: String,
     source: String,
     reads: Vec<ReadGuard>,
-    declaration: Vec<Vec<String>>,
-    local: Vec<Vec<String>>,
-    final_value: Vec<Vec<String>>,
+    declaration: CheckerFields,
+    local: CheckerFields,
+    final_value: CheckerFields,
 }
 
 /// One complete positive lookup and the exact source headers that produced its previously accepted signatures.
@@ -85,9 +86,9 @@ struct BodyProduct {
     header_source: String,
     source: String,
     reads: Vec<ReadGuard>,
-    declaration: Vec<Vec<String>>,
-    local: Vec<Vec<String>>,
-    final_value: Vec<Vec<String>>,
+    declaration: CheckerFields,
+    local: CheckerFields,
+    final_value: CheckerFields,
     contexts: Vec<(CanonicalSymbolId, CanonicalSymbolId, u32)>,
     body: Body,
 }
@@ -277,7 +278,8 @@ impl CallableBodyProducts {
             if !resolved_scalar_header(&entry.header)? {
                 return Err(invalid("scalar body product has a nonprimitive checked signature"));
             }
-            if entry.declaration.is_empty() || entry.final_value.is_empty() || entry.header_source.is_empty() {
+            if entry.declaration.rows.is_empty() || entry.final_value.rows.is_empty() || entry.header_source.is_empty()
+            {
                 return Err(invalid("scalar body product has incomplete checker records"));
             }
             let mut body = entry.body.clone();
@@ -487,8 +489,8 @@ impl CallableBodyInputs {
 }
 
 /// Keep private callable products independent of the graph transport's explicit family discriminator.
-fn normalize_local_record(rows: &mut [Vec<String>]) {
-    let Some(header) = rows.first_mut() else {
+fn normalize_local_record(fields: &mut CheckerFields) {
+    let Some(header) = fields.rows.first_mut() else {
         return;
     };
     if header.len() == 5
@@ -501,8 +503,8 @@ fn normalize_local_record(rows: &mut [Vec<String>]) {
 }
 
 /// Keep private callable products independent of the graph transport's explicit final-family discriminator.
-fn normalize_final_record(rows: &mut [Vec<String>]) {
-    let Some(header) = rows.first_mut() else {
+fn normalize_final_record(fields: &mut CheckerFields) {
+    let Some(header) = fields.rows.first_mut() else {
         return;
     };
     if header.len() == 5
@@ -594,7 +596,7 @@ impl ValidatedCallableBodies {
                 // body here would bypass that reconstruction and the completed module's physical-input check.
                 continue;
             }
-            if !entry.local.is_empty() {
+            if !entry.local.rows.is_empty() {
                 checker.retain_local_record(declaration.span, entry.local.clone());
             }
             let Some(entry) = self.bodies.get(&declaration.span) else {

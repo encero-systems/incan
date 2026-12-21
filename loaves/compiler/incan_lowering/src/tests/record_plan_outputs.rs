@@ -6,10 +6,10 @@ use incan_mir_plan_native::{
     AdmittedFunction, AdmittedPlacement, EventPosition, ExternalFunction, Function, INTERFACE_REPORT, Local,
     LoweringRefusal, ModelDeclaration, NATIVE_DEFINITIONS, NominalKind, Parameter, Plan, PlanType, ProductNominal,
     SourceSpan, TerminatorKind, block, decode_admitted_definitions, decode_lowering_event, decode_lowering_refusal,
-    decode_plan_function_record, encode_lowering_refusal, product_nominals, read_module_admission, source_span,
+    decode_plan_function_record, encode_lowering_refusal, product_nominals, source_span,
 };
 
-use crate::async_::integer_entry;
+use crate::entry_frames::IntegerEntry;
 use crate::file_access;
 use crate::native_interface::{publish_whole_plan_record, read_report_plan};
 use crate::plan_modules::{AdmittedProduct, PlanAdmissions, report_admitted};
@@ -404,7 +404,7 @@ fn keyed_plan_with_a_returning_main_refuses_the_entry_event() -> Result<(), Stri
     );
     let request = Request::new("returning-main-wrapper")?;
     main.name = "authored_main".into();
-    let wrapper = integer_entry(&main, "main".into());
+    let wrapper = IntegerEntry::new("main".into(), main.name.clone(), main.span.clone()).lower();
     let inputs = inputs(&main);
     let references = product_nominals(&main, &[], std::slice::from_ref(&wrapper))?;
     retain_scalar(
@@ -504,12 +504,8 @@ fn admitted_positions_are_private_to_the_compiler_request() -> Result<(), String
         )?;
     }
     for (line, attempt) in (8..).zip(&attempts) {
-        let note = read_module_admission(
-            &attempt
-                .join("products")
-                .join("admissions")
-                .join("6d.admitted")
-                .to_string_lossy(),
+        let note = crate::plan_modules::read_module_admission(
+            &attempt.join("products").join("admissions").join("6d.admitted"),
         )?;
         assert!(note.inspected && note.functions.len() == 1);
         let Some(placed) = &note.functions[0].placement else {
@@ -643,6 +639,19 @@ fn complete_admitted_interface_matches_the_whole_plan_bytes() -> Result<(), Stri
     )?;
     let whole = plan(vec![function], &[]);
     publish_plan_records(&whole, &request.products, &request.report, &request.admissions)?;
+    assert_interface_plan_matches(&request, &whole)?;
+    let interface = file_access::read_file(request.report(INTERFACE_REPORT))?;
+    let mut tables = whole.clone();
+    tables.functions.clear();
+    crate::publish_plan_records_from(
+        &tables,
+        &whole.functions[..],
+        &request.products,
+        &request.report,
+        &request.admissions,
+    )
+    .map_err(String::from)?;
+    assert_eq!(file_access::read_file(request.report(INTERFACE_REPORT))?, interface);
     assert_interface_plan_matches(&request, &whole)?;
     file_access::remove_file(request.entry_event()?.ok_or("missing selected entry event")?)?;
 

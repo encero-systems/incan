@@ -4,12 +4,13 @@ use incan_lang::lang::magic_methods::{self, MagicMethodId};
 use incan_lang::lang::stdlib::stored_value as slots;
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::{
-    BinaryOp, Constant, FieldProjection, OperandKind, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind, assign,
+    BinaryOp, Constant, ExternalFunction, FieldProjection, OperandKind, Place, PlanType, RvalueKind, SourceSpan,
+    TerminatorKind, assign,
 };
 use incan_semantics_core::body_ir::{
-    ArgumentElement, BodyIrModule, MethodTarget, Operand as BodyOperand, Place as SourcePlace, nominal_carrier_key,
+    ArgumentElement, BodyIrModule, MethodTarget, Operand as BodyOperand, Place as SourcePlace,
 };
-use incan_semantics_core::{IncanType, SemanticSourceTargetKind, generic};
+use incan_semantics_core::{IncanType, generic};
 
 use crate::callable_calls::checked_type_arguments;
 use crate::checked_values::scalar_place;
@@ -18,19 +19,22 @@ use crate::frame::{
     Builder, appended_field, dereferenced_place, drop_owned, literal, place_type, read_place, temporary, value_type,
     variant_payload_place,
 };
-use crate::layout_types::{shared_receiver_type, stored_field_type};
+use crate::layout_types::stored_field_type;
 use crate::list_methods::call_destination;
 use crate::method_calls::nominal_owner;
-use crate::numerics::numeric_carrier;
 use crate::options::{replace_owned_destination, variant_condition};
 use crate::plan_indices::{plan_index, table_position};
 use crate::slice_inputs::{shared_list_view, slice_element_place, slice_length};
+use crate::stored_collection_abi::{FrozenStoredWalk, StoredHashWalk};
 use crate::stored_dispatch::{StoredDispatch, native_type, stored_argument};
 use crate::stored_members::{
-    closed_receiver, emit_shape, frozen_spelling, primitive_reflection_identity, selected_shape,
-    selects_generated_member, shape_carrier, union_members,
+    closed_receiver, emit_shape, frozen_spelling, metadata_slot, nominal_stored_type, primitive_reflection_identity,
+    selected_shape, selects_generated_member, shape_carrier, union_members,
 };
-use crate::stored_types::{result_variants, stored_variant_payload};
+use crate::stored_model::{StoredCallback, StoredEnumeration, StoredModel};
+use crate::stored_operation::{StoredOperation, union_member};
+use crate::stored_scalar::StoredScalar;
+use crate::stored_sequence::{StoredOptional, StoredSequenceKind};
 use crate::tuples::tuple_fields;
 
 /// Select a generated walk from the exact standard slot before attempting an ordinary receiver body.
@@ -43,11 +47,11 @@ pub(super) fn lower_stored_walk(
     span: &SourceSpan,
 ) -> Result<bool, String> {
     let member = magic_methods::as_str(MagicMethodId::Walk);
-    let Some(identity) = target.canonical.as_ref().filter(|identity| {
-        identity.kind == SemanticSourceTargetKind::Method
-            && identity.declaration_name == member
-            && primitive_reflection_identity(identity)
-    }) else {
+    let Some(identity) = target
+        .canonical
+        .as_ref()
+        .filter(|identity| crate::stored_members::is_stored_walk(identity))
+    else {
         return Ok(false);
     };
     let [value, walker] = arguments else {
@@ -102,19 +106,8 @@ fn receiver_type(
     owner: &PlanType,
     argument: Option<&ArgumentElement>,
 ) -> Result<IncanType, String> {
-    if let Some(owner) = nominal_owner(module, owner) {
-        let identity = crate::method_calls::owner_identity(module, &owner)?;
-        let base = nominal_carrier_key(&identity).ok_or("stored value has no checked nominal key")?;
-        let args = match owner {
-            PlanType::Model(index, _) => &builder.nominals()[table_position(index)].native_type_arguments,
-            PlanType::Enum(index, _) => &builder.enums()[table_position(index)].native_type_arguments,
-            _ => return Err("invalid stored nominal carrier".into()),
-        };
-        return Ok(if args.is_empty() {
-            IncanType::Named(base)
-        } else {
-            generic(base, args.to_vec())
-        });
+    if let Some(ty) = nominal_stored_type(module, &builder.program, owner)? {
+        return Ok(ty);
     }
     if let Some(BodyOperand::Place(read)) = argument.and_then(ArgumentElement::as_one)
         && read.place.projection.is_empty()
@@ -193,94 +186,81 @@ impl WalkFrame<'_> {
     /// Walk a checked native value by its logical kind, including the underlying slot of a newtype.
     fn value(&mut self, builder: &mut Builder, ty: &IncanType, value: Place) -> Result<(), String> {
         let native = place_type(&builder.locals, &value);
-        match native {
-            PlanType::Model(owner, _) => {
-                let declaration = &builder.nominals()[table_position(owner)];
-                if declaration.canonical.kind == SemanticSourceTargetKind::Newtype {
-                    let inner = declaration
-                        .field_types
-                        .first()
-                        .ok_or("stored newtype has no underlying type")?
-                        .clone();
-                    let inner_native = native_type(builder, &inner)?;
-                    let value = appended_field(&value, FieldProjection::new(0, inner_native), self.span)?;
-                    self.value(builder, &inner, value)
-                } else {
-                    self.model(builder, ty, owner, value)
-                }
+        match StoredOperation::select(&builder.program, ty, &native) {
+            StoredOperation::Newtype(owner) => {
+                let program = builder.program.clone();
+                let inner = program.nominals[table_position(owner)]
+                    .field_types
+                    .first()
+                    .ok_or("stored newtype has no underlying type")?;
+                let inner_native = native_type(builder, inner)?;
+                let value = appended_field(&value, FieldProjection::new(0, inner_native), self.span)?;
+                self.value(builder, inner, value)
             }
-            PlanType::Enum(owner, _) if ty.is_union() => self.union(builder, ty, owner, value),
-            PlanType::Enum(owner, _)
-                if table_position(owner) < builder.enums().len() || result_variants(ty).is_some() =>
-            {
-                self.enumeration(builder, ty, owner, value)
-            }
-            PlanType::Enum(..) => self.intrinsic(builder, ty, value),
-            PlanType::Tuple(_) => self.tuple(builder, ty, &native, value),
-            PlanType::List(..) | PlanType::SliceRef(_) if collection(ty, CollectionTypeId::List) => {
-                self.list(builder, ty, value)
-            }
-            PlanType::Set(..) | PlanType::SetRef(..) | PlanType::Dict(..) | PlanType::DictRef(..) => {
-                self.hashed(builder, ty, value)
-            }
-            PlanType::FrozenCollection(..) => self.frozen(builder, ty, value),
-            _ => self.scalar(builder, ty, native, value),
+            StoredOperation::Model(owner) => self.model(builder, ty, owner, value),
+            StoredOperation::Union(owner) => self.union(builder, ty, owner, value),
+            StoredOperation::Enumeration(owner) => self.enumeration(builder, ty, owner, value),
+            StoredOperation::Optional => self.intrinsic(builder, ty, value),
+            StoredOperation::Tuple => self.tuple(builder, ty, &native, value),
+            StoredOperation::List => self.list(builder, ty, value),
+            StoredOperation::Hashed => self.hashed(builder, ty, value),
+            StoredOperation::Frozen => self.frozen(builder, ty, value),
+            StoredOperation::Scalar => self.scalar(builder, ty, native, value),
         }
     }
 
     /// Begin the actual shape, borrow every stored field in identity order, then finish the model.
     fn model(&mut self, builder: &mut Builder, ty: &IncanType, owner: i64, value: Place) -> Result<(), String> {
         let data = selected_shape(self.dispatch.module, builder, ty)?;
+        let program = builder.program.clone();
+        let declaration = &program.nominals[table_position(owner)];
+        let model = StoredModel::new(data, declaration);
         let shape = self.shape(builder, ty)?;
         let fields = self.metadata_list(builder, &shape, "fields")?;
-        self.step(builder, slots::BEGIN_MODEL, &[], &[shape], true)?;
-        for (index, metadata) in data.root.fields.iter().enumerate() {
-            let slot = table_position(metadata.position);
-            let declared = builder.nominals()[table_position(owner)]
-                .field_types
-                .get(slot)
-                .ok_or("stored model field is outside the checked layout")?
-                .clone();
+        self.step(builder, &model.begin, &[shape], true)?;
+        for field in model.fields() {
+            let field = field?;
             let native = stored_field_type(
                 builder.constructors(),
                 builder.nominals(),
                 builder.enums(),
                 &builder.unions,
-                &builder.nominals()[table_position(owner)],
-                slot,
+                declaration,
+                table_position(field.position),
                 &builder.intrinsics,
             )?;
-            let projected = appended_field(&value, FieldProjection::new(metadata.position, native), self.span)?;
-            let info = frozen_item(builder, &fields, plan_index(index), self.span)?;
-            self.step(builder, slots::FIELD, &[declared], &[info, projected], true)?;
+            let projected = appended_field(&value, FieldProjection::new(field.position, native), self.span)?;
+            let info = frozen_item(builder, &fields, field.metadata_index, self.span)?;
+            self.step(builder, &field.callback, &[info, projected], true)?;
         }
-        self.step(builder, slots::END_MODEL, &[], &[], false)
+        self.step(builder, &model.end, &[], false)
     }
 
     /// Select precisely the occupied enum variant and borrow its payloads in declared positions.
     fn enumeration(&mut self, builder: &mut Builder, ty: &IncanType, owner: i64, value: Place) -> Result<(), String> {
         let data = selected_shape(self.dispatch.module, builder, ty)?;
+        let program = builder.program.clone();
+        let enumeration = StoredEnumeration::new(data, ty, &program.enums, owner);
         let shape = self.shape(builder, ty)?;
         let variants = self.metadata_list(builder, &shape, "variants")?;
-        for (variant, metadata) in data.root.variants.iter().enumerate() {
-            let (slot, field_types) = stored_variant_payload(ty, builder.enums(), owner, &metadata.name)?;
+        for variant in enumeration.variants() {
+            let variant = variant?;
             let next = builder.new_block(self.span);
             let take = builder.new_block(self.span);
-            let cond = variant_condition(builder, &value, slot, self.span);
+            let cond = variant_condition(builder, &value, variant.position, self.span);
             builder.finish(TerminatorKind::SwitchBool(cond, next, take), self.span);
             let owners = builder.owned.clone();
             builder.select(take);
-            let info = frozen_item(builder, &variants, plan_index(variant), self.span)?;
+            let info = frozen_item(builder, &variants, variant.metadata_index, self.span)?;
             let fields = self.metadata_list(builder, &info, "fields")?;
-            self.step(builder, slots::BEGIN_VARIANT, &[], &[info], true)?;
-            for (position, declared) in field_types.into_iter().enumerate() {
-                let native = native_type(builder, &declared)?;
-                let position = plan_index(position);
-                let payload = variant_payload_place(&value, slot, position, native, self.span)?;
-                let info = frozen_item(builder, &fields, position, self.span)?;
-                self.step(builder, slots::FIELD, &[declared], &[info, payload], true)?;
+            self.step(builder, &enumeration.begin, &[info], true)?;
+            for field in variant.fields() {
+                let native = native_type(builder, field.declared)?;
+                let payload = variant_payload_place(&value, variant.position, field.position, native, self.span)?;
+                let info = frozen_item(builder, &fields, field.metadata_index, self.span)?;
+                self.step(builder, &field.callback, &[info, payload], true)?;
             }
-            self.step(builder, slots::END_VARIANT, &[], &[], false)?;
+            self.step(builder, &enumeration.end, &[], false)?;
             builder.owned = owners;
             builder.select(next);
         }
@@ -290,7 +270,14 @@ impl WalkFrame<'_> {
 
     /// Name the occupied union member before handing its actual value to its own stored walk.
     fn union(&mut self, builder: &mut Builder, ty: &IncanType, owner: i64, value: Place) -> Result<(), String> {
-        for member in union_members(self.dispatch.module, builder, ty, owner)? {
+        for member in union_members(
+            self.dispatch.module,
+            &builder.program,
+            &builder.unions,
+            &builder.intrinsics,
+            ty,
+            owner,
+        )? {
             let next = builder.new_block(self.span);
             let selected = builder.new_block(self.span);
             let occupied = variant_condition(builder, &value, member.slot, self.span);
@@ -298,7 +285,7 @@ impl WalkFrame<'_> {
             let owners = builder.owned.clone();
             builder.select(selected);
             let spelling = frozen_spelling(builder, member.spelling, self.span);
-            self.step(builder, slots::MEMBER, &[], &[spelling], true)?;
+            self.step(builder, &union_member(), &[spelling], true)?;
             let value = variant_payload_place(&value, member.slot, 0, member.native, self.span)?;
             self.value(builder, member.declared, value)?;
             builder.owned = owners;
@@ -310,27 +297,19 @@ impl WalkFrame<'_> {
 
     /// Follow the checked Option payload while keeping both optional layers and the original borrow.
     fn intrinsic(&mut self, builder: &mut Builder, ty: &IncanType, value: Place) -> Result<(), String> {
-        let IncanType::Generic { base, args } = ty else {
-            return Err("stored intrinsic receiver has no checked arguments".into());
-        };
-        let [inner] = args.as_slice() else {
-            return Err("stored walk of this intrinsic carrier is unavailable".into());
-        };
-        if collections::from_str(base) != Some(CollectionTypeId::Option) {
-            return Err("stored walk of this intrinsic carrier is unavailable".into());
-        }
+        let selected = StoredOptional::select(ty)?;
         let missing = builder.new_block(self.span);
         let present = builder.new_block(self.span);
         let cond = variant_condition(builder, &value, 1, self.span);
         builder.finish(TerminatorKind::SwitchBool(cond, missing, present), self.span);
         let owners = builder.owned.clone();
         builder.select(missing);
-        self.step(builder, slots::NONE, &[], &[], false)?;
+        self.step(builder, &selected.missing, &[], false)?;
         builder.owned = owners;
         builder.select(present);
-        let ty = native_type(builder, inner)?;
+        let ty = native_type(builder, &selected.present.arguments[0])?;
         let payload = variant_payload_place(&value, 1, 0, ty, self.span)?;
-        self.step(builder, slots::SOME, std::slice::from_ref(inner), &[payload], false)
+        self.step(builder, &selected.present, &[payload], false)
     }
 
     /// Visit each tuple member using its independently checked declared type.
@@ -339,11 +318,12 @@ impl WalkFrame<'_> {
             return Err("stored tuple has no checked element types".into());
         };
         let length = integer_local(builder, plan_index(types.len()), self.span);
-        self.begin_sequence(builder, "Tuple", length)?;
+        let kind = StoredSequenceKind::Tuple;
+        self.begin_sequence(builder, kind, length)?;
         for (item, ty) in tuple_fields(&value, native, self.span)?.into_iter().zip(types) {
-            self.step(builder, slots::ELEMENT, std::slice::from_ref(ty), &[item], true)?;
+            self.step(builder, &StoredSequenceKind::tuple_element(ty), &[item], true)?;
         }
-        self.step(builder, slots::END_SEQUENCE, &[], &[], false)
+        self.step(builder, &kind.end(), &[], false)
     }
 
     /// Lend the list's slice without making a snapshot, then pass each actual element to the typed slot.
@@ -351,78 +331,45 @@ impl WalkFrame<'_> {
         let IncanType::Generic { args, .. } = ty else {
             return Err("stored list has no checked element type".into());
         };
-        let [element_type] = args.as_slice() else {
-            return Err("stored list has invalid type arity".into());
-        };
         let (view, element) = shared_list_view(builder, value, self.span)?;
-        self.slice(builder, "List", [element_type].as_slice(), view, element)
+        self.slice(builder, StoredSequenceKind::List, args, view, element)
     }
 
     /// Use the frozen owner's baked slice of elements or key/value pairs without copying entries.
     fn frozen(&mut self, builder: &mut Builder, ty: &IncanType, value: Place) -> Result<(), String> {
-        let IncanType::Generic { base, args } = ty else {
-            return Err("stored frozen collection has no checked type arguments".into());
-        };
         let native = place_type(&builder.locals, &value);
-        let PlanType::FrozenCollection(_, elements) = &native else {
-            return Err("stored frozen collection lost its native layout".into());
-        };
-        let (kind, path, element) = match (collections::from_str(base), args.as_slice(), elements.as_slice()) {
-            (Some(CollectionTypeId::FrozenList), [_], [element]) => (
-                "List",
-                "incan_std_primitives::frozen::FrozenList::as_slice",
-                element.clone(),
-            ),
-            (Some(CollectionTypeId::FrozenSet), [_], [element]) => (
-                "Set",
-                "incan_std_primitives::frozen::FrozenSet::as_slice",
-                element.clone(),
-            ),
-            (Some(CollectionTypeId::FrozenDict), [key, value], [key_type, value_type]) => (
-                "Dict",
-                "incan_std_primitives::frozen::FrozenDict::as_slice",
-                PlanType::Tuple(vec![
-                    crate::tuples::tuple_element(key_type, key)?,
-                    crate::tuples::tuple_element(value_type, value)?,
-                ]),
-            ),
-            _ => return Err("stored frozen collection has invalid kind or arity".into()),
-        };
-        let reference = shared_receiver_type(native.clone())?;
-        let receiver = stored_argument(builder, &value, &reference, self.span)?;
-        let slice = PlanType::SliceRef(vec![element.clone()]);
-        let view = temporary(builder, slice.clone(), self.span);
-        crate::calls::instantiated_external_call(
+        let frozen = FrozenStoredWalk::select(ty, &native, self.span)?;
+        let receiver = stored_argument(builder, &value, &frozen.view.parameters[0], self.span)?;
+        let view = temporary(builder, frozen.view.return_type.clone(), self.span);
+        builder.claim_declared(frozen.view, self.span)?.emit_result(
             builder,
-            path,
-            elements.clone(),
-            vec![reference],
-            slice,
             vec![receiver],
             view.clone(),
             self.span,
         )?;
-        let args = args.iter().collect::<Vec<_>>();
-        self.slice(builder, kind, &args, read_place(view, false, self.span), element)
+        self.slice(
+            builder,
+            frozen.kind,
+            frozen.arguments,
+            read_place(view, false, self.span),
+            frozen.element,
+        )
     }
 
     /// Walk a slice lent by either the live list or the frozen owner's exact storage.
     fn slice(
         &mut self,
         builder: &mut Builder,
-        kind: &str,
-        types: &[&IncanType],
+        kind: StoredSequenceKind,
+        types: &[IncanType],
         view: incan_mir_plan_native::Operand,
         element: PlanType,
     ) -> Result<(), String> {
         let length = temporary(builder, PlanType::Int, self.span);
         slice_length(builder, view.clone(), &element, length.clone(), self.span)?;
         let index = integer_local(builder, 0, self.span);
-        if kind == "Dict" {
-            self.step(builder, slots::BEGIN_DICT, &[], &[length.clone()], true)?;
-        } else {
-            self.begin_sequence(builder, kind, length.clone())?;
-        }
+        self.begin_sequence(builder, kind, length.clone())?;
+        let entry_callback = kind.entry(types)?;
         let head = builder.new_block(self.span);
         let body = builder.new_block(self.span);
         let end = builder.new_block(self.span);
@@ -450,19 +397,11 @@ impl WalkFrame<'_> {
             read_place(index.clone(), false, self.span),
             self.span,
         )?;
-        if let [element_type] = types {
-            self.step(
-                builder,
-                slots::ELEMENT,
-                std::slice::from_ref(*element_type),
-                &[item],
-                true,
-            )?;
-        } else if let [key, value] = types {
+        if kind == StoredSequenceKind::Dict {
             let entry = tuple_fields(&item, &element, self.span)?;
-            self.step(builder, slots::ENTRY, &[(*key).clone(), (*value).clone()], &entry, true)?;
+            self.step(builder, &entry_callback, &entry, true)?;
         } else {
-            return Err("stored sequence item has invalid type arity".into());
+            self.step(builder, &entry_callback, &[item], true)?;
         }
         builder.emit(assign(
             index.clone(),
@@ -475,79 +414,46 @@ impl WalkFrame<'_> {
         ));
         builder.finish(TerminatorKind::Goto(head), self.span);
         builder.select(end);
-        let end = if kind == "Dict" {
-            slots::END_DICT
-        } else {
-            slots::END_SEQUENCE
-        };
-        self.step(builder, end, &[], &[], false)
+        self.step(builder, &kind.end(), &[], false)
     }
 
     /// Visit each occupied hash entry through the standard borrowed iterator, with no snapshot of its storage.
     fn hashed(&mut self, builder: &mut Builder, ty: &IncanType, value: Place) -> Result<(), String> {
-        use crate::collections::{borrow_collection, collection_arguments, collection_call, collection_reference};
-
-        let IncanType::Generic { args, .. } = ty else {
+        let IncanType::Generic { base, args } = ty else {
             return Err("stored hashed collection has no checked arguments".into());
         };
         let native = place_type(&builder.locals, &value);
-        let reference = collection_reference(&native, false);
-        let receiver = borrow_collection(builder, &value, false, self.span)?;
+        let id = collections::from_str(base).ok_or("stored hashed collection lost its checked kind")?;
+        let kind = StoredSequenceKind::collection(id)?;
+        let entry_callback = kind.entry(args)?;
+        let (item, option) = StoredHashWalk::item(kind, args)?;
+        let references = self.dispatch.result_type(builder, &item)?;
+        let option = self.dispatch.result_type(builder, &option)?;
+        let abi = StoredHashWalk::select(&native, option, self.span)?;
+        let receiver = crate::collections::borrow_collection(builder, &value, false, self.span)?;
         let length = temporary(builder, PlanType::Int, self.span);
-        collection_call(
+        builder.claim_declared(abi.length, self.span)?.emit_result(
             builder,
-            &native,
-            "length",
-            vec![reference.clone()],
-            PlanType::Int,
             vec![receiver.clone()],
             length.clone(),
             self.span,
         )?;
-        let iterator_type = PlanType::HashedIterator(collection_arguments(&native));
-        let state = temporary(builder, iterator_type.clone(), self.span);
-        crate::calls::instantiated_external_call(
-            builder,
-            "core::iter::IntoIterator::into_iter",
-            vec![reference.clone()],
-            vec![reference],
-            iterator_type.clone(),
-            vec![receiver],
-            state.clone(),
-            self.span,
-        )?;
-
-        let mut elements = args.iter().map(|ty| IncanType::Ref(Box::new(ty.clone())));
-        let item = match args.as_slice() {
-            [_] => {
-                self.begin_sequence(builder, "Set", length)?;
-                elements.next().ok_or("stored set iterator lacks its element")?
-            }
-            [_, _] => {
-                self.step(builder, slots::BEGIN_DICT, &[], &[length], true)?;
-                IncanType::Tuple(elements.collect())
-            }
-            _ => return Err("stored hashed collection has invalid arity".into()),
-        };
-        let references = self.dispatch.result_type(builder, &item)?;
-        let option = generic(collections::as_str(CollectionTypeId::Option).into(), vec![item]);
-        let option = self.dispatch.result_type(builder, &option)?;
+        let state = temporary(builder, abi.start.return_type.clone(), self.span);
+        builder
+            .claim_declared(abi.start, self.span)?
+            .emit_result(builder, vec![receiver], state.clone(), self.span)?;
+        self.begin_sequence(builder, kind, length)?;
 
         let head = builder.new_block(self.span);
         let body = builder.new_block(self.span);
         let end = builder.new_block(self.span);
         builder.finish(TerminatorKind::Goto(head), self.span);
         builder.select(head);
-        let view_type = PlanType::ScalarMutRef(vec![iterator_type.clone()]);
-        let view = temporary(builder, view_type.clone(), self.span);
+        let view = temporary(builder, abi.next.parameters[0].clone(), self.span);
         builder.emit(assign(view.clone(), RvalueKind::MutBorrow(state), self.span));
-        let polled = temporary(builder, option.clone(), self.span);
-        crate::calls::instantiated_external_call(
+        let polled = temporary(builder, abi.next.return_type.clone(), self.span);
+        builder.claim_declared(abi.next, self.span)?.emit_result(
             builder,
-            "core::iter::Iterator::next",
-            vec![iterator_type],
-            vec![view_type],
-            option,
             vec![read_place(view, true, self.span)],
             polled.clone(),
             self.span,
@@ -557,46 +463,31 @@ impl WalkFrame<'_> {
         let owners = builder.owned.clone();
         builder.select(body);
         let payload = variant_payload_place(&polled, 1, 0, references.clone(), self.span)?;
-        if args.len() == 1 {
-            self.step(builder, slots::ELEMENT, args, &[payload], true)?;
-        } else {
+        if kind == StoredSequenceKind::Dict {
             let entry = tuple_fields(&payload, &references, self.span)?;
-            self.step(builder, slots::ENTRY, args, &entry, true)?;
+            self.step(builder, &entry_callback, &entry, true)?;
+        } else {
+            self.step(builder, &entry_callback, &[payload], true)?;
         }
         drop_owned(builder, polled.local, self.span);
         builder.finish(TerminatorKind::Goto(head), self.span);
         builder.owned = owners;
         builder.select(end);
         drop_owned(builder, polled.local, self.span);
-        let slot = if args.len() == 1 {
-            slots::END_SEQUENCE
-        } else {
-            slots::END_DICT
-        };
-        self.step(builder, slot, &[], &[], false)
+        self.step(builder, &kind.end(), &[], false)
     }
 
     /// Convert scalars to the exact protocol carrier, propagating the callback result unchanged.
     fn scalar(&mut self, builder: &mut Builder, ty: &IncanType, native: PlanType, value: Place) -> Result<(), String> {
-        if let IncanType::Decimal { precision, scale } = ty {
-            let value = crate::stored_decimals::walk_value(builder, &value, *precision, *scale, self.span)?;
-            return self.step(builder, slots::DECIMAL, &[], &[value], false);
+        let scalar = StoredScalar::select(ty, &native)?;
+        if let Some((precision, scale)) = scalar.decimal {
+            let value = crate::stored_decimals::walk_value(builder, &value, precision, scale, self.span)?;
+            return self.step(builder, &scalar.callback, &[value], false);
         }
         if native == PlanType::Unit {
-            return self.step(builder, slots::NONE, &[], &[], false);
+            return self.step(builder, &scalar.callback, &[], false);
         }
-        let (slot, requested) = match native {
-            PlanType::Bool => (slots::BOOL, PlanType::Bool),
-            PlanType::String | PlanType::FrozenStr => (slots::STR, native.clone()),
-            PlanType::List(incan_mir_plan_native::ListLeaf::U8, 1) | PlanType::FrozenBytes => {
-                (slots::BYTES, native.clone())
-            }
-            PlanType::U128 => (slots::UNSIGNED, native.clone()),
-            // The source spelling f64 resolves to the same checked frame carrier as float.
-            PlanType::Float | PlanType::F32 | PlanType::F64 => (slots::FLOAT, PlanType::Float),
-            ref native if numeric_carrier(native) => (slots::INTEGER, PlanType::I128),
-            _ => return Err(format!("stored scalar walk is unavailable for {ty}")),
-        };
+        let requested = scalar.native;
         let argument = if native == requested {
             value
         } else {
@@ -608,7 +499,7 @@ impl WalkFrame<'_> {
             ));
             cast
         };
-        self.step(builder, slot, &[], &[argument], false)
+        self.step(builder, &scalar.callback, &[argument], false)
     }
 
     /// Read the complete shape through the same accessor that an associated shape call uses.
@@ -620,9 +511,14 @@ impl WalkFrame<'_> {
     }
 
     /// Lend the checked sequence-kind value to the begin event.
-    fn begin_sequence(&mut self, builder: &mut Builder, name: &str, length: Place) -> Result<(), String> {
-        let kind = sequence_kind(builder, name, self.span)?;
-        self.step(builder, slots::BEGIN_SEQUENCE, &[], &[kind, length], true)
+    fn begin_sequence(&mut self, builder: &mut Builder, kind: StoredSequenceKind, length: Place) -> Result<(), String> {
+        let callback = kind.begin();
+        if kind == StoredSequenceKind::Dict {
+            self.step(builder, &callback, &[length], true)
+        } else {
+            let tag = sequence_kind(builder, kind.tag(), self.span)?;
+            self.step(builder, &callback, &[tag, length], true)
+        }
     }
 
     /// Read a frozen table field using its retained place and declaration coordinate.
@@ -634,12 +530,11 @@ impl WalkFrame<'_> {
     fn step(
         &mut self,
         builder: &mut Builder,
-        member: &str,
-        types: &[IncanType],
+        callback: &StoredCallback<'_>,
         arguments: &[Place],
         continues: bool,
     ) -> Result<(), String> {
-        let call = self.dispatch.call(builder, member, types, arguments, self.span)?;
+        let call = self.dispatch.call_selected(builder, callback, arguments, self.span)?;
         if place_type(&builder.locals, &call) != self.result {
             return Err("stored walker callback changed its checked failure type".into());
         }
@@ -708,16 +603,8 @@ pub(super) fn metadata_field(builder: &Builder, place: &Place, name: &str, span:
     } else {
         (held, place.clone())
     };
-    let PlanType::Model(owner, _) = native else {
-        return Err("stored metadata projection needs a model layout".into());
-    };
-    let declaration = &builder.nominals()[table_position(owner)];
-    let slot = declaration
-        .fields
-        .iter()
-        .position(|field| field == name)
-        .ok_or_else(|| format!("stored metadata lacks the {name} field"))?;
-    let ty = native_type(builder, &declaration.field_types[slot])?;
+    let (slot, ty) = metadata_slot(builder.nominals(), &native, name)?;
+    let ty = native_type(builder, ty)?;
     appended_field(&place, FieldProjection::new(plan_index(slot), ty), span)
 }
 
@@ -728,28 +615,22 @@ pub(super) fn frozen_item(
     index: i64,
     span: &SourceSpan,
 ) -> Result<Place, String> {
-    let ty = place_type(&builder.locals, fields);
-    let PlanType::FrozenCollection(_, elements) = &ty else {
-        return Err("stored metadata table is not frozen".into());
-    };
-    let [element] = elements.as_slice() else {
-        return Err("stored metadata table has no checked element type".into());
-    };
-    let reference = shared_receiver_type(ty.clone())?;
-    let argument = stored_argument(builder, fields, &reference, span)?;
-    let result = shared_receiver_type(element.clone())?;
-    let output = temporary(builder, result.clone(), span);
-    crate::calls::instantiated_external_call(
+    let declaration = frozen_item_declaration(&place_type(&builder.locals, fields), span)?;
+    let argument = stored_argument(builder, fields, &declaration.parameters[0], span)?;
+    let output = temporary(builder, declaration.return_type.clone(), span);
+    builder.claim_declared(declaration, span)?.emit_result(
         builder,
-        "incan_native_runtime::borrow_frozen_list",
-        vec![element.clone()],
-        vec![reference, PlanType::Int],
-        result,
         vec![argument, literal(Constant::Int(index), span)],
         output.clone(),
         span,
     )?;
     Ok(output)
+}
+
+/// Borrow an immutable metadata table entry under the same ABI at declaration and at its indexed read.
+pub(super) fn frozen_item_declaration(ty: &PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
+    crate::display_projections::frozen_list_borrow_declaration(ty, span)?
+        .ok_or_else(|| "stored metadata table is not a frozen list".into())
 }
 
 /// Retain an exact loop length or constant payload count as an Incan int.
@@ -761,9 +642,4 @@ fn integer_local(builder: &mut Builder, value: i64, span: &SourceSpan) -> Place 
         span,
     ));
     local
-}
-
-/// Distinguish declared collection kinds that share a native sequence layout, including bytes.
-fn collection(ty: &IncanType, expected: CollectionTypeId) -> bool {
-    matches!(ty, IncanType::Generic { base, .. } if collections::from_str(base) == Some(expected))
 }

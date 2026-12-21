@@ -1,7 +1,7 @@
 //! Refusals at the plain-data-to-native-body boundary.
 
 /// A malformed plan must be rejected before any native compilation effect.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum PlanError {
     /// An index does not name a local in the containing function.
     #[error("function `{function}` refers to unknown local {index}")]

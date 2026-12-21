@@ -10,9 +10,8 @@ use incan_semantics_core::body_ir::{
 };
 
 use crate::array_views::borrow_array_slice;
-use crate::builtins::list_call;
+use crate::builtins::{emit_list_declaration, list_call, list_declaration};
 use crate::bytes_plan::bytes_literal;
-use crate::calls::instantiated_external_call;
 use crate::carrier_operands::{boundary_operand, element_operand};
 use crate::checked_values::{
     clone_nominal_operand, reference_value_read, scalar_operand, scalar_place, validate_callback_place,
@@ -24,8 +23,8 @@ use crate::element_places::is_element_place;
 use crate::explicit_arguments::reference_contract;
 use crate::formatting::display_plan_operand;
 use crate::frame::{
-    Builder, appended_field, dereferenced_place, drop_owned, external_call, forget_owned, literal, place_type,
-    read_place, temporary, value_type,
+    Builder, appended_field, dereferenced_place, drop_owned, forget_owned, literal, place_type, read_place, temporary,
+    value_type,
 };
 use crate::frozen_plan::frozen_observation_type;
 use crate::generators::generator_collect;
@@ -45,7 +44,6 @@ use crate::slice_inputs::{
 };
 use crate::statements::is_nominal_type;
 use crate::static_storage::read_static;
-use crate::strings::emit_text_helper;
 use crate::text_plan::{clone_text, clone_text_reference, owned_literal};
 use crate::text_positions;
 use crate::tuple_iterators::{clone_zip, zip_shape};
@@ -169,17 +167,24 @@ pub fn cloned_list(builder: &mut Builder, source: Place, span: &SourceSpan) -> R
     )?;
     let reference = list_borrow(builder, source, false, span)?;
     let output = temporary(builder, PlanType::List(leaf.clone(), depth), span);
-    list_call(
-        builder,
+    let declaration = clone_list_declaration(leaf, depth, span);
+    emit_list_declaration(builder, declaration, vec![reference], output.clone(), span)?;
+    Ok(output)
+}
+
+/// Declare the native copy of a vector from its checked shared storage.
+pub(crate) fn clone_list_declaration(
+    leaf: ListLeaf,
+    depth: i64,
+    span: &SourceSpan,
+) -> incan_mir_plan_native::ExternalFunction {
+    list_declaration(
         "clone_list",
         list_element(&leaf, depth),
         vec![PlanType::ListRef(leaf.clone(), depth)],
         PlanType::List(leaf, depth),
-        vec![reference],
-        output.clone(),
         span,
-    );
-    Ok(output)
+    )
 }
 
 /// Materialize owned list and string values using each checked read's fact.
@@ -189,7 +194,7 @@ pub fn value_operand(builder: &mut Builder, value: &SourceOperand, span: &Source
             return Ok(read_place(bytes_literal(builder, constant, span)?, true, span));
         }
         SourceOperand::Constant(SourceConstant::Str(text)) => {
-            let text_place = owned_literal(builder, text, span);
+            let text_place = owned_literal(builder, text, span)?;
             return Ok(read_place(text_place, true, span));
         }
         SourceOperand::Constant(_) => return scalar_operand(builder, value, span),
@@ -334,8 +339,32 @@ pub fn indexed_read(builder: &mut Builder, source: &SourcePlace, span: &SourceSp
     if source.projection.is_empty() {
         return Err("unsupported Body IR list read without index".into());
     }
+    if let Some(copied) = lent_entry_slice(builder, source, span)? {
+        let owned = element_field_is_owned(builder, &copied);
+        return Ok(read_place(copied, owned, span));
+    }
     let container = list_base_place(builder, source, span)?;
     projected_element_read(builder, source, container, 0, span)
+}
+
+/// Copy a slice of a stored list, slice or dictionary entry through a loan of the entry, so the entry itself is not
+/// copied first. Any other indexed path keeps its stepwise owned reads.
+fn lent_entry_slice(builder: &mut Builder, source: &SourcePlace, span: &SourceSpan) -> Result<Option<Place>, String> {
+    let Some((slice @ PlaceElem::Slice { .. }, prefix)) = source.projection.split_last() else {
+        return Ok(None);
+    };
+    if !prefix.iter().any(|step| matches!(step, PlaceElem::Index(_))) {
+        return Ok(None);
+    }
+    let entry = SourcePlace {
+        root: source.root.clone(),
+        projection: prefix.to_vec(),
+    };
+    let Some(stored) = shared_element_place(builder, &entry, span)? else {
+        return Ok(None);
+    };
+    let stored = sequence_read_storage(builder, stored, span)?;
+    read_sequence_slice(builder, stored, slice, span).map(Some)
 }
 
 /// Copy the value the indexes, slices and element fields after `start` steps select out of `container`.
@@ -378,16 +407,12 @@ pub fn sequence_read_storage(builder: &mut Builder, source: Place, span: &Source
         return display_plan_operand(builder, read_place(source, false, span), span);
     }
     if ty == PlanType::FrozenBytes {
-        let output = temporary(builder, PlanType::List(ListLeaf::U8, 1), span);
-        external_call(
+        let output = crate::text_reads::emit_text_read(
             builder,
-            "incan_native_runtime::copy_frozen_bytes",
-            vec![ty],
-            PlanType::List(ListLeaf::U8, 1),
+            crate::text_reads::copy_frozen_bytes_declaration(span),
             vec![read_place(source, false, span)],
-            output.clone(),
             span,
-        );
+        )?;
         builder.owned.push(output.local);
         return Ok(output);
     }
@@ -461,29 +486,18 @@ fn read_native_array(
 /// Borrow retained String storage for a Unicode-scalar read, using the loop's checkpoints for invariant text.
 fn read_text_element(builder: &mut Builder, place: Place, index: Operand, span: &SourceSpan) -> Result<Place, String> {
     let cached = text_positions::borrow(builder, &place, span);
+    let declaration = crate::text_reads::TextRead::Index.declare(cached.is_some(), span);
     let reference = temporary(builder, PlanType::StringRef, span);
     builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(place), span));
+    let mut operands = vec![read_place(reference, false, span), index];
     if let Some(positions) = cached {
-        return Ok(emit_text_helper(
-            builder,
-            "index_text_cached",
-            PlanType::String,
-            vec![PlanType::StringRef, PlanType::Int, text_positions::reference_type()],
-            vec![read_place(reference, false, span), index, positions],
-            span,
-        ));
+        operands.push(positions);
+        return Ok(crate::text_reads::emit_text_read(builder, declaration, operands, span)?);
     }
     let output = temporary(builder, PlanType::String, span);
-    instantiated_external_call(
-        builder,
-        "incan_std_primitives::strings::str_index",
-        vec![PlanType::StringRef],
-        vec![PlanType::StringRef, PlanType::Int],
-        PlanType::String,
-        vec![read_place(reference, false, span), index],
-        output.clone(),
-        span,
-    )?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, operands, output.clone(), span)?;
     Ok(output)
 }
 
@@ -511,7 +525,7 @@ pub fn read_list_element(
         vec![reference, argument],
         output.clone(),
         span,
-    );
+    )?;
     if open_element {
         builder.owned.push(output.local);
     }
@@ -558,7 +572,7 @@ fn read_sequence_slice(
         bounds,
         cached,
         span,
-    ))
+    )?)
 }
 
 /// Evaluate the written bounds once, then copy their selection from the list's shared storage.
@@ -584,13 +598,23 @@ pub fn copy_list_range(
         &place_type(&builder.locals, &place),
         "unsupported Body IR slicing non-list",
     )?;
-    let (view, element) = shared_list_view(builder, place, span)?;
-    let result = PlanType::List(leaf, depth);
-    let output = temporary(builder, result.clone(), span);
+    let (view, _) = shared_list_view(builder, place, span)?;
+    let declaration = list_range_declaration(leaf, depth, span);
+    let output = temporary(builder, declaration.return_type.clone(), span);
     let mut operands = vec![view];
     operands.extend(bounds);
-    list_call(
-        builder,
+    emit_list_declaration(builder, declaration, operands, output.clone(), span)?;
+    Ok(output)
+}
+
+/// Declare the selected slice-copy ABI with its checked element type and all optional bounds.
+pub(crate) fn list_range_declaration(
+    leaf: ListLeaf,
+    depth: i64,
+    span: &SourceSpan,
+) -> incan_mir_plan_native::ExternalFunction {
+    let element = list_element(&leaf, depth);
+    list_declaration(
         "slice_list_view",
         element.clone(),
         vec![
@@ -602,12 +626,9 @@ pub fn copy_list_range(
             PlanType::Bool,
             PlanType::Int,
         ],
-        result,
-        operands,
-        output.clone(),
+        PlanType::List(leaf, depth),
         span,
-    );
-    Ok(output)
+    )
 }
 
 /// Read a list element field, copying shared references and scalar values while cloning owned values.
@@ -694,7 +715,7 @@ fn materialize_element_field(builder: &mut Builder, field: Place, span: &SourceS
             vec![reference],
             output.clone(),
             span,
-        );
+        )?;
         return Ok(output);
     }
     if is_owned_collection(&ty) {
@@ -799,17 +820,29 @@ pub fn list_assignment(
     value: &Rvalue,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    let local = table_position(destination.local - builder.local_offset - 1);
+    list_assignment_at(builder, destination, local, value, span)
+}
+
+/// Keep the checked literal's local when a projected store prepares its list in a separate native temporary.
+fn list_assignment_at(
+    builder: &mut Builder,
+    destination: Place,
+    local: usize,
+    value: &Rvalue,
+    span: &SourceSpan,
+) -> Result<(), String> {
     if destination.projection == Projection::Whole
         && let PlanType::ListMutRef(leaf, depth) = &builder.locals[table_position(destination.local)].ty
     {
         // A whole exclusive list input writes through its borrow: the caller's old list drops, then the new value takes
         // its place.
         let referent = dereferenced_place(&destination, PlanType::List(leaf.clone(), *depth), span)?;
-        return list_assignment(builder, referent, value, span);
+        return list_assignment_at(builder, referent, local, value, span);
     }
     if destination.projection != Projection::Whole {
         let replacement = temporary(builder, place_type(&builder.locals, &destination), span);
-        list_assignment(builder, replacement.clone(), value, span)?;
+        list_assignment_at(builder, replacement.clone(), local, value, span)?;
         replace_owned_destination(
             builder,
             destination,
@@ -833,18 +866,21 @@ pub fn list_assignment(
             }
             list_call(
                 builder,
-                "empty_list",
+                crate::builtins::EMPTY_LIST,
                 element.clone(),
                 Vec::new(),
                 ty,
                 Vec::new(),
                 output.clone(),
                 span,
-            );
-            for item in elements {
+            )?;
+            for (entry, item) in elements.iter().enumerate() {
                 match item.as_one() {
                     Some(value) => {
-                        let argument = element_operand(builder, value, &element, span)?;
+                        let argument = builder.at_helper_site(
+                            crate::helper_sites::HelperSite::CollectionElement { local, entry, input: 0 },
+                            |builder| element_operand(builder, value, &element, span),
+                        )?;
                         let argument_type = value_type(builder, &argument)?;
                         if argument_type != element {
                             return Err(format!(
@@ -892,20 +928,32 @@ pub fn append_list_value(
     depth: i64,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let element = list_element(leaf, depth);
     let reference = list_borrow(builder, output.clone(), true, span)?;
     let unit = temporary(builder, PlanType::Unit, span);
-    list_call(
+    emit_list_declaration(
         builder,
-        "append_list",
-        element.clone(),
-        vec![PlanType::ListMutRef(leaf.clone(), depth), element],
-        PlanType::Unit,
+        append_list_declaration(leaf, depth, span),
         vec![reference, value],
         unit,
         span,
-    );
+    )?;
     Ok(())
+}
+
+/// Declare one append against a list literal's exact element and exclusive vector carrier.
+pub(crate) fn append_list_declaration(
+    leaf: &ListLeaf,
+    depth: i64,
+    span: &SourceSpan,
+) -> incan_mir_plan_native::ExternalFunction {
+    let element = list_element(leaf, depth);
+    list_declaration(
+        crate::builtins::APPEND_LIST,
+        element.clone(),
+        vec![PlanType::ListMutRef(leaf.clone(), depth), element],
+        PlanType::Unit,
+        span,
+    )
 }
 
 /// Freeze a list literal: build the list, then keep it for the program as the frozen list's storage.
@@ -918,24 +966,36 @@ pub fn frozen_list_assignment(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let ty = place_type(&builder.locals, &target);
-    let snapshot = frozen_list_snapshot_type(&ty)?;
-    let values = temporary(builder, snapshot.clone(), span);
-    list_assignment(builder, values.clone(), value, span)?;
-    let PlanType::FrozenCollection(_, elements) = &ty else {
-        return Err("unsupported Body IR frozen list assignment".into());
-    };
-    instantiated_external_call(
+    let declaration = freeze_list_declaration(&ty, span)?;
+    let values = temporary(builder, declaration.parameters[0].clone(), span);
+    let local = table_position(target.local - builder.local_offset - 1);
+    list_assignment_at(builder, values.clone(), local, value, span)?;
+    builder.claim_declared(declaration, span)?.emit_result(
         builder,
-        "incan_native_runtime::freeze_list",
-        elements.clone(),
-        vec![snapshot],
-        ty.clone(),
         vec![read_place(values.clone(), true, span)],
         target,
         span,
     )?;
     forget_owned(builder, values.local);
     Ok(())
+}
+
+/// Declare the transfer of an owned list into the frozen result's program storage.
+pub(crate) fn freeze_list_declaration(
+    ty: &PlanType,
+    span: &SourceSpan,
+) -> Result<incan_mir_plan_native::ExternalFunction, String> {
+    let snapshot = frozen_list_snapshot_type(ty)?;
+    let PlanType::FrozenCollection(_, elements) = &ty else {
+        return Err("unsupported Body IR frozen list assignment".into());
+    };
+    Ok(incan_mir_plan_native::ExternalFunction {
+        path: "incan_native_runtime::freeze_list".to_owned(),
+        type_arguments: elements.clone(),
+        parameters: vec![snapshot],
+        return_type: ty.clone(),
+        span: span.clone(),
+    })
 }
 
 /// Append a `*source` spread to a list literal at its written position.
@@ -970,8 +1030,24 @@ fn splice_list_spread(
     let target = list_borrow(builder, output.clone(), true, span)?;
     let reference = list_borrow(builder, place, false, span)?;
     let unit = temporary(builder, PlanType::Unit, span);
-    list_call(
+    emit_list_declaration(
         builder,
+        extend_list_declaration(leaf, depth, span),
+        vec![target, reference],
+        unit,
+        span,
+    )?;
+    drop_owned(builder, local, span);
+    Ok(())
+}
+
+/// Declare a list splice using the independent checked source after it becomes owned.
+pub(crate) fn extend_list_declaration(
+    leaf: &ListLeaf,
+    depth: i64,
+    span: &SourceSpan,
+) -> incan_mir_plan_native::ExternalFunction {
+    list_declaration(
         "extend_list",
         list_element(leaf, depth),
         vec![
@@ -979,12 +1055,8 @@ fn splice_list_spread(
             PlanType::ListRef(leaf.clone(), depth),
         ],
         PlanType::Unit,
-        vec![target, reference],
-        unit,
         span,
-    );
-    drop_owned(builder, local, span);
-    Ok(())
+    )
 }
 
 /// Select a spread source that is a whole tuple local; every other source splices as a list.

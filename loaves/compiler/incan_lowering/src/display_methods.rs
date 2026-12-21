@@ -1,6 +1,6 @@
 //! Source-body symbols for checker-selected nominal display methods.
 
-use incan_mir_plan_native::{CalleeKind, EnumDeclaration, PlanType};
+use incan_mir_plan_native::{EnumDeclaration, PlanType};
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::{IncanPrimitiveType, IncanType};
 
@@ -8,7 +8,7 @@ use crate::classes::{frame_type, function_name};
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::plan_indices::plan_index;
-use crate::program_context::DisplayFunction;
+use crate::program_context::{DisplayFunction, DisplaySelection};
 
 /// Resolve only the retained selected identity with its exact shared receiver and string-returning signature.
 pub fn display_functions(
@@ -42,7 +42,7 @@ pub fn display_functions(
             }
             functions.push(DisplayFunction {
                 owner: plan_index(owner),
-                callee: CalleeKind::Planned(function_name(module, body)),
+                selection: DisplaySelection::Source(function_name(module, body)),
             });
         }
         let mut native_display = false;
@@ -83,7 +83,7 @@ pub fn display_functions(
             if !functions.iter().any(|retained| retained.owner == plan_index(owner)) {
                 functions.push(DisplayFunction {
                     owner: plan_index(owner),
-                    callee: CalleeKind::External(path),
+                    selection: DisplaySelection::Native(path),
                 });
             }
         }

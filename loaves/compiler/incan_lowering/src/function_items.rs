@@ -21,13 +21,15 @@ use crate::frame::Builder;
 use crate::generators::{generator_type, is_generator_type};
 use crate::layout_types::native_source_type;
 use crate::slice_inputs::read_only_list_slot;
-use crate::type_parameters::{instantiate, instantiate_parameter, request_instance, substitute};
+use crate::type_parameters::{
+    instantiate, instantiate_declaration, instantiate_parameter, request_instance, substitute,
+};
 
 /// A function item: its plan symbol, its `FunctionItem` carrier and its checked declaration name.
 pub type FunctionItem = (String, PlanType, String);
 
 /// The authenticated source of a named item's defaults. The selected arguments close the owning declaration.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ItemDefaultSource {
     pub(crate) declaration: CanonicalSymbolId,
     pub(crate) arguments: Vec<IncanType>,
@@ -143,6 +145,11 @@ pub(crate) fn item_default_arguments(
     }
 }
 
+/// Whether the checked closure syntax represents a named callable rather than an anonymous evaluator.
+pub(crate) fn is_named_callable(body: &incan_semantics_core::body_ir::ClosureBody) -> bool {
+    body.function_item || body.original_callable.is_some()
+}
+
 /// Retain a function item's exact signature and declaration name from its checked named-read or original identity.
 pub fn source_function_item(
     module: &BodyIrModule,
@@ -158,7 +165,7 @@ pub fn source_function_item(
     else {
         return Ok(None);
     };
-    if !body.function_item && body.original_callable.is_none() {
+    if !is_named_callable(body) {
         return Ok(None);
     }
     let mut inputs = Vec::with_capacity(params.len());
@@ -327,11 +334,11 @@ fn instantiated_item_signature(
         .any(|param| !matches!(param.default, CallableParamDefault::Required))
         .then(|| arguments.clone());
     let item = if arguments.is_empty() {
-        item_signature(module, builder, parameters, body, span, None)?
+        item_signature(module, builder, parameters, body, body, span, None)?
     } else {
         let closed = instantiate(body, &arguments, &[])?;
         request_instance(&mut builder.instances, body, arguments, Vec::new(), false);
-        item_signature(module, builder, parameters, &closed, span, None)?
+        item_signature(module, builder, parameters, &closed, body, span, None)?
     };
     if let Some(arguments) = default_arguments {
         let declaration = body
@@ -383,7 +390,7 @@ fn loaf_item_signature(
                 if parameter.input_access != frame.params[index].input_access {
                     return Err("invalid Body IR Loaf function-item input access contract".into());
                 }
-                input = call_parameter_type(builder, frame, &frame.params[index])?;
+                input = call_parameter_type(builder, frame.into(), &frame.params[index])?;
             }
             None => {
                 if parameter.input_access != IncanInputAccess::Inferred {
@@ -401,23 +408,60 @@ fn loaf_item_signature(
     }
     signature.push(result.clone());
     let name = declaration.item.clone();
-    builder.externals.push(ExternalFunction {
+    let declaration = ExternalFunction {
         path: name.clone(),
         type_arguments: Vec::new(),
         parameters: signature[..signature.len() - 1].to_vec(),
         return_type: result,
         span: span.clone(),
-    });
+    };
+    // The item is reified by name where it is used; `function_item_callee` finds this claimed declaration there.
+    builder.claim_declared(declaration, span)?.callee(builder);
     Ok((name.clone(), PlanType::FunctionItem(name, signature)))
+}
+
+/// Whether a named item is a Loaf item this frame has registered, rather than a function of the plan.
+fn registered_item(builder: &Builder, name: &str) -> bool {
+    builder
+        .externals
+        .iter()
+        .any(|declaration| declaration.path == name && declaration.type_arguments.is_empty())
+}
+
+/// The declaration a call of a registered Loaf item claims, at the item's signature; None for a source item.
+pub(crate) fn item_declaration(
+    builder: &Builder,
+    name: &str,
+    signature: &[PlanType],
+    span: &SourceSpan,
+) -> Option<ExternalFunction> {
+    let (result, parameters) = signature.split_last()?;
+    registered_item(builder, name).then(|| ExternalFunction {
+        path: name.to_owned(),
+        type_arguments: Vec::new(),
+        parameters: parameters.to_vec(),
+        return_type: result.clone(),
+        span: span.clone(),
+    })
+}
+
+/// The callee of an item's call: a Loaf item's declared call, claimed from the frame that emits it, or the plan's own
+/// function for a source item.
+pub(crate) fn item_callee(
+    builder: &mut Builder,
+    name: &str,
+    declaration: Option<ExternalFunction>,
+    span: &SourceSpan,
+) -> Result<CalleeKind, String> {
+    match declaration {
+        Some(declaration) => Ok(builder.claim_declared(declaration, span)?.callee(builder)),
+        None => Ok(CalleeKind::Planned(name.to_owned())),
+    }
 }
 
 /// Use the registered external declaration for a Loaf item and the local declaration for a source item.
 pub fn function_item_callee(builder: &Builder, name: &str, span: &SourceSpan) -> Callee {
-    let external = builder
-        .externals
-        .iter()
-        .any(|declaration| declaration.path == name && declaration.type_arguments.is_empty());
-    let kind = if external {
+    let kind = if registered_item(builder, name) {
         CalleeKind::External(name.to_string())
     } else {
         CalleeKind::Planned(name.to_string())
@@ -464,14 +508,49 @@ fn item_signature(
     builder: &mut Builder,
     parameters: &[CallableParam],
     body: &Body,
+    template: &Body,
     span: &SourceSpan,
     selected_name: Option<String>,
 ) -> Result<(String, PlanType), String> {
+    let generator = if selected_name.is_some() {
+        builder.program.recorded.is_generator_for_role(
+            template,
+            incan_semantics_core::executable_representation::CheckedBodyRole::OriginalCallable,
+        )?
+    } else {
+        builder.program.recorded.is_generator(template)?
+    };
+    let mut signature = checked_item_abi(parameters, body, generator, |ty| item_component(builder, ty))?;
+    let name = selected_name.unwrap_or_else(|| evaluator_name(module, body));
+    if body.is_async {
+        let result = signature.pop().ok_or("checked future item has no result")?;
+        let constructor = format!("{name}__incan_future");
+        let future = boxed_future_constructor(
+            constructor.clone(),
+            CalleeKind::Planned(name),
+            signature.clone(),
+            result.clone(),
+            span.clone(),
+        )?;
+        builder.synthesized.push(future);
+        signature.push(PlanType::Future(vec![result]));
+        return Ok((constructor.clone(), PlanType::FunctionItem(constructor, signature)));
+    }
+    // Generator entrypoints retain their ordinary constructor symbol beside the separately named producer.
+    Ok((name.clone(), PlanType::FunctionItem(name, signature)))
+}
+
+/// Select a named item's actual storage before packaging its environment or constructing its native operand.
+pub(crate) fn checked_item_abi(
+    parameters: &[CallableParam],
+    body: &Body,
+    generator: bool,
+    component: impl Fn(&IncanType) -> Result<PlanType, String>,
+) -> Result<Vec<PlanType>, String> {
     if parameters.len() != body.params.len() {
         return Err("invalid Body IR function-item parameter count".into());
     }
     let mut signature = Vec::with_capacity(parameters.len() + 1);
-    let generator = builder.program.recorded.is_generator(body)?;
     for (index, parameter) in parameters.iter().enumerate() {
         let declared = &body.params[index];
         if parameter.input_access != declared.input_access {
@@ -481,7 +560,7 @@ fn item_signature(
             return Err("unsupported Body IR function-item parameter role".into());
         }
         validate_item_receiver(body, index, parameter)?;
-        let component = item_input(builder, &parameter.ty)?;
+        let component = component(&parameter.ty)?;
         let mut input = packed_input(
             component.clone(),
             parameter.kind,
@@ -501,24 +580,12 @@ fn item_signature(
         }
         signature.push(input);
     }
-    let result = item_result(builder, &body.return_type)?;
-    let name = selected_name.unwrap_or_else(|| evaluator_name(module, body));
-    if body.is_async {
-        let constructor = format!("{name}__incan_future");
-        let future = boxed_future_constructor(
-            constructor.clone(),
-            CalleeKind::Planned(name),
-            signature.clone(),
-            result.clone(),
-            span.clone(),
-        )?;
-        builder.synthesized.push(future);
-        signature.push(PlanType::Future(vec![result]));
-        return Ok((constructor.clone(), PlanType::FunctionItem(constructor, signature)));
-    }
+    let result = match generator_type(&body.return_type) {
+        Some(Ok(result)) if is_generator_type(&result) => result,
+        _ => component(&body.return_type)?,
+    };
     signature.push(result);
-    // Generator entrypoints retain their ordinary constructor symbol beside the separately named producer.
-    Ok((name.clone(), PlanType::FunctionItem(name, signature)))
+    Ok(signature)
 }
 
 /// A receiver parameter keeps its checked passing contract; any other parameter keeps its exact checked type.
@@ -547,6 +614,13 @@ fn validate_item_receiver(body: &Body, index: usize, parameter: &CallableParam) 
     Ok(())
 }
 
+/// Name the original function before a checked initializer can materialize it as a callable.
+pub(crate) fn original_item_name(module: &BodyIrModule, original: &Body) -> String {
+    use crate::decorator_caches::{DecoratorFrame, frame_name};
+
+    frame_name(evaluator_name(module, original), DecoratorFrame::Original)
+}
+
 /// Select the original through its checked initializer policy, never through operand inference.
 fn original_function_item(
     module: &BodyIrModule,
@@ -565,8 +639,8 @@ fn original_function_item(
     if !body.type_parameters.is_empty() {
         return Err("unsupported Body IR module decorator with type parameters".into());
     }
-    let original_name = format!("{}__incan_original", evaluator_name(module, body));
-    item_signature(module, builder, parameters, body, span, Some(original_name))
+    let original_name = original_item_name(module, body);
+    item_signature(module, builder, parameters, body, body, span, Some(original_name))
 }
 
 /// Select a cached instantiation's original only inside its authenticated closed initializer frame.
@@ -585,7 +659,15 @@ fn initialized_original_function_item(
         return Err("unsupported Body IR original callable outside its closed decorator initializer".into());
     }
     let arguments = builder.type_arguments.clone();
-    let closed = instantiate(original, &arguments, &[])?;
-    let original_name = format!("{}__incan_original", evaluator_name(module, &closed));
-    item_signature(module, builder, parameters, &closed, span, Some(original_name))
+    let closed = instantiate_declaration(original, &arguments, &[])?;
+    let original_name = original_item_name(module, &closed);
+    item_signature(
+        module,
+        builder,
+        parameters,
+        &closed,
+        original,
+        span,
+        Some(original_name),
+    )
 }

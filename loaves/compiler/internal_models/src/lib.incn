@@ -124,6 +124,8 @@ pub from rust::internal_models_native import (
     decode_namespace_order,
     encode_checking_completion,
     CheckedFamily,
+    CheckedReflection,
+    CheckerFields,
     CodecFault,
     GraphBodyValue,
     GraphBodyFields,
@@ -138,7 +140,8 @@ pub from rust::internal_models_native import (
     CompiledBodyOutputs,
     decode_owned_record,
     callable_checker_fields,
-    native_fields,
+    checker_fields,
+    from_checker_fields,
     from_native_fields,
     from_native_final_fields,
     from_native_local_fields,
@@ -237,9 +240,13 @@ pub from executable_body_wire import (
     encode_executable_body, encode_executable_module, encode_executable_namespace_frame, encode_executable_owner_frame,
     executable_graph_output_marker,
     prepare_executable_namespace_reader, prepare_executable_owner_reader, read_executable_owner_header,
+    prepare_namespace_plan_roster_reader,
 )
 pub from executable_scope import (
     EXECUTABLE_SCOPE_DIRECTORY, EXECUTABLE_SCOPE_FAMILY, decode_executable_scope, decode_executable_scope_view,
     encode_executable_scope, executable_scope_key, prepare_executable_scope_reader,
 )
-pub from executable_snapshot import ExecutableScopeSelection, ExecutableSnapshot, reopen_executable_snapshot, select_executable_scope
+pub from executable_snapshot import (
+    ExecutableScopeSelection, ExecutableSnapshot, executable_scope_reference, reopen_executable_snapshot,
+    select_executable_scope,
+)

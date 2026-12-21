@@ -102,6 +102,22 @@ impl NativeMacroReach {
             .collect();
         rustc_span::create_session_if_not_set_then(rustc_span::edition::Edition::Edition2024, |_| reader.walk(roots))
     }
+
+    /// A unit that expands no macro still has rustc load the macro libraries of the crates it registers. When the
+    /// installed toolchain ships every one of them, they are the toolchain's own code, as the pinned sysroot is, and
+    /// the unit needs no governed compiler. One macro library from anywhere else keeps the whole reach governed.
+    pub(crate) fn for_registration(mut self, toolchain: Option<&Path>) -> Self {
+        let toolchain = toolchain.and_then(|root| root.canonicalize().ok());
+        let shipped = |artifact: &PathBuf| {
+            toolchain
+                .as_ref()
+                .is_some_and(|root| artifact.canonicalize().is_ok_and(|physical| physical.starts_with(root)))
+        };
+        if self.macros.iter().all(shipped) {
+            self.macros.clear();
+        }
+        self
+    }
 }
 
 impl MetadataReader {
@@ -291,6 +307,32 @@ mod tests {
             .get(&key)
             .map(|value| value.hash.clone());
         assert_eq!(served, Some("served".into()));
+        Ok(())
+    }
+
+    /// Registering only the toolchain's own macro libraries needs no governed compiler; one other macro library keeps
+    /// every macro in the governed reach, and without a named toolchain nothing is exempt.
+    #[test]
+    fn registration_exempts_only_a_reach_of_toolchain_macros() -> Result<(), String> {
+        let scratch = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let toolchain = scratch.path().join("toolchain");
+        let project = scratch.path().join("project");
+        for directory in [&toolchain, &project] {
+            std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+        }
+        let shipped = toolchain.join("libshipped_macros.dylib");
+        let authored = project.join("libauthored_macros.dylib");
+        for library in [&shipped, &authored] {
+            std::fs::write(library, b"").map_err(|error| error.to_string())?;
+        }
+        let reach = |macros: &[&PathBuf]| super::NativeMacroReach {
+            artifacts: macros.iter().map(|path| (*path).clone()).collect(),
+            macros: macros.iter().map(|path| (*path).clone()).collect(),
+        };
+        assert!(reach(&[&shipped]).for_registration(Some(&toolchain)).macros.is_empty());
+        let mixed = reach(&[&shipped, &authored]).for_registration(Some(&toolchain));
+        assert_eq!(mixed.macros.len(), 2);
+        assert_eq!(reach(&[&shipped]).for_registration(None).macros.len(), 1);
         Ok(())
     }
 }

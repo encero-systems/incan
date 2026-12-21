@@ -65,9 +65,11 @@ mod model_emit;
 mod native_attributes;
 mod native_callable_traits;
 mod native_crates;
+mod native_declarations;
 mod native_loans;
 mod native_macro_reach;
 mod native_plan_report;
+mod native_requirements;
 mod native_search;
 mod native_shared;
 mod native_timing;
@@ -101,6 +103,7 @@ mod shape_metadata;
 mod shared_callables;
 mod signature_lifetimes;
 mod spans;
+mod static_native_names;
 mod statics;
 mod terminators;
 mod test_batch;
@@ -598,7 +601,7 @@ fn checked_bodies_report(
 /// certification and uses the ordinary text result.
 pub(crate) fn check(arguments: &[String], resident: bool) -> Result<i32, Box<dyn std::error::Error>> {
     native_timing::observe_frontend(false);
-    let [path, sysroot, rest @ ..] = arguments else {
+    let [path, _sysroot, rest @ ..] = arguments else {
         return Err(USAGE.into());
     };
     let (format, rest) = match rest {

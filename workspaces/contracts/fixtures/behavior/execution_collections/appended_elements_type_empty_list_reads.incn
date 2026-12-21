@@ -1,10 +1,12 @@
-# behavior: An unannotated empty list takes the element type of its append for all reads (#4147)
+# behavior: Append fixes empty-list types (#4147). Indexed fields support native length and carrier tags (#3532).
 # expect-stdout:
 #   1
 #   7
 #   14
 #   7
 #   [14]
+
+"""Read elements after append and observe fields through indexed records."""
 
 model Gate:
     """Provide both a field and a method for projected list reads."""
@@ -15,8 +17,23 @@ model Gate:
         return self.value * 2
 
 
+model Reading:
+    """A stored list and an optional reading."""
+
+    values: list[int]
+    latest: Option[list[int]]
+
+
+def check_indexed_observations() -> None:
+    """Read the length and Option tag through the same indexed record."""
+    readings = [Reading(values=[1, 2], latest=Some([2])), Reading(values=[], latest=None)]
+    assert len(readings[0].values) == 2
+    assert readings[0].latest.is_some()
+    assert readings[1].latest.is_none()
+
+
 pub def main() -> None:
-    """Read appended elements through indexing, slicing, iteration and a comprehension."""
+    """Read appended elements and observe indexed model fields."""
     mut numbers = []
     numbers.append(1)
     println(numbers[0])
@@ -28,3 +45,4 @@ pub def main() -> None:
     for gate in gates[:]:
         println(gate.value)
     println([gate.doubled() for gate in gates])
+    check_indexed_observations()

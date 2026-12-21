@@ -1,6 +1,7 @@
 //! Closed generic instances: their frames, native layouts and the plan inventories they extend.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use incan_mir_plan_native::{
     Carrier, EnumDeclaration, ExternalFunction, Function, FunctionSlot, GenericLoan, PlanType, StaticCell,
@@ -13,11 +14,9 @@ use crate::async_::evaluator_name;
 use crate::checked_values::location;
 use crate::classes::body_module_identity;
 use crate::decls::{library_enum_item, library_item};
-use crate::decorator_caches::{CachedBinding, cached_binding_frames, frame_signature};
-use crate::decorator_caches::{DecoratorFrame, validate_binding_policy};
-use crate::function_frames::lower_function;
+use crate::decorator_caches::{BindingFrame, CachedBinding, DecoratorFrame, validate_binding_policy};
+use crate::function_frames::FrameSelection;
 use crate::generators::append_generator_constructor;
-use crate::generic_callable_defaults::{name_default_instance, specialize_default_calls};
 use crate::instance_products::{
     InstanceProducts, InstanceSource, instance_key, retain_instance_product, reused_instance,
 };
@@ -28,7 +27,7 @@ use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::NominalInstance;
 use crate::nominal_instances::retain_frame_nominals;
 use crate::nominal_records::{product_nominal_table, sync_carriers, sync_product_models};
-use crate::options::retain_body_carriers;
+use crate::options::retain_instance_carriers;
 use crate::plan_indices::{plan_index, table_position};
 use crate::program_context::ProgramContext;
 use crate::program_context::retain_nominal_tables;
@@ -37,10 +36,13 @@ use crate::runtime_calls::{
 };
 use crate::runtime_requirements::RuntimeRetention;
 use crate::signature_lifetimes::{
-    SignatureLayouts, SignatureLoan, generic_loan_occurrences, plan_signature_loans, stored_signature_lifetimes,
+    SignatureLayouts, SignatureLoan, SignatureLoans, generic_loan_occurrences, plan_signature_loans,
+    stored_signature_lifetimes,
 };
 use crate::type_parameters::merge_instance_requests;
-use crate::type_parameters::{Instance, callable_storage_arguments, enqueue_instances, instance_queue, instantiate};
+use crate::type_parameters::{
+    Instance, callable_storage_arguments, enqueue_instances, instance_queue, instantiate, instantiate_declaration,
+};
 use crate::unions::collect_unions;
 
 /// Drain checked instances through an explicit mutable loan and append native layouts in place.
@@ -88,19 +90,17 @@ pub fn lower_instances(
     let source_indexes = owners.iter().map(String::as_str).zip(0..).collect();
     enqueue_instances(&mut queue, instances);
     while let Some(request) = queue.pending.pop_front() {
-        let mut body = instantiate(&request.body, &request.arguments, &request.owned_callable_slots)?;
-        name_default_instance(&mut body, &request.callable_defaults)?;
-        specialize_default_calls(context, &program.body_indices, &mut body, &request.callable_defaults)?;
+        let body = instantiate_declaration(&request.body, &request.arguments, &request.owned_callable_slots)?;
         let storage_arguments =
             callable_storage_arguments(&request.body, &request.arguments, &request.owned_callable_slots)?;
-        let (lifetimes, linked_loans) = instance_signature(templates, template_constructors, &request)?;
+        let signature = InstanceSignature::new(templates, template_constructors, &request.body, &request.arguments)?;
         let (role, source_index) = prepare_instance_carriers(
             template_constructors,
             context,
             templates,
             program,
             &body,
-            request.original_callable,
+            &request,
             &source_indexes,
             files,
             nominal_instances,
@@ -117,13 +117,12 @@ pub fn lower_instances(
         let queues = (&mut names, &mut *instances, &mut *cells);
         retain_generic_decorator_frames(context, program, &decorated, unions, intrinsics, inventories, queues)?;
         enqueue_instances(&mut queue, instances);
-        let frame = InstanceFrame {
+        let mut frame = InstanceFrame {
             request: &request,
-            body: &body,
+            body,
             role,
             storage_arguments: &storage_arguments,
-            lifetimes,
-            linked_loans,
+            signature,
             source: &sources[source_index],
             file: &files[source_index],
         };
@@ -131,7 +130,7 @@ pub fn lower_instances(
         let mut scheduled = lower_instance_frame(
             context,
             program,
-            &frame,
+            &mut frame,
             unions,
             &runtime_unions,
             intrinsics,
@@ -167,22 +166,56 @@ pub fn lower_instances(
     Ok(RuntimeRetention::Complete)
 }
 
-/// Resolve the closed instance's stored argument loans and its template's linked nominal loans.
-fn instance_signature(
-    templates: &BodyIrModule,
-    constructors: &ConstructorIndex,
-    request: &Instance,
-) -> Result<(Vec<Vec<String>>, Vec<SignatureLoan>), String> {
-    let parameters = &request.body.type_parameters;
-    let lifetimes = stored_signature_lifetimes(&request.body, parameters, &request.arguments, templates, constructors)?;
-    let layouts = SignatureLayouts {
-        module: templates,
-        constructors,
-    };
-    Ok((
-        lifetimes,
-        layouts.linked_loans(&request.body, parameters, &request.arguments),
-    ))
+/// A checked instance's source binders and linked nominal loans before their native carriers are placed.
+pub(crate) struct InstanceSignature {
+    lifetimes: SignatureLoans,
+    linked_loans: Vec<SignatureLoan>,
+}
+
+impl InstanceSignature {
+    /// Resolve stored and linked source lifetimes directly from the selected template and checked arguments.
+    pub(crate) fn new(
+        templates: &BodyIrModule,
+        constructors: &ConstructorIndex,
+        body: &Body,
+        arguments: &[IncanType],
+    ) -> Result<Self, String> {
+        let parameters = &body.type_parameters;
+        let lifetimes = stored_signature_lifetimes(body, parameters, arguments, templates, constructors)?;
+        let layouts = SignatureLayouts {
+            module: templates,
+            constructors,
+        };
+        Ok(Self {
+            lifetimes,
+            linked_loans: layouts.linked_loans(body, parameters, arguments),
+        })
+    }
+
+    /// Place the instance's arguments against the retained layout tables without reading its executable.
+    pub(crate) fn place(
+        &mut self,
+        program: &ProgramContext,
+        context: &BodyIrModule,
+        source: (&Body, &[IncanType]),
+        unions: &[IncanType],
+        intrinsics: &[EnumDeclaration],
+    ) -> Result<InstanceAbi, String> {
+        let loans = instance_loans(program, context, source, &self.linked_loans, unions, intrinsics)?;
+        Ok(InstanceAbi {
+            lifetimes: std::mem::take(&mut self.lifetimes),
+            loans,
+        })
+    }
+}
+
+/// The generic part of a native signature, settled against the same layouts as the frame's regular inputs.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct InstanceAbi {
+    /// Override the default binders only when the checked template supplies stored signature lifetimes.
+    pub(crate) lifetimes: SignatureLoans,
+    /// Additional loan facts bind original type arguments to the closed native signature.
+    pub(crate) loans: Vec<GenericLoan>,
 }
 
 /// Extend the shared nominal context for a closed frame before either its Plan lookup or its lowering.
@@ -193,7 +226,7 @@ fn prepare_instance_carriers(
     templates: &BodyIrModule,
     program: &mut ProgramContext,
     body: &Body,
-    original_callable: bool,
+    request: &Instance,
     source_indexes: &BTreeMap<&str, usize>,
     files: &[String],
     nominal_instances: &mut Vec<NominalInstance>,
@@ -205,15 +238,17 @@ fn prepare_instance_carriers(
         context.nominal_declarations.extend(declarations);
         *runtime_unions = collect_unions(context);
     }
-    let selection = instance_frame_selection(body, original_callable, source_indexes)?;
+    let selection = instance_frame_selection(body, request.original_callable, source_indexes)?;
     retain_nominal_tables(program, context)?;
-    retain_body_carriers(
+    retain_instance_carriers(
         &program.constructors,
         context,
         intrinsics,
         body,
+        &request.body,
         &files[selection.1],
         &program.recorded,
+        selection.0.checked_role(),
     )?;
     Ok(selection)
 }
@@ -221,13 +256,37 @@ fn prepare_instance_carriers(
 /// One closed instance and the source frame it lowers in.
 struct InstanceFrame<'a> {
     request: &'a Instance,
-    body: &'a Body,
+    body: Body,
     role: DecoratorFrame,
     storage_arguments: &'a [IncanType],
-    lifetimes: Vec<Vec<String>>,
-    linked_loans: Vec<SignatureLoan>,
+    signature: InstanceSignature,
     source: &'a str,
     file: &'a str,
+}
+
+impl InstanceFrame<'_> {
+    /// Keep a live template borrowed through product selection. A miss shares the statement block and restores the
+    /// remaining execution fields. A frame with a checked lease restores those fields directly from the selected
+    /// reader.
+    fn attach_live_execution(&mut self, program: &ProgramContext) -> Result<(), String> {
+        if !program
+            .recorded
+            .is_deferred_role(&self.body, self.role.checked_role())?
+        {
+            let template = &self.request.body;
+            self.body.block = Arc::clone(&template.block);
+            self.body.scopes.clone_from(&template.scopes);
+            self.body.panic_facts.clone_from(&template.panic_facts);
+        }
+        Ok(())
+    }
+
+    /// Resolve generator ownership from the template or its authenticated role record after closing the signature.
+    fn is_generator(&self, program: &ProgramContext) -> Result<bool, String> {
+        program
+            .recorded
+            .is_generator_for_role(&self.request.body, self.role.checked_role())
+    }
 }
 
 /// Lower one closed instance frame, preserving its owner signature alongside callable-argument loans. Retain the
@@ -236,7 +295,7 @@ struct InstanceFrame<'a> {
 fn lower_instance_frame(
     context: &BodyIrModule,
     program: &mut ProgramContext,
-    frame: &InstanceFrame<'_>,
+    frame: &mut InstanceFrame<'_>,
     unions: &[IncanType],
     runtime_unions: &[IncanType],
     intrinsics: &mut Vec<EnumDeclaration>,
@@ -265,38 +324,47 @@ fn lower_instance_frame(
                 &program.constructors,
                 &mut inventories.functions,
                 context,
-                frame.body,
+                &frame.body,
                 frame.source,
                 frame.file,
                 intrinsics,
-                program.recorded.is_generator(frame.body)?,
+                frame.is_generator(program)?,
             )?;
             merge_externals(&mut inventories.externals, product.runtime)?;
             return Ok(product.requests);
         }
     }
-    let executable = program
-        .recorded
-        .executable(frame.body, NamespaceBodyDemand::GenericInstance)?;
-    let (function, runtime, pending, synthesized) = lower_function(
-        context,
+    frame.attach_live_execution(program)?;
+    // Keep an ABI refusal behind the checked body refusal. The ABI itself needs only checked declarations.
+    let (abi, signature_refusal) = match frame.signature.place(
         program,
-        &executable,
-        unions,
-        frame.source,
-        frame.file,
+        context,
+        (&frame.request.body, &frame.request.arguments),
+        runtime_unions,
         intrinsics,
-        frame.storage_arguments,
-        frame.role,
-        &frame.request.callable_defaults,
-    )
-    .map_err(|refusal| {
+    ) {
+        Ok(abi) => (Some(abi), None),
+        Err(refusal) => (None, Some(refusal)),
+    };
+    let executable = FrameSelection {
+        module: context,
+        program,
+        body: &frame.body,
+        unions,
+        file: frame.file,
+        type_arguments: frame.storage_arguments,
+        role: frame.role,
+    }
+    .prepare(frame.source, intrinsics)
+    .with_instance_abi(abi)
+    .open(NamespaceBodyDemand::GenericInstance)?;
+    let (function, runtime, pending, synthesized) = executable.lower().map_err(|refusal| {
         if frame.source.is_empty()
             && let Some(identity) = &frame.body.canonical
             && let Some(diagnostic) = crate::method_refusals::instance_refusal(
                 program,
                 identity,
-                &crate::classes::function_name(context, frame.body),
+                &crate::classes::function_name(context, &frame.body),
                 &inventories.functions,
                 &refusal,
             )
@@ -305,22 +373,13 @@ fn lower_instance_frame(
         }
         refusal.in_frame(&frame.body.name, frame.file)
     })?;
-    let mut retained_function = function;
-    if !frame.lifetimes.is_empty() {
-        retained_function.signature_lifetimes.clone_from(&frame.lifetimes);
+    if let Some(refusal) = signature_refusal {
+        return Err(refusal.into());
     }
-    retained_function.generic_loans.extend(instance_loans(
-        program,
-        context,
-        frame.request,
-        &frame.linked_loans,
-        runtime_unions,
-        intrinsics,
-    )?);
     if let (Some(transport), Some(key)) = (products, &key) {
         sync_carriers(nominals, intrinsics);
         let lowered = (
-            &retained_function,
+            &function,
             runtime.as_slice(),
             synthesized.as_slice(),
             pending.as_slice(),
@@ -334,17 +393,17 @@ fn lower_instance_frame(
             nominals,
         )?;
     }
-    retain_instance(&mut inventories.functions, names, retained_function)?;
+    retain_instance(&mut inventories.functions, names, function)?;
     append_synthesized(&mut inventories.functions, names, synthesized)?;
     append_generator_constructor(
         &program.constructors,
         &mut inventories.functions,
         context,
-        frame.body,
+        &frame.body,
         frame.source,
         frame.file,
         intrinsics,
-        program.recorded.is_generator(frame.body)?,
+        frame.is_generator(program)?,
     )?;
     merge_externals(&mut inventories.externals, runtime)?;
     Ok(pending)
@@ -354,17 +413,14 @@ fn lower_instance_frame(
 fn instance_loans(
     program: &ProgramContext,
     context: &BodyIrModule,
-    request: &Instance,
+    (body, arguments): (&Body, &[IncanType]),
     linked: &[SignatureLoan],
     unions: &[IncanType],
     intrinsics: &[EnumDeclaration],
 ) -> Result<Vec<GenericLoan>, String> {
-    let occurrences = generic_loan_occurrences(&request.body);
+    let occurrences = generic_loan_occurrences(body);
     plan_signature_loans(occurrences.iter().chain(linked), |slot| {
-        let argument = request
-            .arguments
-            .get(slot)
-            .ok_or("missing instance signature argument")?;
+        let argument = arguments.get(slot).ok_or("missing instance signature argument")?;
         native_source_type(
             &program.constructors,
             &context.nominal_declarations,
@@ -434,62 +490,53 @@ fn retain_generic_decorator_frames(
         }
         let arguments = instance.arguments;
         let original = instantiate(&binding.original_body, arguments, &[])?;
-        let (function, runtime, pending, synthesized) = lower_function(
-            module,
-            program,
-            &original,
-            unions,
-            instance.source,
-            instance.file,
-            intrinsics,
-            arguments,
-            DecoratorFrame::Original,
-            &[],
-        )?;
-        let signature = frame_signature(&function);
-        let original_name = function.name.clone();
+        let initializer = instantiate(template, arguments, &[]);
+        let prepare = |body, role| {
+            FrameSelection {
+                module,
+                program,
+                body,
+                unions,
+                file: instance.file,
+                type_arguments: arguments,
+                role,
+            }
+            .prepare(instance.source, intrinsics)
+        };
+        let original = prepare(&original, DecoratorFrame::Original);
+        let initializer = initializer
+            .as_ref()
+            .map(|body| prepare(body, DecoratorFrame::Initializer));
+        let cache = (|| {
+            CachedBinding::declare(
+                binding,
+                evaluator_name(module, body),
+                original.signature()?,
+                initializer.as_ref().map_err(|why| why.to_string())?.signature()?,
+                plan_index(program.statics.len() + cells.len()),
+                location(&body.span, instance.source, instance.file),
+            )
+        })();
+        // Keep the original frame and initializer's own failures ahead of a cache declaration refusal.
+        let demand = NamespaceBodyDemand::GenericInstance;
+        let (function, runtime, pending, synthesized) = original.open(demand)?.lower()?;
         retain_instance(&mut inventories.functions, names, function)?;
         append_synthesized(&mut inventories.functions, names, synthesized)?;
         merge_externals(&mut inventories.externals, runtime)?;
-        merge_instance_requests(instances, &pending);
-        let initializer = instantiate(template, arguments, &[])?;
-        let (init_function, init_runtime, init_pending, init_synthesized) = lower_function(
-            module,
-            program,
-            &initializer,
-            unions,
-            instance.source,
-            instance.file,
-            intrinsics,
-            arguments,
-            DecoratorFrame::Initializer,
-            &[],
-        )?;
-        // Decorators generic over the whole callable return the original's exact closed signature.
-        if init_function.return_type != PlanType::FunctionPointer(signature.clone()) {
-            return Err("unsupported Body IR generic decorator initializer outside its original's signature".into());
-        }
-        let initializer_name = init_function.name.clone();
+        merge_instance_requests(instances, pending);
+        let (init_function, init_runtime, init_pending, init_synthesized) =
+            initializer.map_err(Clone::clone)?.open(demand)?.lower()?;
+        let cache = cache?;
         retain_instance(&mut inventories.functions, names, init_function)?;
         append_synthesized(&mut inventories.functions, names, init_synthesized)?;
         merge_externals(&mut inventories.externals, init_runtime)?;
-        merge_instance_requests(instances, &init_pending);
-        let cached = CachedBinding {
-            base: evaluator_name(module, body),
-            original: original_name,
-            initializer: initializer_name,
-            signature,
-            slot: plan_index(program.statics.len() + cells.len()),
-            unions,
-            intrinsics,
-        };
-        let span = location(&body.span, instance.source, instance.file);
-        let (cell, frames, cache_runtime) = cached_binding_frames(program, binding, &cached, &span)?;
-        cells.push(cell);
-        for frame in frames {
+        merge_instance_requests(instances, init_pending);
+        cells.push(cache.cell());
+        for role in BindingFrame::ORDER {
+            let (frame, runtime) = cache.lower(role, program)?;
             retain_instance(&mut inventories.functions, names, frame)?;
+            merge_externals(&mut inventories.externals, runtime)?;
         }
-        merge_externals(&mut inventories.externals, cache_runtime)?;
     }
     Ok(())
 }

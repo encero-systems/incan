@@ -1,18 +1,18 @@
 //! Lower checked C bridge operations without reopening source names, initialization state, or lifetimes.
 
 use incan_mir_plan_native::{
-    BinaryOp, Constant, ListLeaf, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan,
-    TerminatorKind, TupleElement, assign as plan_assign,
+    BinaryOp, Constant, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType, Projection, RvalueKind,
+    SourceSpan, TerminatorKind, TupleElement, assign as plan_assign,
 };
 use incan_semantics_core::body_ir::{
     ArgumentElement, CheckedBridgeCall, CheckedBridgeOperation, Operand as SourceOperand, Place as SourcePlace,
 };
 
 use crate::builtin_calls::coerce_numeric_operand;
-use crate::builtins::list_call;
+use crate::builtins::{emit_list_declaration, list_call, list_declaration};
 use crate::checked_values::{scalar_operand, scalar_place};
 use crate::enums::enum_owner;
-use crate::frame::{Builder, drop_owned, external_call, forget_owned, literal, place_type, read_place, temporary};
+use crate::frame::{Builder, drop_owned, forget_owned, literal, place_type, read_place, temporary};
 use crate::layout_types::native_source_type;
 use crate::list_values::{append_list_value, copy_list_range, list_borrow, value_operand};
 use crate::lists::{list_element, require_list_shape};
@@ -20,7 +20,7 @@ use crate::operand_borrows::borrow_slice_operand;
 use crate::options::assign_carrier;
 use crate::sequence_builtins::text_argument;
 use crate::text_plan::owned_literal;
-use crate::text_primitives::decode_utf8 as primitive_decode_utf8;
+use crate::text_primitives::{TextPrimitive, nul_terminated_declaration};
 use crate::tuples::tuple_fields;
 
 /// Preserve the checked bridge operation and exact native storage.
@@ -167,8 +167,9 @@ fn make_string(
 ) -> Result<(), String> {
     let text = text_argument(builder, arguments, 0, span)?;
     let local = output.local;
-    let path = "incan_stdlib_primitives::nul_terminated_utf8";
-    external_call(builder, path, vec![PlanType::StringRef], ty, vec![text], output, span);
+    builder
+        .claim_declared(nul_terminated_declaration(ty, span), span)?
+        .emit(builder, vec![text], output, span)?;
     builder.owned.push(local);
     Ok(())
 }
@@ -265,7 +266,7 @@ fn copy_utf8(
         Vec::new(),
         copied.clone(),
         span,
-    );
+    )?;
     let index = temporary(builder, PlanType::Int, span);
     builder.emit(plan_assign(
         index.clone(),
@@ -361,7 +362,7 @@ fn decoded_result(
 ) -> Result<(), String> {
     let reference = list_borrow(builder, copied.clone(), false, span)?;
     let replace = literal(Constant::Bool(false), span);
-    let decoded = primitive_decode_utf8(builder, reference, PlanType::ListRef(ListLeaf::U8, 1), replace, span);
+    let decoded = TextPrimitive::Decode.emit(builder, vec![reference, replace], span)?;
     let decoded_type = PlanType::Tuple(vec![TupleElement::Bool, TupleElement::String]);
     let fields = tuple_fields(&decoded, &decoded_type, span)?;
     let (Some(failed), Some(text)) = (fields.first(), fields.get(1)) else {
@@ -412,7 +413,7 @@ fn refuse_result(
     after: i64,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let error = owned_literal(builder, message, span);
+    let error = owned_literal(builder, message, span)?;
     let owner = enum_owner(ty)?;
     assign_carrier(
         builder,
@@ -640,22 +641,24 @@ fn span_buffer(builder: &mut Builder, arguments: &[ArgumentElement], span: &Sour
 
 /// Read the span vector's length through the runtime without consuming the span.
 fn buffer_length(builder: &mut Builder, buffer: Place, span: &SourceSpan) -> Result<Place, String> {
-    let (leaf, depth) = require_list_shape(&place_type(&builder.locals, &buffer), "invalid checked C span storage")?;
+    let declaration = span_length_declaration(&place_type(&builder.locals, &buffer), span)?;
     let reference = list_borrow(builder, buffer, false, span)?;
     let count = temporary(builder, PlanType::Int, span);
+    emit_list_declaration(builder, declaration, vec![reference], count.clone(), span)?;
+    Ok(count)
+}
+
+/// The length a span count or finish reads from the span's owned vector; declaration preparation declares the same.
+pub(crate) fn span_length_declaration(storage: &PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
+    let (leaf, depth) = require_list_shape(storage, "invalid checked C span storage")?;
     let element = list_element(&leaf, depth);
-    let parameters = vec![PlanType::ListRef(leaf, depth)];
-    list_call(
-        builder,
+    Ok(list_declaration(
         "length_list",
         element,
-        parameters,
+        vec![PlanType::ListRef(leaf, depth)],
         PlanType::Int,
-        vec![reference],
-        count.clone(),
         span,
-    );
-    Ok(count)
+    ))
 }
 
 /// Branch to `keep` only for `0 <= written <= capacity`, and to `refuse` otherwise.

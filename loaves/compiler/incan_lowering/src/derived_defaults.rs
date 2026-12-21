@@ -188,7 +188,7 @@ fn type_default(
     }
     match ty {
         PlanType::Bool => return Ok(literal(Constant::Bool(false), span)),
-        PlanType::String => return Ok(read_place(owned_literal(builder, "", span), true, span)),
+        PlanType::String => return Ok(read_place(owned_literal(builder, "", span)?, true, span)),
         PlanType::List(leaf, depth) => {
             let output = temporary(builder, ty.clone(), span);
             let element = list_element(leaf, *depth);
@@ -201,7 +201,7 @@ fn type_default(
                 Vec::new(),
                 output.clone(),
                 span,
-            );
+            )?;
             return Ok(read_place(output, true, span));
         }
         PlanType::Model(..) => return default_value(module, builder, ty, span),

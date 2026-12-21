@@ -2,12 +2,12 @@
 //! these bootstrap adapters expose existing checked values and current native position bindings as field primitives.
 
 use crate::body_ir::{SettledCallError, SettledCallRead};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use incan_semantics_core::stable_identity::{StableDeclarationContext, StableDeclarationId, StableDeclarationLocation};
-use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin};
+use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
 
 mod owner_records;
 
@@ -23,10 +23,10 @@ pub const GRAPH_BODY_RECORD_PROFILE: &str = internal_models_native::CHECKER_PROF
 pub struct GraphBodyRecord {
     /// Stable declaration identity authenticated by the Incan checker-record codec.
     pub identity: String,
-    /// Pending local-family field primitives retained for publication through the graph authority.
-    pub local: Arc<Vec<Vec<String>>>,
-    /// Settled final-family field primitives restored through the ordinary checked-body assembly.
-    pub final_value: Arc<Vec<Vec<String>>>,
+    /// Pending local-family fields retained for publication through the graph authority.
+    pub local: Arc<internal_models_native::CheckerFields>,
+    /// Settled final-family fields restored through the ordinary checked-body assembly.
+    pub final_value: Arc<internal_models_native::CheckerFields>,
     /// Kernel-decoded source owner frame, when the graph selected a complete Body IR value with the checker
     /// pair. The checker validates its stable owner identity and declaration name before exposing it to Body IR.
     pub body_ir: Option<incan_semantics_core::executable_representation::EncodedOwnerRepresentation>,
@@ -70,13 +70,13 @@ impl GraphNamespaceInterface for crate::typechecker::CheckedNamespaceInterface {
 
 pub use internal_models_native::namespace_layout_records::{NamespacePreparationRecord, NamespaceReceiverCall};
 
-/// The request boundary that consumes a retained declaration projection.
+/// Authority to join full nominal bindings to the independently positioned native declarations.
 #[derive(Clone, Copy, Debug)]
-pub enum NamespaceDeclarationUse {
+pub enum NamespaceDeclarationUse<'a> {
     /// Validate the calling contract of an inherited receiver.
     ReceiverInheritance,
-    /// Supply the declarations reached by a rechecked source's Body IR construction.
-    SourceImports,
+    /// Supply the native roster, adding full bindings only for the rechecked sources' exact declarations.
+    NativePreparation(&'a HashSet<&'a CanonicalSymbolId>),
 }
 
 /// Independently authenticated namespace facts used before opening executable statements.
@@ -84,14 +84,11 @@ pub trait NamespacePlanningSource: std::fmt::Debug + Send + Sync {
     /// Return the exact positioned targets of this namespace that may need canonical rebinding.
     fn read_targets(&self) -> Result<std::sync::Arc<[incan_semantics_core::CanonicalSymbolId]>, String>;
 
-    /// Decode the compact declaration inventory against the same snapshot's nominal scope references.
+    /// Restore the positioned native declarations and join only the full scopes authorized by this use.
     fn read_declarations(
         &self,
-        demand: NamespaceDeclarationUse,
+        demand: NamespaceDeclarationUse<'_>,
     ) -> Result<incan_semantics_core::body_ir::BodyIrModule, String>;
-
-    /// Decode the Plan roster, retaining exact executable scope and default records by reference.
-    fn read_plan_roster(&self) -> Result<incan_semantics_core::body_ir::BodyIrModule, String>;
 
     /// Lend the positioned calls and exact constructions proved by this namespace.
     fn read_preparation(&self) -> Result<&NamespacePreparationRecord, String>;
@@ -112,7 +109,7 @@ pub struct GraphNamespaceHeader {
     pub interface: Arc<dyn GraphNamespaceInterface>,
     /// Exact external declarations the ordinary checker selected for executable dependency resolution.
     pub package_roots: Arc<[incan_semantics_core::CanonicalSymbolId]>,
-    /// Stable Body IR owner ids paired with the lowering witnesses authenticated by this namespace's cold check.
+    /// Checked executable addresses paired with the lowering witnesses authenticated by this namespace.
     pub lowering_inputs: Arc<[(incan_semantics_core::CompilerNodeId, String)]>,
     /// Independently authenticated input for replaying the source namespace's imported calls.
     pub planning: Option<Arc<dyn NamespacePlanningSource>>,
@@ -242,12 +239,12 @@ pub struct CheckedOwnerRecordFields {
     pub span: crate::ast::Span,
     /// Stable declaration identity shared by the checker-record values and their eligibility decision.
     pub identity: String,
-    /// Declaration-family field primitives.
-    pub declaration: Vec<Vec<String>>,
-    /// Pending local-family field primitives.
-    pub local: Vec<Vec<String>>,
-    /// Settled final-family field primitives.
-    pub final_value: Vec<Vec<String>>,
+    /// Declaration-family fields.
+    pub declaration: internal_models_native::CheckerFields,
+    /// Pending local-family fields.
+    pub local: internal_models_native::CheckerFields,
+    /// Settled final-family fields.
+    pub final_value: internal_models_native::CheckerFields,
     /// The invocation's witnessed native reads. These travel beside the owner rows, which retain only selectors.
     pub rust_witnesses: BTreeMap<String, Arc<crate::loaf_index::RustLookupWitness>>,
     /// Exact overload families the checked owner enumerated before selecting its dispatch.
@@ -761,13 +758,21 @@ impl GraphBodyRecords {
 
 /// Return one fixture owner's field primitives and destroy its native checker before returning. `declaration`
 /// selects the independent declaration/default writer; false selects the settled statement owner.
-pub fn fixture_record(source: &str, name: &str, declaration: bool) -> Result<Vec<Vec<String>>, RecordAdapterFault> {
+pub fn fixture_record(
+    source: &str,
+    name: &str,
+    declaration: bool,
+) -> Result<internal_models_native::CheckerFields, RecordAdapterFault> {
     crate::typechecker::body_check::records::fixture_record(source, name, declaration)
 }
 
 /// Rebind canonical primitives through a new fixture revision and compare every native field with a separate cold
 /// baseline. Returns rendered current diagnostics. This test sink is neither a production source nor a reuse counter.
-pub fn verify_fixture(source: &str, name: &str, fields: Vec<Vec<String>>) -> Result<Vec<String>, RecordAdapterFault> {
+pub fn verify_fixture(
+    source: &str,
+    name: &str,
+    fields: internal_models_native::CheckerFields,
+) -> Result<Vec<String>, RecordAdapterFault> {
     crate::typechecker::body_check::records::verify_fixture(source, name, fields)
 }
 
@@ -776,7 +781,7 @@ pub fn verify_fixture(source: &str, name: &str, fields: Vec<Vec<String>>) -> Res
 fn verify_fixture_with_loaves(
     source: &str,
     name: &str,
-    fields: Vec<Vec<String>>,
+    fields: internal_models_native::CheckerFields,
     loaves: Arc<crate::loaf_index::LoafIndex>,
     module_path: Vec<String>,
 ) -> Result<Vec<String>, RecordAdapterFault> {
@@ -791,9 +796,9 @@ fn verify_fixture_with_loaves(
 pub fn produce_local_record(
     source: &str,
     name: &str,
-    declaration: Vec<Vec<String>>,
-    environment: Vec<(String, String, Vec<Vec<String>>)>,
-) -> Result<Vec<Vec<String>>, RecordAdapterFault> {
+    declaration: internal_models_native::CheckerFields,
+    environment: Vec<(String, String, internal_models_native::CheckerFields)>,
+) -> Result<internal_models_native::CheckerFields, RecordAdapterFault> {
     crate::typechecker::body_check::records::produce_local_record(source, name, declaration, environment)
 }
 
@@ -944,8 +949,8 @@ fn collect_scalar_lookup_names(
 pub fn produce_closed_declaration(
     source: &str,
     name: &str,
-    previous: Vec<Vec<String>>,
-) -> Result<Option<Vec<Vec<String>>>, RecordAdapterFault> {
+    previous: internal_models_native::CheckerFields,
+) -> Result<Option<internal_models_native::CheckerFields>, RecordAdapterFault> {
     crate::typechecker::body_check::records::produce_closed_declaration(source, name, previous)
 }
 
@@ -957,9 +962,9 @@ pub fn produce_closed_declaration(
 pub fn produce_final_record(
     source: &str,
     name: &str,
-    local: Vec<Vec<String>>,
-    environment: Vec<(String, String, Vec<Vec<String>>)>,
-) -> Result<Vec<Vec<String>>, RecordAdapterFault> {
+    local: internal_models_native::CheckerFields,
+    environment: Vec<(String, String, internal_models_native::CheckerFields)>,
+) -> Result<internal_models_native::CheckerFields, RecordAdapterFault> {
     crate::typechecker::body_check::records::produce_final_record(source, name, local, environment)
 }
 

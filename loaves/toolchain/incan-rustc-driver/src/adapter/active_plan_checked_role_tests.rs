@@ -1,0 +1,414 @@
+//! Demand checked initializer and decorator roles independently.
+
+use super::{admit_fixture, check_fixture, eager_fixture_plan, issue_fixture, prepare_frames};
+use crate::adapter::active_plan::NativeBodySource;
+use incan_frontend::checker_records::NamespaceDeclarationUse;
+use incan_frontend::typechecker::executable_frames::ExecutableScopeRecords;
+use incan_lowering::{
+    BodyCustody, NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts, namespace_nominal_frames,
+};
+use incan_semantics_core::body_ir::BodyIrModule;
+use incan_semantics_core::executable_representation::CheckedBodyRole;
+
+pub(super) const STATIC_OPERATIONS: &str = concat!(
+    "def first() -> set[int]:\n    return {1}\n\n",
+    "def next_value() -> dict[str, int]:\n    return {\"old\": len(MEMBERS)}\n\n",
+    "static MEMBERS: set[int] = first()\n",
+    "static COUNTS: dict[str, int] = next_value()\n",
+    "static ITEMS: list[int] = [1]\n",
+    "static FLAG: bool = true\n",
+    "static RATIO: float = 1.5\n",
+    "static COUNT: int = 17\n",
+    "static LABEL: str = \"old\"\n",
+    "const RAW: FrozenDict[str, bytes] = {\"one\": b\"one\"}\n\n",
+    "def own_baked_bytes(values: FrozenDict[str, bytes]) -> bytes:\n    return values[\"one\"]\n\n",
+    "def update() -> None:\n",
+    "    MEMBERS = {2, 3}\n",
+    "    COUNTS = {\"new\": 2, \"other\": 3}\n",
+    "    ITEMS = [2, 3]\n",
+    "    FLAG = false\n",
+    "    RATIO = 2.5\n",
+    "    COUNT = 18\n",
+    "    LABEL = \"new\"\n\n",
+    "def main() -> int:\n",
+    "    assert FLAG\n",
+    "    assert RATIO == 1.5\n",
+    "    assert COUNT == 17\n",
+    "    assert LABEL == \"old\"\n",
+    "    assert len(MEMBERS) == 1\n",
+    "    assert len(COUNTS) == 1\n",
+    "    assert len(ITEMS) == 1\n",
+    "    assert COUNTS[\"old\"] == 1\n",
+    "    assert own_baked_bytes(RAW) == b\"one\"\n",
+    "    update()\n",
+    "    assert not FLAG\n",
+    "    assert RATIO == 2.5\n",
+    "    assert COUNT == 18\n",
+    "    assert LABEL == \"new\"\n",
+    "    assert len(MEMBERS) == 2\n",
+    "    assert len(COUNTS) == 2\n",
+    "    assert len(ITEMS) == 2\n",
+    "    return 0\n",
+);
+
+/// Publish a fixture's checked namespace with separately addressable executable fields.
+fn graph_fixture_body_view(
+    file: &str,
+    module: &mut BodyIrModule,
+) -> Result<(internal_models::MappedView, ExecutableScopeRecords), Box<dyn std::error::Error>> {
+    use incan_frontend::typechecker::executable_frames::encode_graph_executable_namespace;
+    use internal_models_native::checker_records::{decode_owned_namespace_view, encode_graph_namespace_value};
+
+    let scopes = ExecutableScopeRecords::pack(file, module)?;
+    let bytes = encode_graph_executable_namespace(file, module, &scopes.digests, &scopes.slots)?;
+    let graph = internal_models::GraphNamespaceValue {
+        module: file.into(),
+        interface: vec![1],
+        body_ir: bytes,
+        lowering_inputs: Vec::new(),
+        package_roots: Vec::new(),
+        call_reads: Vec::new(),
+        call_reads_known: true,
+        identity_proof: Vec::new(),
+        stored_callable_evidence: Vec::new(),
+    };
+    let encoded = encode_graph_namespace_value(&graph).map_err(|why| format!("{why:?}"))?;
+    let backing = decode_owned_namespace_view(&encoded).map_err(|why| format!("{why:?}"))?;
+    Ok((backing.body_ir, scopes))
+}
+
+/// The selected planning roster leaves computed statics in the indexed executable value.
+#[test]
+fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_frontend::typechecker::executable_frames::{
+        GraphExecutableBodyRows, NamespacePlanRoster, encode_namespace_plan_roster, open_graph_executable_scope,
+        open_namespace_plan_roster, static_initializer_scope_range,
+    };
+    use incan_semantics_core::body_ir::{IdentityScope, StaticInitializer};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let source = "class Counter:\n    pub value: int\n\nstatic FIRST: Counter = Counter(value=2)\n\nstatic SECOND: Counter = Counter(value=3)\n\ndef total() -> int:\n    return FIRST.value + SECOND.value\n";
+    let file = "lease.incn";
+    let mut module = check_fixture(source)?;
+    let StaticInitializer::Computed(second) = &mut module.static_declarations[1].initial else {
+        return Err("missing second static initializer".into());
+    };
+    let counter = second
+        .named_type_identities
+        .get("Counter")
+        .ok_or("missing checked Counter binding")?;
+    let distinct = BTreeMap::from([("SecondInitializerCounter".to_owned(), counter.clone())]);
+    second.named_type_identities = IdentityScope::with_native(&second.named_type_identities, Arc::new(distinct));
+    let (body_view, scopes) = graph_fixture_body_view(file, &mut module)?;
+    let facts = namespace_nominal_frames(&module);
+    let planning = encode_namespace_plan_roster(file, &mut module, &scopes, &facts)?;
+    let mut layouts = RecordedLayouts::default();
+    layouts.record_plan_frames("lease", Vec::new(), facts, "test".into())?;
+    let bodies = admit_fixture(&mut layouts, &mut module.clone(), source, BodyCustody::Lowering)?;
+    let declarations = open_namespace_plan_roster(
+        &planning,
+        file,
+        NamespaceDeclarationUse::NativePreparation(&Default::default()),
+        |_, _, _| Err("static placement opened an ordinary declaration scope".into()),
+    )?;
+    let reader = internal_models::prepare_executable_namespace_reader()?;
+    let rows = GraphExecutableBodyRows::open(
+        &reader,
+        &body_view,
+        file,
+        &module.module_id,
+        module.bodies.len(),
+        scopes.slots.len(),
+    )?;
+    assert_eq!(declarations.static_declarations.len(), 2);
+    let static_scopes = static_initializer_scope_range(&declarations, scopes.slots.len())?;
+    let transport = internal_models::encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
+        module: file.into(),
+        interface: vec![1],
+        body_ir: planning,
+        lowering_inputs: Vec::new(),
+        package_roots: Vec::new(),
+        call_reads: Vec::new(),
+        call_reads_known: true,
+        identity_proof: Vec::new(),
+        stored_callable_evidence: Vec::new(),
+    })
+    .map_err(|why| format!("{why:?}"))?;
+    let companion = internal_models::decode_owned_namespace_view(&transport).map_err(|why| format!("{why:?}"))?;
+    let roster = NamespacePlanRoster::open(companion.body_ir, file)?;
+    let transported: std::collections::BTreeSet<_> = roster.scope_digests()?.collect();
+    let [first_scope, second_scope] = &scopes.slots[static_scopes.clone()] else {
+        return Err("missing the two graph static positions".into());
+    };
+    assert_ne!(first_scope, second_scope);
+    for position in [1, 0] {
+        let StaticInitializer::Computed(declaration) = &declarations.static_declarations[position].initial else {
+            return Err("missing computed initializer declaration".into());
+        };
+        let StaticInitializer::Computed(executable) = &module.static_declarations[position].initial else {
+            return Err("missing computed initializer body".into());
+        };
+        assert!(declaration.block.stmts.is_empty() && declaration.scopes.is_empty());
+        assert!(!executable.block.stmts.is_empty());
+        let mut demands = 0;
+        let restored = rows.static_initializer(position, declaration, static_scopes.start + position, |digest| {
+            demands += 1;
+            assert!(transported.iter().any(|selected| selected.as_str() == digest));
+            let bytes = scopes
+                .values
+                .get(digest)
+                .ok_or("static scope digest is outside the graph")?;
+            open_graph_executable_scope(bytes, file, digest).map_err(String::from)
+        })?;
+        assert_eq!(demands, 1);
+        assert_eq!(restored, **executable);
+        assert_eq!(
+            incan_lowering::NamespaceExecutableSource::demand(
+                &*bodies,
+                declaration,
+                NamespaceBodyDemand::StaticInitializer
+            )?,
+            **executable
+        );
+        assert!(matches!(
+            rows.static_initializer(1 - position, declaration, static_scopes.start + position, |_| {
+                Err("wrong initializer requested a scope".into())
+            }),
+            Err(reason) if reason.contains("omits its selected frame")
+        ));
+    }
+    Ok(())
+}
+
+/// The two checked consumers can separately restore the original and the generic decorator computation.
+#[test]
+fn checked_graph_and_resident_bodies_restore_independent_decorator_roles() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_frontend::typechecker::executable_frames::{
+        GraphExecutableBodyRows, encode_namespace_plan_roster, open_namespace_plan_roster,
+    };
+
+    let source =
+        "def decorate[F](func: F) -> F:\n    return func\n\n@decorate\ndef echo[T](value: T) -> T:\n    return value\n";
+    let file = "lease.incn";
+    let mut module = check_fixture(source)?;
+    let (body_view, scopes) = graph_fixture_body_view(file, &mut module)?;
+    let facts = namespace_nominal_frames(&module);
+    let planning = encode_namespace_plan_roster(file, &mut module, &scopes, &facts)?;
+    let mut layouts = RecordedLayouts::default();
+    layouts.record_plan_frames("lease", Vec::new(), facts, "test".into())?;
+    let bodies = admit_fixture(&mut layouts, &mut module.clone(), source, BodyCustody::Lowering)?;
+    let declarations = open_namespace_plan_roster(
+        &planning,
+        file,
+        NamespaceDeclarationUse::NativePreparation(&Default::default()),
+        |_, _, _| Err("decorator placement opened an ordinary declaration scope".into()),
+    )?;
+    let reader = internal_models::prepare_executable_namespace_reader()?;
+    let rows = GraphExecutableBodyRows::open(
+        &reader,
+        &body_view,
+        file,
+        &module.module_id,
+        module.bodies.len(),
+        scopes.slots.len(),
+    )?;
+    let [retained] = module.decorated_bindings.as_slice() else {
+        return Err("missing checked decorator fixture".into());
+    };
+    let [declared] = declarations.decorated_bindings.as_slice() else {
+        return Err("missing checked decorator declarations".into());
+    };
+    let original = &declared.original_body;
+    let initializer = declared
+        .initializer
+        .as_deref()
+        .ok_or("missing checked decorator initializer")?;
+    let expected_initializer = retained
+        .initializer
+        .as_deref()
+        .ok_or("missing executable decorator initializer")?;
+    assert!(initializer.block.stmts.is_empty() && original.block.stmts.is_empty());
+    assert_eq!(rows.decorator_initializer(0, initializer)?, *expected_initializer);
+    assert_eq!(rows.decorator_original(0, original)?, retained.original_body);
+    assert_eq!(
+        bodies.demand(initializer, NamespaceBodyDemand::DecoratorInitializer)?,
+        *expected_initializer
+    );
+    assert_eq!(
+        bodies.demand(original, NamespaceBodyDemand::DecoratorOriginal)?,
+        retained.original_body
+    );
+    assert_eq!(
+        bodies.demand(initializer, NamespaceBodyDemand::DecoratorInitializer)?,
+        *expected_initializer
+    );
+    Ok(())
+}
+
+/// Claim a decorated overload's initializer and original without claiming either visible wrapper.
+#[test]
+fn module_decorator_declares_distinct_checked_frames_before_demand() -> Result<(), Box<dyn std::error::Error>> {
+    let source = concat!(
+        "def pass_int(func: Callable[(int) -> int]) -> Callable[(int) -> int]:\n    return func\n\n",
+        "def pass_bool(func: Callable[(bool) -> bool]) -> Callable[(bool) -> bool]:\n    return func\n\n",
+        "@pass_int\ndef echo(value: int) -> int:\n    return value\n\n",
+        "@pass_bool\ndef echo(value: bool) -> bool:\n    return value\n",
+    );
+    let directory = tempfile::tempdir()?;
+    let directory = directory.path();
+    issue_fixture(directory, source)?;
+    let (tables, headers, checked) = prepare_frames(directory, "library", &[])?;
+    let eager = eager_fixture_plan(directory, source, "library", &[])?;
+    assert_eq!(tables.statics, eager.statics);
+    let selected = headers
+        .iter()
+        .enumerate()
+        .filter(|(_, header)| {
+            header.name.ends_with("__incan_original") || header.name.starts_with("__incan_static_init_")
+        })
+        .map(|(position, _)| position)
+        .rev()
+        .collect::<Vec<_>>();
+    assert_eq!(selected.len(), 4);
+    let opened = checked.executables.opened()?;
+    for position in selected {
+        assert!(checked.checked_input(position)?.is_some());
+        let header = &headers[position];
+        let function = checked.claim_from(position, &tables)?;
+        assert!(header.matches(&function));
+        let eager = eager
+            .functions
+            .iter()
+            .find(|frame| frame.name == header.name)
+            .ok_or("missing eager decorator frame")?;
+        assert_eq!(postcard::to_allocvec(&**function)?, postcard::to_allocvec(&**eager)?);
+        assert_eq!(
+            checked.executables.opened()?,
+            opened,
+            "a claim opened an executable again"
+        );
+    }
+    Ok(())
+}
+
+/// Literal cells, the computed runner, and a checked runtime call declare their inputs before any frame is claimed.
+#[test]
+fn static_runner_and_initializer_are_independent_checked_recipes() -> Result<(), Box<dyn std::error::Error>> {
+    let source = concat!(
+        "def seed() -> int:\n    print()\n    return 17\n\nstatic VALUE: int = seed()\n",
+        "static ITEMS: list[int] = [1, 2]\n",
+        "static COUNTS: dict[str, int] = {\"row\": 2}\n",
+    );
+    let directory = tempfile::tempdir()?;
+    let directory = directory.path();
+    issue_fixture(directory, source)?;
+    let (tables, headers, checked) = prepare_frames(directory, "library", &[])?;
+    let eager = eager_fixture_plan(directory, source, "library", &[])?;
+    assert_eq!(tables.statics, eager.statics);
+    assert_eq!(tables.externals, eager.externals);
+    assert_eq!(headers.len(), 5);
+    assert!(
+        headers
+            .iter()
+            .map(|header| header.name.as_str())
+            .eq(eager.functions.iter().map(|frame| frame.name.as_str()))
+    );
+    // Only the callable and the computed initializer have an executable. The other three frames are generated.
+    assert_eq!(checked.executables.opened()?, 2);
+    for position in [4, 3, 1, 2, 0] {
+        assert!(checked.checked_input(position)?.is_some());
+        let function = checked.claim_from(position, &tables)?;
+        assert!(headers[position].matches(&function));
+        assert_eq!(
+            postcard::to_allocvec(&**function)?,
+            postcard::to_allocvec(&*eager.functions[position])?
+        );
+        assert_eq!(checked.executables.opened()?, 2, "a claim opened an executable again");
+    }
+    assert_eq!(
+        &*checked.requested.lock().map_err(|why| why.to_string())?,
+        &[4, 3, 1, 2, 0]
+    );
+    verify_static_native_operations()
+}
+
+/// Demand checked cell bodies, including the two initialization calls and the guarded aggregate paths.
+fn verify_static_native_operations() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_mir_plan_native::{CalleeKind, PlanType, TerminatorKind};
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    issue_fixture(path, STATIC_OPERATIONS)?;
+    let (tables, headers, checked) = prepare_frames(path, "program", &[])?;
+    let calls = |name: &str| -> Result<Vec<CalleeKind>, Box<dyn std::error::Error>> {
+        let position = headers
+            .iter()
+            .position(|header| header.name.ends_with(name) || header.name.starts_with(name))
+            .ok_or_else(|| format!("no checked static fixture body for {name}"))?;
+        assert!(checked.checked_input(position)?.is_some());
+        let body = checked.claim_from(position, &tables)?;
+        Ok(body
+            .blocks
+            .iter()
+            .filter_map(|block| match &block.terminator.kind {
+                TerminatorKind::Call(callee, ..) => Some(callee.kind.clone()),
+                _ => None,
+            })
+            .collect())
+    };
+    for (body, dependencies) in [
+        (
+            "__incan_init_module_statics_",
+            &["begin_unit_module_initialization", "end_unit_module_initialization"][..],
+        ),
+        (
+            "main",
+            &[
+                "read_static_bool_in_unit",
+                "read_static_float_in_unit",
+                "read_static_int_in_unit",
+                "read_static_text_in_unit",
+                "length_list",
+                "length_set",
+                "length_dict",
+            ][..],
+        ),
+        (
+            "update",
+            &[
+                "write_static_bool_in_unit",
+                "write_static_float_in_unit",
+                "write_static_int_in_unit",
+                "write_static_text_in_unit",
+            ][..],
+        ),
+        ("own_baked_bytes", &["own_static_bytes"][..]),
+    ] {
+        let selected = calls(body)?;
+        for dependency in dependencies {
+            let external = format!("incan_native_runtime::{dependency}");
+            assert!(
+                selected.iter().any(|callee| {
+                    matches!(callee, CalleeKind::External(path) | CalleeKind::Instantiated(path, ..) if path == &external)
+                }),
+                "{body} did not select {external}"
+            );
+            println!("checked-native-body\t{body}\t{external}");
+        }
+        if matches!(body, "main" | "update") {
+            for cell in &tables.statics {
+                if matches!(cell.ty, PlanType::Set(..) | PlanType::Dict(..) | PlanType::List(..)) {
+                    let operation = if body == "update" {
+                        CalleeKind::StaticStore(cell.slot)
+                    } else {
+                        CalleeKind::StaticLoad(cell.slot)
+                    };
+                    assert!(selected.contains(&operation), "{body} did not select {operation:?}");
+                    println!("checked-native-body\t{body}\t{operation:?}\t{:?}", cell.ty);
+                }
+            }
+        }
+    }
+    Ok(())
+}

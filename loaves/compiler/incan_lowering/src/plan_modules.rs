@@ -8,14 +8,17 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(test)]
+use std::sync::Mutex;
+use std::sync::{Arc, OnceLock};
 
 use incan_mir_plan_native::{
-    ADMITTED_MODULE_NOTE, AdmittedDefinition, AdmittedFunction, AdmittedModule, MAX_PLAN_MODULE_SELECTION_BYTES,
-    PARTIAL_MODULE_NOTE, PLAN_MODULE_SELECTION_PAGE, POSITIONED_MODULE_PAGE, PlanModuleMember, PlanModuleReuse,
-    PlanModuleSelectionRecord, PlanModuleValue, PlanSelectedModule, PlanSelectionScope, REPOSITION_MODULE_PAGE,
-    WholeModuleAdmission, decode_plan_module, decode_staged_plan_module_selection, encode_module_note,
-    encode_whole_module_admission, read_plan_module_directory, read_plan_module_reuse, write_module_placement,
+    ADMITTED_MODULE_NOTE, AdmittedDefinition, AdmittedFunction, AdmittedModule, LoweringEvent,
+    MAX_PLAN_MODULE_SELECTION_BYTES, PARTIAL_MODULE_NOTE, PLAN_MODULE_SELECTION_PAGE, POSITIONED_MODULE_PAGE,
+    PlanModuleMember, PlanModuleReuse, PlanModuleSelectionRecord, PlanModuleValue, PlanSelectedModule,
+    PlanSelectionScope, REPOSITION_MODULE_PAGE, WholeModuleAdmission, decode_plan_module, decode_plan_module_selection,
+    decode_staged_plan_module_selection, encode_module_note, encode_whole_module_admission, open_lowering_event,
+    projected_definition, read_plan_module_selection, write_module_placement,
 };
 
 use internal_models_bindings::{MappedView, complete_view, take_mapped_bytes};
@@ -273,13 +276,30 @@ impl ModulePage {
     }
 
     /// The page this worker keeps for this content.
-    pub fn resident(&self) -> &Arc<ResidentPage> {
+    #[cfg(test)]
+    pub(crate) fn resident(&self) -> &Arc<ResidentPage> {
         &self.resident
+    }
+
+    /// Lend the admitted frame-list filename and its authenticated content for either placement mode.
+    pub(crate) fn staged_selection(&self) -> Option<(&str, [u8; 32])> {
+        Some((self.path.file_name()?.to_str()?, self.content))
+    }
+
+    /// Require the selected content, placement mode and event census before lending a page.
+    pub(crate) fn matches_selection(&self, selected: &PlanSelectedModule) -> bool {
+        self.staged_selection().is_some_and(|(_, content)| {
+            selected.positioned != self.inspect_placement
+                && selected.digest == hex::encode(content)
+                && usize::try_from(selected.count).ok() == Some(self.events.len())
+        })
     }
 
     /// The exact content of the positioned page this request admitted, if there was one.
     pub(crate) fn positioned_content(&self) -> Option<[u8; 32]> {
-        (!self.path.as_os_str().is_empty() && !self.inspect_placement).then_some(self.content)
+        (!self.inspect_placement)
+            .then(|| self.staged_selection().map(|(_, content)| content))
+            .flatten()
     }
 
     /// Authenticate this request's actual backing before lending a prior positioned function.
@@ -312,9 +332,19 @@ impl ModulePage {
         self.view().is_some()
     }
 
-    /// Require the same owner the authenticated module page names before projecting an event.
-    pub(crate) fn owns_event(&self, module: &str) -> bool {
-        self.module == module
+    /// Select a member by its native name and require an exact physical identity when it has no stable owner.
+    pub(crate) fn select_event(
+        &self,
+        name: &str,
+        identity: &str,
+    ) -> Result<Option<SelectedPlanEvent<'_>>, &'static str> {
+        let Some(member) = self.resident.event(name) else {
+            return Ok(None);
+        };
+        if member.identity == member.symbol && member.symbol != identity {
+            return Err("its physical symbol changed");
+        }
+        Ok(Some(SelectedPlanEvent { page: self, member }))
     }
 
     /// The bytes of the final event of the body lowered to `function`, for page verification tests.
@@ -326,7 +356,11 @@ impl ModulePage {
 
     /// Lend the event as a bounded range of the same authenticated page that supplied its directory.
     pub(crate) fn event_view(&self, function: &str) -> Option<MappedView> {
-        let member = self.resident.event(function)?;
+        self.member_view(self.resident.event(function)?)
+    }
+
+    /// Open the exact range of an already selected directory member.
+    fn member_view(&self, member: &PlanModuleMember) -> Option<MappedView> {
         let mut view = self.view()?.clone();
         view.0 = view.0.slice(
             i64::try_from(member.event.start).ok()?,
@@ -335,9 +369,43 @@ impl ModulePage {
         Some(view)
     }
 
+    /// Project one native fingerprint from the same authenticated backing as the admitted page directory.
+    pub(crate) fn definition(&self, function: &str) -> Result<AdmittedDefinition, String> {
+        let selected = self
+            .resident
+            .event(function)
+            .ok_or("positioned module omits a selected definition")?;
+        let view = self
+            .member_view(selected)
+            .ok_or("positioned module definition has no authenticated backing")?;
+        projected_definition(&view, &self.module, function, &selected.symbol, &selected.key)
+    }
+
     /// This request's page bytes, when they match the page's content digest.
     fn view(&self) -> Option<&MappedView> {
         page_view(&self.encoded, &self.path, &self.content)
+    }
+}
+
+/// A checked member selection and the exact authenticated page that supplies its event.
+pub(crate) struct SelectedPlanEvent<'a> {
+    page: &'a ModulePage,
+    member: &'a PlanModuleMember,
+}
+
+impl SelectedPlanEvent<'_> {
+    /// Open the member's product range only after its event agrees with the selected directory entry and owner.
+    pub(crate) fn open(&self) -> Result<(LoweringEvent, MappedView), &'static str> {
+        let view = self.page.member_view(self.member).ok_or("its page event is gone")?;
+        let (event, product) = open_lowering_event(&view).map_err(|_| "its page event does not decode")?;
+        if event.key != self.member.key
+            || event.function != self.member.function
+            || event.identity != self.member.symbol
+            || event.module != self.page.module
+        {
+            return Err("its page entry names another event");
+        }
+        Ok((event, product))
     }
 }
 
@@ -377,6 +445,7 @@ fn named_content(path: &Path) -> Option<[u8; 32]> {
 }
 
 /// One request's exact selected graph and module inventory, checked against the digest the selector passed separately.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct PlanModuleSelection {
     digest: [u8; 32],
     record: PlanModuleSelectionRecord,
@@ -394,13 +463,7 @@ impl PlanModuleSelection {
     pub fn read(products: &Path, expected: [u8; 32]) -> Result<Self, LoweringError> {
         let refused = LoweringError::Admission;
         let path = products.join(PLAN_MODULE_SELECTION_PAGE);
-        let mut companion = path.as_os_str().to_os_string();
-        companion.push(".digest");
-        if read_selection_file(Path::new(&companion), 64).map_err(refused)? != hex::encode(expected).as_bytes() {
-            return Err(refused(
-                "staged plan-module selection does not name the accepted digest".into(),
-            ));
-        }
+        Self::verify_name(products, expected)?;
         // Oven forms this descriptor for the activation, so it has no retained store frame to read here.
         let encoded = read_selection_file(&path, MAX_PLAN_MODULE_SELECTION_BYTES).map_err(refused)?;
         if <[u8; 32]>::from(Sha256::digest(&encoded)) != expected {
@@ -416,6 +479,20 @@ impl PlanModuleSelection {
             })
             .map_err(refused)?,
         })
+    }
+
+    /// Recheck the staged selection's name after transfer. Checked recipes already carry the admitted selection and
+    /// the digests of the positioned pages they can use, so this check does not reopen the descriptor or its pages.
+    pub fn verify_name(products: &Path, expected: [u8; 32]) -> Result<(), LoweringError> {
+        let refused = LoweringError::Admission;
+        let mut companion = products.join(PLAN_MODULE_SELECTION_PAGE).into_os_string();
+        companion.push(".digest");
+        if read_selection_file(Path::new(&companion), 64).map_err(refused)? != hex::encode(expected).as_bytes() {
+            return Err(refused(
+                "staged plan-module selection does not name the accepted digest".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// The exact digest supplied by the graph selector.
@@ -521,21 +598,14 @@ fn no_page() -> AdmittedPage {
 
 /// Decode a module page, refusing one that names another module.
 fn read_page(view: &MappedView, module: &str, inspect: bool) -> Option<AdmittedPage> {
-    let (owner, members) = read_plan_module_directory(view).ok()?;
-    if owner != module {
-        return None;
-    }
+    let (members, reuse) = read_plan_module_selection(view, module, !inspect).ok()?;
     Some(AdmittedPage {
         events: members
             .into_iter()
             .map(|member| (member.function.clone(), member))
             .collect(),
         inspect_placement: inspect,
-        reuse: if inspect {
-            None
-        } else {
-            read_plan_module_reuse(view).ok()?
-        },
+        reuse,
     })
 }
 
@@ -549,7 +619,7 @@ fn note_suffix(complete: bool) -> &'static str {
 }
 
 /// Settled module admissions from a single compilation request.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct PlanAdmissions {
     selection: Option<PlanModuleSelection>,
     modules: BTreeMap<String, SettledModule>,
@@ -576,19 +646,22 @@ impl PlanAdmissions {
 }
 
 /// A module's exact admission note and the native inputs established for its functions, in the same order.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct SettledModule {
+    #[serde(with = "crate::receipt_fields")]
     pub members: Arc<SettledMembers>,
     compact: Option<WholeModuleAdmission>,
 }
 
 /// Module evidence independent of the activation's current whole-module note.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct SettledMembers {
     pub note: AdmittedModule,
     pub products: Vec<AdmittedProduct>,
 }
 
 /// The exact product identity and helper inventory established while admitting one native function.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AdmittedProduct {
     pub key: String,
     pub digest: String,
@@ -709,7 +782,7 @@ fn whole_module_candidate(
 
 /// Emit a nominated admission once the publisher knows which declarations the scalar events already name.
 pub(crate) fn publish_settled_module_note(
-    directory: &str,
+    directory: &Path,
     report: &Path,
     settled: &SettledModule,
     reported: &HashSet<String>,
@@ -718,7 +791,7 @@ pub(crate) fn publish_settled_module_note(
         return Ok(None);
     };
     let basename = format!("{}{ADMITTED_MODULE_NOTE}", hex::encode(&compact.module));
-    let private = Path::new(directory).join("admissions").join(&basename);
+    let private = directory.join(&basename);
     let diagnostic = report.join(&basename);
     if settled
         .members

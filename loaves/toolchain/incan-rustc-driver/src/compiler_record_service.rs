@@ -58,14 +58,14 @@ fn evaluate_closed_declaration(
     home: &str,
 ) -> Result<RecordMessage, String> {
     let inputs = incan_worker_host_native::read_local_activation(activation)?;
-    let Some(rows) =
+    let Some(fields) =
         incan_frontend::checker_records::produce_closed_declaration(&inputs.source, &inputs.owner, inputs.declaration)
             .map_err(|error| format!("closed declaration producer refused: {error:?}"))?
     else {
         return Err("unsupported-closed-checking-inputs".into());
     };
-    let record =
-        internal_models::from_native_fields(&rows).map_err(|error| format!("declaration record refused: {error:?}"))?;
+    let record = internal_models::from_checker_fields(&fields, internal_models::CheckedFamily::Declaration)
+        .map_err(|error| format!("declaration record refused: {error:?}"))?;
     let encoded =
         internal_models::encode_record(&record).map_err(|error| format!("declaration encoding refused: {error:?}"))?;
     let semantic = format!("sha256:{}", digest(&encoded));
@@ -90,14 +90,14 @@ fn evaluate_local(
         inputs.environment_names,
         inputs.environment_identities,
     )?;
-    let rows = incan_frontend::checker_records::produce_local_record(
+    let fields = incan_frontend::checker_records::produce_local_record(
         &inputs.source,
         &inputs.owner,
         inputs.declaration,
         environment,
     )
     .map_err(|error| format!("local producer refused: {error:?}"))?;
-    let record = internal_models::from_native_local_fields(&rows)
+    let record = internal_models::from_checker_fields(&fields, internal_models::CheckedFamily::Local)
         .map_err(|error| format!("local record codec refused: {error:?}"))?;
     let encoded =
         internal_models::encode_record(&record).map_err(|error| format!("local record encoding refused: {error:?}"))?;
@@ -118,10 +118,10 @@ fn evaluate_final(
         inputs.environment_names,
         inputs.environment_identities,
     )?;
-    let rows =
+    let fields =
         incan_frontend::checker_records::produce_final_record(&inputs.source, &inputs.owner, inputs.local, environment)
             .map_err(|error| format!("final producer refused: {error:?}"))?;
-    let record = internal_models::from_native_final_fields(&rows)
+    let record = internal_models::from_checker_fields(&fields, internal_models::CheckedFamily::Final)
         .map_err(|error| format!("final record codec refused: {error:?}"))?;
     let encoded =
         internal_models::encode_record(&record).map_err(|error| format!("final record encoding refused: {error:?}"))?;
@@ -133,10 +133,10 @@ fn evaluate_final(
 
 /// Pair decoded declaration rows with the authenticated name and stable identity from their record keys.
 fn environment_values(
-    values: Vec<Vec<Vec<String>>>,
+    values: Vec<internal_models::CheckerFields>,
     names: Vec<String>,
     identities: Vec<String>,
-) -> Result<Vec<(String, String, Vec<Vec<String>>)>, String> {
+) -> Result<Vec<(String, String, internal_models::CheckerFields)>, String> {
     if values.len() != names.len() || values.len() != identities.len() {
         return Err("producer environment metadata is incomplete".to_owned());
     }

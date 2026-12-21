@@ -570,6 +570,7 @@ fn selected_graph_record(
 ) -> Result<super::GraphBodyRecord, Box<dyn std::error::Error>> {
     for (fields, family) in [(&mut owner.local, "local"), (&mut owner.final_value, "final")] {
         fields
+            .rows
             .first_mut()
             .ok_or("missing checked record header")?
             .insert(3, family.into());
@@ -798,6 +799,7 @@ fn scoped_producers_recompute_a_qualified_project_owner() -> Result<(), Box<dyn 
     let mut local = super::produce_local_record(source, "supported_schema", owner.declaration.clone(), vec![])?;
     assert_eq!(local, owner.local);
     local
+        .rows
         .first_mut()
         .ok_or("missing local header")?
         .insert(3, "local".into());
@@ -853,6 +855,7 @@ fn restored_enum_member_uses_the_current_provider_anchor() -> Result<(), Box<dyn
     assert!(
         owner
             .final_value
+            .rows
             .iter()
             .any(|row| row.first().is_some_and(|tag| tag == "identity-context")
                 && row.last().is_some_and(|name| name == "Type"))

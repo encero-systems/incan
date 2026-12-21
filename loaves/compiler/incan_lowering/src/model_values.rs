@@ -3,7 +3,8 @@
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_lang::lang::stdlib::STDLIB_DATA_LOAF;
 use incan_mir_plan_native::{
-    CalleeKind, Carrier, ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
+    CalleeKind, Carrier, EnumDeclaration, ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan,
+    assign as plan_assign,
 };
 use incan_semantics_core::body_ir::{
     ArgumentElement, BinOp, Body, BodyIrModule, MethodTarget, NamedCallableTarget, NominalDeclaration,
@@ -11,16 +12,16 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
 
-use crate::callable_calls::lower_callable_result;
 use crate::checked_values::scalar_place;
 use crate::decls::{has_derive, library_item};
 use crate::element_places::{element_place_type, is_element_place};
 use crate::formatting::native_format_text;
-use crate::frame::{Builder, external_call, place_type, read_place, temporary, terminate_call};
+use crate::frame::{Builder, place_type, read_place, temporary, terminate_call};
 use crate::layout_types::native_source_type;
 use crate::list_methods::materialized_receiver;
 use crate::options::carrier_layout;
 use crate::plan_indices::table_position;
+use crate::program_context::{DisplaySelection, ProgramContext};
 use crate::sequence_builtins::text_argument;
 use crate::text_ownership::drop_borrowed_text_temporaries;
 use crate::type_parameters::substitute;
@@ -54,44 +55,6 @@ fn borrow_model(builder: &mut Builder, value: Place, ty: &PlanType, span: &Sourc
     let reference = temporary(builder, PlanType::ModelRef(*owner, name.clone()), span);
     builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(value), span));
     Ok(read_place(reference, false, span))
-}
-
-/// Retain the exact nominal instantiation and shared-reference signature for metadata validation.
-fn model_call(
-    builder: &mut Builder,
-    name: &str,
-    ty: &PlanType,
-    result: PlanType,
-    arguments: Vec<Operand>,
-    destination: Place,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    let PlanType::Model(owner, model_name) = ty else {
-        return Err("unsupported Body IR model trait instantiation".into());
-    };
-    let reference = PlanType::ModelRef(*owner, model_name.clone());
-    let parameters = vec![reference; arguments.len()];
-    let path = format!("incan_native_runtime::{name}");
-    let owned = result == PlanType::String;
-    let local = destination.local;
-    builder.externals.push(ExternalFunction {
-        path: path.clone(),
-        type_arguments: vec![ty.clone()],
-        parameters,
-        return_type: result,
-        span: span.clone(),
-    });
-    terminate_call(
-        builder,
-        CalleeKind::Instantiated(path, vec![ty.clone()]),
-        arguments,
-        destination,
-        span,
-    );
-    if owned {
-        builder.owned.push(local);
-    }
-    Ok(())
 }
 
 /// Render with the nominal's derived Debug implementation rather than reconstructing field text.
@@ -138,8 +101,26 @@ fn compare_places(
     if ty != place_type(&builder.locals, &second) {
         return Err("unsupported Body IR distinct model comparison".into());
     }
+    let declaration = model_comparison_declaration(&builder.program, &ty, operator, span)?;
+    let arguments = vec![
+        borrow_model(builder, first, &ty, span)?,
+        borrow_model(builder, second, &ty, span)?,
+    ];
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, arguments, destination, span)?;
+    Ok(true)
+}
+
+/// Use the same retained nominal trait witness and borrowed ABI for declaration and emission.
+pub(crate) fn model_comparison_declaration(
+    program: &ProgramContext,
+    ty: &PlanType,
+    operator: BinOp,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
     let name = comparison_name(operator)?;
-    let PlanType::Model(owner, _) = &ty else {
+    let PlanType::Model(owner, model_name) = ty else {
         return Err("unsupported Body IR model comparison carrier".into());
     };
     let equality = matches!(operator, BinOp::Eq | BinOp::Ne);
@@ -148,22 +129,24 @@ fn compare_places(
     } else {
         (DeriveId::PartialOrd, 5)
     };
-    let declaration = &builder.nominals()[table_position(*owner)];
+    let slot = table_position(*owner);
+    let declaration = &program.nominals[slot];
     if library_item(declaration).is_empty()
         && !has_derive(&declaration.derives, required)
-        && builder.program.comparison_functions[table_position(*owner)].len() < count
+        && program.comparison_functions[slot].len() < count
     {
         return Err(format!(
             "unsupported Body IR model comparison without derived {}",
             derives::as_str(required)
         ));
     }
-    let arguments = vec![
-        borrow_model(builder, first, &ty, span)?,
-        borrow_model(builder, second, &ty, span)?,
-    ];
-    model_call(builder, name, &ty, PlanType::Bool, arguments, destination, span)?;
-    Ok(true)
+    Ok(ExternalFunction {
+        path: format!("incan_native_runtime::{name}"),
+        type_arguments: vec![ty.clone()],
+        parameters: vec![PlanType::ModelRef(*owner, model_name.clone()); 2],
+        return_type: PlanType::Bool,
+        span: span.clone(),
+    })
 }
 
 /// Use native Rust comparison implementations or retained source derives and implementation frames.
@@ -201,14 +184,9 @@ pub fn display_model_place(builder: &mut Builder, place: Place, span: &SourceSpa
 
 /// Call the exact validated source body or SDK item; a crate call keeps its metadata-checked shared signature.
 fn display_checked_model(builder: &mut Builder, owner: i64, place: Place, span: &SourceSpan) -> Result<Place, String> {
-    // The call consumes its selected callee, while the program mapping remains shared.
-    let callee = builder
-        .program
-        .display_functions
-        .iter()
-        .find(|mapping| mapping.owner == owner)
-        .map(|mapping| mapping.callee.clone());
-    let Some(callee) = callee else {
+    // The call consumes its selected display, while the program mapping remains shared.
+    let selection = checked_model_display(&builder.program, owner).cloned();
+    let Some(selection) = selection else {
         let name = &builder.nominals()[table_position(owner)].name;
         return Err(format!(
             "unsupported Body IR unavailable checked display body on {name}"
@@ -217,8 +195,8 @@ fn display_checked_model(builder: &mut Builder, owner: i64, place: Place, span: 
     let ty = place_type(&builder.locals, &place);
     let argument = borrow_model(builder, place, &ty, span)?;
     let result = temporary(builder, PlanType::String, span);
-    match callee {
-        CalleeKind::Planned(symbol) => {
+    match selection {
+        DisplaySelection::Source(symbol) => {
             terminate_call(
                 builder,
                 CalleeKind::Planned(symbol),
@@ -227,22 +205,36 @@ fn display_checked_model(builder: &mut Builder, owner: i64, place: Place, span: 
                 span,
             );
         }
-        CalleeKind::External(path) => {
-            let reference = PlanType::ModelRef(owner, builder.nominals()[table_position(owner)].name.to_string());
-            external_call(
-                builder,
-                &path,
-                vec![reference],
-                PlanType::String,
-                vec![argument],
-                result.clone(),
-                span,
-            );
+        DisplaySelection::Native(path) => {
+            let name = &builder.nominals()[table_position(owner)].name;
+            let declaration = model_display_declaration(path, owner, name, span);
+            builder
+                .claim_declared(declaration, span)?
+                .emit(builder, vec![argument], result.clone(), span)?;
         }
-        _ => return Err("unsupported Body IR checked display callee kind".into()),
     }
     builder.owned.push(result.local);
     Ok(result)
+}
+
+/// Lend the validated display method selected for the exact closed nominal owner.
+pub(crate) fn checked_model_display(program: &ProgramContext, owner: i64) -> Option<&DisplaySelection> {
+    program
+        .display_functions
+        .iter()
+        .find(|display| display.owner == owner)
+        .map(|display| &display.selection)
+}
+
+/// Declare the compiled display method that lends the original model and returns owned text.
+pub(crate) fn model_display_declaration(path: String, owner: i64, name: &str, span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path,
+        type_arguments: Vec::new(),
+        parameters: vec![PlanType::ModelRef(owner, name.to_owned())],
+        return_type: PlanType::String,
+        span: span.clone(),
+    }
 }
 
 /// Serialize a retained model with checked serde capability, borrowing its original storage.
@@ -256,7 +248,7 @@ pub fn serialize_model_operand(
         return Ok(false);
     };
     let ty = place_type(&builder.locals, &place);
-    let PlanType::Model(owner, _) = &ty else {
+    let PlanType::Model(owner, name) = &ty else {
         return Err("unsupported Body IR model JSON carrier".into());
     };
     if !builder.nominals()[table_position(*owner)]
@@ -267,15 +259,9 @@ pub fn serialize_model_operand(
         return Err("unsupported Body IR model JSON serialization without serde::Serialize".into());
     }
     let argument = borrow_model(builder, place, &ty, span)?;
-    model_call(
-        builder,
-        "serialize_model",
-        &ty,
-        PlanType::String,
-        vec![argument],
-        destination,
-        span,
-    )?;
+    let reference = PlanType::ModelRef(*owner, name.clone());
+    let declaration = crate::json_builtins::serialize_borrowed_declaration(ty, reference, span);
+    crate::json_builtins::emit_serialize_borrowed(builder, declaration, argument, destination, span)?;
     Ok(true)
 }
 
@@ -301,7 +287,12 @@ fn is_json_protocol_member(identity: Option<&CanonicalSymbolId>, name: &str) -> 
 
 /// Recognize the JSON protocol default in source and compiled SDK identities, never a same-name override.
 pub fn is_json_serialize_method(target: &MethodTarget) -> bool {
-    is_json_protocol_member(target.canonical.as_ref(), "to_json")
+    target.canonical.as_ref().is_some_and(is_json_serialize_identity)
+}
+
+/// The exact JSON protocol default shared by member preparation and emission.
+pub(crate) fn is_json_serialize_identity(identity: &CanonicalSymbolId) -> bool {
+    is_json_protocol_member(Some(identity), "to_json")
 }
 
 /// Refuse the serde protocol default named `method` for a model receiver that declares its own `method` body.
@@ -347,7 +338,12 @@ fn declares_own_method(owner: &NominalDeclaration, body: &Body, method: &str) ->
 
 /// Recognize the JSON protocol's `from_json` default in source and compiled SDK identities, never an override.
 pub fn is_json_deserialize_method(target: &NamedCallableTarget) -> bool {
-    is_json_protocol_member(target.canonical.as_ref(), "from_json")
+    target.canonical.as_ref().is_some_and(is_json_deserialize_identity)
+}
+
+/// Recognize the serde deserialization default used by both native emission and declaration preparation.
+pub(crate) fn is_json_deserialize_identity(identity: &CanonicalSymbolId) -> bool {
+    is_json_protocol_member(Some(identity), "from_json")
 }
 
 /// Parse a model that derives serde's Deserialize through legacy's serde decoding and its error text.
@@ -382,19 +378,24 @@ pub fn lower_model_from_json(
     require_parsed_result(builder, &result, &ty)?;
     let incoming = builder.owned.clone();
     let text = text_argument(builder, arguments, 0, span)?;
-    let path = "incan_native_runtime::deserialize_model";
-    builder.externals.push(ExternalFunction {
-        path: path.into(),
-        type_arguments: vec![ty.clone()],
-        parameters: vec![PlanType::StringRef],
-        return_type: result.clone(),
-        span: span.clone(),
-    });
+    let declaration = deserialize_model_declaration(ty, result, span);
     let local = output.local;
-    let callee = CalleeKind::Instantiated(path.into(), vec![ty]);
-    lower_callable_result(builder, callee, vec![text], output, result, span)?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, vec![text], output, span)?;
     drop_borrowed_text_temporaries(builder, &incoming, local, span);
     Ok(())
+}
+
+/// Declare the selected model parser against the exact checked Result layout the runtime returns.
+pub(crate) fn deserialize_model_declaration(model: PlanType, result: PlanType, span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path: "incan_native_runtime::deserialize_model".into(),
+        type_arguments: vec![model],
+        parameters: vec![PlanType::StringRef],
+        return_type: result,
+        span: span.clone(),
+    }
 }
 
 /// The checked static owner, closed in the active instance when it names a type parameter.
@@ -417,11 +418,18 @@ fn static_receiver_type(builder: &Builder, target: &NamedCallableTarget) -> Resu
 /// Require the destination to be the `Result[Model, str]` carrier legacy's `from_json` returns.
 fn require_parsed_result(builder: &Builder, result: &PlanType, payload: &PlanType) -> Result<(), String> {
     let (_, declaration) = carrier_layout(builder, result)?;
-    if declaration.carrier != Carrier::Result
-        || declaration.variants[0].fields != [payload.clone()]
-        || declaration.variants[1].fields != [PlanType::String]
-    {
+    if !is_deserialize_result(&declaration, payload) {
         return Err("unsupported Body IR from_json destination carrier".into());
     }
     Ok(())
+}
+
+/// Check the exact Result variant payloads the runtime parser produces.
+pub(crate) fn is_deserialize_result(declaration: &EnumDeclaration, payload: &PlanType) -> bool {
+    let [ok, error] = declaration.variants.as_slice() else {
+        return false;
+    };
+    declaration.carrier == Carrier::Result
+        && ok.fields.as_slice() == std::slice::from_ref(payload)
+        && error.fields == [PlanType::String]
 }

@@ -103,7 +103,7 @@ pub(crate) fn restore_place(place: &StoredPlace, remap: &mut NominalRemap) -> Re
 }
 
 /// Retain one projection; slots and variants are positions within the named declaration's checked layout.
-fn store_projection(projection: &Projection, remap: &mut NominalRemap) -> Result<StoredProjection, String> {
+pub(super) fn store_projection(projection: &Projection, remap: &mut NominalRemap) -> Result<StoredProjection, String> {
     Ok(match projection {
         Projection::Whole => StoredProjection::Whole,
         Projection::Value => StoredProjection::Value,
@@ -121,7 +121,10 @@ fn store_projection(projection: &Projection, remap: &mut NominalRemap) -> Result
 }
 
 /// Restore one projection at the current positions of the declarations it reads.
-fn restore_projection(projection: &StoredProjection, remap: &mut NominalRemap) -> Result<Projection, String> {
+pub(super) fn restore_projection(
+    projection: &StoredProjection,
+    remap: &mut NominalRemap,
+) -> Result<Projection, String> {
     Ok(match projection {
         StoredProjection::Whole => Projection::Whole,
         StoredProjection::Value => Projection::Value,

@@ -1,0 +1,504 @@
+//! Compare real program outputs from independent native sessions on the same sealed checked source.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use incan_driver::unit::{UnitDescription, UnitKind};
+use incan_mir_plan_native::{CalleeKind, TerminatorKind};
+
+use super::{issue_fixture, prepare_frames};
+use crate::adapter::CompilationSession;
+use crate::adapter::active_plan::checked_frames::CheckedNativeRoster;
+use crate::adapter::compilation_session::NativePlacement;
+use crate::adapter::tests::{describe_native_fixture, native_fixture_home};
+
+const FIXTURE: &str = "INCAN_CHECKED_NATIVE_PROGRAM_FIXTURE";
+const CASE: &str = "adapter::active_plan::checked_source_tests::program_tests::checked_native_program_matches_independent_native_sessions";
+const EXECUTABLE: &str = "checked_program";
+const INITIAL: &str =
+    "def answer(value: int) -> int:\n    return value + 7\n\ndef main() -> int:\n    return answer(1)\n";
+const BODY_EDIT: &str =
+    "def answer(value: int) -> int:\n    return value + 8\n\ndef main() -> int:\n    return answer(1)\n";
+const SIGNATURE_EDIT: &str = concat!(
+    "def answer(value: int, extra: int) -> int:\n    return value + extra + 7\n\n",
+    "def main() -> int:\n    return answer(1, 1)\n",
+);
+const FROZEN_READS: &str = concat!(
+    "const NUMBERS: FrozenDict[int, bool] = {1: true, 2: false}\n",
+    "const NAMES: FrozenDict[str, bool] = {\"one\": true, \"two\": false}\n",
+    "const LABELS: FrozenDict[bytes, bool] = {b\"one\": true, b\"two\": false}\n",
+    "const POINTS: FrozenDict[tuple[str, int], int] = {(\"a\", 1): 7}\n",
+    "const DATA: FrozenList[FrozenBytes] = [b\"one\", b\"four\"]\n",
+    "const VALUES: FrozenSet[bytes] = {b\"a\", b\"b\"}\n\n",
+    "const INTS: FrozenSet[int] = {1, 2}\n",
+    "const LIST: FrozenList[int] = [3]\n\n",
+    "def measured(values: FrozenList[FrozenBytes], index: int) -> int:\n",
+    "    return len(values[index])\n\n",
+    "def main() -> int:\n",
+    "    numbers = (key for key in NUMBERS)\n",
+    "    names = (name for name in NAMES)\n",
+    "    labels = (label for label in LABELS)\n",
+    "    assert len(list(numbers)) == 2\n",
+    "    assert len(list(names)) == 2\n",
+    "    assert len(list(labels)) == 2\n",
+    "    assert (\"a\", 1) in POINTS\n",
+    "    assert POINTS[(\"a\", 1)] == 7\n",
+    "    assert measured(DATA, -1) == 4\n",
+    "    assert DATA.len() == 2\n",
+    "    assert len(set(VALUES)) == 2\n",
+    "    assert 2 in INTS\n",
+    "    assert 3 in LIST\n",
+    "    return 0\n",
+);
+const TYPED_SEQUENCES: &str = concat!(
+    "const SINGLETONS: FrozenList[tuple[int]] = [(3,)]\n\n",
+    "def observed(values: list[int]) -> list[int]:\n",
+    "    cursor = values.iter()\n",
+    "    return list(cursor)\n\n",
+    "def selected(text: str, times: int) -> str:\n",
+    "    mut result = \"\"\n",
+    "    for index in range(times):\n",
+    "        result = text[index]\n",
+    "    return result\n\n",
+    "def joined(values: list[str]) -> str:\n    return \"/\".join(values)\n\n",
+    "def main() -> int:\n",
+    "    values = observed([1, 2, 3])\n",
+    "    assert values.contains(2)\n",
+    "    assert len(SINGLETONS) == 1\n",
+    "    assert len(enumerate(\"é🙂\")) == 2\n",
+    "    assert len(enumerate(b\"AZ\")) == 2\n",
+    "    assert selected(\"hé🙂\", 3) == \"🙂\"\n",
+    "    assert joined([\"a\", \"b\"]) == \"a/b\"\n",
+    "    assert sum([true, false, true]) == 2\n",
+    "    assert sum([5, 6]) == 11\n",
+    "    sorted_values = sorted([3.5, 0.1, 2.0])\n",
+    "    assert sorted_values[0] == 0.1\n",
+    "    return 0\n",
+);
+const GENERATOR_OPERATIONS: &str = concat!(
+    "def numbers(limit: int) -> Generator[int]:\n    for value in range(limit):\n        yield value\n\n",
+    "def names() -> Generator[str]:\n    yield \"one\"\n    yield \"two\"\n\n",
+    "def selects(name: str) -> bool:\n    return name == \"two\"\n\n",
+    "def members(number: int) -> set[int]:\n    return {number, number + 1}\n\n",
+    "model Item:\n    value: int\n\n",
+    "def items() -> Generator[Item]:\n    yield Item(value=3)\n    yield Item(value=5)\n\n",
+    "def double(item: Item) -> Item:\n    return Item(value=item.value * 2)\n\n",
+    "def typed_count() -> int:\n    return numbers(3).take(2).count()\n\n",
+    "def text_any() -> bool:\n    return names().any(selects)\n\n",
+    "def set_flat_map() -> int:\n    return numbers(3).flat_map(members).count()\n\n",
+    "def map_models() -> int:\n    return items().map(double).count()\n\n",
+    "def gen_zip() -> int:\n    return len(numbers(3).zip(numbers(2)).collect())\n\n",
+    "def list_zip() -> int:\n",
+    "    values = (a + b for a, b in zip([1, 2, 3], [5, 6]))\n",
+    "    mut total = 0\n",
+    "    for value in values:\n",
+    "        total += value\n",
+    "    return total\n\n",
+    "def main() -> int:\n",
+    "    assert typed_count() == 2\n",
+    "    assert text_any()\n",
+    "    assert set_flat_map() == 6\n",
+    "    assert map_models() == 2\n",
+    "    assert gen_zip() == 2\n",
+    "    assert list_zip() == 14\n",
+    "    return 0\n",
+);
+const NATIVE_OPERANDS: &str = concat!(
+    "const COUNTS: FrozenDict[str, int] = {\"one\": 1}\n",
+    "const LEFT: FrozenSet[int] = {1}\n",
+    "const RIGHT: FrozenSet[int] = {2}\n\n",
+    "def select(key: str) -> int:\n    return COUNTS[key]\n\n",
+    "def differs(left: FrozenSet[int], right: FrozenSet[int]) -> bool:\n    return left != right\n\n",
+    "def numbers() -> Generator[float]:\n    yield 1.5\n    yield 2.5\n\n",
+    "def read(values: list[int]) -> int:\n    return values.count(2) + values.index(2) + values[0]\n\n",
+    "enum OperandState(str):\n    Ready = \"ready\"\n    Busy = \"busy\"\n\n",
+    "def label(value: OperandState) -> str:\n    return value.message()\n\n",
+    "def main() -> int:\n",
+    "    assert select(\"one\") == 1\n",
+    "    assert differs(LEFT, RIGHT)\n",
+    "    assert not differs(LEFT, LEFT)\n",
+    "    assert numbers().sum() == 4.0\n",
+    "    assert read([1, 2, 2, 3]) == 4\n",
+    "    assert label(OperandState.Ready) == \"Ready\"\n",
+    "    return 0\n",
+);
+const DIRECT_OPERATIONS: &str = concat!(
+    "from std.traits.convert import TryFrom\n\n",
+    "type ItemId = newtype int\n\n",
+    "def parse[T with TryFrom[str]](text: str) -> Option[T]:\n",
+    "    match T.try_from(text):\n",
+    "        Ok(value) => return Some(value)\n",
+    "        Err(_) => return None\n\n",
+    "model CloneState:\n    record: tuple[Option[int], int]\n\n",
+    "def snapshot(value: CloneState) -> tuple[Option[int], int]:\n    return value.record\n\n",
+    "def bad_input() -> bool:\n",
+    "    match b\"\\xff\".decode():\n",
+    "        Ok(_) => return false\n",
+    "        Err(error) => return len(f\"{error:?}\") > 0\n\n",
+    "def parsed_id() -> int:\n",
+    "    match parse[ItemId](\"17\"):\n",
+    "        Some(value) => return value.0\n",
+    "        None => return 0\n\n",
+    "def main() -> int:\n",
+    "    assert parsed_id() == 17\n",
+    "    record = snapshot(CloneState(record=(Some(7), 7)))\n",
+    "    assert record.0.is_some()\n",
+    "    assert record.1 == 7\n",
+    "    assert bad_input()\n",
+    "    return 0\n",
+);
+const METADATA_OPERATIONS: &str = concat!(
+    "from std.serde import json\n\n",
+    "@derive(Clone, json)\ntype ShortId = newtype str:\n",
+    "    def from_underlying(value: str) -> Result[Self, ValidationError]:\n",
+    "        if len(value) > 8:\n",
+    "            return Err(ValidationError(\"identifier too long\"))\n",
+    "        return Ok(ShortId(value))\n\n",
+    "@derive(json)\nmodel Document:\n    id: ShortId\n\n",
+    "model ReflectedCount:\n    count: int\n\n",
+    "def serialize(value: Document) -> str:\n    return value.to_json()\n\n",
+    "def lookup(value: ReflectedCount, key: str) -> Option[int]:\n    return value.__field_value__(key)\n\n",
+    "def accepted(text: str) -> bool:\n",
+    "    match Document.from_json(text):\n",
+    "        Ok(value) => return value.id.0 == \"valid\"\n",
+    "        Err(_) => return false\n\n",
+    "def main() -> int:\n",
+    "    assert serialize(Document(id=ShortId(\"valid\"))) == '{\"id\":\"valid\"}'\n",
+    "    assert accepted('{\"id\":\"valid\"}')\n",
+    "    assert not accepted('{\"id\":\"far-too-long\"}')\n",
+    "    assert lookup(ReflectedCount(count=7), \"count\").is_some()\n",
+    "    assert lookup(ReflectedCount(count=7), \"missing\").is_none()\n",
+    "    return 0\n",
+);
+const ALLOCATION_OPERATIONS: &str = concat!(
+    "from std.traits.callable import Callable\n\n",
+    "class Node:\n    pub value: int\n    pub next: Option[Node]\n\n",
+    "def link() -> Node:\n    return Node(value=1, next=Some(Node(value=2, next=None)))\n\n",
+    "def second(node: Node) -> int:\n",
+    "    match node.next:\n",
+    "        Some(child) => return child.value\n",
+    "        None => return 0\n\n",
+    "model Offset with Callable[(int) -> int]:\n",
+    "    amount: int\n",
+    "    def __call__(self, value: int) -> int:\n        return value + self.amount\n\n",
+    "model CallbackHolder:\n    callback: Callable[(int) -> int]\n\n",
+    "def hold() -> CallbackHolder:\n    return CallbackHolder(callback=Offset(amount=5))\n\n",
+    "def main() -> int:\n",
+    "    assert second(link()) == 2\n",
+    "    callbacks = hold()\n",
+    "    assert callbacks.callback(7) == 12\n",
+    "    return 0\n",
+);
+const DECORATOR_OPERATIONS: &str = concat!(
+    "static decorations: int = 0\n\n",
+    "def unchanged(func: Callable[(int) -> int]) -> Callable[(int) -> int]:\n    return func\n\n",
+    "def counted[F](func: F) -> F:\n    decorations += 1\n    return func\n\n",
+    "@unchanged\ndef double(value: int) -> int:\n    return 2 * value\n\n",
+    "@counted\ndef echo[T](value: T) -> T:\n    return value\n\n",
+    "def main() -> int:\n",
+    "    assert double(3) == 6\n",
+    "    assert double(4) == 8\n",
+    "    assert decorations == 0\n",
+    "    assert echo[int](7) == 7\n",
+    "    assert echo[int](8) == 8\n",
+    "    assert decorations == 1\n",
+    "    return 0\n",
+);
+const DECIMAL_OPERATIONS: &str = concat!(
+    "def equal_values() -> bool:\n",
+    "    a: decimal[4, 2] = 1.50d\n",
+    "    b: decimal[3, 1] = 1.5d\n",
+    "    widened: decimal[4, 2] = b\n",
+    "    return a == widened\n\n",
+    "def ordered_values() -> bool:\n",
+    "    a: decimal[4, 2] = 1.49d\n",
+    "    b: decimal[3, 1] = 1.5d\n",
+    "    return a < b\n\n",
+    "def main() -> int:\n",
+    "    assert equal_values()\n",
+    "    assert ordered_values()\n",
+    "    return 0\n",
+);
+
+/// Find the stable linker beside this fixture's verified driver generation. The test binary itself cannot serve
+/// linker requests, so its native session explicitly selects the installed linker on Darwin.
+fn installed_linker() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let home = native_fixture_home()?;
+    let legacy = home.join("toolchains").join(incan_lang::version::INCAN_VERSION);
+    let root = match fs::canonicalize(home.join("bin/incan")) {
+        Ok(installed) => installed
+            .parent()
+            .and_then(Path::parent)
+            .filter(|root| root.join("toolchain.json").is_file())
+            .map(Path::to_owned)
+            .unwrap_or(legacy),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => legacy,
+        Err(error) => return Err(error.into()),
+    };
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(root.join("toolchain.json"))?)?;
+    let entry = manifest
+        .get("driver")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing installed driver")?;
+    let driver = root.join(entry);
+    let suffix = driver
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("incan-rustc-driver"))
+        .ok_or("installed driver has no paired linker name")?;
+    let linker = driver.with_file_name(format!("incan-link{suffix}"));
+    if !linker.is_file() {
+        return Err("missing paired stable linker".into());
+    }
+    Ok(linker)
+}
+
+/// Run exactly the declaration-first native consumer in the process selected by the harness.
+fn compile_program(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let identity = crate::identity::verify_loaded_test_sysroot()?;
+    let unit = UnitDescription::read(&directory.join("unit.json")).map_err(|why| why.message)?;
+    let dependencies = crate::frontend::dependencies(&unit, &[])?;
+    let (plan, headers, checked) = prepare_frames(directory, "program", &[])?;
+    let roster = CheckedNativeRoster::new(plan, headers, &checked.local_types)?;
+    let output = directory.join(EXECUTABLE);
+    let reports = directory.join("native").join("reports");
+    let kind = UnitKind::Program;
+    let darwin = identity.target.ends_with("-apple-darwin");
+    let store = darwin.then(|| directory.join("link-store"));
+    let rustc_args = if darwin {
+        vec![format!("-Clinker={}", installed_linker()?.display())]
+    } else {
+        Vec::new()
+    };
+    let deferred = CompilationSession {
+        crate_name: EXECUTABLE,
+        output: &output,
+        identity: &identity,
+        externs: &dependencies.externs,
+        dependency_search_paths: &dependencies.directories,
+        rustc_args: &rustc_args,
+        access: &unit.toolchain_access,
+        shared_store: store.as_deref(),
+        installed: &Default::default(),
+        kind,
+        overflow_checks: true,
+        library_facades: Default::default(),
+        plan_record_report: Some(&reports),
+        previous_link_locator: None,
+        captured: Default::default(),
+        project_root: directory,
+        toolchain_root: None,
+    }
+    .compile_at(&roster, checked, None, NativePlacement::Detached)?;
+    assert!(
+        deferred.is_none(),
+        "checked program fixture unexpectedly deferred native codegen"
+    );
+    Ok(())
+}
+
+/// Start a fresh native process with the same authored inputs and an empty native cache at the same path.
+fn compare_fresh_program(directory: &Path, revision: &str, warm: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    let state = directory.join("native");
+    let warm_state = directory.join("warm");
+    let store = directory.join("link-store");
+    let warm_store = directory.join("warm-link-store");
+    let linked = store.is_dir();
+    let output = directory.join(EXECUTABLE);
+    fs::rename(&state, &warm_state)?;
+    fs::create_dir(&state)?;
+    if linked {
+        fs::rename(&store, &warm_store)?;
+    }
+    let fresh = Command::new(std::env::current_exe()?)
+        .args(["--exact", CASE, "--nocapture"])
+        .env(FIXTURE, directory)
+        .output()?;
+    assert!(
+        fresh.status.success(),
+        "fresh checked native program refused {revision}\n{}\n{}",
+        String::from_utf8_lossy(&fresh.stdout),
+        String::from_utf8_lossy(&fresh.stderr),
+    );
+    assert!(Command::new(&output).status()?.success());
+    assert!(
+        warm == fs::read(&output)?,
+        "warm and independent native program outputs differ after {revision}"
+    );
+    fs::rename(&state, directory.join(revision))?;
+    fs::rename(&warm_state, &state)?;
+    if linked {
+        fs::rename(&store, directory.join(format!("{revision}-link-store")))?;
+        fs::rename(&warm_store, &store)?;
+    }
+    Ok(())
+}
+
+/// Use one native session and immutable checked input for each revision, including body and signature edits.
+#[test]
+fn checked_native_program_matches_independent_native_sessions() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(directory) = std::env::var_os(FIXTURE) {
+        return compile_program(Path::new(&directory));
+    }
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    issue_fixture(path, INITIAL)?;
+    let descriptor = describe_native_fixture(&path.join("lease.incn"), "debug")?;
+    fs::write(path.join("unit.json"), descriptor)?;
+    fs::create_dir(path.join("native"))?;
+    compile_program(path)?;
+    let output = path.join(EXECUTABLE);
+    assert!(Command::new(&output).status()?.success());
+    let mut previous = fs::read(&output)?;
+
+    for (revision, source) in [("body-edit", BODY_EDIT), ("signature-edit", SIGNATURE_EDIT)] {
+        issue_fixture(path, source)?;
+        compile_program(path)?;
+        let current = fs::read(&output)?;
+        assert!(current != previous, "the native output did not change after {revision}");
+        compare_fresh_program(path, revision, &current)?;
+        previous = current;
+    }
+    verify_checked_program(FROZEN_READS, "frozen-reads")?;
+    verify_checked_program(super::role_tests::STATIC_OPERATIONS, "static-operations")?;
+    verify_typed_sequences()?;
+    verify_generator_operations()?;
+    verify_checked_program(NATIVE_OPERANDS, "native-operands")?;
+    verify_declared_calls(
+        DIRECT_OPERATIONS,
+        "direct-operations",
+        &[
+            ("snapshot", &["core::clone::Clone::clone"]),
+            ("__incan_string_try_from_", &["incan_native_runtime::parse_newtype_int"]),
+            ("bad_input", &["incan_native_runtime::invalid_utf8_error"]),
+        ],
+    )?;
+    verify_declared_calls(
+        METADATA_OPERATIONS,
+        "metadata-operations",
+        &[
+            ("serialize", &["incan_native_runtime::serialize_model"]),
+            ("lookup", &["incan_native_runtime::equal_text"]),
+            (
+                "__incan_checked_deserialize",
+                &["incan_native_runtime::checked_json_result"],
+            ),
+        ],
+    )?;
+    verify_checked_program("async def main() -> None:\n    print(7)\n", "async-entry-unit")?;
+    verify_checked_program(
+        "async def main() -> Result[None, str]:\n    print(7)\n    return Ok(None)\n",
+        "async-entry-result",
+    )?;
+    verify_declared_calls(
+        DECIMAL_OPERATIONS,
+        "decimal-operations",
+        &[
+            (
+                "equal_values",
+                &[
+                    "incan_native_runtime::decimal_from_parts",
+                    "incan_native_runtime::equal_decimal",
+                ],
+            ),
+            ("ordered_values", &["incan_native_runtime::less_decimal"]),
+        ],
+    )?;
+    verify_declared_calls(
+        ALLOCATION_OPERATIONS,
+        "allocation-operations",
+        &[("link", &["std::boxed::Box::new"]), ("hold", &["std::boxed::Box::new"])],
+    )?;
+    verify_declared_calls(
+        DECORATOR_OPERATIONS,
+        "decorator-operations",
+        &[("__incan_binding", &["incan_native_runtime::initialize_binding"])],
+    )
+}
+
+/// Demand checked generator owners and their helper, then execute both sides of their lazy protocol.
+fn verify_generator_operations() -> Result<(), Box<dyn std::error::Error>> {
+    verify_declared_calls(
+        GENERATOR_OPERATIONS,
+        "generator-operations",
+        &[
+            (
+                "typed_count",
+                &[
+                    "incan_native_runtime::take_generator",
+                    "incan_native_runtime::count_generator",
+                ],
+            ),
+            ("text_any", &["incan_native_runtime::any_text_callable_generator"]),
+            ("set_flat_map", &["incan_native_runtime::flat_map_int_set_generator"]),
+            ("map_models", &["incan_native_runtime::item_callable_step_generator"]),
+            ("__incan_map_step_", &["incan_native_runtime::once_generator"]),
+            ("gen_zip", &["incan_native_runtime::zip_generators"]),
+            ("list_zip", &["incan_native_runtime::zip_lists_generator"]),
+        ],
+    )
+}
+
+/// Demand each checked body once and verify the external identities used by the executable.
+fn verify_declared_calls(
+    source: &str,
+    revision: &str,
+    selected: &[(&str, &[&str])],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    issue_fixture(directory.path(), source)?;
+    let (tables, headers, checked) = prepare_frames(directory.path(), "program", &[])?;
+    for &(name, operations) in selected {
+        let position = headers
+            .iter()
+            .position(|header| header.name.ends_with(name) || header.name.starts_with(name))
+            .ok_or_else(|| format!("no checked fixture body for {name}"))?;
+        let body = checked.claim_from(position, &tables)?;
+        for &external in operations {
+            assert!(
+                body.blocks.iter().any(|block| {
+                    matches!(&block.terminator.kind, TerminatorKind::Call(callee, ..)
+                    if matches!(&callee.kind, CalleeKind::External(path) | CalleeKind::Instantiated(path, ..)
+                        if path == external))
+                }),
+                "{name} did not select {external}"
+            );
+            println!("checked-native-body\t{name}\t{external}");
+        }
+    }
+    verify_checked_program(source, revision)
+}
+
+/// Demand the computed frozen list initializer and execute the same checked sequence cases.
+fn verify_typed_sequences() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    issue_fixture(directory.path(), TYPED_SEQUENCES)?;
+    let (tables, headers, checked) = prepare_frames(directory.path(), "program", &[])?;
+    let position = headers
+        .iter()
+        .position(|header| header.name.starts_with("__incan_static_init_"))
+        .ok_or("checked frozen tuple list has no initializer")?;
+    let body = checked.claim_from(position, &tables)?;
+    let freeze = "incan_native_runtime::freeze_list";
+    assert!(body.blocks.iter().any(|block| {
+        matches!(&block.terminator.kind, TerminatorKind::Call(callee, ..)
+            if matches!(&callee.kind, CalleeKind::Instantiated(path, ..) if path == freeze))
+    }));
+    println!("checked-native-body\tfrozen_tuple_list_initializer\t{freeze}");
+    verify_checked_program(TYPED_SEQUENCES, "typed-sequences")
+}
+
+/// Run a focused probe through two independent checked native program sessions.
+pub(super) fn verify_checked_program(source: &str, revision: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    issue_fixture(path, source)?;
+    let descriptor = describe_native_fixture(&path.join("lease.incn"), "debug")?;
+    fs::write(path.join("unit.json"), descriptor)?;
+    fs::create_dir(path.join("native"))?;
+    compile_program(path)?;
+    let output = path.join(EXECUTABLE);
+    assert!(Command::new(&output).status()?.success());
+    compare_fresh_program(path, revision, &fs::read(output)?)
+}

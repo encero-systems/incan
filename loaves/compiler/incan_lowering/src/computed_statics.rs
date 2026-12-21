@@ -14,8 +14,9 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin, canonical_module_identity};
 
+use crate::decorator_caches::DecoratorDeclaration;
 use crate::frame::{Builder, external_call, literal, temporary, terminate_call};
-use crate::plan_indices::{plan_index, table_position};
+use crate::plan_indices::plan_index;
 
 const BEGIN_MODULE_INITIALIZATION: &str = "incan_native_runtime::begin_unit_module_initialization";
 const END_MODULE_INITIALIZATION: &str = "incan_native_runtime::end_unit_module_initialization";
@@ -42,14 +43,25 @@ pub(crate) fn linked_static_item(declaration: &StaticDeclaration, item: &str) ->
     Some(format!("{}::{item}", loaf_crate_name(library)))
 }
 
-/// Select the actual guard for a synthesized method, either in this plan or in the static's declaring Loaf.
+/// Select the actual guard for a method and record that role directly for the enclosing declaration.
 pub(crate) fn guarded_static_call(
-    builder: &Builder,
+    builder: &mut Builder,
     slot: usize,
     method: String,
     mutable: bool,
 ) -> Result<CalleeKind, String> {
-    let declaration = &builder.program.statics[slot];
+    let callee = declared_static_guard(&builder.program.statics[slot], slot, method.clone(), mutable)?;
+    builder.guarded_methods.insert(method);
+    Ok(callee)
+}
+
+/// Select the cell's native guard with the checked mutability and exact method symbol.
+pub(crate) fn declared_static_guard(
+    declaration: &StaticDeclaration,
+    slot: usize,
+    method: String,
+    mutable: bool,
+) -> Result<CalleeKind, String> {
     let Some(accessors) = linked_static(declaration) else {
         return Ok(CalleeKind::StaticMethod(plan_index(slot), method));
     };
@@ -72,16 +84,6 @@ pub(crate) fn guarded_static_call(
 /// The declaring module of a static, read from its canonical identity.
 pub fn static_owner(declaration: &StaticDeclaration) -> String {
     canonical_module_identity(&declaration.canonical).unwrap_or_default()
-}
-
-/// The first computed static slot module `owner` declares, which keys its initialization, or -1 for none.
-pub fn module_static_key(statics: &[StaticDeclaration], owner: &str) -> i64 {
-    for (slot, declaration) in statics.iter().enumerate() {
-        if matches!(declaration.initial, StaticInitializer::Computed(_)) && static_owner(declaration) == owner {
-            return plan_index(slot);
-        }
-    }
-    -1
 }
 
 /// Name the planned function initializing the statics of module `owner` by the module's stable identity, as other
@@ -151,30 +153,42 @@ mod unit_key_tests {
     }
 }
 
-/// Call the declaring unit's module initializer. Seed-era storage records without a producer binding still use
-/// the local initializer during the transition.
-pub fn initialize_module_statics(builder: &mut Builder, owner: &str, span: &SourceSpan) {
-    let initializer = builder.program.statics.iter().find_map(|declaration| {
-        if !is_computed_static(declaration) || static_owner(declaration) != owner {
-            return None;
-        }
-        match &declaration.initial {
-            StaticInitializer::Computed(_) => Some(CalleeKind::Planned(module_initializer_name(owner))),
-            StaticInitializer::Linked(accessors) => {
-                let path = accessors.initialize_module.as_deref()?;
-                linked_static_item(declaration, path).map(CalleeKind::External)
+/// A checked module enters its own initializer or the one published by its declaring Loaf.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum ModuleInitializationCall {
+    Local(String),
+    Linked(String),
+}
+
+impl ModuleInitializationCall {
+    /// Lend the linked initializer's ABI before any body that enters it opens.
+    pub(crate) fn external(&self, span: &SourceSpan) -> Option<ExternalFunction> {
+        let Self::Linked(path) = self else { return None };
+        Some(ExternalFunction {
+            path: path.clone(),
+            type_arguments: Vec::new(),
+            parameters: Vec::new(),
+            return_type: PlanType::Unit,
+            span: span.clone(),
+        })
+    }
+
+    /// Invoke the already selected initializer once at this entry or guarded storage operation.
+    pub(crate) fn emit(&self, builder: &mut Builder, span: &SourceSpan) {
+        let output = temporary(builder, PlanType::Unit, span);
+        match self {
+            Self::Local(name) => terminate_call(builder, CalleeKind::Planned(name.clone()), Vec::new(), output, span),
+            Self::Linked(path) => {
+                external_call(builder, path, Vec::new(), PlanType::Unit, Vec::new(), output, span);
             }
-            _ => None,
         }
-    });
-    let Some(initializer) = initializer else {
-        return;
-    };
-    let output = temporary(builder, PlanType::Unit, span);
-    if let CalleeKind::External(path) = initializer {
-        external_call(builder, &path, Vec::new(), PlanType::Unit, Vec::new(), output, span);
-    } else {
-        terminate_call(builder, initializer, Vec::new(), output, span);
+    }
+}
+
+/// Enter the declaring module's initialization before accessing its guarded statics.
+pub fn initialize_module_statics(builder: &mut Builder, owner: &str, span: &SourceSpan) {
+    if let Some(initializer) = builder.program.initializers.entry(owner).cloned() {
+        initializer.emit(builder, span);
     }
 }
 
@@ -192,17 +206,32 @@ pub fn enters_module_initialization(body: &Body) -> bool {
 
 /// Keep computed values and literal collections in guarded cells without making literals effectful.
 pub fn has_native_static_cell(declaration: &StaticDeclaration) -> bool {
-    match declaration.initial {
-        StaticInitializer::List(_) | StaticInitializer::Dict(_) | StaticInitializer::Set(_) => true,
-        StaticInitializer::Linked(ref accessors) => accessors.guarded.is_some(),
-        StaticInitializer::Computed(_) => true,
-        _ => false,
-    }
+    declaration.initial.is_literal_collection()
+        || matches!(declaration.initial, StaticInitializer::Computed(_))
+        || linked_static(declaration).is_some_and(|accessors| accessors.guarded.is_some())
 }
 
-/// Name the planned function computing computed static `slot`'s first value.
-pub fn static_initializer_name(slot: usize) -> String {
-    format!("__incan_static_init_{slot}")
+/// Identify a checked static binding without a source offset or a position in the joined storage table.
+pub(crate) fn static_binding_suffix(declaration: &StaticDeclaration, decorated: &[DecoratorDeclaration]) -> String {
+    let owner = hex::encode(static_owner(declaration));
+    let binding = hex::encode(&declaration.canonical.declaration_name);
+    let mut name = format!("_{owner}_{binding}");
+    if matches!(
+        declaration.canonical.kind,
+        SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Method | SemanticSourceTargetKind::Property
+    ) && let Some(component) = decorated
+        .iter()
+        .find(|bound| bound.canonical.as_ref() == Some(&declaration.canonical))
+        .and_then(|bound| bound.binding_component.as_deref())
+    {
+        name.push_str(component);
+    }
+    name
+}
+
+/// Name the planned function computing a checked static's first value, independently of cell placement.
+pub(crate) fn static_initializer_name(declaration: &StaticDeclaration, decorated: &[DecoratorDeclaration]) -> String {
+    format!("__incan_static_init{}", static_binding_suffix(declaration, decorated))
 }
 
 /// The runtime's module initialization claim and completion, which every module initializer calls.
@@ -245,76 +274,115 @@ fn initializer_call(
     )
 }
 
-/// Build the initializer of the module keyed `key` without changing its declaration order or reentrancy behavior.
-///
-/// 1. Return immediately when the module has completed initialization.
-/// 2. Use the runtime claim to force computed statics once in declaration order; reentrant calls return.
-/// 3. Publish completion only after initialization succeeds.
-pub fn module_initializer(statics: &[StaticDeclaration], key: i64, span: &SourceSpan) -> Function {
-    let owner = static_owner(&statics[table_position(key)]);
-    let forced: Vec<i64> = statics
-        .iter()
-        .enumerate()
-        .filter(|(_, declaration)| {
-            matches!(declaration.initial, StaticInitializer::Computed(_)) && static_owner(declaration) == owner
-        })
-        .map(|(slot, _)| plan_index(slot))
-        .collect();
-    // 1. Completed modules return after a single native atomic load.
-    let done = 4 + plan_index(forced.len()) + 2;
-    let probe = initializer_call(CalleeKind::ModuleInitialized(key), Vec::new(), 1, 1, span);
-    let claim = initializer_call(
-        CalleeKind::External(BEGIN_MODULE_INITIALIZATION.into()),
-        vec![unit_operand(span), literal(Constant::Int(key), span)],
-        1,
-        3,
-        span,
-    );
-    let claimed = || Operand {
-        kind: OperandKind::Copy(plan_place(1, span)),
-        span: span.clone(),
-    };
-    let mut blocks = vec![
-        plan_block(Vec::new(), probe, span),
-        plan_block(Vec::new(), TerminatorKind::SwitchBool(claimed(), 2, done), span),
-        plan_block(Vec::new(), claim, span),
-        plan_block(Vec::new(), TerminatorKind::SwitchBool(claimed(), done, 4), span),
-    ];
-    // 2. The original claim still controls first entry and reentrancy, in declaration order.
-    for (index, slot) in forced.iter().enumerate() {
-        let force = initializer_call(
-            CalleeKind::StaticForce(*slot),
-            Vec::new(),
-            2,
-            5 + plan_index(index),
+/// A module's once-only initialization order, fixed by its checked static declarations.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct ModuleInitializer {
+    name: String,
+    key: i64,
+    forced: Vec<i64>,
+    span: SourceSpan,
+}
+
+impl ModuleInitializer {
+    /// Claim the already selected guarded cells in the module's checked declaration order.
+    pub(crate) fn checked(owner: &str, key: i64, forced: &[i64], span: &SourceSpan) -> Self {
+        Self {
+            name: module_initializer_name(owner),
+            key,
+            forced: forced.to_vec(),
+            span: span.clone(),
+        }
+    }
+
+    /// Lend the initializer's entry ABI without opening any storage computation.
+    pub(crate) fn signature(&self) -> crate::OrdinaryFrameSignature<'_> {
+        crate::OrdinaryFrameSignature {
+            name: &self.name,
+            parameters: &[],
+            yield_parameter: None,
+            return_type: &PlanType::Unit,
+            span: &self.span,
+            is_async: false,
+            attributes: &[],
+            signature_lifetimes: &[],
+            generic_loans: &[],
+            retained_result_source: -1,
+            injected_call: None,
+            native_effects: &[],
+            rust_items: &[],
+            future_callee: None,
+        }
+    }
+
+    /// Emit the module initializer from its checked cell order and reentrant claim protocol.
+    ///
+    /// 1. Return immediately when the module has completed initialization or is being initialized.
+    /// 2. Use the runtime claim to force computed statics once in declaration order.
+    /// 3. Publish completion only after initialization succeeds.
+    pub(crate) fn lower(self) -> Function {
+        let Self {
+            name,
+            key,
+            forced,
+            span,
+        } = self;
+        let span = &span;
+        // 1. Completed modules return after a single native atomic load.
+        let done = 4 + plan_index(forced.len()) + 2;
+        let probe = initializer_call(CalleeKind::ModuleInitialized(key), Vec::new(), 1, 1, span);
+        let claim = initializer_call(
+            CalleeKind::External(BEGIN_MODULE_INITIALIZATION.into()),
+            vec![unit_operand(span), literal(Constant::Int(key), span)],
+            1,
+            3,
             span,
         );
-        blocks.push(plan_block(Vec::new(), force, span));
+        let claimed = || Operand {
+            kind: OperandKind::Copy(plan_place(1, span)),
+            span: span.clone(),
+        };
+        let mut blocks = vec![
+            plan_block(Vec::new(), probe, span),
+            plan_block(Vec::new(), TerminatorKind::SwitchBool(claimed(), 2, done), span),
+            plan_block(Vec::new(), claim, span),
+            plan_block(Vec::new(), TerminatorKind::SwitchBool(claimed(), done, 4), span),
+        ];
+        // 2. The original claim still controls first entry and reentrancy, in declaration order.
+        for (index, slot) in forced.iter().enumerate() {
+            let force = initializer_call(
+                CalleeKind::StaticForce(*slot),
+                Vec::new(),
+                2,
+                5 + plan_index(index),
+                span,
+            );
+            blocks.push(plan_block(Vec::new(), force, span));
+        }
+        let complete = initializer_call(
+            CalleeKind::External(END_MODULE_INITIALIZATION.into()),
+            vec![unit_operand(span), literal(Constant::Int(key), span)],
+            2,
+            done - 1,
+            span,
+        );
+        blocks.push(plan_block(Vec::new(), complete, span));
+        // 3. Publish completion only after every static and the runtime completion record succeed.
+        let publish = initializer_call(CalleeKind::ModuleComplete(key), Vec::new(), 2, done, span);
+        blocks.push(plan_block(Vec::new(), publish, span));
+        let unit = plan_assign(
+            plan_place(0, span),
+            RvalueKind::Use(literal(Constant::Unit, span)),
+            span,
+        );
+        blocks.push(plan_block(vec![unit], TerminatorKind::Return, span));
+        let local = |ty: PlanType| Local { ty, span: span.clone() };
+        Function::new(
+            name,
+            Vec::new(),
+            PlanType::Unit,
+            vec![local(PlanType::Unit), local(PlanType::Bool), local(PlanType::Unit)],
+            blocks,
+            span.clone(),
+        )
     }
-    let complete = initializer_call(
-        CalleeKind::External(END_MODULE_INITIALIZATION.into()),
-        vec![unit_operand(span), literal(Constant::Int(key), span)],
-        2,
-        done - 1,
-        span,
-    );
-    blocks.push(plan_block(Vec::new(), complete, span));
-    // 3. Publish completion only after every static and the runtime completion record succeed.
-    let publish = initializer_call(CalleeKind::ModuleComplete(key), Vec::new(), 2, done, span);
-    blocks.push(plan_block(Vec::new(), publish, span));
-    let unit = plan_assign(
-        plan_place(0, span),
-        RvalueKind::Use(literal(Constant::Unit, span)),
-        span,
-    );
-    blocks.push(plan_block(vec![unit], TerminatorKind::Return, span));
-    let local = |ty: PlanType| Local { ty, span: span.clone() };
-    Function::new(
-        module_initializer_name(&owner),
-        Vec::new(),
-        PlanType::Unit,
-        vec![local(PlanType::Unit), local(PlanType::Bool), local(PlanType::Unit)],
-        blocks,
-        span.clone(),
-    )
 }

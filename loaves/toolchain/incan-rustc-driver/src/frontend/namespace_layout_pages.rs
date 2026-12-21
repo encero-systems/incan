@@ -7,22 +7,23 @@ use std::sync::{Arc, Mutex, OnceLock};
 use incan_frontend::body_ir::retained_dependency_call_targets;
 use incan_frontend::checker_records::{NamespaceDeclarationUse, NamespacePlanningSource};
 use incan_frontend::typechecker::executable_frames::nominal_planning::{decode_nominal_frames, encode_nominal_frames};
-use incan_frontend::typechecker::executable_frames::{NamespaceDefaultRows, open_namespace_plan_roster};
+use incan_frontend::typechecker::executable_frames::{NamespaceDefaultRows, NamespacePlanRoster};
 use incan_lowering::{PlanFrameSource, RecordedLayouts, namespace_plan_frames};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation};
 use incan_semantics_core::semantic_digest::{DigestError, enum_layout_witness, model_layout_witness};
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, encode_incan_symbol_identity};
 use internal_models::NamespaceReference;
+use internal_models_native::namespace_layout_output_directory;
 use internal_models_native::namespace_layout_records::{
     LayoutWitness, NamespaceLayoutRecord, NamespacePlanningProjection, NamespacePreparationRecord, PlanFrameWitness,
     encode_namespace_layouts,
 };
 use internal_models_native::namespace_nominal_records::NominalFrameFacts;
-use internal_models_native::{MappedView, namespace_layout_output_directory};
 use sha2::{Digest, Sha256};
 
 use super::graph_scope_access::GraphScopeAccess;
 use super::namespace_admission::FrameAccess;
+use super::namespace_lease::AuthoredNamespaceCompanion;
 
 #[derive(Debug)]
 pub(super) struct LayoutPages {
@@ -43,7 +44,8 @@ pub(super) struct SelectedPlanning {
     opened: OnceLock<Result<NamespaceLayoutRecord, String>>,
     layouts: OnceLock<Result<Vec<LayoutWitness>, String>>,
     preparation: OnceLock<Result<NamespacePreparationRecord, String>>,
-    defaults: OnceLock<Result<(MappedView, NamespaceDefaultRows), String>>,
+    roster: OnceLock<Result<NamespacePlanRoster, String>>,
+    defaults: OnceLock<Result<NamespaceDefaultRows, String>>,
 }
 
 impl std::fmt::Debug for SelectedPlanning {
@@ -58,17 +60,62 @@ impl std::fmt::Debug for SelectedPlanning {
 }
 
 impl SelectedPlanning {
-    /// Decode the compact roster, with graph binding reads attributed to each exact consumer.
-    fn plan_roster(&self, demand: Option<&str>) -> Result<BodyIrModule, String> {
-        let declarations = self.read()?.declarations()?;
+    /// Bind one companion to its exact executable namespace without opening either record.
+    pub(super) fn select(
+        reference: NamespaceReference,
+        namespace: &NamespaceReference,
+        access: FrameAccess,
+        scopes: Arc<GraphScopeAccess>,
+    ) -> Self {
+        Self {
+            reference,
+            namespace: namespace.value_digest.clone(),
+            access,
+            scopes,
+            opened: OnceLock::new(),
+            layouts: OnceLock::new(),
+            preparation: OnceLock::new(),
+            roster: OnceLock::new(),
+            defaults: OnceLock::new(),
+        }
+    }
+
+    /// Lend the pinned address for another compiler process that will own the request's native reads.
+    pub(super) fn address(&self) -> &NamespaceReference {
+        &self.reference
+    }
+
+    /// Select only the scope ranges used by the already admitted companion.
+    pub(super) fn scope_extents(&self) -> Result<Vec<NamespaceReference>, String> {
         let source = &self.reference.key.identity;
-        let reason = demand.unwrap_or("native Plan roster");
+        self.roster()?
+            .scope_digests()?
+            .map(|digest| self.scopes.locate(source, digest))
+            .collect()
+    }
+
+    /// Share the admitted roster extent between the declaration, scope and default consumers.
+    fn roster(&self) -> Result<&NamespacePlanRoster, String> {
+        self.roster
+            .get_or_init(|| NamespacePlanRoster::open(self.read()?.declarations()?, &self.reference.key.identity))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    /// Decode the compact roster, with graph binding reads attributed to each exact consumer.
+    fn plan_roster(&self, demand: NamespaceDeclarationUse<'_>) -> Result<BodyIrModule, String> {
+        let roster = self.roster()?;
+        let source = &self.reference.key.identity;
+        let reason = match demand {
+            NamespaceDeclarationUse::ReceiverInheritance => "receiver inheritance",
+            NamespaceDeclarationUse::NativePreparation(_) => "native Plan roster",
+        };
         let _span = tracing::trace_span!(
             target: "incan::invocation", "incan_rustc_driver::decode_namespace_plan_roster",
-            module = source.as_str(), reason, bytes = declarations.0.len(),
+            module = source.as_str(), revision = self.reference.value_digest.as_str(), reason, bytes = roster.bytes().len(),
         )
         .entered();
-        open_namespace_plan_roster(declarations.0.as_bytes(), source, demand, |digest, reason, owner| {
+        roster.declarations(demand, |digest, reason, owner| {
             tracing::trace_span!(
                 target: "incan::invocation", "incan_rustc_driver::demand_declaration_bindings",
                 module = source.as_str(), reason, owner,
@@ -98,22 +145,13 @@ impl SelectedPlanning {
         slot: usize,
         rebindings: &incan_frontend::body_ir::CallRebindings,
     ) -> Result<&DefaultComputation, String> {
-        let (mapped, rows) = self
+        let roster = self.roster()?;
+        let rows = self
             .defaults
-            .get_or_init(|| {
-                let mapped = self.read()?.declarations()?;
-                let rows = NamespaceDefaultRows::open(mapped.0.as_bytes())?;
-                Ok((mapped, rows))
-            })
+            .get_or_init(|| roster.defaults())
             .as_ref()
             .map_err(Clone::clone)?;
-        rows.read(
-            mapped.0.as_bytes(),
-            frame,
-            slot,
-            &self.reference.key.identity,
-            rebindings,
-        )
+        rows.read(roster.bytes(), frame, slot, &self.reference.key.identity, rebindings)
     }
 
     /// Open the exact selected address and validate its binding to the same executable namespace.
@@ -174,18 +212,9 @@ impl NamespacePlanningSource for SelectedPlanning {
         self.read()?.call_targets()
     }
 
-    /// Recover the checked declarations on the source or receiver path.
-    fn read_declarations(&self, demand: NamespaceDeclarationUse) -> Result<BodyIrModule, String> {
-        let reason = match demand {
-            NamespaceDeclarationUse::ReceiverInheritance => "receiver inheritance",
-            NamespaceDeclarationUse::SourceImports => "checked source imports",
-        };
-        self.plan_roster(Some(reason))
-    }
-
-    /// Inventory independently placed frames and required layout declarations.
-    fn read_plan_roster(&self) -> Result<BodyIrModule, String> {
-        self.plan_roster(None)
+    /// Inventory positioned native frames and join the full scopes selected by the checked consumer.
+    fn read_declarations(&self, demand: NamespaceDeclarationUse<'_>) -> Result<BodyIrModule, String> {
+        self.plan_roster(demand)
     }
 
     /// Borrow the call and construction facts from the same verified companion.
@@ -224,16 +253,12 @@ impl LayoutPages {
         let selected = selections
             .entry((source.to_owned(), namespace.value_digest.clone()))
             .or_insert_with(|| {
-                Arc::new(SelectedPlanning {
-                    reference: reference.clone(),
-                    namespace: namespace.value_digest.clone(),
-                    access: self.access.clone(),
-                    scopes: Arc::clone(&self.scopes),
-                    opened: OnceLock::new(),
-                    layouts: OnceLock::new(),
-                    preparation: OnceLock::new(),
-                    defaults: OnceLock::new(),
-                })
+                Arc::new(SelectedPlanning::select(
+                    reference.clone(),
+                    namespace,
+                    self.access.clone(),
+                    Arc::clone(&self.scopes),
+                ))
             });
         Ok(Some(Arc::clone(selected)))
     }
@@ -249,7 +274,7 @@ impl LayoutPages {
         mut preparation: NamespacePlanningProjection,
         output: &Path,
         recorded: &mut RecordedLayouts,
-    ) -> Result<(), String> {
+    ) -> Result<AuthoredNamespaceCompanion, String> {
         let candidate = if needs_layouts(ir) {
             reference_for(&self.previous, source).and_then(|reference| self.select(source, reference).ok().flatten())
         } else {
@@ -295,11 +320,20 @@ impl LayoutPages {
         let nominal_payload = if nominal_frames.is_empty() {
             Vec::new()
         } else {
-            encode_nominal_frames(&nominal_frames)?
+            encode_nominal_frames(&nominal_frames)
+                .map_err(|why| format!("publish nominal frames for {}: {why}", ir.module_id.path()))?
         };
-        let bytes = encode_namespace_layouts(digest, layouts, &frames, call_targets, nominal_payload, preparation)?;
+        let bytes = encode_namespace_layouts(
+            digest.clone(),
+            layouts,
+            &frames,
+            call_targets,
+            nominal_payload,
+            preparation,
+        )
+        .map_err(|why| format!("publish namespace layouts for {}: {why}", ir.module_id.path()))?;
         let revision = hex::encode(Sha256::digest(&bytes));
-        recorded.record_plan_frames(ir.module_id.path(), frames, nominal_frames, revision)?;
+        recorded.record_plan_frames(ir.module_id.path(), frames, nominal_frames, revision.clone())?;
         let directory = output.join(namespace_layout_output_directory());
         std::fs::create_dir_all(&directory).map_err(|error| {
             format!(
@@ -311,7 +345,12 @@ impl LayoutPages {
         let page = directory.join(key);
         std::fs::write(&page, bytes)
             .map_err(|error| format!("cannot write namespace layout page {}: {error}", page.display()))?;
-        Ok(())
+        Ok(AuthoredNamespaceCompanion::new(
+            ir.module_id.clone(),
+            page,
+            digest,
+            revision,
+        ))
     }
 }
 
@@ -375,8 +414,13 @@ pub(super) fn admit_layouts(
         module = record.reference.key.identity.as_str(),
     )
     .entered();
-    let mut witnesses: BTreeMap<_, _> = record
-        .read_layouts()?
+    admit_layout_witnesses(ir, record.read_layouts()?, recorded);
+    Ok(())
+}
+
+/// Bind trusted layout witnesses only to the same module's checked native declarations.
+pub(super) fn admit_layout_witnesses(ir: &BodyIrModule, layouts: &[LayoutWitness], recorded: &mut RecordedLayouts) {
+    let mut witnesses: BTreeMap<_, _> = layouts
         .iter()
         .map(|row| (row.identity.as_str(), &row.witness))
         .collect();
@@ -394,5 +438,4 @@ pub(super) fn admit_layouts(
             recorded.record_enum(enumeration.canonical.clone(), witness.clone());
         }
     }
-    Ok(())
 }

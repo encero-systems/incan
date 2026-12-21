@@ -104,6 +104,13 @@ pub fn borrow_mut_dict<K: Eq + Hash + Display, V>(values: &mut HashMap<K, V>, ke
     borrow_mut_dict_with_key_text(values, key, ToString::to_string)
 }
 
+/// Materialize each Unicode scalar of a text as its own string. Only the seed compiler's driver calls it, to iterate
+/// text; it goes once the seed is a dev.16 toolchain.
+#[allow(clippy::ptr_arg)] // Preserve the compiler-facing ABI for a seed that lends a String.
+pub fn text_items(values: &String) -> Vec<String> {
+    values.chars().map(String::from).collect()
+}
+
 /// Copy the selected value, formatting the probe only if the key is missing.
 pub fn get_dict_with_key_text<K: Eq + Hash, V: Clone>(values: &HashMap<K, V>, key: K, key_text: fn(&K) -> String) -> V {
     dict_get_with_key_text(values, &key, key_text).clone()

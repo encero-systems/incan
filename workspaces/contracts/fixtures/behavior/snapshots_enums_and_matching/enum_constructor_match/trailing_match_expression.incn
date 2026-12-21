@@ -1,5 +1,20 @@
 # Former case trailing_match_expression: a trailing match in a value-returning function is its result, a match expression assigns its arm value, and a trailing match in a unit function runs its arm
 
+model Fields:
+    """The fields shared by both match outcomes."""
+
+    values: list[int]
+    fallback: list[int]
+
+
+def pick_field(fields: Fields, first: bool) -> int:
+    """Select a list from a borrowed model and read its first value."""
+    selected = match first:
+        true => fields.values
+        false => fields.fallback
+    return selected[0]
+
+
 def pick(n: int) -> str:
     match n:
         1 => "one"
@@ -20,9 +35,13 @@ def report(n: int) -> None:
 
 
 pub def main() -> None:
+    """Check which value each match selects, including lists borrowed from a model."""
     println(pick(1))
     println(pick(2))
     println(pick_bound(1))
     println(pick_bound(2))
     report(1)
     report(2)
+    fields = Fields(values=[1], fallback=[2])
+    assert pick_field(fields, true) == 1
+    assert pick_field(fields, false) == 2

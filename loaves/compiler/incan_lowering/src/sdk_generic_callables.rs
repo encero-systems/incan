@@ -49,14 +49,14 @@ pub fn sdk_owned_callable_bindings(
         let argument = &arguments[index + 1];
         match argument_storage(builder, argument) {
             Some(PlanType::Closure(signature)) => {
-                if types[slot] != PlanType::FunctionPointer(signature.clone()) {
+                if !matches!(&types[slot], PlanType::FunctionPointer(checked) if checked == signature) {
                     return Err("the standard library generic callable signatures differ".into());
                 }
                 require_plain_sdk_callable(builder, argument)?;
                 let storage = if delegation.rust_path().as_deref() == Some(CLONEABLE_CALLABLE_PATH) {
                     cloneable_storage(builder, argument, signature)?
                 } else {
-                    PlanType::Closure(signature)
+                    PlanType::Closure(signature.clone())
                 };
                 owned.push((name.to_string(), storage));
                 slots.push(slot);
@@ -81,7 +81,7 @@ pub fn sdk_owned_callable_bindings(
 fn cloneable_storage(
     builder: &Builder,
     argument: &ArgumentElement,
-    signature: Vec<PlanType>,
+    signature: &[PlanType],
 ) -> Result<PlanType, String> {
     if signature.len() != 2 {
         return Err("the standard library cloneable callable argument count is unsupported".into());
@@ -96,7 +96,7 @@ fn cloneable_storage(
     if !builder.scalar_closures.contains(&held) || builder.unproven_closures.contains(&held) {
         return Err("the standard library cloneable callable capture shape is unsupported".into());
     }
-    Ok(PlanType::SharedCallable(signature))
+    Ok(PlanType::SharedCallable(signature.to_vec()))
 }
 
 /// Refuse a partial callable whose extra supplied flags are absent from the SDK's checked input signature.

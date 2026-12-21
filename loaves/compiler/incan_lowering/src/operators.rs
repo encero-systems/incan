@@ -3,8 +3,8 @@
 use crate::decls::has_derive;
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_mir_plan_native::{
-    BinaryOp, CalleeKind, Carrier, Constant, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType,
-    RvalueKind, SourceSpan, UnaryOp, assign as plan_assign, carrier_position,
+    BinaryOp, Carrier, Constant, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType, RvalueKind,
+    SourceSpan, UnaryOp, assign as plan_assign, carrier_position,
 };
 use incan_semantics_core::SemanticSourceTargetKind;
 use incan_semantics_core::body_ir::{
@@ -22,12 +22,10 @@ use crate::collections::is_collection;
 use crate::decimal_plan::decimal_comparison;
 use crate::element_borrows::shared_element_place;
 use crate::element_places::is_element_place;
-use crate::enum_display::native_enum_owner;
+use crate::enum_display::native_enum_declaration;
 use crate::enums::{unit_variant, validate_unit_comparison, validate_unit_ordering};
 use crate::equality::{emit_collection_equality, equality_shape};
-use crate::frame::{
-    Builder, dereferenced_place, literal, place_type, read_place, temporary, terminate_call, value_type,
-};
+use crate::frame::{Builder, dereferenced_place, literal, place_type, read_place, temporary, value_type};
 use crate::frozen_equality::compare_frozen;
 use crate::frozen_list_equality::{frozen_list_equality, supports_frozen_list_equality};
 use crate::list_methods::materialized_receiver;
@@ -46,8 +44,8 @@ use crate::result_carriers::retained_reference_value;
 use crate::sequence_builtins::source_operand_type;
 use crate::slice_inputs::{slice_comparison, slice_view};
 use crate::statements::is_text_or_nominal;
-use crate::static_observations::{StaticObservation, borrow_observed_place, observed_argument};
-use crate::strings::emit_text_helper;
+use crate::static_observations::{GuardedComparison, StaticObservation, observed_argument};
+use crate::strings::CheckedTextHelper;
 use crate::text_ownership::drop_borrowed_text_temporaries;
 use crate::value_enums::value_variant;
 
@@ -165,7 +163,28 @@ pub fn scalar_operator_operand(
     if is_list(&ty) || is_collection(&ty) {
         return Err("unsupported Body IR list scalar operator".into());
     }
+    // A pattern binding of a lent scalar carrier holds a loan of the stored value; the operator reads the scalar.
+    if let PlanType::ScalarRef(referent) = &ty
+        && let [scalar] = referent.as_slice()
+        && (numeric_carrier(scalar) || *scalar == PlanType::Bool)
+    {
+        let reference = temporary(builder, ty.clone(), span);
+        builder.emit(plan_assign(reference.clone(), RvalueKind::Use(operand), span));
+        let value = dereferenced_place(&reference, scalar.clone(), span)?;
+        return Ok(read_place(value, false, span));
+    }
     Ok(operand)
+}
+
+/// Materialize binary inputs in their written order.
+pub(crate) fn binary_operands(
+    builder: &mut Builder,
+    left: &SourceOperand,
+    right: &SourceOperand,
+    span: &SourceSpan,
+    read: impl Fn(&mut Builder, &SourceOperand, &SourceSpan) -> Result<Operand, String>,
+) -> Result<[Operand; 2], String> {
+    Ok([read(builder, left, span)?, read(builder, right, span)?])
 }
 
 /// Borrow an owner's place for a destination declared as a reference to it, rather than reading a copy.
@@ -271,13 +290,15 @@ fn scalar_binary(
     if let Some(result) = optional_none_comparison(builder, operator, left, right, span)? {
         return Ok(result);
     }
-    if let Some(result) = compare_static_place(builder, operator, left, right, span)? {
+    if (matches!(operator, BinOp::Eq | BinOp::Ne) || is_ordering(operator))
+        && let Some(result) = compare_static_place(builder, operator, left, right, span)?
+    {
         return Ok(RvalueKind::Use(result));
     }
     if enum_operand(builder, left, span)? || enum_operand(builder, right, span)? {
         return unit_enum_comparison(builder, operator, left, right, span);
     }
-    if let Some(result) = structural_comparison(builder, operator, ComparisonInputs::Source(left, right), span)? {
+    if let Some(result) = structural_comparison(builder, operator, [left, right], span)? {
         return Ok(RvalueKind::Use(result));
     }
     native_binary(builder, operator, left, right, span)
@@ -341,135 +362,140 @@ pub(crate) fn compare_static_place(
     right: &SourceOperand,
     span: &SourceSpan,
 ) -> Result<Option<Operand>, String> {
-    if !matches!(operator, BinOp::Eq | BinOp::Ne) && !is_ordering(operator) {
+    let Some(candidate) = GuardedComparison::candidate(left, right) else {
         return Ok(None);
-    }
-    for (selected, other, reversed) in [(left, right, false), (right, left, true)] {
-        let SourceOperand::Place(read) = selected else {
-            continue;
-        };
-        let Some(observation) = StaticObservation::for_place(builder, &read.place, span)? else {
-            continue;
-        };
-        let Some((reference, lent)) = comparison_argument(builder, &observation.selected, other, span)? else {
-            continue;
-        };
-        let ty = observation.selected.clone();
-        let referent = crate::explicit_arguments::reference_contract(&reference)?.0;
-        let output = observation.emit(
-            builder,
-            PlanType::Bool,
-            vec![(reference, lent)],
-            span,
-            |frame, source| {
-                let argument = observed_argument(span);
-                let other = if matches!(referent, PlanType::NativeSlice(_)) {
-                    argument
-                } else {
-                    dereferenced_place(&argument, referent, span)?
-                };
-                let (left, right) = if reversed { (other, source) } else { (source, other) };
-                compare_observed_places(frame, operator, ty, left, right, span)
-            },
-        )?;
-        return Ok(Some(read_place(output, false, span)));
-    }
-    Ok(None)
+    };
+    let Some(observation) = StaticObservation::for_place(builder, candidate.place, span)? else {
+        return Ok(None);
+    };
+    let Some((reference, lent)) = observed_comparison_argument(builder, &observation.selected, candidate.other, span)?
+    else {
+        return Ok(None);
+    };
+    let (referent, _) = crate::explicit_arguments::reference_contract(&reference)?;
+    let other_is_slice = matches!(referent, PlanType::NativeSlice(_));
+    let selected = observation.selected.clone();
+    let output = observation.emit(
+        builder,
+        PlanType::Bool,
+        vec![(reference, lent)],
+        span,
+        |frame, source| {
+            let argument = observed_argument(span);
+            let other = if other_is_slice {
+                argument
+            } else {
+                dereferenced_place(&argument, referent, span)?
+            };
+            let places = if candidate.reversed {
+                [other, source]
+            } else {
+                [source, other]
+            };
+            crate::guarded_comparison_body::emit(frame, operator, &selected, places, span)
+        },
+    )?;
+    Ok(Some(read_place(output, false, span)))
 }
 
 /// Prepare the matching text, collection, tuple or enum operand before the static's guard is acquired.
-fn comparison_argument(
+fn observed_comparison_argument(
     builder: &mut Builder,
-    ty: &PlanType,
+    selected: &PlanType,
     other: &SourceOperand,
     span: &SourceSpan,
 ) -> Result<Option<(PlanType, Operand)>, String> {
-    if matches!(other, SourceOperand::Place(read) if read.place.global().is_some()) {
-        return Ok(None);
+    if selected == &PlanType::String {
+        return Ok(match text_comparison_operand(builder, other, span)? {
+            true => Some((PlanType::StringRef, borrow_text_operand(builder, other, span)?)),
+            false => None,
+        });
     }
-    if ty == &PlanType::String && text_comparison_operand(builder, other, span)? {
-        return Ok(Some((PlanType::StringRef, borrow_text_operand(builder, other, span)?)));
-    }
-    if !matches!(ty, PlanType::Enum(..) | PlanType::Tuple(_)) && equality_shape(ty).as_ref() != Some(ty) {
-        return Ok(None);
-    }
-    let other_type = comparison_operand_type(builder, other, span)?;
-    if equality_shape(&other_type).as_ref() == Some(ty) {
-        let place = comparison_collection_place(builder, other, span)?;
-        if matches!(other_type, PlanType::SliceRef(_)) {
-            return Ok(Some((other_type, read_place(place, false, span))));
-        }
-        let reference = crate::layout_types::shared_receiver_type(ty.clone())?;
-        return Ok(Some((reference, list_borrow(builder, place, false, span)?)));
-    }
-    if other_type != *ty
-        && !matches!(ty, PlanType::Tuple(_) if tuple_comparison_layout(&other_type) == tuple_comparison_layout(ty))
+    if !matches!(selected, PlanType::Enum(..) | PlanType::Tuple(_))
+        && equality_shape(selected).as_ref() != Some(selected)
     {
         return Ok(None);
     }
-    let reference = crate::layout_types::shared_receiver_type(ty.clone())?;
-    let lent = shared_nominal_argument(builder, other, &reference, span)?;
+    let other_type = comparison_operand_type(builder, other, span)?;
+    let Some((reference, comparand)) = structural_observation_parameter(selected, &other_type)? else {
+        return Ok(None);
+    };
+    let lent = match comparand {
+        LentComparand::Slice => read_place(comparison_collection_place(builder, other, span)?, false, span),
+        LentComparand::Collection => {
+            let place = comparison_collection_place(builder, other, span)?;
+            list_borrow(builder, place, false, span)?
+        }
+        LentComparand::Nominal => shared_nominal_argument(builder, other, &reference, span)?,
+    };
     Ok(Some((reference, lent)))
 }
 
-/// Keep the same native comparison for the selected type, borrowing both operands through the observation.
-fn compare_observed_places(
-    builder: &mut Builder,
-    operator: BinOp,
-    ty: PlanType,
-    left: Place,
-    right: Place,
-    span: &SourceSpan,
-) -> Result<Operand, String> {
-    if matches!(ty, PlanType::Enum(..)) {
-        let result = compare_enum_places(builder, operator, &left, &right, span)?;
-        let output = temporary(builder, PlanType::Bool, span);
-        builder.emit(plan_assign(output.clone(), result, span));
-        return Ok(read_place(output, false, span));
-    }
-    structural_comparison(builder, operator, ComparisonInputs::Observed(left, right), span)?
-        .ok_or_else(|| format!("invalid checked comparison of guarded {ty:?}"))
+/// The storage that supplies the other operand of a guarded structural comparison.
+enum LentComparand {
+    /// Lend the already evaluated slice.
+    Slice,
+    /// Borrow the evaluated vector or an equivalent collection.
+    Collection,
+    /// Borrow a value of the observed type itself.
+    Nominal,
 }
 
-/// Operands either retain their checked source access or have already been placed inside a static guard.
-enum ComparisonInputs<'a> {
-    Source(&'a SourceOperand, &'a SourceOperand),
-    Observed(Place, Place),
+/// Select the common guarded comparison ABI from both closed carriers before either operand is evaluated.
+fn structural_observation_parameter(
+    selected: &PlanType,
+    other: &PlanType,
+) -> Result<Option<(PlanType, LentComparand)>, String> {
+    let same_collection = equality_shape(other).as_ref() == Some(selected);
+    let same_tuple =
+        matches!(selected, PlanType::Tuple(_)) && tuple_comparison_layout(other) == tuple_comparison_layout(selected);
+    if !same_collection && !same_tuple && other != selected {
+        return Ok(None);
+    }
+    if same_collection && matches!(other, PlanType::SliceRef(_)) {
+        return Ok(Some((other.clone(), LentComparand::Slice)));
+    }
+    let comparand = if same_collection {
+        LentComparand::Collection
+    } else {
+        LentComparand::Nominal
+    };
+    Ok(Some((
+        crate::layout_types::shared_receiver_type(selected.clone())?,
+        comparand,
+    )))
 }
 
 /// Route structural operands to the comparison contract of their exact retained carrier.
 fn structural_comparison(
     builder: &mut Builder,
     operator: BinOp,
-    inputs: ComparisonInputs<'_>,
+    inputs: [&SourceOperand; 2],
     span: &SourceSpan,
 ) -> Result<Option<Operand>, String> {
+    let [left, right] = inputs;
     if !matches!(operator, BinOp::Eq | BinOp::Ne) && !is_ordering(operator) {
         return Ok(None);
     }
     if matches!(operator, BinOp::Eq | BinOp::Ne) {
-        if let ComparisonInputs::Source(left, right) = inputs
-            && let Some(result) = compare_frozen(builder, &operator, left, right, span)?
-        {
+        if let Some(result) = compare_frozen(builder, &operator, left, right, span)? {
             return Ok(Some(result));
         }
-        if let Some(result) = tuple_comparison(builder, operator, &inputs, span)? {
+        if let Some(result) = tuple_comparison(builder, operator, inputs, span)? {
             return Ok(Some(result));
         }
-        if let ComparisonInputs::Source(left, right) = inputs
-            && let Some(result) = newtype_equality(builder, operator, left, right, span)?
-        {
+        if let Some(result) = newtype_equality(builder, operator, left, right, span)? {
             return Ok(Some(result));
         }
     }
-    if let Some(result) = collection_comparison(builder, operator, &inputs, span)? {
+    if let Some(result) = collection_comparison(builder, operator, inputs, span)? {
         return Ok(Some(result));
     }
-    if let Some(result) = text_comparison(builder, operator, &inputs, span)? {
+    if let Some(result) = text_comparison(builder, operator, inputs, span)? {
         return Ok(Some(result));
     }
     if is_ordering(operator) {
-        return tuple_comparison(builder, operator, &inputs, span);
+        return tuple_comparison(builder, operator, inputs, span);
     }
     Ok(None)
 }
@@ -514,8 +540,7 @@ fn native_binary(
     if operator == BinOp::Div && (!float_operand(builder, left, span)? || !float_operand(builder, right, span)?) {
         return Err("unsupported Body IR non-float true division operands".into());
     }
-    let left_operand = scalar_operator_operand(builder, left, span)?;
-    let right_operand = scalar_operator_operand(builder, right, span)?;
+    let [left_operand, right_operand] = binary_operands(builder, left, right, span, scalar_operator_operand)?;
     let left_type = value_type(builder, &left_operand)?;
     let right_type = value_type(builder, &right_operand)?;
     if let PlanType::FrozenCollection(..) = left_type {
@@ -608,7 +633,7 @@ pub fn comparison_trait_path(operator: BinOp) -> &'static str {
 }
 
 /// Negate a native equality result for inequality.
-fn negated_result(builder: &mut Builder, output: Place, span: &SourceSpan) -> Operand {
+pub(crate) fn negated_result(builder: &mut Builder, output: Place, span: &SourceSpan) -> Operand {
     let negated = temporary(builder, PlanType::Bool, span);
     builder.emit(plan_assign(
         negated.clone(),
@@ -620,17 +645,19 @@ fn negated_result(builder: &mut Builder, output: Place, span: &SourceSpan) -> Op
 
 /// Select native comparison from the enum declaration, including the bridge to a checked authored body.
 /// The returned flag preserves a native carrier's own `ne`; source enums otherwise negate equality.
-fn external_enum_comparison_kind(builder: &Builder, owner: i64, operator: BinOp) -> Result<Option<bool>, String> {
+fn external_enum_comparison_kind(
+    program: &crate::program_context::ProgramContext,
+    intrinsics: &[incan_mir_plan_native::EnumDeclaration],
+    owner: i64,
+    operator: BinOp,
+) -> Result<Option<bool>, String> {
     if owner < 0 {
         return Err("invalid Body IR enum comparison owner".into());
     }
     let equality = operator == BinOp::Eq || operator == BinOp::Ne;
-    let Some(declaration) = builder.enums().get(table_position(owner)) else {
+    let Some(declaration) = program.enums.get(table_position(owner)) else {
         let index = carrier_position(owner);
-        let Some(intrinsic) = usize::try_from(index)
-            .ok()
-            .and_then(|slot| builder.intrinsics.get(slot))
-        else {
+        let Some(intrinsic) = usize::try_from(index).ok().and_then(|slot| intrinsics.get(slot)) else {
             return Err("invalid Body IR intrinsic enum comparison owner".into());
         };
         if intrinsic.carrier != Carrier::Declared && (equality || is_ordering(operator)) {
@@ -638,10 +665,10 @@ fn external_enum_comparison_kind(builder: &Builder, owner: i64, operator: BinOp)
         }
         return Ok(None);
     };
-    if native_enum_owner(builder, owner) {
+    if native_enum_declaration(declaration) {
         return Ok(if equality { Some(true) } else { None });
     }
-    if equality && builder.program.enum_equality_bridges.contains(&owner) {
+    if equality && program.enum_equality_bridges.contains(&owner) {
         return Ok(Some(false));
     }
     if declaration.variants.iter().all(|variant| variant.fields.is_empty()) {
@@ -666,6 +693,38 @@ fn external_enum_comparison_kind(builder: &Builder, owner: i64, operator: BinOp)
     Ok(None)
 }
 
+/// Declare the selected enum comparison and tell the emitter when inequality negates the equality bridge.
+pub(crate) fn enum_comparison_declaration(
+    program: &crate::program_context::ProgramContext,
+    intrinsics: &[incan_mir_plan_native::EnumDeclaration],
+    ty: &PlanType,
+    operator: BinOp,
+    span: &SourceSpan,
+) -> Result<Option<(ExternalFunction, bool)>, String> {
+    let PlanType::Enum(owner, name) = ty else {
+        return Ok(None);
+    };
+    let Some(native) = external_enum_comparison_kind(program, intrinsics, *owner, operator)? else {
+        return Ok(None);
+    };
+    let reference = PlanType::EnumRef(*owner, name.clone());
+    let path = if native {
+        comparison_trait_path(operator)
+    } else {
+        ordering_path(operator)
+    };
+    Ok(Some((
+        ExternalFunction {
+            path: path.into(),
+            type_arguments: vec![ty.clone(), ty.clone()],
+            parameters: vec![reference.clone(), reference],
+            return_type: PlanType::Bool,
+            span: span.clone(),
+        },
+        operator == BinOp::Ne && !native,
+    )))
+}
+
 /// Borrow enums and native carriers for their checked derive or retained authored comparison bridge.
 fn native_enum_comparison(
     builder: &mut Builder,
@@ -685,40 +744,22 @@ fn native_enum_comparison(
         }
         return Err("unsupported Body IR mixed enum comparison".into());
     }
-    let PlanType::Enum(owner, name) = &ty else {
-        return Ok(None);
-    };
-    let reference = PlanType::EnumRef(*owner, name.clone());
-    let Some(native) = external_enum_comparison_kind(builder, *owner, operator)? else {
+    let Some((declaration, negate)) =
+        enum_comparison_declaration(&builder.program, &builder.intrinsics, &ty, operator, span)?
+    else {
         return Ok(None);
     };
     let mut operands = Vec::with_capacity(2);
-    for source in [left, right] {
+    for (source, reference) in [left, right].into_iter().zip(&declaration.parameters) {
         let borrowed = temporary(builder, reference.clone(), span);
         builder.emit(plan_assign(borrowed.clone(), RvalueKind::Borrow(source.clone()), span));
         operands.push(read_place(borrowed, false, span));
     }
-    let path = if native && operator == BinOp::Ne {
-        "core::cmp::PartialEq::ne"
-    } else {
-        ordering_path(operator)
-    };
-    builder.externals.push(ExternalFunction {
-        path: path.to_owned(),
-        type_arguments: vec![ty.clone(), ty.clone()],
-        parameters: vec![reference.clone(), reference],
-        return_type: PlanType::Bool,
-        span: span.clone(),
-    });
     let output = temporary(builder, PlanType::Bool, span);
-    terminate_call(
-        builder,
-        CalleeKind::Instantiated(path.to_owned(), vec![ty.clone(), ty]),
-        operands,
-        output.clone(),
-        span,
-    );
-    if operator == BinOp::Ne && !native {
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, operands, output.clone(), span)?;
+    if negate {
         return Ok(Some(negated_result(builder, output, span)));
     }
     Ok(Some(read_place(output, false, span)))
@@ -807,7 +848,7 @@ fn optional_none_comparison(
 }
 
 /// Test only the discriminant of a selected Option; its payload never leaves the borrowed place.
-fn compare_none_at(
+pub(crate) fn compare_none_at(
     builder: &mut Builder,
     source: &Place,
     equal: bool,
@@ -915,33 +956,21 @@ fn comparison_operand_type(
 fn collection_comparison(
     builder: &mut Builder,
     operator: BinOp,
-    inputs: &ComparisonInputs<'_>,
+    [left, right]: [&SourceOperand; 2],
     span: &SourceSpan,
 ) -> Result<Option<Operand>, String> {
-    let (left_type, right_type) = match inputs {
-        ComparisonInputs::Source(left, right) => {
-            let has_collection_storage = |value: &SourceOperand| {
-                matches!(
-                    value,
-                    SourceOperand::Place(_) | SourceOperand::Constant(SourceConstant::Bytes(_))
-                )
-            };
-            if !has_collection_storage(left) || !has_collection_storage(right) {
-                return Ok(None);
-            }
-            (
-                comparison_operand_type(builder, left, span)?,
-                comparison_operand_type(builder, right, span)?,
-            )
-        }
-        ComparisonInputs::Observed(left, right) => {
-            (place_type(&builder.locals, left), place_type(&builder.locals, right))
-        }
+    let has_collection_storage = |value: &SourceOperand| {
+        matches!(
+            value,
+            SourceOperand::Place(_) | SourceOperand::Constant(SourceConstant::Bytes(_))
+        )
     };
-    if left_type == PlanType::FrozenBytes
-        && right_type == PlanType::FrozenBytes
-        && let ComparisonInputs::Source(left, right) = inputs
-    {
+    if !has_collection_storage(left) || !has_collection_storage(right) {
+        return Ok(None);
+    }
+    let left_type = comparison_operand_type(builder, left, span)?;
+    let right_type = comparison_operand_type(builder, right, span)?;
+    if left_type == PlanType::FrozenBytes && right_type == PlanType::FrozenBytes {
         return frozen_byte_comparison(builder, operator, left, right, span).map(Some);
     }
     let left_shape = equality_shape(&left_type);
@@ -956,13 +985,8 @@ fn collection_comparison(
     if first != second && !frozen_list {
         return Err("unsupported Body IR collection equality across different layouts".into());
     }
-    let (left_place, right_place) = match inputs {
-        ComparisonInputs::Source(left, right) => (
-            comparison_collection_place(builder, left, span)?,
-            comparison_collection_place(builder, right, span)?,
-        ),
-        ComparisonInputs::Observed(left, right) => (left.clone(), right.clone()),
-    };
+    let left_place = comparison_collection_place(builder, left, span)?;
+    let right_place = comparison_collection_place(builder, right, span)?;
     let unequal = operator == BinOp::Ne;
     if frozen_list {
         return Ok(Some(frozen_list_equality(
@@ -1003,39 +1027,22 @@ fn collection_comparison(
 fn tuple_comparison(
     builder: &mut Builder,
     operator: BinOp,
-    inputs: &ComparisonInputs<'_>,
+    [left, right]: [&SourceOperand; 2],
     span: &SourceSpan,
 ) -> Result<Option<Operand>, String> {
-    let (owned, reference, operands) = match inputs {
-        ComparisonInputs::Source(left, right) => {
-            if !local_comparison_operand(left) || !local_comparison_operand(right) {
-                return Ok(None);
-            }
-            let left_type = source_operand_type(builder, left, span)?;
-            let Some((owned, reference)) = tuple_comparison_layout(&left_type) else {
-                return Ok(None);
-            };
-            let right_type = source_operand_type(builder, right, span)?;
-            validate_tuple_comparison_layout(&owned, &reference, &right_type)?;
-            let operands = vec![
-                shared_nominal_argument(builder, left, &reference, span)?,
-                shared_nominal_argument(builder, right, &reference, span)?,
-            ];
-            (owned, reference, operands)
-        }
-        ComparisonInputs::Observed(left, right) => {
-            let left_type = place_type(&builder.locals, left);
-            let Some((owned, reference)) = tuple_comparison_layout(&left_type) else {
-                return Ok(None);
-            };
-            validate_tuple_comparison_layout(&owned, &reference, &place_type(&builder.locals, right))?;
-            let operands = vec![
-                borrow_observed_place(builder, left.clone(), span)?,
-                borrow_observed_place(builder, right.clone(), span)?,
-            ];
-            (owned, reference, operands)
-        }
+    if !local_comparison_operand(left) || !local_comparison_operand(right) {
+        return Ok(None);
+    }
+    let left_type = source_operand_type(builder, left, span)?;
+    let Some((owned, reference)) = tuple_comparison_layout(&left_type) else {
+        return Ok(None);
     };
+    let right_type = source_operand_type(builder, right, span)?;
+    validate_tuple_comparison_layout(&owned, &reference, &right_type)?;
+    let operands = vec![
+        shared_nominal_argument(builder, left, &reference, span)?,
+        shared_nominal_argument(builder, right, &reference, span)?,
+    ];
     Ok(Some(emit_tuple_comparison(
         builder, operator, owned, reference, operands, span,
     )?))
@@ -1059,24 +1066,34 @@ fn emit_tuple_comparison(
     span: &SourceSpan,
 ) -> Result<Operand, String> {
     let output = temporary(builder, PlanType::Bool, span);
-    instantiated_external_call(
-        builder,
-        ordering_path(operator),
-        vec![owned.clone(), owned],
-        vec![reference.clone(), reference],
-        PlanType::Bool,
-        operands,
-        output.clone(),
-        span,
-    )?;
+    let declaration = tuple_comparison_declaration(owned, reference, operator, span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, operands, output.clone(), span)?;
     if operator == BinOp::Ne {
         return Ok(negated_result(builder, output, span));
     }
     Ok(read_place(output, false, span))
 }
 
+/// Declare the native tuple comparison over two identical checked shared layouts.
+pub(crate) fn tuple_comparison_declaration(
+    owned: PlanType,
+    reference: PlanType,
+    operator: BinOp,
+    span: &SourceSpan,
+) -> ExternalFunction {
+    ExternalFunction {
+        path: ordering_path(operator).into(),
+        type_arguments: vec![owned.clone(), owned],
+        parameters: vec![reference.clone(), reference],
+        return_type: PlanType::Bool,
+        span: span.clone(),
+    }
+}
+
 /// Normalize tuple storage and its shared view while preserving every structural field carrier.
-fn tuple_comparison_layout(ty: &PlanType) -> Option<(PlanType, PlanType)> {
+pub(crate) fn tuple_comparison_layout(ty: &PlanType) -> Option<(PlanType, PlanType)> {
     match ty {
         PlanType::Tuple(fields) | PlanType::TupleRef(fields) | PlanType::TupleMutRef(fields) => {
             Some((PlanType::Tuple(fields.clone()), PlanType::TupleRef(fields.clone())))
@@ -1132,22 +1149,17 @@ fn newtype_equality(
         newtype_comparison_operand(builder, left, &ty, &reference, span)?,
         newtype_comparison_operand(builder, right, &ty, &reference, span)?,
     ];
-    let path = "core::cmp::PartialEq::eq";
-    builder.externals.push(ExternalFunction {
-        path: path.to_owned(),
-        type_arguments: vec![ty.clone(), ty.clone()],
+    let declaration = ExternalFunction {
+        path: "core::cmp::PartialEq::eq".to_owned(),
+        type_arguments: vec![ty.clone(), ty],
         parameters: vec![reference.clone(), reference],
         return_type: PlanType::Bool,
         span: span.clone(),
-    });
+    };
     let output = temporary(builder, PlanType::Bool, span);
-    terminate_call(
-        builder,
-        CalleeKind::Instantiated(path.to_owned(), vec![ty.clone(), ty]),
-        operands,
-        output.clone(),
-        span,
-    );
+    builder
+        .claim_declared(declaration, span)?
+        .emit_unowned(builder, operands, output.clone(), span)?;
     if operator == BinOp::Ne {
         return Ok(Some(negated_result(builder, output, span)));
     }
@@ -1181,7 +1193,7 @@ fn text_comparison_operand(builder: &mut Builder, value: &SourceOperand, span: &
 }
 
 /// Recognize the text carriers handled by the borrowed runtime comparison.
-fn is_text_comparison_type(ty: &PlanType) -> bool {
+pub(crate) fn is_text_comparison_type(ty: &PlanType) -> bool {
     matches!(
         ty,
         PlanType::String | PlanType::StringRef | PlanType::StrRef | PlanType::FrozenStr
@@ -1192,58 +1204,24 @@ fn is_text_comparison_type(ty: &PlanType) -> bool {
 fn text_comparison(
     builder: &mut Builder,
     operator: BinOp,
-    inputs: &ComparisonInputs<'_>,
+    [left, right]: [&SourceOperand; 2],
     span: &SourceSpan,
 ) -> Result<Option<Operand>, String> {
-    let Some(name) = text_comparison_name(operator) else {
+    let Some(helper) = CheckedTextHelper::for_comparison(operator) else {
         return Ok(None);
     };
-    let (operands, incoming) = match inputs {
-        ComparisonInputs::Source(left, right) => {
-            if !text_comparison_operand(builder, left, span)? || !text_comparison_operand(builder, right, span)? {
-                return Ok(None);
-            }
-            let incoming = builder.owned.clone();
-            let operands = vec![
-                borrow_text_operand(builder, left, span)?,
-                borrow_text_operand(builder, right, span)?,
-            ];
-            (operands, incoming)
-        }
-        ComparisonInputs::Observed(left, right) => {
-            if place_type(&builder.locals, left) != PlanType::String
-                || place_type(&builder.locals, right) != PlanType::String
-            {
-                return Ok(None);
-            }
-            let operands = vec![
-                borrow_observed_place(builder, left.clone(), span)?,
-                borrow_observed_place(builder, right.clone(), span)?,
-            ];
-            (operands, Vec::new())
-        }
-    };
-    let output = emit_text_helper(
-        builder,
-        name,
-        PlanType::Bool,
-        vec![PlanType::StringRef, PlanType::StringRef],
-        operands,
-        span,
-    );
+    if !text_comparison_operand(builder, left, span)? || !text_comparison_operand(builder, right, span)? {
+        return Ok(None);
+    }
+    let incoming = builder.owned.clone();
+    let operands = vec![
+        borrow_text_operand(builder, left, span)?,
+        borrow_text_operand(builder, right, span)?,
+    ];
+    let output = temporary(builder, PlanType::Bool, span);
+    builder
+        .claim_declared(helper.declare(span), span)?
+        .emit(builder, operands, output.clone(), span)?;
     drop_borrowed_text_temporaries(builder, &incoming, output.local, span);
     Ok(Some(read_place(output, false, span)))
-}
-
-/// Select the runtime operation for the checked text comparison.
-fn text_comparison_name(operator: BinOp) -> Option<&'static str> {
-    Some(match operator {
-        BinOp::Eq => "equal_text",
-        BinOp::Ne => "unequal_text",
-        BinOp::Lt => "less_text",
-        BinOp::Le => "less_equal_text",
-        BinOp::Gt => "greater_text",
-        BinOp::Ge => "greater_equal_text",
-        _ => return None,
-    })
 }

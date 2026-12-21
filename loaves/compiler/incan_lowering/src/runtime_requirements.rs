@@ -1,6 +1,6 @@
 //! Transient dependency requests produced by the runtime operations a planning attempt actually selects.
 
-use incan_mir_plan_native::{SourceSpan, StaticCell};
+use incan_mir_plan_native::SourceSpan;
 use incan_semantics_core::CanonicalSymbolId;
 
 /// An authenticated runtime declaration needed at an existing source operation's location.
@@ -15,18 +15,6 @@ pub struct RuntimeRequirement {
 /// Runtime and instance retention completes, or asks for a missing authenticated declaration.
 pub enum RuntimeRetention {
     Complete,
-    NeedsRuntime(Vec<RuntimeRequirement>),
-}
-
-/// Static cells retained by completed frame planning, or a preflight invariant failure.
-pub enum FramesPlanning {
-    Complete(Vec<StaticCell>),
-    NeedsRuntime(Vec<RuntimeRequirement>),
-}
-
-/// Completed body storage and its original nominal count, or a preflight invariant failure.
-pub enum BodyPlanning {
-    Complete((Vec<StaticCell>, usize)),
     NeedsRuntime(Vec<RuntimeRequirement>),
 }
 

@@ -238,11 +238,36 @@ impl OpenCallables {
         if self.enabled {
             ready.enable_open_native_layouts();
         }
+        self.publish(|declarations, traits| ready.publish_open_callables(declarations, traits, modules, sources, files))
+    }
+
+    /// Retain the same selected Rust open declarations in the native checked owner roster.
+    pub(crate) fn prepare_native(
+        &mut self,
+        frames: &mut incan_lowering::PreparedOrdinaryFrames,
+        tables: &mut incan_lowering::OrdinaryDeclarationTables,
+        modules: &[incan_semantics_core::body_ir::BodyIrModule],
+        sources: &[String],
+        files: &[String],
+    ) -> Result<(), String> {
+        self.publish(|declarations, traits| {
+            frames.publish_open_callables(tables, declarations, traits, modules, sources, files)
+        })
+    }
+
+    /// Keep exact refusal receipts for the selected public declarations across native placements.
+    fn publish(
+        &mut self,
+        declare: impl FnOnce(
+            &BTreeMap<CanonicalSymbolId, OpenDeclaration>,
+            &BTreeMap<CanonicalSymbolId, incan_lowering::OpenSourceTrait>,
+        ) -> Result<BTreeMap<CanonicalSymbolId, String>, String>,
+    ) -> Result<(), String> {
         if self.declarations.is_empty() {
             return Ok(());
         }
         let traits = self.traits.take_selected(&self.declarations);
-        let refused = ready.publish_open_callables(&self.declarations, &traits, modules, sources, files)?;
+        let refused = declare(&self.declarations, &traits)?;
         for identity in traits.keys() {
             self.outcomes
                 .insert(encode_incan_symbol_identity(identity), String::new());

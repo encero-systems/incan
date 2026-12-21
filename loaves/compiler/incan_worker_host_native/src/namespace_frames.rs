@@ -9,6 +9,8 @@ use incan_worker_host_bindings::{
 use internal_models_native::namespace_references::NamespaceReference;
 use internal_models_native::records::encode_record_key;
 
+use crate::valid_digest;
+
 /// One compiler request's Bakery anchor and its retained segment mappings.
 pub struct NamespaceFrameReader {
     directory: String,
@@ -27,15 +29,13 @@ impl NamespaceFrameReader {
     /// Open one previously admitted frame reference beneath the compiler's Bakery anchor.
     pub fn read(&mut self, reference: &NamespaceReference) -> Result<MappedView, String> {
         let key = encode_record_key(&reference.key)?;
-        if reference.segment.len() != 64 {
-            return Err("namespace frame segment has an invalid length".to_owned());
-        }
-        if !reference
-            .segment
-            .bytes()
-            .all(|digit| matches!(digit, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            return Err("namespace frame segment has an invalid name".to_owned());
+        if !valid_digest(&reference.segment) {
+            let reason = if reference.segment.len() == 64 {
+                "namespace frame segment has an invalid name"
+            } else {
+                "namespace frame segment has an invalid length"
+            };
+            return Err(reason.to_owned());
         }
         let location = Location {
             segment: reference.segment.clone(),

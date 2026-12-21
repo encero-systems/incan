@@ -34,6 +34,11 @@ macro_rules! unit_tables {
                 match self { $(Self::$table => concat!("unit-", $name)),+ }
             }
 
+            /// Transfer this table between publication snapshots without copying its values.
+            pub fn swap(self, left: &mut Plan, right: &mut Plan) {
+                match self { $(Self::$table => std::mem::swap(&mut left.$member, &mut right.$member)),+ }
+            }
+
             /// Compare only the facts owned by this table.
             pub fn agrees(self, plan: &Plan, previous: &Plan) -> bool {
                 match self { $(Self::$table => plan.$member == previous.$member),+ }

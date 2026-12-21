@@ -3,8 +3,13 @@
 #   2 3 4 5 6
 #   2 8
 #   6 19
+#   3 2 1 2
+#   6 6 true
+#   6 9 6 7
+#   true true true false
+#   3 2 1
 
-"""Mutate tuple locations and compare shared tuple fields containing owned data."""
+"""Mutate tuple locations, and read and compare shared tuple fields containing owned data."""
 
 from std.fs import Path
 
@@ -29,6 +34,7 @@ def main() -> None:
     2. Mutate tuple fields, nested lists and model elements.
     3. Compare shared tuple fields without consuming their data.
     4. Unpack dictionary and set fields from a Result payload without losing their owned values.
+    5. Read a list, a set and a dictionary where a tuple holds them.
     """
     # 1. Reach mutable list elements through local, nested and iterated tuples.
     mut pair: tuple[list[int], int] = ([], 0)
@@ -66,6 +72,48 @@ def main() -> None:
     match observe_collections():
         Ok(_) => pass
         Err(_) => assert false
+    # 5. Measure, lend, iterate and compare each collection in its slot, then read the slots again.
+    stored: tuple[list[int], set[int], dict[str, int]] = ([1, 2, 3], {4, 5}, {"six": 6})
+    nested: tuple[int, tuple[list[int], int]] = (0, ([3, 4], 0))
+    println(f"{len(stored[0])} {len(stored[1])} {len(stored[-1])} {len(nested[1][0])}")
+    println(f"{total(stored[0])} {entry(stored[-1])} {holds(stored[1], 5)}")
+    mut listed = 0
+    for value in stored[-3]:
+        listed += value
+    mut members = 0
+    for value in stored[1]:
+        members += value
+    mut valued = 0
+    for value in stored[2].values():
+        valued += value
+    mut inner = 0
+    for value in nested[-1][0]:
+        inner += value
+    println(f"{listed} {members} {valued} {inner}")
+    same_list = stored[0] == [1, 2, 3]
+    same_set = stored[1] == {5, 4}
+    same_dict = stored[-1] == {"six": 6}
+    same_inner = nested[1][0] == [3]
+    println(f"{same_list} {same_set} {same_dict} {same_inner}")
+    println(f"{len(stored[0])} {len(stored[1])} {len(stored[2])}")
+
+
+def total(values: list[int]) -> int:
+    """Add the items of a lent list."""
+    mut sum = 0
+    for value in values:
+        sum += value
+    return sum
+
+
+def entry(values: dict[str, int]) -> int:
+    """Read one entry of a lent dictionary."""
+    return values["six"]
+
+
+def holds(values: set[int], member: int) -> bool:
+    """Look a member up in a lent set."""
+    return member in values
 
 
 def same_pair(holder: Holder, expected: tuple[list[int], int]) -> bool:

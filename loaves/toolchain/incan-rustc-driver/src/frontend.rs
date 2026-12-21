@@ -35,7 +35,9 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOr
 
 mod callable_crumb;
 mod callable_products;
+pub(crate) mod checked_declaration_archive;
 pub(crate) mod checked_program;
+pub(crate) mod checked_unit_spool;
 mod declaration_validation;
 pub(crate) mod decoded_pages;
 mod graph_body_output;
@@ -43,9 +45,13 @@ mod graph_body_pages;
 mod graph_scope_access;
 mod namespace_admission;
 mod namespace_crumb;
+mod namespace_executable;
 mod namespace_layout_pages;
+mod namespace_lease;
 pub(crate) mod namespace_pages;
 mod namespace_preparation;
+mod native_checked_ranges;
+mod native_loaf_receipt;
 mod runtime_plan_records;
 mod signature_documentation;
 mod unit_compilation;
@@ -58,6 +64,9 @@ use declaration_validation::{validate_module_declarations, validate_retained_sto
 use graph_body_pages::read_graph_body_records;
 use runtime_plan_records::{RuntimeCompletion, RuntimePlanRecords, same_requirements};
 use unit_compilation::compile_unit;
+pub(crate) use unit_compilation::{CheckedWorker, POSITIONED_NATIVE_HANDOFF, compile_positioned_handoff};
+#[cfg(test)]
+pub(crate) use unit_compilation::{prepare_fixture_native, prepare_fixture_sibling_scalar};
 
 /// Environment variable naming the file where the census receives every refusal of one compilation, one per line.
 ///
@@ -100,6 +109,16 @@ impl RefusalReceipt {
             self.deterministic();
         }
         failure.render_human()
+    }
+
+    /// Report, certify and name the one refusal a program without a selected main receives on every lowering route. A
+    /// report that cannot be written is its own failure, which certifies nothing.
+    fn missing_entrypoint(&self, source: &Path) -> Box<dyn std::error::Error> {
+        if let Err(error) = report_missing_entrypoint(source) {
+            return error;
+        }
+        self.deterministic();
+        SourceFailure::MissingEntrypoint.into()
     }
 
     /// Append the warnings of a successful stage to this invocation's private companion. An empty companion
@@ -433,7 +452,6 @@ fn parse_dependencies(
         plan_record_products: plan_record_products.map(|root| PlanRecordProducts {
             root,
             selection: plan_module_selection,
-            compact_notes: None,
         }),
         anchors,
     })
@@ -851,7 +869,14 @@ fn lower_compilation_plan(
             && let UnitAttempt::NeedsRuntime(preserved, requirements) = planning
         {
             program.dependencies.loaves = loaves;
-            planning = runtime_records.complete_matches(program, preserved, requirements, prepared, &completion)?;
+            planning = runtime_records.complete_matches(
+                program,
+                preserved,
+                requirements,
+                prepared,
+                &completion,
+                admissions,
+            )?;
             timing.mark("recorded_runtime_plan_finished");
         }
         match planning {
@@ -886,7 +911,8 @@ fn lower_compilation_plan(
                     .finish(&tests, linked_static_exports, published_unions)
                     .map_err(|error| {
                         receipt.lowering(&error);
-                        checked_program::executable_diagnostics::lowering_refusal(error, program, loaves)
+                        checked_program::executable_diagnostics::LoweringDiagnostics::from_program(program, loaves)
+                            .render(error)
                     })?;
                 if let Some(plan) = plan {
                     return Ok(plan);
@@ -895,9 +921,7 @@ fn lower_compilation_plan(
             }
         }
     }
-    report_missing_entrypoint(source)?;
-    receipt.deterministic();
-    Err(SourceFailure::MissingEntrypoint.into())
+    Err(receipt.missing_entrypoint(source))
 }
 
 /// The inputs every lowering attempt of one unit shares.
@@ -936,7 +960,7 @@ fn plan_lowering_attempt(
                 package_versions: &program.dependencies.package_versions,
                 dependency_diagnostics: &program.dependencies.diagnostics,
             };
-            resume_selected_runtime_plan(preserved, &inputs)
+            resume_selected_runtime_plan(preserved, &inputs, admissions)
         }
         None => {
             let entry = program.entry.try_into()?;
@@ -945,6 +969,7 @@ fn plan_lowering_attempt(
                 scalar_products: request.native_products.clone(),
                 scalar_bodies: std::mem::take(&mut program.cacheable_bodies),
                 linked_native_crates: request.externs.iter().map(|(name, _)| name.clone()).collect(),
+                open_native_layouts: false,
                 member_owners: Arc::new(std::mem::take(&mut program.member_owners)),
                 sources: std::mem::take(&mut program.sources),
                 files: std::mem::take(&mut program.files),
@@ -965,7 +990,9 @@ fn plan_lowering_attempt(
     };
     planned.map_err(|error| {
         request.receipt.lowering(&error);
-        checked_program::executable_diagnostics::lowering_refusal(error, program, request.loaves).into()
+        checked_program::executable_diagnostics::LoweringDiagnostics::from_program(program, request.loaves)
+            .render(error)
+            .into()
     })
 }
 
@@ -1037,6 +1064,7 @@ fn census_complete(
                 scalar_products: None,
                 scalar_bodies: Vec::new(),
                 linked_native_crates: BTreeSet::new(),
+                open_native_layouts: false,
                 member_owners: Arc::default(),
                 sources: program.sources.clone(),
                 files: program.files.clone(),
@@ -1068,6 +1096,7 @@ fn census_complete(
                 scalar_products: None,
                 scalar_bodies: Vec::new(),
                 linked_native_crates: BTreeSet::new(),
+                open_native_layouts: false,
                 member_owners: Arc::default(),
                 sources: program.sources.clone(),
                 files: program.files.clone(),

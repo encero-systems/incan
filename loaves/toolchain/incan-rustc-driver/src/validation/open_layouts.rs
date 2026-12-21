@@ -1,12 +1,13 @@
 //! Validate generic field paths against the defining native layout and its checked substitution.
 
-use crate::plan::{Function, GenericLayoutType, Operand, Plan, PlanType};
+use crate::native_declarations::DeclarationInputs;
+use crate::plan::{Function, GenericLayoutType, Operand, PlanType};
 
 use super::{Leaf, PlanError, Scalar, enum_declaration, invalid, model, operand, scalar};
 
 /// Authenticate an open constructor against the same defining struct and field substitutions used for projections.
 pub(super) fn constructed(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     path: &str,
     elements: &[Operand],
@@ -47,7 +48,7 @@ pub(super) fn constructed(
 
 /// Validate a field's physical position and exact substituted native type before constructing MIR.
 pub(super) fn projected_field(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     function: &Function,
     path: &str,
     arguments: &[Scalar],
@@ -78,7 +79,13 @@ pub(super) fn projected_field(
 }
 
 /// Compare an applied field through the same collection and tuple carriers as the source signature.
-fn matches_type(plan: &Plan, layout: &GenericLayoutType, ty: &Scalar, names: &[String], arguments: &[Scalar]) -> bool {
+fn matches_type(
+    plan: &DeclarationInputs<'_>,
+    layout: &GenericLayoutType,
+    ty: &Scalar,
+    names: &[String],
+    arguments: &[Scalar],
+) -> bool {
     match (layout, ty) {
         (GenericLayoutType::Parameter(name), _) => {
             names
@@ -117,14 +124,14 @@ fn matches_type(plan: &Plan, layout: &GenericLayoutType, ty: &Scalar, names: &[S
 
 /// A checked Option or Result stores the payload types in its carrier table, in Rust argument order.
 fn matching_enum(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     path: &str,
     types: &[GenericLayoutType],
     slot: i64,
     names: &[String],
     arguments: &[Scalar],
 ) -> bool {
-    let Some(value) = enum_declaration(plan, slot) else {
+    let Some(value) = enum_declaration(plan.enums, slot) else {
         return false;
     };
     if value.carrier == crate::plan::Carrier::Declared {
@@ -145,7 +152,7 @@ fn matching_enum(
 }
 
 /// Authenticate nominal fields by their emitted item. The template's slot belonged to its source inventory.
-fn concrete_type(plan: &Plan, expected: &PlanType, actual: &Scalar) -> bool {
+fn concrete_type(plan: &DeclarationInputs<'_>, expected: &PlanType, actual: &Scalar) -> bool {
     match (expected, actual) {
         (PlanType::Model(_, name), Scalar::Model(slot))
         | (PlanType::ModelRef(_, name), Scalar::ModelRef(slot))
@@ -155,7 +162,7 @@ fn concrete_type(plan: &Plan, expected: &PlanType, actual: &Scalar) -> bool {
         (PlanType::Enum(_, name), Scalar::Enum(slot))
         | (PlanType::EnumRef(_, name), Scalar::EnumRef(slot))
         | (PlanType::EnumMutRef(_, name), Scalar::EnumMutRef(slot)) => {
-            enum_declaration(plan, *slot).is_some_and(|item| item.name == *name)
+            enum_declaration(plan.enums, *slot).is_some_and(|item| item.name == *name)
         }
         _ => scalar(expected) == *actual,
     }
@@ -163,7 +170,7 @@ fn concrete_type(plan: &Plan, expected: &PlanType, actual: &Scalar) -> bool {
 
 /// Check every argument of the physical layout in declaration order.
 fn matches_types(
-    plan: &Plan,
+    plan: &DeclarationInputs<'_>,
     types: &[GenericLayoutType],
     values: &[Scalar],
     names: &[String],

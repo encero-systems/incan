@@ -73,10 +73,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             }
             None => return None,
         };
+        let helper = bir::HelperOp::RaiseValueError;
         if !path.iter().map(String::as_str).eq([
             incan_lang::lang::stdlib::facets::PRIMITIVES,
             incan_lang::lang::stdlib::INCAN_STD_ERRORS_MODULE,
-            "raise_value_error",
+            helper.as_str(),
         ]) {
             return None;
         }
@@ -87,7 +88,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             return None;
         }
         let message = self.lower_expr_to_operand(message, scope, out);
-        let helper = bir::HelperOp::RaiseValueError;
         self.record_runtime_requirement(AbiV0RuntimeRequirement::RuntimeHelper(helper.as_str().to_owned()));
         out.push(bir::Statement {
             kind: bir::StatementKind::Call {

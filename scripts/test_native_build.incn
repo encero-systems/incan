@@ -27,7 +27,13 @@ const GIB: int = 1073741824
 const RECORDING_NATIVE: str = """#!/bin/sh
 set -e
 
+candidate_description=
 case "$1" in
+  --internal-describe-standard)
+    candidate_description=1
+    shift
+    ;;
+  --internal-standard-native|--internal-standard-native-closed) ;;
   --unit)
     package=$3
     output=$4
@@ -72,15 +78,23 @@ case "$2" in
     ;;
   *)
     admitted=${SELFBUILD_ADMITTED_STDLIB:?}
-    if [ "$2" = vocab ] && ! awk '
+    if [ "$2" = vocab ] && ! awk -v candidate="$candidate_description" '
       { sub(/\\r$/, ""); first = second; second = third; third = fourth; fourth = $0 }
-      END { exit !(first == "codecs" && second == "compression" && third == "data" && fourth == "incan_platform") }
+      END {
+        if (candidate == "1")
+          exit !(first == "codecs" && second == "compression" && third == "data" && fourth == "incan_platform")
+        exit !(second == "codecs" && third == "compression" && fourth == "data")
+      }
     ' "$admitted"; then
       echo 'vocab was offered an incomplete or reordered wave' >&2
       exit 1
     fi
     generation=${admitted%/*}
-    printf '{"generation":"%s"}\\n' "${generation##*/}"
+    if [ "$candidate_description" = 1 ]; then
+      printf '{"unit":{"generation":"%s"},"crate_name":"%s"}\\n' "${generation##*/}" "$2"
+    else
+      printf '{"generation":"%s"}\\n' "${generation##*/}"
+    fi
     ;;
 esac
 """
@@ -257,7 +271,7 @@ def verify_candidate_wave_control(
     )
     check_seed_evidence = opening == 2 and refusal == "" and not deferred
     if check_seed_evidence:
-        build_standard_packages(context, driver, "", [StandardProfile.Release])?
+        build_standard_packages(context, driver, "", [StandardProfile.Release], bootstrap=true)?
     match build_standard_packages(context, driver, "candidate-", [StandardProfile.Release]):
         Ok(_) =>
             assert refusal == "", "a refused standard unit must fail the build"
@@ -328,7 +342,14 @@ def verify_standard_generation_evidence(evidence: Path) -> Result[None, str]:
         description = evidence.joinpath(f"{primitives}-describe.log")
         text = read(description)?
         document = json_result(JsonValue.parse(text))?
-        assert trace_text(document, "generation")? == generation, description.0
+        mut observed = ""
+        if prefix == "candidate-":
+            assert trace_text(document, "crate_name")? == "primitives"
+            unit = json_result(document.require("unit"))?
+            observed = trace_text(unit, "generation").map_err((error) => f"{description.0}: {error}\n{text}")?
+        else:
+            observed = trace_text(document, "generation").map_err((error) => f"{description.0}: {error}\n{text}")?
+        assert observed == generation, description.0
         for phase in [
             f"{primitives}-describe", f"{primitives}-identify", primitives, f"{primitives}-publish",
             f"{primitives}-readmit", f"{prefix}std-codecs-release-wave-readmit",

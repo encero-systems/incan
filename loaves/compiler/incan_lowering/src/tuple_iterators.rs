@@ -1,13 +1,13 @@
 //! Checked flat-tuple zip polling and indexed builtin enumeration layouts.
 
 use incan_mir_plan_native::{
-    CalleeKind, ExternalFunction, ListLeaf, Operand, Place, PlanType, Projection, RvalueKind, SourceSpan,
-    TerminatorKind, TupleElement, ZipElement, assign as plan_assign, tuple_element_type,
+    ExternalFunction, ListLeaf, Operand, Place, PlanType, Projection, RvalueKind, SourceSpan, TerminatorKind,
+    TupleElement, ZipElement, assign as plan_assign, tuple_element_type,
 };
 use incan_semantics_core::IncanType;
 
 use crate::builtins::list_call;
-use crate::frame::{Builder, drop_owned, exhaust_loop, read_place, temporary, terminate_call};
+use crate::frame::{Builder, drop_owned, exhaust_loop, read_place, temporary};
 use crate::plan_indices::table_position;
 use crate::tuples::tuple_element;
 
@@ -62,17 +62,29 @@ pub fn zip_call(
     arguments: Vec<Operand>,
     output: Place,
     span: &SourceSpan,
-) {
-    let types = vec![tuple_element_type(left), tuple_element_type(right)];
-    let path = format!("incan_native_runtime::{name}");
-    builder.externals.push(ExternalFunction {
-        path: path.clone(),
-        type_arguments: types.clone(),
+) -> Result<(), String> {
+    let declaration = zip_declaration(name, left, right, parameters, result, span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit_unowned(builder, arguments, output, span)
+}
+
+/// Declare the selected list zip protocol and the checked pair carriers it preserves.
+pub(crate) fn zip_declaration(
+    name: &str,
+    left: &TupleElement,
+    right: &TupleElement,
+    parameters: Vec<PlanType>,
+    result: PlanType,
+    span: &SourceSpan,
+) -> ExternalFunction {
+    ExternalFunction {
+        path: format!("incan_native_runtime::{name}"),
+        type_arguments: vec![tuple_element_type(left), tuple_element_type(right)],
         parameters,
         return_type: result,
         span: span.clone(),
-    });
-    terminate_call(builder, CalleeKind::Instantiated(path, types), arguments, output, span);
+    }
 }
 
 /// Snapshot both lists and their cursors for a checked value-preserving read.
@@ -93,7 +105,7 @@ pub fn clone_zip(builder: &mut Builder, source: Place, span: &SourceSpan) -> Res
         vec![reference],
         output.clone(),
         span,
-    );
+    )?;
     builder.owned.push(output.local);
     Ok(read_place(output, true, span))
 }
@@ -135,7 +147,7 @@ pub fn zip_next(builder: &mut Builder, receiver: Place, output: &Place, span: &S
         Vec::new(),
         storage.clone(),
         span,
-    );
+    )?;
     let reference = temporary(builder, buffer_type.clone(), span);
     builder.emit(plan_assign(
         reference.clone(),
@@ -157,7 +169,7 @@ pub fn zip_next(builder: &mut Builder, receiver: Place, output: &Place, span: &S
         vec![source, read_place(reference, true, span)],
         available.clone(),
         span,
-    );
+    )?;
     let exhausted = builder.new_block(span);
     let selected = builder.new_block(span);
     // The selected branch resumes from the owners live before the exhausted branch drops the poll buffer.
@@ -187,7 +199,7 @@ pub fn zip_next(builder: &mut Builder, receiver: Place, output: &Place, span: &S
         vec![read_place(final_reference, true, span)],
         output.clone(),
         span,
-    );
+    )?;
     drop_owned(builder, storage.local, span);
     Ok(())
 }

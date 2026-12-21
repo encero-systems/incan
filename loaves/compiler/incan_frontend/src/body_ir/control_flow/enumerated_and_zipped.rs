@@ -6,8 +6,8 @@ use super::{
 };
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
-    /// Select a canonical direct enumeration of a source list or an iterable with checked native hooks; a stored
-    /// enumeration remains its own value.
+    /// Select a canonical direct enumeration of a source list, text or an iterable with checked native hooks; a stored
+    /// enumeration remains its own value. Text is then polled one Unicode scalar at a time, as its plain loop is.
     pub(super) fn enumerated_loop_source<'expr>(
         &self,
         expr: &'expr ast::Spanned<ast::Expr>,
@@ -36,9 +36,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let [ast::CallArg::Positional(source)] = args.as_slice() else {
             return None;
         };
-        if !self.type_info.rust.iteration_hooks.contains_key(&source.span) {
-            self.resolve_ty(source.span)
-                .collection_arguments(CollectionTypeId::List)?;
+        let source_ty = self.resolve_ty(source.span);
+        if !self.type_info.rust.iteration_hooks.contains_key(&source.span)
+            && source_ty != IncanType::Primitive(IncanPrimitiveType::Str)
+        {
+            source_ty.collection_arguments(CollectionTypeId::List)?;
         }
         Some(source)
     }

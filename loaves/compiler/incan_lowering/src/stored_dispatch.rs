@@ -1,11 +1,13 @@
 //! Calls from filled stored bodies to ordinary checked codec implementations.
 
 use incan_lang::lang::stdlib::stored_value as slots;
-use incan_mir_plan_native::{CalleeKind, Operand, Place, PlanType, RvalueKind, SourceSpan, assign};
-use incan_semantics_core::body_ir::{ArgumentBinding, BodyIrModule, MethodTarget};
+use incan_mir_plan_native::{
+    CalleeKind, ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan, assign, is_carrier_index,
+};
+use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind};
 
-use crate::call_arguments::call_parameter_type;
+use crate::call_arguments::{CallFrame, call_parameter_type};
 use crate::callable_calls::lower_callable_result;
 use crate::calls::instantiated_external_call;
 use crate::classes::{frame_type, function_name};
@@ -13,11 +15,13 @@ use crate::closures::return_representation;
 use crate::explicit_arguments::reference_contract;
 use crate::frame::{Builder, dereferenced_place, place_type, read_place, temporary};
 use crate::layout_types::native_source_type;
-use crate::method_calls::{nominal_owner, owner_identity, owner_method_index};
+use crate::method_calls::{nominal_owner, owner_identity, selected_method_body};
+use crate::method_refusals::missing_loaf_callable;
 use crate::numerics::numeric_carrier;
 use crate::options::retain_carrier;
-use crate::owner_implementations::owner_method_implementation;
+use crate::owner_implementations::{SelectedImplementation, owner_implementation};
 use crate::stored_members::primitive_reflection_identity;
+use crate::stored_model::StoredCallback;
 use crate::traits::is_lazy_method_body;
 use crate::type_parameters::{instantiate, request_instance};
 
@@ -50,43 +54,34 @@ impl<'a> StoredDispatch<'a> {
         })
     }
 
-    /// Call the checked slot with the supplied typed field or payloads. Argument places are borrowed in place.
-    pub(super) fn call(
+    /// Fill one generated callback with its exact selected slot, type arguments, and operand loans.
+    pub(super) fn call_selected(
         &self,
         builder: &mut Builder,
-        member: &str,
-        types: &[IncanType],
+        callback: &StoredCallback<'_>,
         arguments: &[Place],
         span: &SourceSpan,
     ) -> Result<Place, String> {
-        let owner = owner_identity(self.module, &self.owner)?;
-        let slot = self.slot(&owner, member)?;
-        let target = MethodTarget {
-            name: member.into(),
-            canonical: Some(slot),
-            trait_arguments: Some(vec![self.error.clone()]),
-            type_args: types.to_vec(),
-            intrinsic_carrier: None,
-            operation: None,
-            loaf_trait: None,
-            native_trait_delegation: None,
-            binding: ArgumentBinding::UnresolvedPositional,
+        let member = callback.member;
+        let types = callback.arguments;
+        let target = select_stored_callback(
+            self.module,
+            &builder.program,
+            &builder.intrinsics,
+            &self.owner,
+            self.protocol,
+            &self.error,
+            member,
+            types,
+        )?;
+        let index = match target {
+            StoredCallbackTarget::Checked(index) => index,
+            StoredCallbackTarget::Linked(identity) => {
+                return self.call_linked(builder, member, &identity, arguments, types, span);
+            }
         };
-        let implementation = owner_method_implementation(self.module, &target, &self.owner)?;
-        if builder
-            .program
-            .body_indices
-            .candidates(&implementation.identity)
-            .is_empty()
-        {
-            return self.call_linked(builder, member, &implementation.identity, arguments, types, span);
-        }
-        let index = owner_method_index(self.module, &target, &self.owner, builder)?;
         let body = &self.module.bodies[index];
         let typed = if body.type_parameters.is_empty() {
-            if !types.is_empty() {
-                return Err("stored codec slot has no method type parameters".into());
-            }
             if is_lazy_method_body(self.module, body) {
                 request_instance(&mut builder.instances, body, Vec::new(), Vec::new(), false);
             }
@@ -105,11 +100,15 @@ impl<'a> StoredDispatch<'a> {
             &builder.intrinsics,
             "",
         )?;
+        let selected = CallFrame {
+            signature: &typed,
+            template: body,
+        };
         let parameters = typed
             .params
             .iter()
             .skip(1)
-            .map(|param| call_parameter_type(builder, &typed, param))
+            .map(|param| call_parameter_type(builder, selected, param))
             .collect::<Result<Vec<_>, _>>()?;
         let operands = self.operands(builder, member, native_receiver, &parameters, arguments, span)?;
         let result = return_representation(&typed, self.result_type(builder, &typed.return_type)?)?;
@@ -117,30 +116,6 @@ impl<'a> StoredDispatch<'a> {
         let callee = CalleeKind::Planned(function_name(self.module, &typed));
         lower_callable_result(builder, callee, operands, destination.clone(), result, span)?;
         Ok(destination)
-    }
-
-    /// Read the exact method slot of the checked trait adoption, independently of any alias at the use site.
-    fn slot(&self, owner: &CanonicalSymbolId, member: &str) -> Result<CanonicalSymbolId, String> {
-        let mut slots = self.module.trait_implementations.iter().filter(|entry| {
-            &entry.owner == owner
-                && entry.method.declaration_name == member
-                && entry.slot_arguments.as_slice() == std::slice::from_ref(&self.error)
-                && self.module.trait_declarations.iter().any(|declaration| {
-                    declaration.kind == SemanticSourceTargetKind::Trait
-                        && declaration.declaration_name == self.protocol
-                        && primitive_reflection_identity(declaration)
-                        && entry.method.origin == declaration.origin
-                        && entry.method.declaration_span.start >= declaration.declaration_span.start
-                        && entry.method.declaration_span.end <= declaration.declaration_span.end
-                })
-        });
-        let first = slots
-            .next()
-            .ok_or_else(|| format!("no checked {}.{member} implementation", self.protocol))?;
-        if slots.any(|other| other.method != first.method) {
-            return Err(format!("ambiguous checked {}.{member} implementation", self.protocol));
-        }
-        Ok(first.method.clone())
     }
 
     /// Invoke an already compiled ordinary method using the producer's retained parameters and result.
@@ -177,7 +152,7 @@ impl<'a> StoredDispatch<'a> {
                 .params
                 .iter()
                 .skip(1)
-                .map(|param| call_parameter_type(builder, frame, param))
+                .map(|param| call_parameter_type(builder, frame.into(), param))
                 .collect::<Result<Vec<_>, _>>()?,
             None => parameters
                 .iter()
@@ -220,23 +195,16 @@ impl<'a> StoredDispatch<'a> {
         }
         let mut operands = vec![stored_argument(builder, &self.receiver, &receiver, span)?];
         for (index, (argument, ty)) in arguments.iter().zip(parameters).enumerate() {
-            let operand = if index == 0
-                && matches!(
-                    member,
-                    slots::BEGIN_MODEL | slots::BEGIN_VARIANT | slots::FIELD | slots::MISSING | slots::TAKES_DEFAULT
-                )
-                && let PlanType::Model(owner, name) = ty
-            {
-                let reference_type = PlanType::ModelRef(*owner, name.clone());
-                let reference = stored_argument(builder, argument, &reference_type, span)?;
-                crate::builtin_calls::clone_model_reference(builder, reference, *owner, name, span)
-            } else if self.protocol == slots::WALKER
-                && let Some(view) = walker_view(builder, member, argument, ty, span)?
-            {
-                view
-            } else {
-                stored_argument(builder, argument, ty, span)
-                    .map_err(|detail| format!("{}.{member} input {}: {detail}", self.protocol, index + 1))?
+            let source = place_type(&builder.locals, argument);
+            let operand = match StoredInput::select(self.protocol, member, index, Some(&source), ty) {
+                StoredInput::MetadataCopy(owner, name) => {
+                    let reference_type = PlanType::ModelRef(owner, name.to_owned());
+                    let reference = stored_argument(builder, argument, &reference_type, span)?;
+                    crate::builtin_calls::clone_model_reference(builder, reference, owner, name, span)
+                }
+                StoredInput::WalkerView(view) => walker_view(builder, view, argument, &source, ty, span)?,
+                StoredInput::Slice | StoredInput::Direct => stored_argument(builder, argument, ty, span)
+                    .map_err(|detail| format!("{}.{member} input {}: {detail}", self.protocol, index + 1))?,
             };
             operands.push(operand);
         }
@@ -252,8 +220,175 @@ impl<'a> StoredDispatch<'a> {
             ty,
             &builder.file,
         )?;
-        native_type(builder, ty)
+        let result = native_type(builder, ty)?;
+        if matches!(result, PlanType::Enum(owner, _) if is_carrier_index(owner)) {
+            builder.keep_callback_carriers([ty.clone()]);
+        }
+        Ok(result)
     }
+}
+
+/// The same checked parameter decision supplies the native declaration and the emitted argument.
+pub(super) enum StoredInput<'a> {
+    MetadataCopy(i64, &'a str),
+    WalkerView(WalkerView),
+    Slice,
+    Direct,
+}
+
+impl<'a> StoredInput<'a> {
+    /// Select ABI adaptations once from the protocol role and the parameter's exact native storage.
+    pub(super) fn select(
+        protocol: &str,
+        member: &str,
+        index: usize,
+        source: Option<&PlanType>,
+        expected: &'a PlanType,
+    ) -> Self {
+        if index == 0
+            && matches!(
+                member,
+                slots::BEGIN_MODEL | slots::BEGIN_VARIANT | slots::FIELD | slots::MISSING | slots::TAKES_DEFAULT
+            )
+            && let PlanType::Model(owner, name) = expected
+        {
+            return Self::MetadataCopy(*owner, name);
+        }
+        if protocol == slots::WALKER
+            && source.is_some()
+            && matches!(
+                reference_contract(expected)
+                    .ok()
+                    .map_or_else(|| expected.clone(), |(referent, _)| referent),
+                PlanType::Model(..)
+            )
+        {
+            match member {
+                slots::STR => return Self::WalkerView(WalkerView::Text),
+                slots::BYTES => return Self::WalkerView(WalkerView::Bytes),
+                _ => {}
+            }
+        }
+        if matches!(expected, PlanType::SliceRef(_)) {
+            return Self::Slice;
+        }
+        Self::Direct
+    }
+}
+
+/// A checked Walker scalar may borrow a text or byte iterator over its stored carrier.
+#[derive(Clone, Copy)]
+pub(super) enum WalkerView {
+    Text,
+    Bytes,
+}
+
+impl WalkerView {
+    /// Select the iterator ABI from the exact declared Walker parameter, including a borrowed iterator parameter.
+    pub(super) fn iteration(self, expected: &PlanType, span: &SourceSpan) -> ExternalFunction {
+        let return_type = reference_contract(expected)
+            .ok()
+            .map_or_else(|| expected.clone(), |(referent, _)| referent);
+        let (path, type_arguments, slice) = match self {
+            Self::Text => ("str::chars", Vec::new(), PlanType::StrRef),
+            Self::Bytes => ("[]::iter", vec![PlanType::U8], PlanType::SliceRef(vec![PlanType::U8])),
+        };
+        ExternalFunction {
+            path: path.into(),
+            type_arguments,
+            parameters: vec![slice],
+            return_type,
+            span: span.clone(),
+        }
+    }
+
+    /// Declare the view used to lend live or baked scalar storage to the iterator.
+    pub(super) fn slice(self, source: &PlanType, span: &SourceSpan) -> Result<Option<ExternalFunction>, String> {
+        match (self, source) {
+            (Self::Text, PlanType::String | PlanType::StringRef) => {
+                Ok(Some(crate::operand_borrows::string_slice_declaration(span)))
+            }
+            (Self::Text, PlanType::StrRef) => Ok(None),
+            (Self::Text, PlanType::FrozenStr) => {
+                Ok(Some(crate::operand_borrows::frozen_string_slice_declaration(span)))
+            }
+            (Self::Bytes, PlanType::FrozenBytes) => {
+                Ok(Some(crate::frozen_list_equality::frozen_bytes_view_declaration(span)))
+            }
+            (Self::Bytes, ty) if crate::lists::list_shape(ty) == Some((incan_mir_plan_native::ListLeaf::U8, 1)) => {
+                let reference = PlanType::ListRef(incan_mir_plan_native::ListLeaf::U8, 1);
+                crate::operand_borrows::list_slice_declaration(reference, &[PlanType::U8], false, span).map(Some)
+            }
+            _ => Err("invalid stored scalar view carrier".into()),
+        }
+    }
+}
+
+/// The exact executable request a generated callback is permitted to make.
+pub(super) enum StoredCallbackTarget {
+    Checked(usize),
+    Linked(CanonicalSymbolId),
+}
+
+/// Select the same checked callback executable before admitting a request or emitting a call.
+pub(super) fn select_stored_callback(
+    module: &BodyIrModule,
+    program: &crate::program_context::ProgramContext,
+    intrinsics: &[incan_mir_plan_native::EnumDeclaration],
+    receiver: &PlanType,
+    protocol: &str,
+    error: &IncanType,
+    member: &str,
+    types: &[IncanType],
+) -> Result<StoredCallbackTarget, String> {
+    let implementation = stored_adoption(module, receiver, protocol, error, member)?;
+    if program.body_indices.candidates(&implementation.identity).is_empty() {
+        if !types.is_empty() {
+            return Err("stored codec generic methods need a checked body".into());
+        }
+        return Ok(StoredCallbackTarget::Linked(implementation.identity));
+    }
+    let position = selected_method_body(module, program, &implementation, receiver, intrinsics)?.ok_or_else(|| {
+        missing_loaf_callable(program, &implementation.identity).unwrap_or_else(|| {
+            format!("cannot execute method `{member}`: no executable body matches its checked receiver")
+        })
+    })?;
+    if module.bodies[position].type_parameters.len() != types.len() {
+        return Err(format!("stored callback `{member}` has a different checked type arity"));
+    }
+    Ok(StoredCallbackTarget::Checked(position))
+}
+
+/// Find the exact adopted trait slot and preserve the original implementation identity.
+fn stored_adoption(
+    module: &BodyIrModule,
+    receiver: &PlanType,
+    protocol: &str,
+    error: &IncanType,
+    member: &str,
+) -> Result<SelectedImplementation, String> {
+    let owner = owner_identity(module, receiver)?;
+    let arguments = std::slice::from_ref(error);
+    let mut slots = module.trait_implementations.iter().filter(|entry| {
+        entry.owner == owner
+            && entry.method.declaration_name == member
+            && entry.slot_arguments.as_slice() == arguments
+            && module.trait_declarations.iter().any(|declaration| {
+                declaration.kind == SemanticSourceTargetKind::Trait
+                    && declaration.declaration_name == protocol
+                    && primitive_reflection_identity(declaration)
+                    && entry.method.origin == declaration.origin
+                    && entry.method.declaration_span.start >= declaration.declaration_span.start
+                    && entry.method.declaration_span.end <= declaration.declaration_span.end
+            })
+    });
+    let first = slots
+        .next()
+        .ok_or_else(|| format!("no checked {protocol}.{member} implementation"))?;
+    if slots.any(|other| other.method != first.method) {
+        return Err(format!("ambiguous checked {protocol}.{member} implementation"));
+    }
+    owner_implementation(module, Some(&first.method), Some(member), Some(arguments), receiver)
 }
 
 /// Read a checked concrete type from the same layout inventory as ordinary receiver lowering.
@@ -273,43 +408,22 @@ pub(super) fn native_type(builder: &Builder, ty: &IncanType) -> Result<PlanType,
 /// The source place remains live throughout the callback.
 fn walker_view(
     builder: &mut Builder,
-    member: &str,
+    selected: WalkerView,
     source: &Place,
+    source_type: &PlanType,
     expected: &PlanType,
     span: &SourceSpan,
-) -> Result<Option<Operand>, String> {
-    let source_type = place_type(&builder.locals, source);
-    let view_type = reference_contract(expected).map_or_else(|_| expected.clone(), |(referent, _)| referent);
-    if !matches!(view_type, PlanType::Model(..)) {
-        return Ok(None);
-    }
-    let (path, type_arguments, slice_type, view) = match member {
-        slots::STR => (
-            "str::chars",
-            Vec::new(),
-            PlanType::StrRef,
-            walker_text_slice(builder, source, &source_type, span)?,
-        ),
-        slots::BYTES => (
-            "[]::iter",
-            vec![PlanType::U8],
-            PlanType::SliceRef(vec![PlanType::U8]),
-            crate::frozen_list_equality::bytes_view(builder, source.clone(), &source_type, span)?,
-        ),
-        _ => return Ok(None),
+) -> Result<Operand, String> {
+    let declaration = selected.iteration(expected, span);
+    let slice = match selected {
+        WalkerView::Text => walker_text_slice(builder, source, source_type, span)?,
+        WalkerView::Bytes => crate::frozen_list_equality::bytes_view(builder, source.clone(), source_type, span)?,
     };
-    let view_place = temporary(builder, view_type.clone(), span);
-    instantiated_external_call(
-        builder,
-        path,
-        type_arguments,
-        vec![slice_type],
-        view_type,
-        vec![view],
-        view_place.clone(),
-        span,
-    )?;
-    stored_argument(builder, &view_place, expected, span).map(Some)
+    let view = temporary(builder, declaration.return_type.clone(), span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, vec![slice], view.clone(), span)?;
+    stored_argument(builder, &view, expected, span)
 }
 
 /// Lend the same native text slice from an owned string or a baked frozen wrapper without allocating.
@@ -319,29 +433,20 @@ fn walker_text_slice(
     source_type: &PlanType,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    match source_type {
-        PlanType::String | PlanType::StringRef => {
-            let reference = stored_argument(builder, source, &PlanType::StringRef, span)?;
-            Ok(crate::operand_borrows::string_reference_slice(builder, reference, span))
-        }
-        PlanType::StrRef => Ok(read_place(source.clone(), false, span)),
-        PlanType::FrozenStr => {
-            let reference_type = PlanType::ScalarRef(vec![PlanType::FrozenStr]);
-            let reference = stored_argument(builder, source, &reference_type, span)?;
-            let view = temporary(builder, PlanType::StrRef, span);
-            instantiated_external_call(
-                builder,
-                "incan_std_primitives::frozen::FrozenStr::as_str",
-                Vec::new(),
-                vec![reference_type],
-                PlanType::StrRef,
-                vec![reference],
-                view.clone(),
-                span,
-            )?;
-            Ok(read_place(view, false, span))
-        }
-        _ => Err("invalid stored text view carrier".into()),
+    let Some(declaration) = WalkerView::Text.slice(source_type, span)? else {
+        return Ok(read_place(source.clone(), false, span));
+    };
+    let reference = stored_argument(builder, source, &declaration.parameters[0], span)?;
+    if *source_type == PlanType::FrozenStr {
+        let view = temporary(builder, declaration.return_type.clone(), span);
+        builder
+            .claim_declared(declaration, span)?
+            .emit_result(builder, vec![reference], view.clone(), span)?;
+        Ok(read_place(view, false, span))
+    } else {
+        Ok(crate::operand_borrows::string_reference_slice(
+            builder, reference, span,
+        )?)
     }
 }
 

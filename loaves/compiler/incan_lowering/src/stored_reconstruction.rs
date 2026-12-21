@@ -1,14 +1,14 @@
 //! Fill a reached reconstruction through the selected source's typed slots.
 
 use incan_lang::lang::magic_methods::{self, MagicMethodId};
-use incan_lang::lang::stdlib::stored_value as slots;
+use incan_lang::lang::stdlib::{self, stored_value as slots};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::{Constant, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind, assign};
 use incan_semantics_core::body_ir::{
     ArgumentElement, BinOp, BodyIrModule, Constant as SourceConstant, NamedCallableTarget, NewtypePredicate,
     NominalDeclaration, Place as SourcePlace, TypedNumericConstant,
 };
-use incan_semantics_core::{IncanType, SemanticSourceTargetKind, generic};
+use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin, generic};
 
 use crate::callable_calls::checked_type_arguments;
 use crate::calls::instantiated_external_call;
@@ -23,11 +23,25 @@ use crate::options::{
 use crate::plan_indices::{plan_index, table_position};
 use crate::stored_dispatch::{StoredDispatch, native_type};
 use crate::stored_members::{
-    closed_receiver, emit_shape, frozen_spelling, primitive_reflection_identity, selected_shape,
-    selects_generated_member, shape_carrier, union_members,
+    closed_receiver, emit_shape, frozen_spelling, selected_shape, selects_generated_member, shape_carrier,
+    union_members,
 };
-use crate::stored_types::{result_variants, stored_variant_payload};
+use crate::stored_model::{
+    RestoreCompletion, RestoreField, StoredCallback, StoredEnumeration, StoredField, StoredModel,
+};
+use crate::stored_operation::{StoredOperation, invalid_value, malformed_value, metadata_comparison, union_member};
+use crate::stored_scalar::StoredScalar;
+use crate::stored_sequence::{StoredOptional, StoredSequenceKind};
 use crate::stored_walking::{argument_place, frozen_item, metadata_field, sequence_kind};
+
+/// Identify the primitive Loaf's checked associated reconstruction slot.
+fn is_stored_reconstruction(identity: &CanonicalSymbolId) -> bool {
+    identity.kind == SemanticSourceTargetKind::Method
+        && identity.declaration_name == magic_methods::as_str(MagicMethodId::Reconstruct)
+        && matches!(&identity.origin, SymbolOrigin::Package { library, module_path }
+            if library == stdlib::STDLIB_PRIMITIVES_LOAF
+                && module_path.as_slice() == stdlib::PRIMITIVE_REFLECTION_MODULE)
+}
 
 /// Resolve the closed receiver and preserve written reconstructions before filling a source-owned slot.
 pub(super) fn lower_stored_reconstruction(
@@ -39,11 +53,11 @@ pub(super) fn lower_stored_reconstruction(
     span: &SourceSpan,
 ) -> Result<bool, String> {
     let member = magic_methods::as_str(MagicMethodId::Reconstruct);
-    let Some(identity) = target.canonical.as_ref().filter(|identity| {
-        identity.kind == SemanticSourceTargetKind::Method
-            && identity.declaration_name == member
-            && primitive_reflection_identity(identity)
-    }) else {
+    let Some(identity) = target
+        .canonical
+        .as_ref()
+        .filter(|identity| is_stored_reconstruction(identity))
+    else {
         return Ok(false);
     };
     let Some(receiver) = &target.receiver_type else {
@@ -101,55 +115,55 @@ struct Restore<'a> {
 impl Restore<'_> {
     /// Select the reconstruction protocol by the declared type's checked carrier.
     fn value(&mut self, builder: &mut Builder, declared: &IncanType, owner: &PlanType) -> Result<Place, String> {
-        match owner {
-            PlanType::Model(index, _) => {
-                let nomination = builder.nominals()[table_position(*index)].clone();
-                if nomination.canonical.kind == SemanticSourceTargetKind::Newtype {
-                    let inner = nomination
-                        .field_types
-                        .first()
-                        .ok_or("stored newtype has no underlying type")?;
-                    let inner_native = native_type(builder, inner)?;
-                    let predicates = nomination.newtype_predicates.as_deref().ok_or_else(|| {
-                        let member = magic_methods::as_str(MagicMethodId::Reconstruct);
-                        format!("Newtype '{}' needs a checked or written '{member}'", nomination.name)
-                    })?;
-                    let field = self.value(builder, inner, &inner_native)?;
-                    self.validate_newtype(builder, &nomination.name, predicates, &field, &inner_native)?;
-                    self.construct(
-                        builder,
-                        owner.clone(),
-                        RvalueKind::Model(*index, vec![read_place(field, true, self.span)]),
-                    )
-                } else {
-                    self.model(builder, declared, *index, owner.clone(), &nomination)
-                }
+        match StoredOperation::select(&builder.program, declared, owner) {
+            StoredOperation::Newtype(index) => {
+                let program = builder.program.clone();
+                let nomination = &program.nominals[table_position(index)];
+                let inner = nomination
+                    .field_types
+                    .first()
+                    .ok_or("stored newtype has no underlying type")?;
+                let inner_native = native_type(builder, inner)?;
+                let predicates = nomination.newtype_predicates.as_deref().ok_or_else(|| {
+                    let member = magic_methods::as_str(MagicMethodId::Reconstruct);
+                    format!("Newtype '{}' needs a checked or written '{member}'", nomination.name)
+                })?;
+                let field = self.value(builder, inner, &inner_native)?;
+                self.validate_newtype(builder, &nomination.name, predicates, &field, &inner_native)?;
+                self.construct(
+                    builder,
+                    owner.clone(),
+                    RvalueKind::Model(index, vec![read_place(field, true, self.span)]),
+                )
             }
-            PlanType::Enum(index, _) if declared.is_union() => self.union(builder, declared, *index, owner.clone()),
-            PlanType::Enum(index, _)
-                if table_position(*index) < builder.enums().len() || result_variants(declared).is_some() =>
-            {
-                self.enumeration(builder, declared, *index, owner.clone())
+            StoredOperation::Model(index) => {
+                let program = builder.program.clone();
+                self.model(
+                    builder,
+                    declared,
+                    index,
+                    owner.clone(),
+                    &program.nominals[table_position(index)],
+                )
             }
-            PlanType::Enum(..)
-                if matches!(declared, IncanType::Generic { base, .. }
-                    if collections::from_str(base) == Some(CollectionTypeId::Option)) =>
-            {
-                let IncanType::Generic { args, .. } = declared else {
-                    return Err("stored optional type lost its checked element".into());
-                };
-                let result = self.dispatch.call(builder, slots::SOME, args, &[], self.span)?;
+            StoredOperation::Union(index) => self.union(builder, declared, index, owner.clone()),
+            StoredOperation::Enumeration(index) => self.enumeration(builder, declared, index, owner.clone()),
+            StoredOperation::Optional => {
+                let selected = StoredOptional::select(declared)?;
+                let result = self
+                    .dispatch
+                    .call_selected(builder, &selected.present, &[], self.span)?;
                 self.require_success(builder, result)
             }
-            PlanType::List(leaf, depth)
-                if matches!(declared, IncanType::Generic { base, .. }
-                    if collections::from_str(base) == Some(CollectionTypeId::List)) =>
-            {
+            StoredOperation::List if let PlanType::List(leaf, depth) = owner => {
                 self.list(builder, declared, leaf, *depth, owner.clone())
             }
-            PlanType::Tuple(_) => self.tuple(builder, declared, owner.clone()),
-            PlanType::Set(..) | PlanType::Dict(..) => self.hashed(builder, declared, owner.clone()),
-            _ => self.scalar(builder, declared, owner),
+            StoredOperation::Tuple => self.tuple(builder, declared, owner.clone()),
+            StoredOperation::Hashed => self.hashed(builder, declared, owner.clone()),
+            StoredOperation::Frozen | StoredOperation::List => {
+                Err(format!("stored reconstruction is unavailable for {declared}"))
+            }
+            StoredOperation::Scalar => self.scalar(builder, declared, owner),
         }
     }
 
@@ -197,7 +211,7 @@ impl Restore<'_> {
             builder,
             &format!("restored {name} violates constraint {description}"),
             self.span,
-        );
+        )?;
         let error = temporary(builder, PlanType::ValidationError, self.span);
         instantiated_external_call(
             builder,
@@ -210,7 +224,9 @@ impl Restore<'_> {
             self.span,
         )?;
         builder.owned.push(error.local);
-        let failure = self.dispatch.call(builder, slots::INVALID, &[], &[error], self.span)?;
+        let failure = self
+            .dispatch
+            .call_selected(builder, &invalid_value(), &[error], self.span)?;
         self.complete_error(builder, read_place(failure, true, self.span));
         builder.owned = owners;
         builder.select(valid);
@@ -227,11 +243,12 @@ impl Restore<'_> {
         nomination: &NominalDeclaration,
     ) -> Result<Place, String> {
         let data = selected_shape(self.dispatch.module, builder, declared)?;
+        let model = StoredModel::new(data, nomination);
         let shape = self.shape(builder, declared)?;
         let fields = metadata_field(builder, &shape, "fields", self.span)?;
         let begin = self
             .dispatch
-            .call(builder, slots::BEGIN_MODEL, &[], &[shape], self.span)?;
+            .call_selected(builder, &model.begin, &[shape], self.span)?;
         self.require_success(builder, begin)?;
         let collected = temporary(builder, PlanType::Bool, self.span);
         builder.emit(assign(
@@ -240,24 +257,24 @@ impl Restore<'_> {
             self.span,
         ));
         let mut values = vec![None; nomination.field_types.len()];
-        for (index, metadata) in data.root.fields.iter().enumerate() {
-            let slot = table_position(metadata.position);
-            let info = frozen_item(builder, &fields, plan_index(index), self.span)?;
-            let ty = &nomination.field_types[slot];
-            let value = self.field(builder, ty, info, &collected, Some((nomination, slot)))?;
-            values[slot] = Some(value);
+        for field in model.fields() {
+            let field = field?;
+            let info = frozen_item(builder, &fields, field.metadata_index, self.span)?;
+            let restoration = field.restoration(Some(nomination));
+            let value = self.field(builder, &field, info, &collected, &restoration)?;
+            values[table_position(field.position)] = Some(value);
         }
-        let end = self.dispatch.call(builder, slots::END_MODEL, &[], &[], self.span)?;
+        let end = self.dispatch.call_selected(builder, &model.end, &[], self.span)?;
         self.require_success(builder, end)?;
-        self.require_complete(builder, collected)?;
+        self.require_complete(builder, collected, &model.completion())?;
         let mut fields = Vec::with_capacity(values.len());
         for value in values {
             let value = value.ok_or("stored model field is missing from its checked shape")?;
             fields.push(self.take_payload(builder, value, 1)?);
         }
         let instance = self.construct(builder, native, RvalueKind::Model(owner, fields))?;
-        if let Some(contract) = &nomination.validated_constructor {
-            self.validate(builder, owner, &contract.validator, &instance)?;
+        if let Some((validator, rejection)) = model.validation() {
+            self.validate(builder, owner, validator, &rejection, &instance)?;
         }
         Ok(instance)
     }
@@ -271,17 +288,20 @@ impl Restore<'_> {
         native: PlanType,
     ) -> Result<Place, String> {
         let data = selected_shape(self.dispatch.module, builder, declared)?;
+        let program = builder.program.clone();
+        let enumeration = StoredEnumeration::new(data, declared, &program.enums, owner);
         let shape = self.shape(builder, declared)?;
         let variants = metadata_field(builder, &shape, "variants", self.span)?;
         let begin = self
             .dispatch
-            .call(builder, slots::BEGIN_VARIANT, &[], &[shape], self.span)?;
+            .call_selected(builder, &enumeration.begin, &[shape], self.span)?;
         let selected = self.require_success(builder, begin)?;
         let selected_id = metadata_field(builder, &selected, "identity", self.span)?;
         let destination = temporary(builder, native, self.span);
         let done = builder.new_block(self.span);
-        for (index, variant) in data.root.variants.iter().enumerate() {
-            let info = frozen_item(builder, &variants, plan_index(index), self.span)?;
+        for variant in enumeration.variants() {
+            let variant = variant?;
+            let info = frozen_item(builder, &variants, variant.metadata_index, self.span)?;
             let identity = metadata_field(builder, &info, "identity", self.span)?;
             let matches = self.metadata_matches(builder, &selected_id, &identity, PlanType::FrozenBytes)?;
             let next = builder.new_block(self.span);
@@ -293,27 +313,33 @@ impl Restore<'_> {
             let owners = builder.owned.clone();
             builder.select(found);
             let fields = metadata_field(builder, &info, "fields", self.span)?;
-            let (variant_slot, payload_types) =
-                stored_variant_payload(declared, builder.enums(), owner, &variant.name)?;
             let collected = temporary(builder, PlanType::Bool, self.span);
             builder.emit(assign(
                 collected.clone(),
                 RvalueKind::Use(literal(Constant::Bool(false), self.span)),
                 self.span,
             ));
-            let mut payloads = Vec::with_capacity(payload_types.len());
-            for (position, ty) in payload_types.iter().enumerate() {
-                let info = frozen_item(builder, &fields, plan_index(position), self.span)?;
-                payloads.push(self.field(builder, ty, info, &collected, None)?);
+            let mut payloads = Vec::new();
+            for field in variant.fields() {
+                let info = frozen_item(builder, &fields, field.metadata_index, self.span)?;
+                let restoration = field.restoration(None);
+                payloads.push(self.field(builder, &field, info, &collected, &restoration)?);
             }
-            let end = self.dispatch.call(builder, slots::END_VARIANT, &[], &[], self.span)?;
+            let end = self.dispatch.call_selected(builder, &enumeration.end, &[], self.span)?;
             self.require_success(builder, end)?;
-            self.require_complete(builder, collected)?;
+            self.require_complete(builder, collected, &RestoreCompletion::new())?;
             let payloads = payloads
                 .into_iter()
                 .map(|value| self.take_payload(builder, value, 1))
                 .collect::<Result<Vec<_>, _>>()?;
-            assign_carrier(builder, destination.clone(), owner, variant_slot, payloads, self.span);
+            assign_carrier(
+                builder,
+                destination.clone(),
+                owner,
+                variant.position,
+                payloads,
+                self.span,
+            );
             builder.finish(TerminatorKind::Goto(done), self.span);
             builder.owned = owners;
             builder.select(next);
@@ -332,11 +358,18 @@ impl Restore<'_> {
         owner: i64,
         native: PlanType,
     ) -> Result<Place, String> {
-        let selected = self.dispatch.call(builder, slots::MEMBER, &[], &[], self.span)?;
+        let selected = self.dispatch.call_selected(builder, &union_member(), &[], self.span)?;
         let selected = self.require_success(builder, selected)?;
         let destination = temporary(builder, native, self.span);
         let done = builder.new_block(self.span);
-        for member in union_members(self.dispatch.module, builder, declared, owner)? {
+        for member in union_members(
+            self.dispatch.module,
+            &builder.program,
+            &builder.unions,
+            &builder.intrinsics,
+            declared,
+            owner,
+        )? {
             let spelling = frozen_spelling(builder, member.spelling, self.span);
             let matches = self.metadata_matches(builder, &selected, &spelling, PlanType::FrozenStr)?;
             let found = builder.new_block(self.span);
@@ -370,18 +403,14 @@ impl Restore<'_> {
     fn field(
         &mut self,
         builder: &mut Builder,
-        ty: &IncanType,
+        field: &StoredField<'_>,
         info: Place,
         collected: &Place,
-        default: Option<(&NominalDeclaration, usize)>,
+        restoration: &RestoreField<'_>,
     ) -> Result<Place, String> {
-        let decoded = self.dispatch.call(
-            builder,
-            slots::FIELD,
-            std::slice::from_ref(ty),
-            &[info.clone()],
-            self.span,
-        )?;
+        let decoded = self
+            .dispatch
+            .call_selected(builder, &field.callback, &[info.clone()], self.span)?;
         let success = builder.new_block(self.span);
         let failure = builder.new_block(self.span);
         let done = builder.new_block(self.span);
@@ -394,7 +423,15 @@ impl Restore<'_> {
 
         builder.select(failure);
         let error = self.take_payload(builder, decoded.clone(), 1)?;
-        self.field_error(builder, error, collected, &value, option_owner, done)?;
+        self.field_error(
+            builder,
+            error,
+            collected,
+            &value,
+            option_owner,
+            done,
+            &restoration.collect,
+        )?;
 
         builder.owned = owners;
         builder.select(success);
@@ -408,7 +445,16 @@ impl Restore<'_> {
         builder.finish(TerminatorKind::Goto(done), self.span);
         builder.select(absent);
         drop_owned(builder, value.local, self.span);
-        self.absent(builder, ty, info, collected, &value, option_owner, default, done)?;
+        self.absent(
+            builder,
+            field.declared,
+            info,
+            collected,
+            &value,
+            option_owner,
+            restoration,
+            done,
+        )?;
         builder.select(done);
         if !builder.owned.contains(&value.local) {
             builder.owned.push(value.local);
@@ -426,28 +472,20 @@ impl Restore<'_> {
         collected: &Place,
         value: &Place,
         option: i64,
-        default: Option<(&NominalDeclaration, usize)>,
+        restoration: &RestoreField<'_>,
         done: i64,
     ) -> Result<(), String> {
         let stored = native_type(builder, ty)?;
-        if matches!(ty, IncanType::Generic { base, .. }
-            if collections::from_str(base) == Some(CollectionTypeId::Option))
-        {
+        let Some(missing_callback) = &restoration.missing else {
             let empty = none_operand(builder, &stored, self.span)?;
             assign_carrier(builder, value.clone(), option, 1, vec![empty], self.span);
             builder.finish(TerminatorKind::Goto(done), self.span);
             return Ok(());
-        }
-        if let Some((declaration, slot)) = default
-            && let Some(frame) = declaration.field_default_body.as_deref()
-            && matches!(
-                frame.params.get(slot).map(|param| &param.default),
-                Some(incan_semantics_core::body_ir::CallableParamDefault::Source(_))
-            )
-        {
+        };
+        if let Some(default) = &restoration.fallback {
             let allowed = self
                 .dispatch
-                .call(builder, slots::TAKES_DEFAULT, &[], &[info.clone()], self.span)?;
+                .call_selected(builder, &default.callback, &[info.clone()], self.span)?;
             let fallback = builder.new_block(self.span);
             let missing = builder.new_block(self.span);
             builder.finish(
@@ -456,13 +494,23 @@ impl Restore<'_> {
             );
             let owners = builder.owned.clone();
             builder.select(fallback);
-            let default = evaluate_default(self.dispatch.module, builder, frame, slot, &stored, self.span, true)?;
+            let default = evaluate_default(
+                self.dispatch.module,
+                builder,
+                default.frame,
+                default.position,
+                &stored,
+                self.span,
+                true,
+            )?;
             assign_carrier(builder, value.clone(), option, 1, vec![default], self.span);
             builder.finish(TerminatorKind::Goto(done), self.span);
             builder.owned = owners;
             builder.select(missing);
         }
-        let error = self.dispatch.call(builder, slots::MISSING, &[], &[info], self.span)?;
+        let error = self
+            .dispatch
+            .call_selected(builder, missing_callback, &[info], self.span)?;
         self.field_error(
             builder,
             read_place(error, true, self.span),
@@ -470,6 +518,7 @@ impl Restore<'_> {
             value,
             option,
             done,
+            &restoration.collect,
         )
     }
 
@@ -482,11 +531,12 @@ impl Restore<'_> {
         value: &Place,
         option: i64,
         done: i64,
+        collect: &StoredCallback<'_>,
     ) -> Result<(), String> {
         let error_ty = crate::frame::value_type(builder, &error)?;
         let error_place = temporary(builder, error_ty, self.span);
         replace_owned_destination(builder, error_place.clone(), RvalueKind::Use(error), self.span);
-        let should_collect = self.dispatch.call(builder, slots::COLLECTS, &[], &[], self.span)?;
+        let should_collect = self.dispatch.call_selected(builder, collect, &[], self.span)?;
         let stop = builder.new_block(self.span);
         let next = builder.new_block(self.span);
         builder.finish(
@@ -510,7 +560,12 @@ impl Restore<'_> {
     }
 
     /// The caller can construct the model only on the edge where every field became available.
-    fn require_complete(&mut self, builder: &mut Builder, collected: Place) -> Result<(), String> {
+    fn require_complete(
+        &mut self,
+        builder: &mut Builder,
+        collected: Place,
+        completion: &RestoreCompletion<'_>,
+    ) -> Result<(), String> {
         let complete = builder.new_block(self.span);
         let incomplete = builder.new_block(self.span);
         builder.finish(
@@ -519,7 +574,9 @@ impl Restore<'_> {
         );
         let owners = builder.owned.clone();
         builder.select(incomplete);
-        let errors = self.dispatch.call(builder, slots::COLLECTED, &[], &[], self.span)?;
+        let errors = self
+            .dispatch
+            .call_selected(builder, &completion.collected, &[], self.span)?;
         let reports = builder.new_block(self.span);
         let missing = builder.new_block(self.span);
         let condition = variant_condition(builder, &errors, 1, self.span);
@@ -529,7 +586,11 @@ impl Restore<'_> {
         self.complete_error(builder, error);
         builder.owned = owners.clone();
         builder.select(missing);
-        self.malformed(builder, "source could not report its collected field failures")?;
+        self.selected_malformed(
+            builder,
+            &completion.malformed,
+            "source could not report its collected field failures",
+        )?;
         builder.owned = owners;
         builder.select(complete);
         Ok(())
@@ -540,7 +601,8 @@ impl Restore<'_> {
         &mut self,
         builder: &mut Builder,
         owner: i64,
-        validator: &incan_semantics_core::CanonicalSymbolId,
+        validator: &CanonicalSymbolId,
+        rejection: &StoredCallback<'_>,
         instance: &Place,
     ) -> Result<(), String> {
         let validation = crate::validated_constructors::call_stored_validator(
@@ -563,7 +625,7 @@ impl Restore<'_> {
         replace_owned_destination(builder, error_place.clone(), RvalueKind::Use(error), self.span);
         let invalid = self
             .dispatch
-            .call(builder, slots::INVALID, &[], &[error_place], self.span)?;
+            .call_selected(builder, rejection, &[error_place], self.span)?;
         self.complete_error(builder, read_place(invalid, true, self.span));
         builder.owned = owners;
         builder.select(valid);
@@ -583,27 +645,23 @@ impl Restore<'_> {
         let IncanType::Generic { args, .. } = declared else {
             return Err("stored list has no checked element type".into());
         };
-        let [element_type] = args.as_slice() else {
-            return Err("stored list has invalid type arity".into());
-        };
-        self.begin_sequence(builder, "List")?;
-        let body = temporary(builder, native.clone(), self.span);
-        crate::builtins::list_call(
+        let kind = StoredSequenceKind::List;
+        let element = kind.entry(args)?;
+        self.begin_sequence(builder, kind)?;
+        let body = temporary(builder, native, self.span);
+        crate::builtins::emit_list_declaration(
             builder,
-            "empty_list",
-            crate::lists::list_element(leaf, depth),
-            Vec::new(),
-            native,
+            crate::stored_collection_abi::restore_list_start(leaf, depth, self.span),
             Vec::new(),
             body.clone(),
             self.span,
-        );
+        )?;
         let read = builder.new_block(self.span);
         let append = builder.new_block(self.span);
         let end = builder.new_block(self.span);
         builder.finish(TerminatorKind::Goto(read), self.span);
         builder.select(read);
-        let item = self.read_element(builder, element_type)?;
+        let item = self.read_element(builder, &element)?;
         let condition = variant_condition(builder, &item, 1, self.span);
         builder.finish(TerminatorKind::SwitchBool(condition, end, append), self.span);
         let owners = builder.owned.clone();
@@ -614,27 +672,19 @@ impl Restore<'_> {
         builder.owned = owners;
         builder.select(end);
         drop_owned(builder, item.local, self.span);
-        self.end_sequence(builder)?;
+        self.end_sequence(builder, kind)?;
         Ok(body)
     }
 
     /// Populate the requested hashed collection directly from typed source reads.
     fn hashed(&mut self, builder: &mut Builder, declared: &IncanType, native: PlanType) -> Result<Place, String> {
-        let IncanType::Generic { args, .. } = declared else {
+        let IncanType::Generic { base, args } = declared else {
             return Err("stored hashed collection has no checked arguments".into());
         };
-        let (reader, end) = match args.as_slice() {
-            [_] => {
-                self.begin_sequence(builder, "Set")?;
-                (slots::ELEMENT, slots::END_SEQUENCE)
-            }
-            [_, _] => {
-                let begin = self.dispatch.call(builder, slots::BEGIN_DICT, &[], &[], self.span)?;
-                self.require_success(builder, begin)?;
-                (slots::ENTRY, slots::END_DICT)
-            }
-            _ => return Err("stored hashed collection has invalid arity".into()),
-        };
+        let id = collections::from_str(base).ok_or("stored hashed collection lost its checked kind")?;
+        let kind = StoredSequenceKind::collection(id)?;
+        let entry = kind.entry(args)?;
+        self.begin_sequence(builder, kind)?;
         let destination = temporary(builder, native, self.span);
         let output = crate::collections::begin_collection(builder, &destination, self.span)?;
         let read = builder.new_block(self.span);
@@ -642,7 +692,7 @@ impl Restore<'_> {
         let done = builder.new_block(self.span);
         builder.finish(TerminatorKind::Goto(read), self.span);
         builder.select(read);
-        let value = self.dispatch.call(builder, reader, args, &[], self.span)?;
+        let value = self.dispatch.call_selected(builder, &entry, &[], self.span)?;
         let item = self.require_success(builder, value)?;
         let condition = variant_condition(builder, &item, 1, self.span);
         builder.finish(TerminatorKind::SwitchBool(condition, done, insert), self.span);
@@ -666,8 +716,7 @@ impl Restore<'_> {
         builder.owned = owners;
         builder.select(done);
         drop_owned(builder, item.local, self.span);
-        let end = self.dispatch.call(builder, end, &[], &[], self.span)?;
-        self.require_success(builder, end)?;
+        self.end_sequence(builder, kind)?;
         Ok(output)
     }
 
@@ -676,10 +725,11 @@ impl Restore<'_> {
         let IncanType::Tuple(types) = declared else {
             return Err("stored tuple has no checked element types".into());
         };
-        self.begin_sequence(builder, "Tuple")?;
+        let kind = StoredSequenceKind::Tuple;
+        self.begin_sequence(builder, kind)?;
         let mut elements = Vec::with_capacity(types.len());
         for ty in types {
-            let item = self.read_element(builder, ty)?;
+            let item = self.read_element(builder, &StoredSequenceKind::tuple_element(ty))?;
             let present = builder.new_block(self.span);
             let short = builder.new_block(self.span);
             let condition = variant_condition(builder, &item, 1, self.span);
@@ -696,61 +746,46 @@ impl Restore<'_> {
             replace_owned_destination(builder, destination.clone(), RvalueKind::Use(value), self.span);
             elements.push(read_place(destination, true, self.span));
         }
-        self.end_sequence(builder)?;
+        self.end_sequence(builder, kind)?;
         self.construct(builder, native, RvalueKind::Tuple(elements))
     }
 
     /// Begin the library-owned sequence and pass through any structural failure.
-    fn begin_sequence(&mut self, builder: &mut Builder, kind: &str) -> Result<(), String> {
-        let kind = sequence_kind(builder, kind, self.span)?;
-        let begin = self
-            .dispatch
-            .call(builder, slots::BEGIN_SEQUENCE, &[], &[kind], self.span)?;
+    fn begin_sequence(&mut self, builder: &mut Builder, kind: StoredSequenceKind) -> Result<(), String> {
+        let callback = kind.begin();
+        let begin = if kind == StoredSequenceKind::Dict {
+            self.dispatch.call_selected(builder, &callback, &[], self.span)?
+        } else {
+            let tag = sequence_kind(builder, kind.tag(), self.span)?;
+            self.dispatch.call_selected(builder, &callback, &[tag], self.span)?
+        };
         self.require_success(builder, begin)?;
         Ok(())
     }
 
     /// Read the next element at its full type, preserving an absent end marker separately from errors.
-    fn read_element(&mut self, builder: &mut Builder, ty: &IncanType) -> Result<Place, String> {
-        let item = self
-            .dispatch
-            .call(builder, slots::ELEMENT, std::slice::from_ref(ty), &[], self.span)?;
+    fn read_element(&mut self, builder: &mut Builder, callback: &StoredCallback<'_>) -> Result<Place, String> {
+        let item = self.dispatch.call_selected(builder, callback, &[], self.span)?;
         self.require_success(builder, item)
     }
 
     /// End the library-owned sequence so the format can validate exact consumption.
-    fn end_sequence(&mut self, builder: &mut Builder) -> Result<(), String> {
-        let end = self.dispatch.call(builder, slots::END_SEQUENCE, &[], &[], self.span)?;
+    fn end_sequence(&mut self, builder: &mut Builder, kind: StoredSequenceKind) -> Result<(), String> {
+        let end = self.dispatch.call_selected(builder, &kind.end(), &[], self.span)?;
         self.require_success(builder, end)?;
         Ok(())
     }
 
     /// Read primitives via the source's documented scalar methods, preserving the original failure.
     fn scalar(&mut self, builder: &mut Builder, ty: &IncanType, native: &PlanType) -> Result<Place, String> {
-        if let IncanType::Decimal { precision, scale } = ty {
-            return self.decimal(builder, ty, *precision, *scale);
+        if matches!(native, PlanType::FrozenStr | PlanType::FrozenBytes) {
+            return Err(format!("stored scalar reconstruction is unavailable for {ty}"));
         }
-        let slot = match native {
-            PlanType::Unit => slots::NONE,
-            PlanType::Bool => slots::BOOL,
-            PlanType::String => slots::STR,
-            PlanType::List(incan_mir_plan_native::ListLeaf::U8, 1) => slots::BYTES,
-            PlanType::I128
-            | PlanType::Int
-            | PlanType::I8
-            | PlanType::I16
-            | PlanType::I32
-            | PlanType::U8
-            | PlanType::U16
-            | PlanType::U32
-            | PlanType::U64
-            | PlanType::ISize
-            | PlanType::USize => slots::INTEGER,
-            PlanType::U128 => slots::UNSIGNED,
-            PlanType::Float | PlanType::F64 | PlanType::F32 => slots::FLOAT,
-            _ => return Err(format!("stored scalar reconstruction is unavailable for {ty}")),
-        };
-        let value = self.dispatch.call(builder, slot, &[], &[], self.span)?;
+        let scalar = StoredScalar::select(ty, native)?;
+        if let Some((precision, scale)) = scalar.decimal {
+            return self.decimal(builder, ty, precision, scale, &scalar);
+        }
+        let value = self.dispatch.call_selected(builder, &scalar.callback, &[], self.span)?;
         let value = self.require_success(builder, value)?;
         let from = place_type(&builder.locals, &value);
         if from == *native {
@@ -790,15 +825,26 @@ impl Restore<'_> {
         );
         let owners = builder.owned.clone();
         builder.select(failure);
-        self.numeric_range_error(builder, ty)?;
+        let range = scalar
+            .range_error
+            .as_ref()
+            .ok_or("stored scalar changed its exact native type")?;
+        self.numeric_range_error(builder, ty, range)?;
         builder.owned = owners;
         builder.select(success);
         Ok(narrowed)
     }
 
     /// Ask the source for exact decimal parts, then enforce the destination scale and precision.
-    fn decimal(&mut self, builder: &mut Builder, ty: &IncanType, precision: u8, scale: u8) -> Result<Place, String> {
-        let value = self.dispatch.call(builder, slots::DECIMAL, &[], &[], self.span)?;
+    fn decimal(
+        &mut self,
+        builder: &mut Builder,
+        ty: &IncanType,
+        precision: u8,
+        scale: u8,
+        scalar: &StoredScalar,
+    ) -> Result<Place, String> {
+        let value = self.dispatch.call_selected(builder, &scalar.callback, &[], self.span)?;
         let value = self.require_success(builder, value)?;
         let failure = builder.new_block(self.span);
         let owners = builder.owned.clone();
@@ -806,7 +852,11 @@ impl Restore<'_> {
         let success = builder.new_block(self.span);
         builder.finish(TerminatorKind::Goto(success), self.span);
         builder.select(failure);
-        self.numeric_range_error(builder, ty)?;
+        let range = scalar
+            .range_error
+            .as_ref()
+            .ok_or("stored decimal has no exact range check")?;
+        self.numeric_range_error(builder, ty, range)?;
         builder.owned = owners;
         builder.select(success);
         drop_owned(builder, value.local, self.span);
@@ -814,11 +864,16 @@ impl Restore<'_> {
     }
 
     /// A failed exact conversion leaves through the codec's requested-type error.
-    fn numeric_range_error(&mut self, builder: &mut Builder, ty: &IncanType) -> Result<(), String> {
+    fn numeric_range_error(
+        &mut self,
+        builder: &mut Builder,
+        ty: &IncanType,
+        callback: &StoredCallback<'_>,
+    ) -> Result<(), String> {
         let requested = frozen_spelling(builder, ty.to_string(), self.span);
         let error = self
             .dispatch
-            .call(builder, slots::NUMERIC_RANGE, &[], &[requested], self.span)?;
+            .call_selected(builder, callback, &[requested], self.span)?;
         self.complete_error(builder, read_place(error, true, self.span));
         Ok(())
     }
@@ -831,22 +886,16 @@ impl Restore<'_> {
         right: &Place,
         ty: PlanType,
     ) -> Result<Place, String> {
-        let reference = PlanType::ScalarRef(vec![ty.clone()]);
+        let comparison = metadata_comparison(ty, self.span);
+        let reference = &comparison.parameters[0];
         let operands = vec![
-            crate::stored_dispatch::stored_argument(builder, left, &reference, self.span)?,
-            crate::stored_dispatch::stored_argument(builder, right, &reference, self.span)?,
+            crate::stored_dispatch::stored_argument(builder, left, reference, self.span)?,
+            crate::stored_dispatch::stored_argument(builder, right, reference, self.span)?,
         ];
         let result = temporary(builder, PlanType::Bool, self.span);
-        crate::calls::instantiated_external_call(
-            builder,
-            "core::cmp::PartialEq::eq",
-            vec![ty.clone(), ty],
-            vec![reference.clone(), reference],
-            PlanType::Bool,
-            operands,
-            result.clone(),
-            self.span,
-        )?;
+        builder
+            .claim_declared(comparison, self.span)?
+            .emit_result(builder, operands, result.clone(), self.span)?;
         Ok(result)
     }
 
@@ -901,10 +950,18 @@ impl Restore<'_> {
 
     /// Ask the source to report a structurally invalid input.
     fn malformed(&mut self, builder: &mut Builder, reason: &str) -> Result<(), String> {
-        let reason = crate::text_plan::owned_literal(builder, reason, self.span);
-        let error = self
-            .dispatch
-            .call(builder, slots::MALFORMED, &[], &[reason], self.span)?;
+        self.selected_malformed(builder, &malformed_value(), reason)
+    }
+
+    /// Materialize the reason only on the edge that calls the selected malformed-input handler.
+    fn selected_malformed(
+        &mut self,
+        builder: &mut Builder,
+        callback: &StoredCallback<'_>,
+        reason: &str,
+    ) -> Result<(), String> {
+        let reason = crate::text_plan::owned_literal(builder, reason, self.span)?;
+        let error = self.dispatch.call_selected(builder, callback, &[reason], self.span)?;
         self.complete_error(builder, read_place(error, true, self.span));
         Ok(())
     }

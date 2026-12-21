@@ -1,12 +1,14 @@
 //! Shared native frame storage, ownership transfers, and unwinding calls.
 
+use std::collections::BTreeSet;
+
 use incan_mir_plan_native::{
     BasicBlock, Callee, CalleeKind, Constant, EnumDeclaration, ExternalFunction, FieldProjection, Function, Local,
     Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan, Statement, Terminator, TerminatorKind,
     Unwind, assign as plan_assign, block as plan_block, place as plan_place, tuple_element_type,
 };
 use incan_semantics_core::body_ir::{
-    DecoratedBinding, EnumDeclaration as SourceEnumDeclaration, LocalId, NominalDeclaration, TraitDefaultInstantiation,
+    EnumDeclaration as SourceEnumDeclaration, LocalId, NominalDeclaration, TraitDefaultInstantiation,
     ValueEnumDeclaration,
 };
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, IncanType};
@@ -59,10 +61,9 @@ pub struct Builder {
     pub parameter_count: i64,
     pub blocks: Vec<BasicBlock>,
     pub current: usize,
-    pub source: String,
     pub file: String,
-    /// Each line's starting byte offset in `source`, read once per frame so each span maps by binary search.
-    pub line_starts: Vec<i64>,
+    /// The checked source's line offsets, shared by the authored frame and its lifted helpers.
+    pub line_starts: Option<std::sync::Arc<[i64]>>,
     /// The innermost refusing statement, in checked source coordinates rather than native plan positions.
     pub refusal_span: Option<HirSourceSpan>,
     pub module_identity: String,
@@ -101,6 +102,8 @@ pub struct Builder {
     pub intrinsics: Vec<EnumDeclaration>,
     pub generator_handle: i64,
     pub instances: Vec<Instance>,
+    /// The carriers that the callbacks this frame's generated code calls return.
+    pub callback_carriers: Vec<IncanType>,
     pub type_parameters: Vec<String>,
     pub type_arguments: Vec<IncanType>,
     pub callable_type_arguments: Vec<IncanType>,
@@ -108,10 +111,14 @@ pub struct Builder {
     pub function_pointer_locals: Vec<i64>,
     pub name: String,
     pub synthesized: Vec<Function>,
+    /// Current path of checked positions inside this frame, used to identify its generated declarations.
+    pub(crate) helper_sites: Vec<crate::helper_sites::HelperSite>,
+    /// Methods selected from checked static storage and its guard policy in this frame and lifted children.
+    pub(crate) guarded_methods: BTreeSet<String>,
     pub materialized_closures: Vec<i64>,
     pub step_element: Option<PlanType>,
     pub anchor: Option<SourceSpan>,
-    pub iteration_locals: Vec<i64>,
+    pub iteration_locals: BTreeSet<i64>,
     pub step_bindings: Vec<i64>,
     pub step_clauses: Vec<(i64, i64, Vec<i64>)>,
     pub scoped_locals: Vec<(i64, i64)>,
@@ -134,6 +141,21 @@ pub struct Builder {
 }
 
 impl Builder {
+    /// Continue with the carriers of a frame that started from this one's, now that it is complete.
+    pub(crate) fn adopt_carriers(&mut self, nested: &mut Self) {
+        self.intrinsics = std::mem::take(&mut nested.intrinsics);
+        self.keep_callback_carriers(std::mem::take(&mut nested.callback_carriers));
+    }
+
+    /// Note each carrier once among those the frame's callbacks return.
+    pub(crate) fn keep_callback_carriers(&mut self, carriers: impl IntoIterator<Item = IncanType>) {
+        for carrier in carriers {
+            if !self.callback_carriers.contains(&carrier) {
+                self.callback_carriers.push(carrier);
+            }
+        }
+    }
+
     /// The module's specialized nominal table, shared with the program context.
     pub fn nominals(&self) -> &[NominalDeclaration] {
         &self.program.nominals
@@ -152,11 +174,6 @@ impl Builder {
     /// The checked value enum declarations, shared with the program context.
     pub fn value_enums(&self) -> &[ValueEnumDeclaration] {
         &self.program.value_enums
-    }
-
-    /// The checked decorated bindings, shared with the program context.
-    pub fn decorated_bindings(&self) -> &[DecoratedBinding] {
-        &self.program.decorated_bindings
     }
 
     /// The declaration tables a checked place projects through.
@@ -616,34 +633,17 @@ pub fn variant_payload_place(
     appended_field(source, field, span)
 }
 
-/// Declare a monomorphic runtime signature and emit its unwinding call.
-pub fn external_call(
-    builder: &mut Builder,
-    name: &str,
-    parameters: Vec<PlanType>,
-    result: PlanType,
-    arguments: Vec<Operand>,
-    destination: Place,
-    span: &SourceSpan,
-) {
-    builder.externals.push(ExternalFunction {
-        path: name.to_owned(),
-        type_arguments: Vec::new(),
-        parameters,
-        return_type: result.clone(),
-        span: span.clone(),
-    });
-    let local = destination.local;
-    terminate_call(
-        builder,
-        CalleeKind::External(name.to_owned()),
-        arguments,
-        destination,
-        span,
-    );
-    // A returned String is a new owner: it is dropped at scope exit or on unwind like any other.
-    if result == PlanType::String {
-        builder.owned.push(local);
+/// The callee of a selected native declaration, monomorphic or instantiated with its declared type arguments.
+pub(crate) fn declared_callee(declaration: &ExternalFunction) -> CalleeKind {
+    native_callee(&declaration.path, &declaration.type_arguments)
+}
+
+/// The callee of a native path held by a declared header, monomorphic or instantiated with its type arguments.
+pub(crate) fn native_callee(path: &str, type_arguments: &[PlanType]) -> CalleeKind {
+    if type_arguments.is_empty() {
+        CalleeKind::External(path.to_owned())
+    } else {
+        CalleeKind::Instantiated(path.to_owned(), type_arguments.to_vec())
     }
 }
 

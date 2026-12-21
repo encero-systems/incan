@@ -12,15 +12,22 @@ from std.json import JsonValue
 from release_support import TREE_SAMPLES, BaselineReport, append_bytes, reclaim_paths, record_tree_sample
 from check_support import io_result, json_result, write
 
-# Seed-built tools link the installed native crates against their authenticated sources. Platform is compiled in
-# that tool's source workspace, where the candidate's launcher and Platform must agree on their interface.
-pub const SEED_GENERATION_SOURCES: FrozenList[str] = ["loaves/kernel/incan_lang", "loaves/kernel/incan_authority"]
+# Sources of the native crates the seed installs and its built tools reach by path. The seed links an installed crate
+# only into builds of the sources it was built from, so its tools take these from the seed's own commit.
+pub const SEED_GENERATION_SOURCES: FrozenList[str] = [
+    "loaves/kernel/incan_lang",
+    "loaves/kernel/incan_authority",
+    "loaves/platform",
+    "loaves/kernel/incan_crumb_codec",
+]
 
 
 pub def seed_generation_paths(repo: Path, seed: str) -> Result[list[str], str]:
     """Select only the native source roots actually present in the authenticated seed commit."""
-    listed = command_text("git", ["-C", repo.0, "ls-tree", "--name-only", seed, "--"] + list(SEED_GENERATION_SOURCES))?
-    return Ok([path for path in listed.split("\n") if path in SEED_GENERATION_SOURCES])
+    # The candidate launcher and Platform share a source interface in the release build.
+    roots = [path for path in SEED_GENERATION_SOURCES if path != "loaves/platform"]
+    listed = command_text("git", ["-C", repo.0, "ls-tree", "--name-only", seed, "--"] + roots)?
+    return Ok([path for path in listed.split("\n") if path in roots])
 
 
 pub model ReleaseTreeBytes:

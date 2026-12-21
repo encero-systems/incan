@@ -20,7 +20,7 @@ fn identity(name: &str, kind: SemanticSourceTargetKind) -> CanonicalSymbolId {
 }
 
 /// An enum named `name` with one payload variant holding `fields`, generic over `parameters`.
-fn source_enum(name: &str, parameters: &[&str], fields: Vec<IncanType>) -> EnumDeclaration {
+pub(super) fn source_enum(name: &str, parameters: &[&str], fields: Vec<IncanType>) -> EnumDeclaration {
     let canonical = identity(name, SemanticSourceTargetKind::Enum);
     let mut identities = BTreeMap::new();
     identities.insert(name.to_owned(), canonical.clone());

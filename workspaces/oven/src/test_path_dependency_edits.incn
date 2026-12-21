@@ -184,6 +184,10 @@ pub def test_an_edit_after_a_dependency_declaration_leaves_its_reader_checked() 
         edited.report, trace, edited.pid, "run", physical, scratch.path().joinpath("lib"),
         {"greeting": "main", "other": "main"},
     )?
+    # The edit checks only the two provider bodies, lowers one demand into two Plan functions and bakes once.
+    counters = ["body_evaluations", "lowering_demand_evaluations", "plan_function_evaluations", "native_bakes"]
+    counts = [proof_count(edited.report, counter)? for counter in counters]
+    assert counts == [2, 1, 2, 1], f"dependency edit evaluations {counts:?}, expected [2, 1, 2, 1]"
     stop_example_engine(binary, store)?
     return check_generated_enum_member_after_edit(binary, scratch.path().joinpath("generated-enum"))
 

@@ -126,7 +126,7 @@ pub fn plan_function_digest(function: &[u8], requests: &[Vec<u8>]) -> Result<Str
 }
 
 /// Lowercase hexadecimal digits of a digest.
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 

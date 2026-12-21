@@ -1,11 +1,10 @@
 //! Lower checked list arguments, list methods and builtins, and indexed list mutation.
 
 use incan_lang::lang::surface::iterator_methods::IteratorMethodId;
-use incan_lang::lang::surface::list_methods::ListMethodId;
-use incan_lang::lang::types::collections::{self, CollectionTypeId};
+use incan_lang::lang::surface::list_methods::{ListMethodId, as_str as list_method_name};
 use incan_mir_plan_native::{
-    CalleeKind, Constant, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan,
-    UnaryOp, assign as plan_assign,
+    Constant, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan, UnaryOp,
+    assign as plan_assign,
 };
 use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
@@ -14,23 +13,20 @@ use incan_semantics_core::body_ir::{
 };
 
 use crate::builtin_methods::lower_generator_member;
-use crate::builtins::list_call;
+use crate::builtins::{list_call, list_declaration};
 use crate::call_arguments::call_argument_operand;
-use crate::calls::instantiated_external_call;
 use crate::carrier_operands::{boundary_operand, element_plan_operand};
 use crate::checked_values::{scalar_operand, scalar_place};
-use crate::collections::is_collection;
+use crate::collections::borrow_collection;
 use crate::element_borrows::{borrow_element_mut, shared_element_place};
 use crate::element_places::is_element_place;
-use crate::frame::{
-    Builder, drop_owned, external_call, literal, place_type, read_place, temporary, terminate_call, value_type,
-};
+use crate::frame::{Builder, drop_owned, literal, place_type, read_place, temporary, value_type};
 use crate::frozen_equality::{borrow_frozen_argument, frozen_reference_type};
 use crate::frozen_key_probes::frozen_sequence_contains;
 use crate::generator_adapters::is_generator_adapter;
 use crate::generator_consumers::is_generator_consumer;
-use crate::generators::{generator_collect, generator_runtime_call, generator_shape};
-use crate::hashed_collections::collection_length;
+use crate::generators::{generator_collect, generator_shape};
+use crate::helper_sites::HelperSite;
 use crate::layout_types::shared_receiver_type;
 use crate::list_iteration::{list_root_place, shared_sequence_receiver};
 use crate::list_values::{
@@ -42,9 +38,7 @@ use crate::operand_borrows::{borrow_slice_operand, list_slice_view, lower_text_h
 use crate::options::none_operand;
 use crate::plan_indices::table_position;
 use crate::sequence_builtins::argument_type;
-use crate::slice_inputs::{
-    lower_slice_method, slice_argument, slice_length, slice_view, snapshot_slice_place, viewed_list_shape,
-};
+use crate::slice_inputs::{lower_slice_method, slice_argument, slice_view, snapshot_slice_place, viewed_list_shape};
 use crate::static_projections;
 use crate::static_storage::{persist_static_value, read_static};
 
@@ -188,7 +182,6 @@ pub fn lower_list_iter(
     }
     let (leaf, depth) = viewed_list_shape(&argument_type(builder, arguments, 0, span)?)
         .ok_or("unsupported Body IR iter on non-list")?;
-    let element = list_element(&leaf, depth);
     let result = PlanType::Generator(leaf.clone(), depth - 1);
     let output = call_destination(builder, destination, result.clone(), span)?;
     if builder.locals[table_position(output.local)].ty != result {
@@ -202,17 +195,11 @@ pub fn lower_list_iter(
             // A lent slice is already the view the borrowed cursor reads.
             if let Some((view, _)) = slice_view(builder, &root, span) {
                 borrowed_list_generator_call(builder, view, &leaf, depth, &output, span)?;
-            } else if read.fact == OwnershipFact::Move && place_type(&builder.locals, &root) == list {
-                generator_runtime_call(
-                    builder,
-                    "list_generator",
-                    element,
-                    vec![list],
-                    result,
-                    vec![read_place(root, true, span)],
-                    output.clone(),
-                    span,
-                );
+            } else if transfers_list_to_generator(&place_type(&builder.locals, &root), read.fact == OwnershipFact::Move)
+            {
+                builder
+                    .claim_declared(crate::generator_expressions::list_source_declaration(list, span)?, span)?
+                    .emit_result(builder, vec![read_place(root, true, span)], output.clone(), span)?;
             } else {
                 let reference = list_borrow(builder, root, false, span)?;
                 borrowed_list_generator_call(builder, reference, &leaf, depth, &output, span)?;
@@ -220,21 +207,19 @@ pub fn lower_list_iter(
         }
         Some(_) => {
             let owned = argument_value(builder, arguments, 0, span)?;
-            generator_runtime_call(
-                builder,
-                "list_generator",
-                element,
-                vec![list],
-                result,
-                vec![owned],
-                output.clone(),
-                span,
-            );
+            builder
+                .claim_declared(crate::generator_expressions::list_source_declaration(list, span)?, span)?
+                .emit_result(builder, vec![owned], output.clone(), span)?;
         }
         None => return Err("unsupported Body IR list iter spread".into()),
     }
     builder.owned.push(output.local);
     Ok(())
+}
+
+/// Whether iterator construction can transfer the vector with no borrow or snapshot.
+fn transfers_list_to_generator(source: &PlanType, may_move: bool) -> bool {
+    may_move && matches!(source, PlanType::List(..))
 }
 
 /// Convert one checked vector loan to its native slice and construct a lazy cursor without copying the list.
@@ -247,25 +232,22 @@ pub fn borrowed_list_generator_call(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let element = list_element(leaf, depth);
-    let slice_type = PlanType::SliceRef(vec![element.clone()]);
     let slice_reference = list_slice_view(builder, reference, std::slice::from_ref(&element), false, span)?;
-    let result = PlanType::Generator(leaf.clone(), depth - 1);
-    let path = "incan_std_primitives::iter::borrowed_list";
-    builder.externals.push(ExternalFunction {
-        path: path.into(),
+    builder
+        .claim_declared(borrowed_list_generator_declaration(leaf, depth, span), span)?
+        .emit_result(builder, vec![slice_reference], output.clone(), span)
+}
+
+/// Use the slice borrower ABI shared by list iteration and lazy expression sources.
+fn borrowed_list_generator_declaration(leaf: &ListLeaf, depth: i64, span: &SourceSpan) -> ExternalFunction {
+    let element = list_element(leaf, depth);
+    ExternalFunction {
+        path: "incan_std_primitives::iter::borrowed_list".into(),
         type_arguments: vec![element.clone()],
-        parameters: vec![slice_type],
-        return_type: result,
+        parameters: vec![PlanType::SliceRef(vec![element])],
+        return_type: PlanType::Generator(leaf.clone(), depth - 1),
         span: span.clone(),
-    });
-    terminate_call(
-        builder,
-        CalleeKind::Instantiated(path.into(), vec![element]),
-        vec![slice_reference],
-        output.clone(),
-        span,
-    );
-    Ok(())
+    }
 }
 
 /// Lower a checker-selected iterator or generator adapter, consumer, or collection terminal.
@@ -352,6 +334,42 @@ fn list_method_signature(
     })
 }
 
+/// Declare the selected vector method's exact ABI and receiver loan.
+pub(crate) fn declare_list_method(
+    method: ListMethodId,
+    leaf: &ListLeaf,
+    depth: i64,
+    arity: usize,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    if matches!(method, ListMethodId::Reserve | ListMethodId::ReserveExact) && arity == 2 {
+        return Ok(ExternalFunction {
+            path: format!("alloc::vec::Vec::{}", list_method_name(method)),
+            type_arguments: vec![list_element(leaf, depth)],
+            parameters: vec![PlanType::ListMutRef(leaf.clone(), depth), PlanType::USize],
+            return_type: PlanType::Unit,
+            span: span.clone(),
+        });
+    }
+    let (path, mutable, result, inputs) = list_method_signature(method, leaf, depth, arity)?;
+    if arity != inputs.len() + 1 {
+        return Err(format!("unsupported Body IR list Method arity {method:?}"));
+    }
+    let receiver = if mutable {
+        PlanType::ListMutRef(leaf.clone(), depth)
+    } else {
+        PlanType::ListRef(leaf.clone(), depth)
+    };
+    let parameters = std::iter::once(receiver).chain(inputs).collect();
+    Ok(crate::builtins::list_declaration(
+        path,
+        list_element(leaf, depth),
+        parameters,
+        result,
+        span,
+    ))
+}
+
 /// Move the selected child out of an owned list at its final read. The checked index keeps ordinary list bounds and
 /// negative-index behavior. No remaining observer can see the order of the unselected children.
 pub fn take_ended_list_item(
@@ -378,7 +396,7 @@ pub fn take_ended_list_item(
         vec![loan, index, literal(Constant::Int(-1), span)],
         swapped,
         span,
-    );
+    )?;
     let (pop, _, result, _) = list_method_signature(ListMethodId::Pop, &leaf, depth, 1)?;
     let selected = temporary(builder, result.clone(), span);
     let loan = list_borrow(builder, storage, true, span)?;
@@ -391,7 +409,7 @@ pub fn take_ended_list_item(
         vec![loan],
         selected.clone(),
         span,
-    );
+    )?;
     Ok(read_place(selected, true, span))
 }
 
@@ -415,47 +433,51 @@ pub fn lower_list_method(
         builder.emit(plan_assign(output, RvalueKind::Use(value), span));
         return Ok(());
     }
-    if matches!(method, ListMethodId::Reserve | ListMethodId::ReserveExact) {
-        let exact = method == ListMethodId::ReserveExact;
-        return lower_list_reservation(builder, exact, arguments, destination, span);
-    }
     if method == ListMethodId::Contains {
         return lower_list_helper(builder, false, arguments, destination, span);
+    }
+    if matches!(method, ListMethodId::Reserve | ListMethodId::ReserveExact) {
+        let ty = argument_type(builder, arguments, 0, span)?;
+        let (leaf, depth) = require_list_shape(&ty, "invalid Body IR list reservation receiver")?;
+        let declaration = declare_list_method(method, &leaf, depth, arguments.len(), span)?;
+        return lower_list_reservation(builder, declaration, arguments, destination, span);
     }
     if let Some(receiver) = slice_argument(builder, arguments, 0, span)? {
         return lower_slice_method(builder, method, receiver, arguments, destination, span);
     }
     let receiver_type = argument_type(builder, arguments, 0, span)?;
     let description = format!(
-        "unsupported Body IR list Method {method:?} on non-list in {}",
-        builder.name
+        "unsupported Body IR list Method {method:?} on non-list in {} at {}:{}:{}",
+        builder.name, span.file, span.line, span.column,
     );
-    let source_location = format!("{}:{}:{}", span.file, span.line, span.column);
-    let (leaf, depth) = require_list_shape(&receiver_type, &format!("{description} at {source_location}"))?;
-    let element = list_element(&leaf, depth);
-    let (name, mutable, result, parameters) = list_method_signature(method, &leaf, depth, arguments.len())?;
-    if arguments.len() != parameters.len() + 1 {
-        return Err(format!("unsupported Body IR list Method arity {method:?}"));
-    }
+    let (leaf, depth) = require_list_shape(&receiver_type, &description)?;
+    let declaration = declare_list_method(method, &leaf, depth, arguments.len(), span)?;
+    let [receiver, parameters @ ..] = declaration.parameters.as_slice() else {
+        return Err("unsupported Body IR list method receiver".into());
+    };
+    let mutable = matches!(receiver, PlanType::ListMutRef(..));
     let mut operands = Vec::with_capacity(parameters.len());
     for (index, parameter) in parameters.iter().enumerate() {
         if method == ListMethodId::Extend {
             operands.push(borrowed_list_argument(builder, arguments, index + 1, false, span)?);
         } else {
             match arguments[index + 1].as_one() {
-                Some(value) => operands.push(boundary_operand(builder, value, parameter, span)?),
+                Some(value) => {
+                    let argument = builder.at_helper_site(HelperSite::Input(index + 1), |builder| {
+                        if method == ListMethodId::Append {
+                            return builder.at_helper_site(HelperSite::mutation(span, index), |builder| {
+                                boundary_operand(builder, value, parameter, span)
+                            });
+                        }
+                        boundary_operand(builder, value, parameter, span)
+                    })?;
+                    operands.push(argument);
+                }
                 None => return Err("unsupported Body IR list method spread argument".into()),
             }
         }
     }
-    let receiver_type = if mutable {
-        PlanType::ListMutRef(leaf, depth)
-    } else {
-        PlanType::ListRef(leaf, depth)
-    };
-    let output = call_destination(builder, destination, result.clone(), span)?;
-    let mut all_parameters = vec![receiver_type];
-    all_parameters.extend(parameters);
+    let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
     if mutable && let Some(source) = static_projections::mutable_receiver(arguments)? {
         return static_projections::mutate_collection(
             builder,
@@ -466,7 +488,7 @@ pub fn lower_list_method(
             |frame, receiver, mut operands, output| {
                 let reference = list_borrow(frame, receiver, true, span)?;
                 operands.insert(0, reference);
-                list_call(frame, name, element, all_parameters, result, operands, output, span);
+                crate::builtins::emit_list_declaration(frame, declaration, operands, output, span)?;
                 Ok(())
             },
         );
@@ -474,16 +496,7 @@ pub fn lower_list_method(
     let (reference, cell) = list_method_receiver(builder, arguments, mutable, span)?;
     let mut all_operands = vec![reference];
     all_operands.extend(operands);
-    list_call(
-        builder,
-        name,
-        element,
-        all_parameters,
-        result,
-        all_operands,
-        output,
-        span,
-    );
+    crate::builtins::emit_list_declaration(builder, declaration, all_operands, output, span)?;
     if mutable && let Some((global, receiver)) = cell {
         persist_static_value(builder, &global, receiver, span)?;
     }
@@ -493,7 +506,7 @@ pub fn lower_list_method(
 /// Reserve additional capacity on the actual checked list receiver, preserving the existing int-to-usize contract.
 fn lower_list_reservation(
     builder: &mut Builder,
-    exact: bool,
+    declaration: ExternalFunction,
     arguments: &[ArgumentElement],
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
@@ -501,8 +514,6 @@ fn lower_list_reservation(
     if arguments.len() != 2 {
         return Err("invalid Body IR list reservation arity".into());
     }
-    let ty = argument_type(builder, arguments, 0, span)?;
-    let (leaf, depth) = require_list_shape(&ty, "invalid Body IR list reservation receiver")?;
     let count = argument_value(builder, arguments, 1, span)?;
     if value_type(builder, &count)? != PlanType::Int {
         return Err("invalid Body IR list reservation count".into());
@@ -514,7 +525,6 @@ fn lower_list_reservation(
         span,
     ));
     let output = call_destination(builder, destination, PlanType::Unit, span)?;
-    let method = if exact { "reserve_exact" } else { "reserve" };
     if let Some(source) = static_projections::mutable_receiver(arguments)? {
         let operands = vec![read_place(additional, false, span)];
         return static_projections::mutate_collection(
@@ -526,26 +536,15 @@ fn lower_list_reservation(
             |frame, receiver, mut operands, output| {
                 let reference = list_borrow(frame, receiver, true, span)?;
                 operands.insert(0, reference);
-                instantiated_external_call(
-                    frame,
-                    &format!("alloc::vec::Vec::{method}"),
-                    vec![list_element(&leaf, depth)],
-                    vec![PlanType::ListMutRef(leaf, depth), PlanType::USize],
-                    PlanType::Unit,
-                    operands,
-                    output,
-                    span,
-                )
+                frame
+                    .claim_declared(declaration, span)?
+                    .emit_result(frame, operands, output, span)
             },
         );
     }
     let (reference, cell) = list_method_receiver(builder, arguments, true, span)?;
-    instantiated_external_call(
+    builder.claim_declared(declaration, span)?.emit_result(
         builder,
-        &format!("alloc::vec::Vec::{method}"),
-        vec![list_element(&leaf, depth)],
-        vec![PlanType::ListMutRef(leaf, depth), PlanType::USize],
-        PlanType::Unit,
         vec![reference, read_place(additional, false, span)],
         output,
         span,
@@ -621,22 +620,31 @@ pub(crate) fn frozen_length(
     output: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let path = match collections::from_str(name) {
-        Some(CollectionTypeId::FrozenSet) => "incan_native_runtime::frozen_set_length_ref",
-        Some(CollectionTypeId::FrozenDict) => "incan_native_runtime::frozen_dict_length_ref",
-        Some(CollectionTypeId::FrozenList) => "incan_native_runtime::frozen_list_length_ref",
-        _ => return Err("unsupported Body IR frozen length kind".into()),
+    let declaration = frozen_collection_length_declaration(name, elements, reference, span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, vec![value], output, span)
+}
+
+/// The length ABI uses the immutable collection's element types and its exact shared storage.
+fn frozen_collection_length_declaration(
+    name: &str,
+    elements: Vec<PlanType>,
+    reference: PlanType,
+    span: &SourceSpan,
+) -> ExternalFunction {
+    let path = match name {
+        "FrozenSet" => "incan_native_runtime::frozen_set_length_ref",
+        "FrozenDict" => "incan_native_runtime::frozen_dict_length_ref",
+        _ => "incan_native_runtime::frozen_list_length_ref",
     };
-    instantiated_external_call(
-        builder,
-        path,
-        elements,
-        vec![reference],
-        PlanType::Int,
-        vec![value],
-        output,
-        span,
-    )
+    ExternalFunction {
+        path: path.into(),
+        type_arguments: elements,
+        parameters: vec![reference],
+        return_type: PlanType::Int,
+        span: span.clone(),
+    }
 }
 
 /// Read string, list, and hashed-collection lengths through the legacy runtime contracts, and a lent slice's through
@@ -651,11 +659,12 @@ pub fn lower_list_builtin(
         return Err("unsupported Body IR len arity".into());
     }
     // A lent slice is measured in place.
-    if let Some(place) = slice_argument(builder, arguments, 0, span)?
-        && let Some((view, element)) = slice_view(builder, &place, span)
-    {
+    if let Some(place) = slice_argument(builder, arguments, 0, span)? {
+        let element = crate::slice_inputs::slice_element(&place_type(&builder.locals, &place))
+            .ok_or("a lent slice has no element carrier")?;
+        let length = crate::slice_inputs::slice_length_declaration(&element, span);
         let output = call_destination(builder, destination, PlanType::Int, span)?;
-        return slice_length(builder, view, &element, output, span);
+        return crate::slice_inputs::emit_slice_length(builder, read_place(place, false, span), length, output, span);
     }
     // An indexed nested list, such as `len(rows[1])`, is measured through the copy a shared list argument reads.
     if indexes_nested_list(builder, arguments) {
@@ -694,18 +703,51 @@ pub fn lower_list_builtin(
         return frozen_bytes_length(builder, arguments, destination, span);
     }
     if matches!(ty, PlanType::String | PlanType::StringRef | PlanType::FrozenStr) {
-        return lower_text_helper(builder, "length_text", PlanType::Int, arguments, destination, span);
+        let helper = crate::strings::CheckedTextHelper::for_operation(incan_semantics_core::body_ir::HelperOp::StrLen)
+            .ok_or("checked text length has no native declaration")?;
+        return lower_text_helper(builder, helper, arguments, destination, span);
     }
     let receiver = shared_receiver_place(builder, arguments, 0, span)?;
-    if is_collection(&place_type(&builder.locals, &receiver)) {
-        return collection_length(builder, receiver, destination, span);
+    let storage = place_type(&builder.locals, &receiver);
+    let declaration = collection_length_declaration(&storage, span)?.ok_or("unsupported Body IR len on non-list")?;
+    let reference = length_receiver(builder, receiver, &declaration, span)?;
+    emit_collection_length(builder, declaration, reference, destination, span)
+}
+
+/// Lend the receiver according to the already declared vector or hash table parameter.
+fn length_receiver(
+    builder: &mut Builder,
+    receiver: Place,
+    declaration: &ExternalFunction,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    if matches!(declaration.parameters.as_slice(), [PlanType::ListRef(..)]) {
+        list_borrow(builder, receiver, false, span)
+    } else {
+        borrow_collection(builder, &receiver, false, span)
     }
-    require_list_shape(
-        &place_type(&builder.locals, &receiver),
-        "unsupported Body IR len on non-list",
-    )?;
-    let reference = list_borrow(builder, receiver, false, span)?;
-    list_length(builder, reference, destination, span)
+}
+
+/// Choose the mutable collection length ABI from the selected value's native storage.
+pub(crate) fn collection_length_declaration(
+    storage: &PlanType,
+    span: &SourceSpan,
+) -> Result<Option<ExternalFunction>, String> {
+    if let Some((leaf, depth)) = list_shape(storage) {
+        Ok(Some(list_length_declaration(leaf, depth, span)))
+    } else if matches!(
+        storage,
+        PlanType::Dict(..)
+            | PlanType::DictRef(..)
+            | PlanType::DictMutRef(..)
+            | PlanType::Set(_)
+            | PlanType::SetRef(_)
+            | PlanType::SetMutRef(_)
+    ) {
+        crate::hashed_collections::collection_length_declaration(storage, span).map(Some)
+    } else {
+        Ok(None)
+    }
 }
 
 /// Measure a frozen byte string through the runtime's frozen-bytes length helper.
@@ -723,16 +765,21 @@ fn frozen_bytes_length(
     if let Some(place) = destination {
         output = scalar_place(builder, place, span)?;
     }
-    external_call(
-        builder,
-        "incan_native_runtime::length_frozen_bytes",
-        vec![PlanType::FrozenBytes],
-        PlanType::Int,
-        vec![operand],
-        output,
-        span,
-    );
+    builder
+        .claim_declared(frozen_bytes_length_declaration(span), span)?
+        .emit(builder, vec![operand], output, span)?;
     Ok(())
+}
+
+/// Measure an immutable byte constant without allocating a vector.
+fn frozen_bytes_length_declaration(span: &SourceSpan) -> ExternalFunction {
+    ExternalFunction {
+        path: "incan_native_runtime::length_frozen_bytes".into(),
+        type_arguments: Vec::new(),
+        parameters: vec![PlanType::FrozenBytes],
+        return_type: PlanType::Int,
+        span: span.clone(),
+    }
 }
 
 /// Recognize one index into a local list of lists, such as `rows[1]`.
@@ -758,18 +805,38 @@ fn list_length(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let (leaf, depth) = require_list_shape(&value_type(builder, &reference)?, "unsupported Body IR len on non-list")?;
-    let output = call_destination(builder, destination, PlanType::Int, span)?;
-    list_call(
+    emit_collection_length(
         builder,
+        list_length_declaration(leaf, depth, span),
+        reference,
+        destination,
+        span,
+    )
+}
+
+/// Emit the previously selected collection length at the caller's result place.
+fn emit_collection_length(
+    builder: &mut Builder,
+    declaration: ExternalFunction,
+    reference: Operand,
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let output = call_destination(builder, destination, PlanType::Int, span)?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_unowned(builder, vec![reference], output, span)
+}
+
+/// Select the length ABI from the exact list element representation and its shared input.
+pub(crate) fn list_length_declaration(leaf: ListLeaf, depth: i64, span: &SourceSpan) -> ExternalFunction {
+    list_declaration(
         "length_list",
         list_element(&leaf, depth),
         vec![PlanType::ListRef(leaf, depth)],
         PlanType::Int,
-        vec![reference],
-        output,
         span,
-    );
-    Ok(())
+    )
 }
 
 /// Borrow both operands for native PartialEq, retaining haystack-first order and explicit negation.
@@ -796,20 +863,17 @@ pub fn lower_list_helper(
     let (leaf, depth) = viewed_list_shape(&place_type(&builder.locals, &receiver))
         .ok_or("unsupported Body IR membership on non-list")?;
     let element = list_element(&leaf, depth);
-    let needle_type = match shared_receiver_type(element.clone()) {
-        Ok(reference_type) => reference_type,
-        Err(reason) => {
-            return Err(format!(
-                "{reason} in {} membership needle at {}:{}",
-                builder.name, span.file, span.line
-            ));
-        }
-    };
+    let declaration = list_contains_declaration(element.clone(), span).map_err(|reason| {
+        format!(
+            "{reason} in {} membership needle at {}:{}",
+            builder.name, span.file, span.line
+        )
+    })?;
+    let needle_type = &declaration.parameters[1];
     let Some(value) = arguments[1].as_one() else {
         return Err("unsupported Body IR list membership needle spread".into());
     };
-    let argument = call_argument_operand(builder, value, &needle_type, span, false, IncanInputAccess::Inferred)?;
-    let slice_type = PlanType::SliceRef(vec![element.clone()]);
+    let argument = call_argument_operand(builder, value, needle_type, span, false, IncanInputAccess::Inferred)?;
     let slice_reference = match slice_view(builder, &receiver, span) {
         Some((view, _)) => view,
         None => {
@@ -818,12 +882,8 @@ pub fn lower_list_helper(
         }
     };
     let output = call_destination(builder, destination, PlanType::Bool, span)?;
-    instantiated_external_call(
+    builder.claim_declared(declaration, span)?.emit_result(
         builder,
-        "incan_std_primitives::collections::list_contains",
-        vec![element],
-        vec![slice_type, needle_type],
-        PlanType::Bool,
         vec![slice_reference, argument],
         output.clone(),
         span,
@@ -833,6 +893,19 @@ pub fn lower_list_helper(
         builder.emit(plan_assign(output, RvalueKind::Unary(UnaryOp::Not, value), span));
     }
     Ok(())
+}
+
+/// Declare the native comparison of one shared needle against a slice of the same element type.
+pub(crate) fn list_contains_declaration(element: PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
+    let needle = shared_receiver_type(element.clone())?;
+    let slice = PlanType::SliceRef(vec![element.clone()]);
+    Ok(ExternalFunction {
+        path: "incan_std_primitives::collections::list_contains".to_owned(),
+        type_arguments: vec![element],
+        parameters: vec![slice, needle],
+        return_type: PlanType::Bool,
+        span: span.clone(),
+    })
 }
 
 /// Write one checked list element through the legacy mutable indexing helper.
@@ -891,20 +964,32 @@ pub fn set_list_element(
         &place_type(&builder.locals, &receiver),
         "unsupported Body IR indexed assignment on non-list",
     )?;
-    let element = list_element(&leaf, depth);
     let reference = list_borrow(builder, receiver, true, span)?;
     let unit = temporary(builder, PlanType::Unit, span);
-    list_call(
+    crate::builtins::emit_list_declaration(
         builder,
+        set_list_declaration(leaf, depth, span),
+        vec![reference, subscript, argument],
+        unit,
+        span,
+    )?;
+    Ok(())
+}
+
+/// Declare the existing list replacement runtime for the selected element layout.
+pub(crate) fn set_list_declaration(
+    leaf: incan_mir_plan_native::ListLeaf,
+    depth: i64,
+    span: &SourceSpan,
+) -> ExternalFunction {
+    let element = list_element(&leaf, depth);
+    list_declaration(
         "set_list",
         element.clone(),
         vec![PlanType::ListMutRef(leaf, depth), PlanType::Int, element],
         PlanType::Unit,
-        vec![reference, subscript, argument],
-        unit,
         span,
-    );
-    Ok(())
+    )
 }
 
 /// Materialize the checked single value before borrowing its indexing destination mutably.

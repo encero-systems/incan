@@ -2,6 +2,14 @@
 
 This page describes the structure that lowering (`loaves/compiler/incan_lowering/src/`) and the native plan (`loaves/compiler/incan_mir_plan_native/src/`) follow. [DD-0018](../../design_records/0018_drop_elaboration_and_plan_records.md) decides the ownership rule and the record format. The division of construction state is the direction lowering takes as its files change; until a part is built, `Builder` in `loaves/compiler/incan_lowering/src/frame.rs` holds that part's fields.
 
+## Where a frame is lowered
+
+The compiler process lowers each frame of a unit once, before rustc runs. What the unit declares to rustc is read from the lowered product, so every call that lowering emits is declared and no second pass predicts them.
+
+An unchanged frame is not lowered again: its declaration is stored beside rustc's incremental state, under the checked input that rustc reuses the frame's MIR under.
+
+The process that runs rustc receives each frame as a position, a checked input and the digest of its staged product. It never receives a checked body or a layout table.
+
 ## What rustc does after lowering
 
 The driver supplies each planned function to rustc as its MIR body at the `mir_built` query (`loaves/toolchain/incan-rustc-driver/src/bodies.rs`). Every later rustc pass runs on that body as it runs on a body rustc built itself.
