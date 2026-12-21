@@ -9,6 +9,7 @@ shape all I/O failures into the stable `EncodingError` model.
 from std.traits.error import Error
 from std.fs import Path
 from std.io import BytesIO, _BytesIO
+from std.primitives import decode_utf8, encode_utf8
 
 
 const _ASCII_PRINTABLE: str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
@@ -92,11 +93,24 @@ pub def _non_ascii(encoding: str, detail: str, position: int) -> EncodingError:
     return _encoding_error(encoding, "non_ascii", detail, position)
 
 
-pub def _is_ascii_whitespace(ch: str) -> bool:
-    """
-    Return whether `ch` is ASCII whitespace that a codec's lenient mode skips: space, newline, carriage return or tab.
-    """
-    return ch in [" ", "\n", "\r", "\t"]
+pub def _decode_input(text: str, lenient: bool) -> str:
+    """Keep strict input intact and skip the four accepted ASCII whitespace bytes in lenient mode."""
+    if not lenient:
+        return text
+    mut clean: list[u8] = []
+    for code in encode_utf8(text):
+        if code != 9 and code != 10 and code != 13 and code != 32:
+            clean.append(code.wrapping_resize[u8]())
+    _, decoded = decode_utf8(clean, false)
+    return decoded
+
+
+pub def _pad_input(text: str, quantum: int) -> str:
+    """Complete an admitted Base32 or Base64 input quantum with trailing padding."""
+    remainder = len(text) % quantum
+    if remainder == 0:
+        return text
+    return text + "======="[:quantum - remainder]
 
 
 pub def _io_boundary_error(encoding: str, detail: str, position: int) -> EncodingError:

@@ -2,20 +2,27 @@
 
 from rust::incan_std_primitives::errors import raise_key_error
 from rust::incan_std_primitives::collections import list_get
-from loaf.collections._values import _clone_referent
-from loaf.collections._maps import _MapEntry, OrderedDict
+from loaf.collections._maps import OrderedDict
+from loaf.collections._values import _SnapshotIterator
 
 
 @derive(Clone)
-pub model ChainMap[K with (Clone, Eq), V with Clone]:
+pub model ChainMap[K with (Clone, Eq, Hash), V with Clone]:
     """
     Layered lookup across ordered mapping layers.
 
     Earlier layers override later layers. Writes go to the first mapping layer. Model and class values participate by
     passing their compiler-generated `__field_items__()` snapshot as a read-only field layer.
+
+    Keys need equality and hashing, as `dict` keys do. Adding or removing the highest-precedence layer takes amortized
+    O(1) time, and a write changes that layer in place. A lookup asks each layer in precedence order until one holds the
+    key, one expected O(1) hashed lookup per layer. `keys()`, `items()`, iteration and `len()` walk every entry once
+    and look its key up among the keys higher layers showed, in expected O(1) time, so they take expected O(N) time for
+    N entries; a shadowed key or value is never copied.
     """
 
-    pub layers: list[OrderedDict[K, V]] = []
+    # Layers from lowest to highest precedence: the last layer is the first one a lookup or a write reaches.
+    layers: list[OrderedDict[K, V]] = []
 
     @staticmethod
     def __incan_new() -> Self:
@@ -25,7 +32,7 @@ pub model ChainMap[K with (Clone, Eq), V with Clone]:
         Returns:
             A chain map ready for reads and writes.
         """
-        return ChainMap(layers=[OrderedDict(entries=[])])
+        return ChainMap(layers=[OrderedDict[K, V]()])
 
     @staticmethod
     pub def from_layers(layers: list[OrderedDict[K, V]]) -> Self:
@@ -39,8 +46,17 @@ pub model ChainMap[K with (Clone, Eq), V with Clone]:
             A chain map containing `layers`, or one empty layer when `layers` is empty.
         """
         if len(layers) == 0:
-            return ChainMap(layers=[OrderedDict(entries=[])])
-        return ChainMap(layers=layers)
+            return ChainMap[K, V]()
+        mut chain = ChainMap(layers=layers)
+        # Storage runs from lowest to highest precedence, the reverse of the argument; swapping inward copies no layer.
+        mut low = 0
+        # The chain now holds the layers: reading the argument here would have made the store above copy them.
+        mut high = len(chain.layers) - 1
+        while low < high:
+            chain.layers.swap(low, high)
+            low += 1
+            high -= 1
+        return chain
 
     @staticmethod
     pub def from_field_layers(layers: list[list[Tuple[K, V]]]) -> Self:
@@ -64,14 +80,14 @@ pub model ChainMap[K with (Clone, Eq), V with Clone]:
         """
         return len(self.keys())
 
-    def __iter__(self) -> list[K]:
+    def __iter__(self) -> _SnapshotIterator[K]:
         """
         Iterate over visible keys.
 
         Returns:
-            Distinct keys in first-visible-layer order.
+            An iterator over a snapshot of the distinct keys, in first-visible-layer order.
         """
-        return self.keys()
+        return _SnapshotIterator[K](values=self.keys())
 
     def __contains__(self, key: K) -> bool:
         """
@@ -95,7 +111,8 @@ pub model ChainMap[K with (Clone, Eq), V with Clone]:
         Returns:
             The value from the highest-precedence layer containing `key`.
         """
-        for layer in self.layers:
+        for index in range(len(self.layers) - 1, -1, -1):
+            layer: Borrowed[OrderedDict[K, V]] = list_get(self.layers, index)
             match layer.get(key):
                 Some(value) => return value
                 None => pass
@@ -120,11 +137,11 @@ pub model ChainMap[K with (Clone, Eq), V with Clone]:
             value: Value to store.
         """
         if len(self.layers) == 0:
-            empty: OrderedDict[K, V] = OrderedDict(entries=[])
-            self.layers.append(empty.clone())
-        mut layer = self.layers[0]
+            self.layers.append(OrderedDict[K, V]())
+        # Moving the last layer out and back changes it without copying it.
+        mut layer = self.layers.pop()
         layer.set(key, value)
-        self.layers[0] = layer
+        self.layers.append(layer)
 
     pub def push_layer(mut self, layer: OrderedDict[K, V]) -> None:
         """
@@ -134,10 +151,6 @@ pub model ChainMap[K with (Clone, Eq), V with Clone]:
             layer: Mapping layer to place before all existing layers.
         """
         self.layers.append(layer)
-        mut index = len(self.layers) - 1
-        while index > 0:
-            self.layers.swap(index, index - 1)
-            index -= 1
 
     pub def push_field_layer(mut self, layer: list[Tuple[K, V]]) -> None:
         """
@@ -156,10 +169,8 @@ pub model ChainMap[K with (Clone, Eq), V with Clone]:
             The removed layer, or an empty ordered dict when the chain has no layers.
         """
         if len(self.layers) == 0:
-            return OrderedDict(entries=[])
-        layer = self.layers[0].clone()
-        self.layers.remove(0)
-        return layer
+            return OrderedDict[K, V]()
+        return self.layers.pop()
 
     pub def contains(self, key: K) -> bool:
         """
@@ -171,7 +182,8 @@ pub model ChainMap[K with (Clone, Eq), V with Clone]:
         Returns:
             `true` when any layer contains the key.
         """
-        for layer in self.layers:
+        for index in range(len(self.layers) - 1, -1, -1):
+            layer: Borrowed[OrderedDict[K, V]] = list_get(self.layers, index)
             if key in layer:
                 return true
         return false
@@ -195,45 +207,23 @@ pub model ChainMap[K with (Clone, Eq), V with Clone]:
         return _chain_items(self.layers)
 
 
-def _chain_keys[K with (Clone, Eq), V with Clone](layers: Borrowed[list[OrderedDict[K, V]]]) -> list[K]:
-    """Collect visible keys without copying layers or values; preserve explicit comparison clones."""
+def _chain_keys[K with (Clone, Eq, Hash), V with Clone](layers: Borrowed[list[OrderedDict[K, V]]]) -> list[K]:
+    """Return the visible keys in one walk from the highest-precedence layer, copying each visible key and no value."""
+    mut shown: set[K] = set()
     mut out: list[K] = []
-    for layer_index in range(len(layers)):
+    for layer_index in range(len(layers) - 1, -1, -1):
         layer: Borrowed[OrderedDict[K, V]] = list_get(layers, layer_index)
-        for entry_index in range(len(layer.entries)):
-            entry: Borrowed[_MapEntry[K, V]] = list_get(layer.entries, entry_index)
-            _append_visible_key(out, entry.key)
+        layer._show_keys(shown, out)
     return out
 
 
-def _chain_items[K with (Clone, Eq), V with Clone](layers: Borrowed[list[OrderedDict[K, V]]]) -> list[Tuple[K, V]]:
-    """Borrow layers while retaining visible-key order and the explicit clones in returned pairs."""
+def _chain_items[K with (Clone, Eq, Hash), V with Clone](
+    layers: Borrowed[list[OrderedDict[K, V]]],
+) -> list[Tuple[K, V]]:
+    """Return the visible pairs in one walk from the highest-precedence layer; a shadowed pair is never copied."""
+    mut shown: set[K] = set()
     mut out: list[Tuple[K, V]] = []
-    mut visible: list[K] = []
-    for layer_index in range(len(layers)):
+    for layer_index in range(len(layers) - 1, -1, -1):
         layer: Borrowed[OrderedDict[K, V]] = list_get(layers, layer_index)
-        for entry_index in range(len(layer.entries)):
-            entry: Borrowed[_MapEntry[K, V]] = list_get(layer.entries, entry_index)
-            _append_visible_key(visible, entry.key)
-    for index in range(len(visible)):
-        key: Borrowed[K] = list_get(visible, index)
-        for layer_index in range(len(layers)):
-            layer: Borrowed[OrderedDict[K, V]] = list_get(layers, layer_index)
-            match layer.get(key):
-                Some(value) =>
-                    pair: Tuple[K, V] = (_clone_referent(key), value.clone())
-                    out.append(pair)
-                    break
-                None => pass
+        layer._show_items(shown, out)
     return out
-
-
-def _append_visible_key[K with (Clone, Eq)](mut visible: list[K], key: K) -> None:
-    """Append one independent key only when absent, preserving each explicit comparison clone."""
-    mut seen = false
-    for index in range(len(visible)):
-        existing: Borrowed[K] = list_get(visible, index)
-        if _clone_referent(existing) == key:
-            seen = true
-    if not seen:
-        visible.append(key.clone())

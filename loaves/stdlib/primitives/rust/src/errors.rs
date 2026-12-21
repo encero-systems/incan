@@ -129,6 +129,21 @@ pub fn raise_json_decode_error(message: &str) -> ! {
     raise(IncanError::json_decode_error(message))
 }
 
+/// Run `block` and return the text of the panic it raises, or `None` when it returns.
+///
+/// A panic payload is a type-erased `Box<dyn Any + Send>` with no Incan type, so the payload is read here: a `String`
+/// or `&str` payload yields its text, any other payload an empty string.
+pub fn panic_text<F: FnOnce()>(block: F) -> Option<String> {
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(block)).err()?;
+    let text = match payload.downcast::<String>() {
+        Ok(text) => *text,
+        Err(payload) => payload
+            .downcast_ref::<&str>()
+            .map_or_else(String::new, |text| (*text).to_string()),
+    };
+    Some(text)
+}
+
 /// Shared error and unwind policy for Rust-hosted Incan caller facets.
 pub mod caller {
     use std::any::Any;
@@ -269,5 +284,25 @@ pub mod caller {
             site,
             message: message.to_owned(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::panic_text;
+
+    /// A block that returns has no panic text; a text payload is read whole, and any other payload as empty text.
+    #[test]
+    fn panic_text_reads_text_payloads() {
+        assert_eq!(panic_text(|| {}), None);
+        assert_eq!(
+            panic_text(|| std::panic::panic_any(String::from("ValueError: owned"))),
+            Some(String::from("ValueError: owned"))
+        );
+        assert_eq!(
+            panic_text(|| std::panic::panic_any("static text")),
+            Some(String::from("static text"))
+        );
+        assert_eq!(panic_text(|| std::panic::panic_any(7_i64)), Some(String::new()));
     }
 }

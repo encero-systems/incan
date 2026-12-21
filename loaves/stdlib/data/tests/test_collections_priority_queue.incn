@@ -1,0 +1,102 @@
+"""Check stable priority order through the public collections facade."""
+
+from std.collections import PriorityOrder, PriorityQueue
+from std.derives.comparison import Ord
+
+
+@derive(Clone)
+model TaggedPriority with Ord:
+    """Compare by priority while keeping the insertion tag observable."""
+
+    pub priority: int
+    pub tag: int
+
+    def __eq__(self, other: Self) -> bool:
+        """Treat values with the same priority as equal."""
+        return self.priority == other.priority
+
+    def __lt__(self, other: Self) -> bool:
+        """Order values by priority alone."""
+        return self.priority < other.priority
+
+    def __le__(self, other: Self) -> bool:
+        """Include equal priorities in ascending order."""
+        return self.priority <= other.priority
+
+    def __gt__(self, other: Self) -> bool:
+        """Order values by descending priority."""
+        return self.priority > other.priority
+
+    def __ge__(self, other: Self) -> bool:
+        """Include equal priorities in descending order."""
+        return self.priority >= other.priority
+
+
+def test_priority_queue_preserves_ties_in_both_orders() -> None:
+    """Push and drain 10,000 tagged values in each order and check against a stable sort."""
+    values = [TaggedPriority(priority=(tag * 17) % 31, tag=tag) for tag in range(10000)]
+    for order in [PriorityOrder.MinFirst, PriorityOrder.MaxFirst]:
+        expected = stable_tags(values, order)
+        mut queue = PriorityQueue[TaggedPriority].with_order(order)
+        for value in values:
+            queue.push(value)
+        assert len(queue) == len(expected)
+        for tag in expected:
+            assert queue.pop().tag == tag
+        assert queue.is_empty()
+        assert queue.peek() == None
+
+
+def stable_tags(values: list[TaggedPriority], order: PriorityOrder) -> list[int]:
+    """Sort by priority and then by original position, including in max-first order."""
+    direction = match order:
+        PriorityOrder.MinFirst => 1
+        PriorityOrder.MaxFirst => -1
+    keys = [(direction * value.priority, value.tag) for value in values]
+    return [key[1] for key in sorted(keys)]
+
+
+def test_priority_queue_heapifies_and_returns_independent_snapshots() -> None:
+    """Check bulk construction, new ties after construction, and both pop-order views."""
+    values = [
+        TaggedPriority(priority=1, tag=0),
+        TaggedPriority(priority=3, tag=1),
+        TaggedPriority(priority=1, tag=2),
+        TaggedPriority(priority=3, tag=3),
+        TaggedPriority(priority=2, tag=4),
+    ]
+    for order in [PriorityOrder.MinFirst, PriorityOrder.MaxFirst]:
+        mut queue = PriorityQueue[TaggedPriority].from_iter(values, order)
+        expected = stable_tags(values, order)
+        assert [value.tag for value in queue.to_list()] == expected
+        mut iterated: list[int] = []
+        for value in queue:
+            iterated.append(value.tag)
+        assert iterated == expected
+        assert len(queue) == len(values)
+
+        added = TaggedPriority(priority=3, tag=5)
+        queue.push(added)
+        expected_with_new_tie = stable_tags(values + [added], order)
+        for tag in expected_with_new_tie:
+            assert queue.pop().tag == tag
+        queue.push(added)
+        assert queue.pop().tag == added.tag
+        assert queue.is_empty()
+
+    assert_empty_priority_queue()
+    assert PriorityQueue[int].from_iter([3, 1, 2]).to_list() == [1, 2, 3]
+
+
+def assert_empty_priority_queue() -> None:
+    """Exercise all empty views and preserve the builtin indexing failure on pop."""
+    queue = PriorityQueue[int].from_iter([])
+    assert queue.peek() == None
+    assert queue.to_list() == []
+    assert pop_empty_priority_queue() raises IndexError
+
+
+def pop_empty_priority_queue() -> None:
+    """Pop from an empty queue so the assertion can call it in a deferred function."""
+    mut queue = PriorityQueue[int]()
+    queue.pop()

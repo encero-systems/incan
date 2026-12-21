@@ -1,11 +1,15 @@
 """
-Entry-list maps for `std.collections`: counting, default-value, insertion-ordered and key-ordered maps.
+Maps for `std.collections`: counting, default-value, insertion-ordered and key-ordered maps.
 
-The maps share one `_MapEntry` storage shape and its generic entry helpers, so they live in one module.
+The counting, default-value and insertion-ordered maps share one `_EntryTable` storage: entries in first-insertion
+order with a hashed index from each key to its entry, so they live in one module. The key-ordered map keeps aligned key and value lists, so it searches its keys
+with the same binary search as `SortedSet`.
 """
 
 from rust::incan_std_primitives::errors import raise_key_error, raise_value_error
 from rust::incan_std_primitives::collections import list_get
+from rust::std::collections import HashMap
+from loaf.collections._values import _SnapshotIterator, _holds_at, _insert_at, _lower_bound, _remove_at, _stable_order
 
 
 @derive(Clone)
@@ -17,12 +21,50 @@ pub model _MapEntry[K with Clone, V with Clone]:
 
 
 @derive(Clone)
-pub model Counter[T with (Clone, Eq)]:
+pub model _EntryTable[K with (Clone, Eq, Hash), V with Clone]:
+    """
+    Entries in first-insertion order, one per key, with a hashed index from each key to its entry's position.
+
+    A lookup hashes the key once, in expected O(1) time. Appending an entry stores one copy of its key in the index.
+    Taking an entry out moves each later entry one place toward the front and lowers its indexed position in place,
+    in O(n) time for n entries, copying no key or value.
+    """
+
+    pub entries: list[_MapEntry[K, V]] = []
+    # The position of each key's entry in `entries`.
+    positions: dict[K, int] = {}
+
+    pub def index_of(self, key: K) -> int:
+        """Return the position of `key`'s entry, or -1 when `key` is absent."""
+        match self.positions.get(key):
+            Some(index) => return index
+            None => return -1
+
+    pub def push(mut self, key: K, value: V) -> None:
+        """Append an entry for `key`, which the table does not hold."""
+        self.positions.insert(key.clone(), len(self.entries))
+        self.entries.append(_MapEntry(key=key, value=value))
+
+    pub def take_at(mut self, index: int) -> _MapEntry[K, V]:
+        """Remove the entry at `index` and return it, moving each later entry one place toward the front."""
+        removed = _remove_at(self.entries, index)
+        _ = HashMap.remove(self.positions, removed.key)
+        for position in range(index, len(self.entries)):
+            entry: Borrowed[_MapEntry[K, V]] = list_get(self.entries, position)
+            self.positions[entry.key] -= 1
+        return removed
+
+
+@derive(Clone)
+pub model Counter[T with (Clone, Eq, Hash)]:
     """
     Multiset-style counted collection.
 
     `Counter` stores non-negative counts and removes entries whose count reaches zero. Iteration returns distinct
-    values in first-seen order; `elements()` expands counts back into repeated values.
+    values in first-seen order; `elements()` expands counts back into repeated values. Values need equality and
+    hashing, as `dict` keys do, so each lookup or update hashes the value once, in expected O(1) time. Removing a value
+    moves each later value one place, in O(d) time for d distinct values. `most_common()` ranks every value with one
+    sort, or keeps a bounded heap of the strongest values for a smaller bound.
 
     Example:
 
@@ -34,7 +76,8 @@ pub model Counter[T with (Clone, Eq)]:
     ```
     """
 
-    pub entries: list[_MapEntry[T, int]] = []
+    # Entries in first-seen order, each with a positive count.
+    table: _EntryTable[T, int] = _EntryTable[T, int]()
 
     @staticmethod
     def __incan_new() -> Self:
@@ -44,7 +87,7 @@ pub model Counter[T with (Clone, Eq)]:
         Returns:
             A counter with no counted values.
         """
-        return Counter(entries=[])
+        return Counter(table=_EntryTable[T, int]())
 
     @staticmethod
     pub def from_iter(items: list[T]) -> Self:
@@ -57,7 +100,7 @@ pub model Counter[T with (Clone, Eq)]:
         Returns:
             A counter containing one occurrence for each value in `items`.
         """
-        mut out = Counter(entries=[])
+        mut out = Counter[T]()
         out.update(items)
         return out
 
@@ -68,16 +111,16 @@ pub model Counter[T with (Clone, Eq)]:
         Returns:
             The number of values with positive stored counts.
         """
-        return len(self.entries)
+        return len(self.table.entries)
 
-    def __iter__(self) -> list[T]:
+    def __iter__(self) -> _SnapshotIterator[T]:
         """
         Iterate over distinct counted values.
 
         Returns:
-            Counted values in first-seen order.
+            An iterator over a snapshot of the counted values, in first-seen order.
         """
-        return self.keys()
+        return _SnapshotIterator[T](values=self.keys())
 
     def __contains__(self, key: T) -> bool:
         """
@@ -116,7 +159,7 @@ pub model Counter[T with (Clone, Eq)]:
         index = self.index_of(key)
         if index < 0:
             return 0
-        return self.entries[index].value
+        return self.table.entries[index].value
 
     pub def set(mut self, key: T, count: int) -> None:
         """
@@ -131,16 +174,16 @@ pub model Counter[T with (Clone, Eq)]:
         index = self.index_of(key)
         if count == 0:
             if index >= 0:
-                self.entries.remove(index)
+                _ = self.table.take_at(index)
             return
         if index >= 0:
-            self.entries[index] = _MapEntry(key=key, value=count)
+            self.table.entries[index].value = count
         else:
-            self.entries.append(_MapEntry(key=key, value=count))
+            self.table.push(key, count)
 
     pub def increment(mut self, key: T, amount: int = 1) -> None:
         """
-        Increase a value's count.
+        Increase a value's count, searching for the value once.
 
         Args:
             key: Value to increment.
@@ -148,11 +191,16 @@ pub model Counter[T with (Clone, Eq)]:
         """
         if amount < 0:
             return raise_value_error("Counter.increment requires a non-negative amount")
-        self.set(key, self.get(key) + amount)
+        index = self.index_of(key)
+        if index >= 0:
+            current = self.table.entries[index].value
+            self.table.entries[index].value = current + amount
+        elif amount > 0:
+            self.table.push(key, amount)
 
     pub def decrement(mut self, key: T, amount: int = 1) -> None:
         """
-        Decrease a value's count.
+        Decrease a value's count, searching for the value once.
 
         Args:
             key: Value to decrement.
@@ -160,11 +208,14 @@ pub model Counter[T with (Clone, Eq)]:
         """
         if amount < 0:
             return raise_value_error("Counter.decrement requires a non-negative amount")
-        current = self.get(key)
+        index = self.index_of(key)
+        if index < 0:
+            return
+        current = self.table.entries[index].value
         if amount >= current:
-            self.set(key, 0)
+            _ = self.table.take_at(index)
         else:
-            self.set(key, current - amount)
+            self.table.entries[index].value = current - amount
 
     pub def subtract_strict(self, other: Counter[T]) -> Result[Counter[T], str]:
         """
@@ -176,13 +227,15 @@ pub model Counter[T with (Clone, Eq)]:
         Returns:
             `Ok(counter)` when every result count is non-negative, otherwise `Err(str)`.
         """
-        mut out = Counter(entries=[])
-        for entry in self.entries:
+        mut out = Counter[T]()
+        for entry in self.table.entries:
             other_count = other.get(entry.key)
             if other_count > entry.value:
                 return Err("Counter subtraction would produce a negative count")
-            out.set(entry.key, entry.value - other_count)
-        for entry in other.entries:
+            # The keys of `self` are distinct, so each positive result is appended without searching `out`.
+            if other_count < entry.value:
+                out.table.push(entry.key, entry.value - other_count)
+        for entry in other.table.entries:
             if self.get(entry.key) == 0 and entry.value > 0:
                 return Err("Counter subtraction would produce a negative count")
         return Ok(out)
@@ -215,7 +268,7 @@ pub model Counter[T with (Clone, Eq)]:
             The total number of counted occurrences.
         """
         mut total = 0
-        for entry in self.entries:
+        for entry in self.table.entries:
             total += entry.value
         return total
 
@@ -226,7 +279,7 @@ pub model Counter[T with (Clone, Eq)]:
         Returns:
             Counted values in first-seen order.
         """
-        return _entry_keys(self.entries)
+        return _entry_keys(self.table.entries)
 
     pub def items(self) -> list[Tuple[T, int]]:
         """
@@ -235,7 +288,7 @@ pub model Counter[T with (Clone, Eq)]:
         Returns:
             `(value, count)` pairs in first-seen order.
         """
-        return _entry_items(self.entries)
+        return _entry_items(self.table.entries)
 
     pub def elements(self) -> list[T]:
         """
@@ -244,11 +297,16 @@ pub model Counter[T with (Clone, Eq)]:
         Returns:
             A list containing each value repeated by its count.
         """
-        return _counter_elements(self.entries)
+        return _counter_elements(self.table.entries)
 
     pub def most_common(self, n: int = -1) -> list[Tuple[T, int]]:
         """
         Return the most common values.
+
+        1. Return at once when `n` is zero.
+        2. Rank every value with one stable sort when `n` is negative or covers every value: O(d log d) comparisons
+           for d distinct values.
+        3. Otherwise keep only the `n` strongest values in a bounded heap: O(d log n) comparisons.
 
         Args:
             n: Maximum number of pairs to return. A negative value returns every pair.
@@ -256,7 +314,16 @@ pub model Counter[T with (Clone, Eq)]:
         Returns:
             `(value, count)` pairs sorted from highest count to lowest count, with ties in first-seen order.
         """
-        return _counter_most_common(self.entries, n)
+        # 1. A bound of zero needs no ranking.
+        if n == 0:
+            return []
+        counts = _entry_values(self.table.entries)
+        # 2. Sorting negated counts puts higher counts first, and the stable sort keeps first-seen order for ties.
+        if n < 0 or n >= len(counts):
+            negated = [-count for count in counts]
+            return _entry_pairs_at(self.table.entries, _stable_order(negated))
+        # 3. A smaller bound ranks only the values that can still make the cut.
+        return _entry_pairs_at(self.table.entries, _top_ranked(counts, n))
 
     pub def plus(self, other: Counter[T]) -> Counter[T]:
         """
@@ -268,10 +335,9 @@ pub model Counter[T with (Clone, Eq)]:
         Returns:
             A new counter containing count-wise sums.
         """
-        mut out = Counter(entries=[])
-        for entry in self.entries:
-            out.set(entry.key, entry.value)
-        for entry in other.entries:
+        # A copy of `self` already holds its counts in first-seen order, so only `other` needs searching.
+        mut out = self.clone()
+        for entry in other.table.entries:
             out.increment(entry.key, entry.value)
         return out
 
@@ -285,24 +351,26 @@ pub model Counter[T with (Clone, Eq)]:
         Returns:
             A new counter containing only positive count-wise results.
         """
-        mut out = Counter(entries=[])
-        for entry in self.entries:
+        mut out = Counter[T]()
+        for entry in self.table.entries:
             remaining = entry.value - other.get(entry.key)
+            # The keys of `self` are distinct, so each positive result is appended without searching `out`.
             if remaining > 0:
-                out.set(entry.key, remaining)
+                out.table.push(entry.key, remaining)
         return out
 
     pub def index_of(self, key: T) -> int:
-        """Return the position of `key` in `entries`, or -1 when it has no positive count."""
-        return _entry_index(self.entries, key)
+        """Return the first-seen position of `key`, or -1 when it has no positive count."""
+        return self.table.index_of(key)
 
 
-pub model DefaultDict[K with (Clone, Eq), V with Clone]:
+pub model DefaultDict[K with (Clone, Eq, Hash), V with Clone]:
     """
     Mapping that materializes missing keys.
 
     A `DefaultDict` can use a stored default value or a zero-argument factory. Indexing a missing key creates and
-    stores a value; `get()` inspects only already materialized keys.
+    stores a value; `get()` inspects only already materialized keys. Keys need equality and hashing, as `dict` keys do,
+    so each lookup, write or materialization hashes the key once, in expected O(1) time.
 
     Example:
 
@@ -313,9 +381,10 @@ pub model DefaultDict[K with (Clone, Eq), V with Clone]:
     ```
     """
 
-    pub entries: list[_MapEntry[K, V]] = []
-    pub default_value: Option[V] = None
-    pub default_factory: Option[Callable[() -> V]] = None
+    # Entries in first-insertion order. A missing key takes the factory's result, or else a copy of the default value.
+    table: _EntryTable[K, V] = _EntryTable[K, V]()
+    default_value: Option[V] = None
+    default_factory: Option[Callable[() -> V]] = None
 
     @staticmethod
     def __incan_new() -> Self:
@@ -325,7 +394,7 @@ pub model DefaultDict[K with (Clone, Eq), V with Clone]:
         Returns:
             A default dict that raises on missing-key materialization.
         """
-        return DefaultDict(entries=[], default_value=None, default_factory=None)
+        return DefaultDict(table=_EntryTable[K, V](), default_value=None, default_factory=None)
 
     @staticmethod
     pub def with_default(value: V) -> Self:
@@ -338,7 +407,7 @@ pub model DefaultDict[K with (Clone, Eq), V with Clone]:
         Returns:
             An empty default dict configured with `value`.
         """
-        return DefaultDict(entries=[], default_value=Some(value), default_factory=None)
+        return DefaultDict(table=_EntryTable[K, V](), default_value=Some(value), default_factory=None)
 
     @staticmethod
     pub def with_factory(factory: Callable[() -> V]) -> Self:
@@ -351,7 +420,7 @@ pub model DefaultDict[K with (Clone, Eq), V with Clone]:
         Returns:
             An empty default dict configured with `factory`.
         """
-        return DefaultDict(entries=[], default_value=None, default_factory=Some(factory))
+        return DefaultDict(table=_EntryTable[K, V](), default_value=None, default_factory=Some(factory))
 
     def __len__(self) -> int:
         """
@@ -360,16 +429,16 @@ pub model DefaultDict[K with (Clone, Eq), V with Clone]:
         Returns:
             The number of keys currently stored.
         """
-        return len(self.entries)
+        return len(self.table.entries)
 
-    def __iter__(self) -> list[K]:
+    def __iter__(self) -> _SnapshotIterator[K]:
         """
         Iterate over materialized keys.
 
         Returns:
-            Keys in insertion order.
+            An iterator over a snapshot of the keys, in insertion order.
         """
-        return self.keys()
+        return _SnapshotIterator[K](values=self.keys())
 
     def __contains__(self, key: K) -> bool:
         """
@@ -395,10 +464,10 @@ pub model DefaultDict[K with (Clone, Eq), V with Clone]:
         """
         index = self.index_of(key)
         if index >= 0:
-            return self.entries[index].value
+            return self.table.entries[index].value
         value: V = self.make_default()
-        self.entries.append(_MapEntry(key=key.clone(), value=value.clone()))
-        return self.entries[len(self.entries) - 1].value
+        self.table.push(key.clone(), value.clone())
+        return value
 
     def __setitem__(mut self, key: K, value: V) -> None:
         """
@@ -423,7 +492,7 @@ pub model DefaultDict[K with (Clone, Eq), V with Clone]:
         index = self.index_of(key)
         if index < 0:
             return None
-        return Some(self.entries[index].value)
+        return Some(self.table.entries[index].value)
 
     pub def set(mut self, key: K, value: V) -> None:
         """
@@ -435,9 +504,9 @@ pub model DefaultDict[K with (Clone, Eq), V with Clone]:
         """
         index = self.index_of(key)
         if index >= 0:
-            self.entries[index] = _MapEntry(key=key, value=value)
+            self.table.entries[index].value = value
         else:
-            self.entries.append(_MapEntry(key=key, value=value))
+            self.table.push(key, value)
 
     pub def keys(self) -> list[K]:
         """
@@ -446,7 +515,7 @@ pub model DefaultDict[K with (Clone, Eq), V with Clone]:
         Returns:
             Keys in insertion order.
         """
-        return _entry_keys(self.entries)
+        return _entry_keys(self.table.entries)
 
     pub def values(self) -> list[V]:
         """
@@ -455,7 +524,7 @@ pub model DefaultDict[K with (Clone, Eq), V with Clone]:
         Returns:
             Values in key insertion order.
         """
-        return _entry_values(self.entries)
+        return _entry_values(self.table.entries)
 
     pub def items(self) -> list[Tuple[K, V]]:
         """
@@ -464,7 +533,7 @@ pub model DefaultDict[K with (Clone, Eq), V with Clone]:
         Returns:
             `(key, value)` pairs in insertion order.
         """
-        return _entry_items(self.entries)
+        return _entry_items(self.table.entries)
 
     pub def make_default(self) -> V:
         """
@@ -482,19 +551,22 @@ pub model DefaultDict[K with (Clone, Eq), V with Clone]:
 
     pub def index_of(self, key: K) -> int:
         """Return the position of `key` among the materialized entries, or -1 when it is absent."""
-        return _entry_index(self.entries, key)
+        return self.table.index_of(key)
 
 
 @derive(Clone)
-pub model OrderedDict[K with (Clone, Eq), V with Clone]:
+pub model OrderedDict[K with (Clone, Eq, Hash), V with Clone]:
     """
     Insertion-ordered mapping.
 
     Updating an existing key replaces its value without moving it. Iteration, `keys()`, `values()`, and `items()` follow
-    first insertion order.
+    first insertion order. Keys need equality and hashing, as `dict` keys do, so each lookup or write hashes the key once,
+    in expected O(1) time, and `from_items()` hashes once per pair. Removing a key moves each later key one place, in
+    O(n) time for n keys.
     """
 
-    pub entries: list[_MapEntry[K, V]] = []
+    # Entries in first-insertion order, one per key.
+    table: _EntryTable[K, V] = _EntryTable[K, V]()
 
     @staticmethod
     def __incan_new() -> Self:
@@ -504,7 +576,7 @@ pub model OrderedDict[K with (Clone, Eq), V with Clone]:
         Returns:
             An ordered dict with no keys.
         """
-        return OrderedDict(entries=[])
+        return OrderedDict(table=_EntryTable[K, V]())
 
     @staticmethod
     pub def from_items(items: list[Tuple[K, V]]) -> Self:
@@ -517,7 +589,7 @@ pub model OrderedDict[K with (Clone, Eq), V with Clone]:
         Returns:
             An ordered dict containing the pairs. Later duplicate keys replace earlier values without moving the key.
         """
-        mut out = OrderedDict(entries=[])
+        mut out = OrderedDict[K, V]()
         for key, value in items:
             out.set(key, value)
         return out
@@ -529,16 +601,16 @@ pub model OrderedDict[K with (Clone, Eq), V with Clone]:
         Returns:
             The number of stored keys.
         """
-        return len(self.entries)
+        return len(self.table.entries)
 
-    def __iter__(self) -> list[K]:
+    def __iter__(self) -> _SnapshotIterator[K]:
         """
         Iterate over keys.
 
         Returns:
-            Keys in insertion order.
+            An iterator over a snapshot of the keys, in insertion order.
         """
-        return self.keys()
+        return _SnapshotIterator[K](values=self.keys())
 
     def __contains__(self, key: K) -> bool:
         """
@@ -565,7 +637,7 @@ pub model OrderedDict[K with (Clone, Eq), V with Clone]:
         index = self.index_of(key)
         if index < 0:
             return raise_key_error("OrderedDict key is not present")
-        return self.entries[index].value
+        return self.table.entries[index].value
 
     def __setitem__(mut self, key: K, value: V) -> None:
         """
@@ -587,9 +659,9 @@ pub model OrderedDict[K with (Clone, Eq), V with Clone]:
         """
         index = self.index_of(key)
         if index >= 0:
-            self.entries[index] = _MapEntry(key=key, value=value)
+            self.table.entries[index].value = value
         else:
-            self.entries.append(_MapEntry(key=key, value=value))
+            self.table.push(key, value)
 
     pub def get(self, key: K) -> Option[V]:
         """
@@ -604,7 +676,7 @@ pub model OrderedDict[K with (Clone, Eq), V with Clone]:
         index = self.index_of(key)
         if index < 0:
             return None
-        return Some(self.entries[index].value)
+        return Some(self.table.entries[index].value)
 
     pub def remove(mut self, key: K) -> V:
         """
@@ -619,9 +691,9 @@ pub model OrderedDict[K with (Clone, Eq), V with Clone]:
         index = self.index_of(key)
         if index < 0:
             return raise_key_error("OrderedDict key is not present")
-        value = self.entries[index].value.clone()
-        self.entries.remove(index)
-        return value
+        # The removed entry is this frame's own, so its value moves out of it.
+        removed = self.table.take_at(index)
+        return removed.value
 
     pub def keys(self) -> list[K]:
         """
@@ -630,7 +702,7 @@ pub model OrderedDict[K with (Clone, Eq), V with Clone]:
         Returns:
             Keys in insertion order.
         """
-        return _entry_keys(self.entries)
+        return _entry_keys(self.table.entries)
 
     pub def values(self) -> list[V]:
         """
@@ -639,7 +711,7 @@ pub model OrderedDict[K with (Clone, Eq), V with Clone]:
         Returns:
             Values in key insertion order.
         """
-        return _entry_values(self.entries)
+        return _entry_values(self.table.entries)
 
     pub def items(self) -> list[Tuple[K, V]]:
         """
@@ -648,11 +720,63 @@ pub model OrderedDict[K with (Clone, Eq), V with Clone]:
         Returns:
             `(key, value)` pairs in insertion order.
         """
-        return _entry_items(self.entries)
+        return _entry_items(self.table.entries)
 
     pub def index_of(self, key: K) -> int:
         """Return the insertion position of `key`, or -1 when it is absent."""
-        return _entry_index(self.entries, key)
+        return self.table.index_of(key)
+
+    pub def key_at(self, index: int) -> K:
+        """
+        Return the key at an insertion position without copying its value.
+
+        Args:
+            index: Zero-based insertion position. A negative index counts back from the last key, and an index out of
+                range raises `IndexError`.
+
+        Returns:
+            A copy of the key at `index`.
+        """
+        entry: Borrowed[_MapEntry[K, V]] = list_get(self.table.entries, index)
+        return entry.key
+
+    pub def value_at(self, index: int) -> V:
+        """
+        Return the value at an insertion position without copying its key.
+
+        Args:
+            index: Zero-based insertion position. A negative index counts back from the last key, and an index out of
+                range raises `IndexError`.
+
+        Returns:
+            A copy of the value at `index`.
+        """
+        entry: Borrowed[_MapEntry[K, V]] = list_get(self.table.entries, index)
+        return entry.value
+
+    pub def _show_keys(self, mut shown: set[K], mut out: list[K]) -> None:
+        """
+        Append each key that `shown` does not hold to `out`, in insertion order, and add it to `shown`.
+
+        Each key is looked up in `shown` through a borrow, in expected O(1) time; a key that is appended is copied once
+        into `shown` and once into `out`, and no other key is copied.
+        """
+        for entry in self.table.entries:
+            if not shown.contains(entry.key):
+                shown.add(entry.key)
+                out.append(entry.key)
+
+    pub def _show_items(self, mut shown: set[K], mut out: list[Tuple[K, V]]) -> None:
+        """
+        Append the pair of each key that `shown` does not hold to `out`, in insertion order, and add the key to `shown`.
+
+        Each key is looked up in `shown` through a borrow, in expected O(1) time; a pair that is appended is copied into
+        `out` and its key into `shown`, and no other entry is copied.
+        """
+        for entry in self.table.entries:
+            if not shown.contains(entry.key):
+                shown.add(entry.key)
+                out.append((entry.key, entry.value))
 
 
 @derive(Clone)
@@ -661,10 +785,13 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
     Key-sorted mapping.
 
     Keys must implement `Ord`. Iteration, `keys()`, `values()`, and `items()` use sorted-key order rather than insertion
-    order.
+    order. Lookups find a key by binary search in O(log n) comparisons. Writes and removals make the same O(log n)
+    comparisons and then shift the entries after the key by one place.
     """
 
-    pub entries: list[_MapEntry[K, V]] = []
+    # The key and value at the same index form one entry, and the keys ascend.
+    sorted_keys: list[K] = []
+    sorted_values: list[V] = []
 
     @staticmethod
     def __incan_new() -> Self:
@@ -674,22 +801,36 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         Returns:
             A sorted dict with no keys.
         """
-        return SortedDict(entries=[])
+        return SortedDict(sorted_keys=[], sorted_values=[])
 
     @staticmethod
     pub def from_items(items: list[Tuple[K, V]]) -> Self:
         """
-        Create a sorted dict from pairs.
+        Create a sorted dict from pairs in O(n log n) comparisons.
+
+        1. Order the pairs by key with one stable sort.
+        2. Keep the last pair of each run of equal keys, as repeated `set()` calls would.
 
         Args:
             items: `(key, value)` pairs to insert.
 
         Returns:
-            A sorted dict containing the pairs in sorted-key order.
+            A sorted dict containing the pairs in sorted-key order. A later pair replaces an earlier pair with an equal
+            key.
         """
-        mut out = SortedDict(entries=[])
-        for key, value in items:
-            out.set(key, value)
+        # 1. The sort is stable, so the pairs of each run of equal keys stay in input order.
+        keys = [key for key, _ in items]
+        mut out = SortedDict[K, V]()
+        for position in _stable_order(keys):
+            key, value = items[position]
+            # 2. Sorted order puts equal keys next to each other, so only the last kept key can equal this one.
+            last = len(out.sorted_keys) - 1
+            if _holds_at(out.sorted_keys, last, key):
+                out.sorted_keys[last] = key
+                out.sorted_values[last] = value
+            else:
+                out.sorted_keys.append(key)
+                out.sorted_values.append(value)
         return out
 
     def __len__(self) -> int:
@@ -699,16 +840,16 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         Returns:
             The number of stored keys.
         """
-        return len(self.entries)
+        return len(self.sorted_keys)
 
-    def __iter__(self) -> list[K]:
+    def __iter__(self) -> _SnapshotIterator[K]:
         """
         Iterate over keys.
 
         Returns:
-            Keys in sorted order.
+            An iterator over a snapshot of the keys, in sorted order.
         """
-        return self.keys()
+        return _SnapshotIterator[K](values=self.keys())
 
     def __contains__(self, key: K) -> bool:
         """
@@ -735,7 +876,7 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         index = self.index_of(key)
         if index < 0:
             return raise_key_error("SortedDict key is not present")
-        return self.entries[index].value
+        return self.sorted_values[index]
 
     def __setitem__(mut self, key: K, value: V) -> None:
         """
@@ -755,12 +896,13 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
             key: Key to write.
             value: Value to store.
         """
-        index = self.index_of(key)
-        if index >= 0:
-            self.entries[index] = _MapEntry(key=key, value=value)
+        index = _lower_bound(self.sorted_keys, key)
+        if _holds_at(self.sorted_keys, index, key):
+            self.sorted_keys[index] = key
+            self.sorted_values[index] = value
             return
-        self.entries.append(_MapEntry(key=key, value=value))
-        self.bubble_entry_left(len(self.entries) - 1)
+        _insert_at(self.sorted_keys, index, key)
+        _insert_at(self.sorted_values, index, value)
 
     pub def get(self, key: K) -> Option[V]:
         """
@@ -775,7 +917,7 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         index = self.index_of(key)
         if index < 0:
             return None
-        return Some(self.entries[index].value)
+        return Some(self.sorted_values[index])
 
     pub def remove(mut self, key: K) -> V:
         """
@@ -790,9 +932,8 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         index = self.index_of(key)
         if index < 0:
             return raise_key_error("SortedDict key is not present")
-        value = self.entries[index].value.clone()
-        self.entries.remove(index)
-        return value
+        self.sorted_keys.remove(index)
+        return _remove_at(self.sorted_values, index)
 
     pub def keys(self) -> list[K]:
         """
@@ -801,7 +942,7 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         Returns:
             Keys in sorted order.
         """
-        return _entry_keys(self.entries)
+        return self.sorted_keys
 
     pub def values(self) -> list[V]:
         """
@@ -810,7 +951,7 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         Returns:
             Values in sorted-key order.
         """
-        return _entry_values(self.entries)
+        return self.sorted_values
 
     pub def items(self) -> list[Tuple[K, V]]:
         """
@@ -819,11 +960,11 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         Returns:
             `(key, value)` pairs in sorted-key order.
         """
-        return _entry_items(self.entries)
+        return [(self.sorted_keys[index], self.sorted_values[index]) for index in range(len(self.sorted_keys))]
 
     pub def range_keys(self, start: K, end: K) -> list[K]:
         """
-        Return keys in a half-open range.
+        Return keys in a half-open range in O(log n + k) time for k keys.
 
         Args:
             start: Inclusive lower bound.
@@ -832,11 +973,13 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         Returns:
             Keys where `start <= key < end`, in sorted order.
         """
-        return _entry_range_keys(self.entries, start, end)
+        first = _lower_bound(self.sorted_keys, start)
+        stop = _lower_bound(self.sorted_keys, end, first)
+        return self.sorted_keys[first:stop]
 
     pub def range_items(self, start: K, end: K) -> list[Tuple[K, V]]:
         """
-        Return items in a half-open key range.
+        Return items in a half-open key range in O(log n + k) time for k items.
 
         Args:
             start: Inclusive lower bound.
@@ -845,24 +988,19 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         Returns:
             `(key, value)` pairs where `start <= key < end`, in sorted-key order.
         """
-        return _entry_range_items(self.entries, start, end)
+        first = _lower_bound(self.sorted_keys, start)
+        stop = _lower_bound(self.sorted_keys, end, first)
+        return [(self.sorted_keys[index], self.sorted_values[index]) for index in range(first, stop)]
 
     pub def index_of(self, key: K) -> int:
-        """Return the sorted position of `key`, found by a linear scan, or -1 when it is absent."""
-        for index in range(len(self.entries)):
-            if self.entries[index].key == key:
-                return index
+        """Return the sorted position of `key`, found by binary search, or -1 when it is absent."""
+        index = _lower_bound(self.sorted_keys, key)
+        if _holds_at(self.sorted_keys, index, key):
+            return index
         return -1
 
-    pub def bubble_entry_left(mut self, start: int) -> None:
-        """Move the entry at `start` left past every entry with a greater key, restoring order after an append."""
-        mut index = start.clone()
-        while index > 0 and self.entries[index].key < self.entries[index - 1].key:
-            self.entries.swap(index, index - 1)
-            index -= 1
 
-
-def _counter_elements[T with (Clone, Eq)](entries: list[_MapEntry[T, int]]) -> list[T]:
+def _counter_elements[T with Clone](entries: list[_MapEntry[T, int]]) -> list[T]:
     """Repeat each entry's key by its count, keeping first-seen order."""
     mut out: list[T] = []
     for entry in entries:
@@ -871,29 +1009,68 @@ def _counter_elements[T with (Clone, Eq)](entries: list[_MapEntry[T, int]]) -> l
     return out
 
 
-def _counter_most_common[T with (Clone, Eq)](source: list[_MapEntry[T, int]], n: int) -> list[Tuple[T, int]]:
-    """Return up to `n` pairs, every pair when `n` is negative, highest count first and ties in first-seen order."""
-    mut entries: list[_MapEntry[T, int]] = source.clone()
-    mut out: list[Tuple[T, int]] = []
-    while len(entries) > 0 and (n < 0 or len(out) < n):
-        mut best_index = 0
-        mut best_count = entries[0].value.clone()
-        for index in range(len(entries)):
-            if entries[index].value > best_count:
-                best_count = entries[index].value
-                best_index = index
-        best = entries[best_index].clone()
-        entries.remove(best_index)
-        out.append((best.key, best.value))
-    return out
+def _top_ranked(counts: list[int], limit: int) -> list[int]:
+    """
+    Return the positions of the `limit` highest counts, highest first and equal counts in position order.
+
+    1. Keep the strongest `limit` positions seen so far in a heap whose root is the weakest of them.
+    2. Empty the heap weakest first, filling the result from its end.
+
+    Each position costs one comparison with the root, plus O(log limit) comparisons when it enters the heap, so the
+    selection makes O(d log limit) comparisons for d counts.
+    """
+    # 1. Positions arrive in ascending order, so a later position with an equal count never displaces the root.
+    mut heap: list[int] = []
+    for position in range(len(counts)):
+        if len(heap) < limit:
+            heap.append(position)
+            _restore_heap_up(counts, heap, len(heap) - 1)
+        elif _ranks_below(counts, heap[0], position):
+            heap[0] = position
+            _restore_heap_down(counts, heap, 0)
+    # 2. The root is always the weakest position left, so it takes the last open place of the result.
+    mut ranked = list.repeat(0, len(heap))
+    while len(heap) > 0:
+        ranked[len(heap) - 1] = heap[0]
+        last = heap.pop()
+        if len(heap) > 0:
+            heap[0] = last
+            _restore_heap_down(counts, heap, 0)
+    return ranked
 
 
-def _entry_index[K with (Clone, Eq), V with Clone](entries: list[_MapEntry[K, V]], key: K) -> int:
-    """Return the position of the first entry whose key equals `key`, or -1 when none does."""
-    for index in range(len(entries)):
-        if entries[index].key == key:
-            return index
-    return -1
+def _ranks_below(counts: list[int], position: int, other: int) -> bool:
+    """Return whether `position` ranks below `other`: a lower count, or an equal count seen later."""
+    count = counts[position]
+    other_count = counts[other]
+    if count != other_count:
+        return count < other_count
+    return position > other
+
+
+def _restore_heap_up(counts: list[int], mut heap: list[int], start: int) -> None:
+    """Move the entry at `start` toward the root while it ranks below its parent."""
+    mut index = start.clone()
+    while index > 0:
+        parent = (index - 1) // 2
+        if not _ranks_below(counts, heap[index], heap[parent]):
+            return
+        heap.swap(index, parent)
+        index = parent
+
+
+def _restore_heap_down(counts: list[int], mut heap: list[int], start: int) -> None:
+    """Move the entry at `start` away from the root while a child ranks below it."""
+    size = len(heap)
+    mut index = start.clone()
+    while 2 * index + 1 < size:
+        mut child = 2 * index + 1
+        if child + 1 < size and _ranks_below(counts, heap[child + 1], heap[child]):
+            child += 1
+        if not _ranks_below(counts, heap[child], heap[index]):
+            return
+        heap.swap(index, child)
+        index = child
 
 
 def _entry_keys[K with Clone, V with Clone](entries: Borrowed[list[_MapEntry[K, V]]]) -> list[K]:
@@ -923,23 +1100,13 @@ def _entry_items[K with Clone, V with Clone](entries: Borrowed[list[_MapEntry[K,
     return out
 
 
-def _entry_range_keys[K with (Clone, Ord), V with Clone](entries: list[_MapEntry[K, V]], start: K, end: K) -> list[K]:
-    """Return the keys with `start <= key < end`, in entry order."""
-    mut out: list[K] = []
-    for entry in entries:
-        if entry.key >= start and entry.key < end:
-            out.append(entry.key)
-    return out
-
-
-def _entry_range_items[K with (Clone, Ord), V with Clone](
-    entries: list[_MapEntry[K, V]],
-    start: K,
-    end: K,
+def _entry_pairs_at[K with Clone, V with Clone](
+    entries: Borrowed[list[_MapEntry[K, V]]],
+    positions: list[int],
 ) -> list[Tuple[K, V]]:
-    """Return the `(key, value)` pairs with `start <= key < end`, in entry order."""
+    """Copy the `(key, value)` pairs at `positions`, in that order, from borrowed entry storage."""
     mut out: list[Tuple[K, V]] = []
-    for entry in entries:
-        if entry.key >= start and entry.key < end:
-            out.append((entry.key, entry.value))
+    for position in positions:
+        entry: Borrowed[_MapEntry[K, V]] = list_get(entries, position)
+        out.append((entry.key, entry.value))
     return out

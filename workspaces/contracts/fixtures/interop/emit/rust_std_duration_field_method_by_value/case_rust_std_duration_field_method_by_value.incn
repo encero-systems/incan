@@ -81,7 +81,7 @@ def copy_value[T with Clone](value: Borrowed[T]) -> T:
 def show_authored_standard_slots() -> None:
     """Dispatch generic cloning and collection membership to authored methods."""
     assert copy_value(Changed(value=1)).value == 2
-    values: Deque[Equivalent] = Deque(items=[Equivalent.First])
+    values: Deque[Equivalent] = Deque.from_iter([Equivalent.First])
     assert Equivalent.Second in values
 
 

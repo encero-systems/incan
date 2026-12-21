@@ -170,8 +170,9 @@ pub class EncodingCursor:
         for index in range(count):
             offset = self.absolute()
             key = self.text(budget)?
+            size = len(key)
             for _ in range(8):
-                budget.charge_bytes(len(key)).map_err((e) => primitive(e, offset))?
+                budget.charge_bytes(size).map_err((e) => primitive(e, offset))?
             ordered = encode_utf8(key)
             if index > 0 and byte_order(ordered, previous) <= 0:
                 return Err(failure(BinaryFailure.InvalidDescription, offset))

@@ -1,0 +1,30 @@
+"""A file lock holds the entry that its path names, also when an earlier holder removed the entry it waited on."""
+
+from rust::std::env import temp_dir
+from rust::std::fs import create_dir, remove_dir_all, remove_file
+from rust::std::mem import drop
+from rust::std::process import id
+from rust::std::thread import sleep, spawn
+from rust::std::time import Duration
+from loaf.primitives.fs.locking import exclusive, shared, try_exclusive, try_shared
+from loaf.primitives.fs.path import PrimitivePath
+
+
+def test_a_reader_that_waited_on_a_retired_entry_excludes_writers() -> Result[None, str]:
+    """Retire the entry while a reader waits for it. The reader then keeps out writers and admits other readers."""
+    scratch = str(temp_dir().join(f"incan-lock-retirement-{id()}").display())
+    create_dir(scratch).map_err((error) => str(error))?
+    claim = f"{scratch}/claim"
+    entry = f"{scratch}/.claim.incan.lock"
+    held = exclusive(PrimitivePath(value=claim))?
+    waiting = claim.clone()
+    reader = spawn(() => shared(PrimitivePath(value=waiting)))
+    sleep(Duration.from_millis(200))
+    remove_file(entry).map_err((error) => str(error))?
+    drop(held)
+    guard = reader.join().map_err((_) => "the reader failed to join")??
+    assert try_exclusive(PrimitivePath(value=claim))? is None, "a writer entered beside a reader"
+    assert try_shared(PrimitivePath(value=claim))?.is_some()
+    drop(guard)
+    assert try_exclusive(PrimitivePath(value=claim))?.is_some()
+    return remove_dir_all(scratch).map_err((error) => str(error))

@@ -23,6 +23,7 @@ pub from loaf.collections._maps import _MapEntry, Counter, DefaultDict, OrderedD
 pub from loaf.collections._chain import ChainMap
 pub from loaf.collections._sets import OrderedSet, SortedSet
 pub from loaf.collections._sequences import PriorityOrder, Deque, PriorityQueue
+pub from loaf.collections._values import _SnapshotIterator
 
 const _ORDINAL_MAP_VERSION: int = 1
 const _ORDINAL_MAP_FLAGS: int = 0
@@ -30,20 +31,20 @@ const _ORDINAL_MAP_LOOKUP_OPEN_ADDRESSING: str = "open-addressing:v1"
 const _ORDINAL_MAP_VERIFY_EXACT_BYTES: int = 1
 # The primitive key adapters in `ordinal_adapters` return these identifiers, so each is defined once.
 pub const _ORDINAL_ENCODING_STR: str = "str:utf8"
-const _ORDINAL_ENCODING_BYTES: str = "bytes:raw"
+pub const _ORDINAL_ENCODING_BYTES: str = "bytes:raw"
 pub const _ORDINAL_ENCODING_BOOL: str = "bool:u8"
 pub const _ORDINAL_ENCODING_DECIMAL: str = "decimal128:coefficient-i128-le:scale-u8"
 const _ORDINAL_ENCODING_UUID: str = "uuid:rfc9562-bytes"
-const _ORDINAL_ENCODING_I8: str = "int:i8:le"
-const _ORDINAL_ENCODING_I16: str = "int:i16:le"
+pub const _ORDINAL_ENCODING_I8: str = "int:i8:le"
+pub const _ORDINAL_ENCODING_I16: str = "int:i16:le"
 pub const _ORDINAL_ENCODING_I32: str = "int:i32:le"
 pub const _ORDINAL_ENCODING_I64: str = "int:i64:le"
-const _ORDINAL_ENCODING_I128: str = "int:i128:le"
-const _ORDINAL_ENCODING_U8: str = "uint:u8:le"
-const _ORDINAL_ENCODING_U16: str = "uint:u16:le"
-const _ORDINAL_ENCODING_U32: str = "uint:u32:le"
-const _ORDINAL_ENCODING_U64: str = "uint:u64:le"
-const _ORDINAL_ENCODING_U128: str = "uint:u128:le"
+pub const _ORDINAL_ENCODING_I128: str = "int:i128:le"
+pub const _ORDINAL_ENCODING_U8: str = "uint:u8:le"
+pub const _ORDINAL_ENCODING_U16: str = "uint:u16:le"
+pub const _ORDINAL_ENCODING_U32: str = "uint:u32:le"
+pub const _ORDINAL_ENCODING_U64: str = "uint:u64:le"
+pub const _ORDINAL_ENCODING_U128: str = "uint:u128:le"
 
 
 @derive(Clone)
@@ -489,9 +490,9 @@ pub class OrdinalMap[K with (Clone, OrdinalKey)]:
         """Return the number of keys."""
         return len(self.key_values)
 
-    def __iter__(self) -> list[K]:
-        """Iterate over keys in canonical ordinal order."""
-        return self.key_values
+    def __iter__(self) -> _SnapshotIterator[K]:
+        """Iterate over a snapshot of the keys in canonical ordinal order."""
+        return _SnapshotIterator[K](values=self.key_values)
 
     def __contains__(self, key: K) -> bool:
         """Check whether a key is present using exact byte verification."""
