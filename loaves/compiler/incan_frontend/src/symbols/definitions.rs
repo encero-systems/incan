@@ -174,7 +174,7 @@ impl SymbolTable {
             return;
         }
         let id = self.symbols.len();
-        self.symbols.push(symbol);
+        self.push_symbol(symbol);
         if let Some(identity) = identity {
             self.set_identity(id, Some(identity));
         }
@@ -378,7 +378,7 @@ impl SymbolTable {
         }
 
         let name = symbol.name.clone();
-        self.symbols.push(symbol);
+        self.push_symbol(symbol);
 
         if self.minting_builtins {
             self.scopes[self.current_scope].symbols.insert(name, id);

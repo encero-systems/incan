@@ -30,7 +30,7 @@ impl<S: Subscriber> Layer<S> for SourceIdentityQueries {
 }
 
 /// A program unit whose entry is `src/main.incn` under `project`, reaching no Loaf.
-fn unit(project: &Path) -> Result<UnitDescription, Box<dyn std::error::Error>> {
+pub(crate) fn unit(project: &Path) -> Result<UnitDescription, Box<dyn std::error::Error>> {
     Ok(serde_json::from_value(serde_json::json!({
         "schema": "incan.unit/1",
         "source": project.join("src/main.incn"),

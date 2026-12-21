@@ -693,6 +693,7 @@ pub(super) fn newtype_export_from_checked(package_name: &str, export: &CheckedNe
         stored_borrows: export.stored_borrows.clone(),
         builtin_derives: export.builtin_derives.clone(),
         derive_list_complete: export.derive_list_complete,
+        automatic_derives_listed: export.automatic_derives_listed,
         is_rusttype: export.is_rusttype,
         underlying: type_ref_from_resolved(&export.underlying),
         checked_constructor: export.checked_constructor.clone(),

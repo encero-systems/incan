@@ -19,11 +19,7 @@ pub(super) fn checked_deserialize_selection(
 ) -> Option<CanonicalSymbolId> {
     let facts = info.declarations.newtype_construction.get(identity)?;
     let selections = info.declarations.body_ir_newtype_derives.get(&source.name)?;
-    if !selections
-        .iter()
-        .chain(facts.automatic_derives.iter())
-        .any(|selection| selection == "serde::Deserialize")
-    {
+    if !selections.iter().any(|selection| selection == "serde::Deserialize") {
         return None;
     }
     let owner = info.declarations.named_type_identities.get(&source.name)?;

@@ -445,6 +445,9 @@ pub struct NewtypeExport {
     /// Whether an unlisted builtin derive is known to be absent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub derive_list_complete: bool,
+    /// Whether `builtin_derives` also lists the derives that the compiler adds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic_derives_listed: bool,
     /// Whether this newtype is a zero-cost Rust type alias (`type X = rusttype RustX`).
     #[serde(default)]
     pub is_rusttype: bool,

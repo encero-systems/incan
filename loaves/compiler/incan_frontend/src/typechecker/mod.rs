@@ -121,7 +121,7 @@ mod type_resolution;
 pub(crate) use ownership_contracts::projection::{CheckedInputBody, CheckedInputInvocation, CheckedInputSource};
 pub(crate) use ownership_contracts::{byte_slice_view, carried_view_binding};
 mod reachability;
-use public_library_types::{PUBLIC_LIBRARY_NAMESPACE, PUBLIC_LIBRARY_TYPE_PREFIX};
+use public_library_types::{LibraryTypeRows, PUBLIC_LIBRARY_NAMESPACE, PUBLIC_LIBRARY_TYPE_PREFIX};
 pub use public_library_types::{
     PublicLibraryTypeIdentity, canonical_public_library_type_name, split_canonical_public_library_type_name,
 };
@@ -963,7 +963,7 @@ pub struct TypeChecker {
     ///
     /// Identity is deliberately separate from [`ResolvedType`]: source diagnostics retain local spellings while
     /// compatibility can still distinguish identical short names owned by separate dependencies.
-    pub public_library_type_identities: NominalInventory<PublicLibraryTypeIdentity>,
+    pub public_library_type_identities: LibraryTypeRows,
     /// Internal semantic trait cache for dependency exports referenced transitively by imported signatures.
     ///
     /// This keeps trait/supertrait compatibility available for imported function signatures without making those trait
