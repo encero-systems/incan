@@ -8,7 +8,7 @@ use super::place_reads::{independent_value, stored_part};
 use super::read_rules::statement_proof;
 use super::{
     Candidate, FieldTypes, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures, bir, borrowed_temporary,
-    operand_type, place_type, uses, walk, walk_calls_mut,
+    operand_type, place_type, uses, walk, walk_calls_mut, walk_frames,
 };
 
 /// Check derived temporaries against a settled call hypothesis before retaining loop item loans.
@@ -79,14 +79,17 @@ pub(super) fn retain_shared_temporaries(
     field_types: &FieldTypes,
     candidates: &HashSet<Candidate>,
 ) {
-    let retained = observing_temporaries(
-        &body.block.stmts,
-        &body.locals,
-        source,
-        signatures,
-        field_types,
-        candidates,
-    );
+    let mut retained = HashSet::new();
+    walk_frames(&body.block.stmts, &mut |frame| {
+        retained.extend(observing_temporaries(
+            frame,
+            &body.locals,
+            source,
+            signatures,
+            field_types,
+            candidates,
+        ));
+    });
     if !retained.is_empty() {
         lend_temporaries(&mut Arc::make_mut(&mut body.block).stmts, &mut body.locals, &retained);
     }

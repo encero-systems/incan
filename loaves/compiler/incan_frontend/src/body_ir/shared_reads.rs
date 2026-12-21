@@ -1170,6 +1170,21 @@ pub(super) fn walk(statements: &[bir::Statement], visit: &mut impl FnMut(&bir::S
     walk_neighbors(statements, &mut |statement, _next| visit(statement));
 }
 
+/// Visit the statements of a body's own frame, then those of each closure inside it. A closure is a frame of its own,
+/// but its locals live in the body's table.
+pub(super) fn walk_frames<'a>(statements: &'a [bir::Statement], visit: &mut dyn FnMut(&'a [bir::Statement])) {
+    visit(statements);
+    walk_neighbors(statements, &mut |statement, _next| {
+        if let bir::StatementKind::Assign {
+            rvalue: bir::Rvalue::Closure { body, .. },
+            ..
+        } = &statement.kind
+        {
+            walk_frames(&body.stmts, visit);
+        }
+    });
+}
+
 /// Visit each lexical statement with its next sibling, never treating the end of one branch as adjacent to another.
 pub(in crate::body_ir) fn walk_neighbors<'a>(
     statements: &'a [bir::Statement],

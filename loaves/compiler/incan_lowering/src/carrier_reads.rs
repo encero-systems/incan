@@ -160,6 +160,20 @@ fn visit_statement<'a, E>(
                 }
             }
         }
+        // A closure's loops run in the closure's own frame, but its locals are in the body's table.
+        StatementKind::Assign {
+            rvalue: Rvalue::Closure { body, .. },
+            ..
+        } => {
+            let taking = FrameStorage::of_closure(&body.stmts).taking;
+            let closure = CarrierFrame {
+                taking: &taking,
+                locals: frame.locals,
+            };
+            for statement in &body.stmts {
+                visit_statement(&statement.kind, closure, visit)?;
+            }
+        }
         StatementKind::Assign {
             rvalue: Rvalue::Match { scrutinee, arms },
             ..

@@ -540,6 +540,31 @@ fn a_loop_that_changes_its_dictionary_keeps_its_own_keys() -> Result<(), Box<dyn
     Ok(())
 }
 
+/// A comprehension in a closure walks its collection and lends its items as one in a function does. One that keeps its
+/// items copies each of them.
+#[test]
+fn a_comprehension_in_a_closure_lends_its_items() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+def names(names: set[str], table: dict[str, int], order: list[str]) -> int:
+    walked = () => [len(name) for name in names]
+    keyed = () => [len(key) for key in table.keys()]
+    listed = () => [len(name) for name in order]
+    return len(walked()) + len(keyed()) + len(listed())
+
+def kept(names: set[str]) -> int:
+    run = () => [name for name in names]
+    return len(run())
+"#;
+    let module = settled(source)?;
+    for (name, copied, loops) in [("names", 0, 2), ("kept", 1, 1)] {
+        let body = body(&module, name)?;
+        assert_eq!(copies(body), copied, "{name}: {}", body.render_snapshot());
+        assert_eq!(walked(body).len(), loops, "{name}: {}", body.render_snapshot());
+        assert_eq!(key_lists(body), 0, "{name}: {}", body.render_snapshot());
+    }
+    Ok(())
+}
+
 /// How many lists of dictionary keys a body builds.
 fn key_lists(body: &bir::Body) -> usize {
     let mut lists = 0;

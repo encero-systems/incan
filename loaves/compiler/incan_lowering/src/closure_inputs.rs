@@ -1,6 +1,7 @@
-//! Bind the inputs of a lifted closure to the locals its body reads.
+//! Lay out a lifted closure's frame: the inputs its body reads and the cursors its loops poll.
 
 use incan_mir_plan_native::{PlanType, RvalueKind, SourceSpan, assign as plan_assign, place as plan_place};
+use incan_semantics_core::body_ir::Statement;
 
 use crate::callable_adapters::materialize_input;
 use crate::carrier_operands::copied_native_scalar_referent;
@@ -8,10 +9,26 @@ use crate::closures::exclusive_capture;
 use crate::collections::is_owned_collection;
 use crate::explicit_arguments::reference_contract;
 use crate::frame::{Builder, read_place, track_rvalue_moves};
+use crate::frame_storage_inputs::FrameStorage;
 use crate::lists::is_exclusive_borrow;
 use crate::plan_indices::table_position;
 use crate::statements::{is_nominal_type, is_owned_callable};
 use crate::tuples::tuple_has_owners;
+
+/// Give each slot that a loop of the closure polls the storage that a function's loop gives it, so a comprehension in a
+/// closure iterates as one in a function does.
+pub(crate) fn lay_out_cursors(lifted: &mut Builder, statements: &[Statement]) -> Result<(), String> {
+    let mut storage = FrameStorage::of_closure(statements);
+    storage.polls.sort_unstable();
+    storage.polls.dedup();
+    for &slot in &storage.polls {
+        let local = slot + lifted.local_offset;
+        let declared = &mut lifted.locals[table_position(local)].ty;
+        *declared = storage.cursor(slot, declared.clone())?;
+        lifted.iteration_locals.push(local);
+    }
+    Ok(())
+}
 
 /// Whether a closure's frame owns an input of this storage, and so ends it.
 fn owned_input(storage: &PlanType) -> bool {
