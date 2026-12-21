@@ -48,8 +48,14 @@ pub(crate) fn constructor_generics(function: &CallableDeclaration<'_>, span: Spa
     generics
 }
 
-/// Preserve a constructor capture's type while naming each outer reference lifetime independently.
+/// Preserve a constructor capture's type while naming each outer reference lifetime independently. A captured callback
+/// that holds loans lives as long as the environment.
 pub(crate) fn constructor_parameter_type(function: &CallableDeclaration<'_>, index: usize, span: Span) -> Box<ast::Ty> {
+    if borrowing_constructor(function).is_some()
+        && let PlanType::BorrowingClosure(signature) = &function.parameters[index].ty
+    {
+        return declarations::borrowing_closure_ast(signature, false, "'closure", span);
+    }
     let mut ty = crate::futures::constructor_parameter_type(function, index, span);
     if borrowing_constructor(function).is_some()
         && let ast::TyKind::Ref(region, _) = &mut ty.kind

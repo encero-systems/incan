@@ -317,10 +317,11 @@ pub fn lower_closure(
             owned_receiver.is_some(),
         ))
     });
-    let evaluator_captures = owned_receiver
-        .as_ref()
-        .map_or(capture_types.as_slice(), std::slice::from_ref);
-    let evaluator = ClosureEvaluator::checked(&name, evaluator_captures, &signature, &flags, span)?;
+    let evaluator_captures = match owned_receiver {
+        Some(receiver) => vec![receiver],
+        None => evaluator_captures(closure, &capture_types),
+    };
+    let evaluator = ClosureEvaluator::checked(&name, &evaluator_captures, &signature, &flags, span)?;
     let (locals, blocks) = lift_closure(module, builder, &evaluator, capture_types.len(), closure)?;
     synthesize(builder, evaluator.finish(locals, blocks));
     let Some(constructor) = constructor else {
@@ -337,6 +338,67 @@ pub fn lower_closure(
         flags,
         span,
     )
+}
+
+/// Select how each call receives the environment's captures. A callable the closure only invokes is lent from the
+/// environment, and so is one that holds loans, because it has no clone. The other captures keep their carrier.
+fn evaluator_captures(closure: &ClosureExpression<'_>, carriers: &[PlanType]) -> Vec<PlanType> {
+    carriers
+        .iter()
+        .zip(closure.capture_locals)
+        .map(|(carrier, &binding)| {
+            let lent = !closure.consumes_environment
+                && match carrier {
+                    PlanType::BorrowingClosure(_) => true,
+                    PlanType::Closure(_) => only_invokes_capture(closure, binding),
+                    _ => false,
+                };
+            if lent {
+                PlanType::ScalarRef(vec![carrier.clone()])
+            } else {
+                carrier.clone()
+            }
+        })
+        .collect()
+}
+
+/// Whether a closure's statements call this captured callable and read it nowhere else.
+fn only_invokes_capture(closure: &ClosureExpression<'_>, binding: LocalId) -> bool {
+    use incan_semantics_core::body_ir::{CallableTarget, StorageAccess};
+
+    let names = |place: &incan_semantics_core::body_ir::Place| place.local_id() == Some(binding);
+    if matches!(closure.result, SourceOperand::Place(read) if names(&read.place)) {
+        return false;
+    }
+    let mut invoked = false;
+    for statement in closure.statements {
+        match &statement.kind {
+            StatementKind::Call {
+                callee: SourceCallee::Function(CallableTarget::Local(target)),
+                ..
+            } => {
+                if names(&target.operand.place) {
+                    if !target.operand.place.projection.is_empty() || target.operand.fact == OwnershipFact::MutBorrow {
+                        return false;
+                    }
+                    invoked = true;
+                }
+            }
+            StatementKind::Assign { .. } | StatementKind::Call { .. } => {}
+            _ => return false,
+        }
+        let mut read = false;
+        statement.kind.visit_storage_accesses(|access| match access {
+            StorageAccess::Operand(SourceOperand::Place(operand), _) => read |= names(&operand.place),
+            StorageAccess::Destination(place) => read |= names(place),
+            StorageAccess::Unsupported => read = true,
+            _ => {}
+        });
+        if read {
+            return false;
+        }
+    }
+    invoked
 }
 
 /// Bind the already emitted evaluator as a named function item or a concrete function pointer.
