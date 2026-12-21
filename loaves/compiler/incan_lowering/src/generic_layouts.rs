@@ -1,5 +1,6 @@
 //! Generic native ADTs published by their declaring Loaf, without consumer-owned replacement structs.
 
+use incan_lang::interop::metadata::RustCollectionFamily;
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_lang::lang::types::collections::{CollectionTypeId, from_str as collection_type};
 use incan_mir_plan_native::{GenericLayoutField, GenericLayoutType, GenericModelDeclaration, source_span as plan_span};
@@ -246,8 +247,8 @@ pub(crate) fn generic_callable_input(
 fn generic_layout_path(module: &BodyIrModule, base: &str) -> Result<String, String> {
     match collection_type(base) {
         Some(CollectionTypeId::List) => return Ok("std::vec::Vec".into()),
-        Some(CollectionTypeId::Dict) => return Ok("std::collections::HashMap".into()),
-        Some(CollectionTypeId::Set) => return Ok("std::collections::HashSet".into()),
+        Some(CollectionTypeId::Dict) => return Ok(RustCollectionFamily::HashMap.canonical_path().into()),
+        Some(CollectionTypeId::Set) => return Ok(RustCollectionFamily::HashSet.canonical_path().into()),
         Some(CollectionTypeId::Option) => return Ok("std::option::Option".into()),
         Some(CollectionTypeId::Result) => return Ok("std::result::Result".into()),
         _ => {}
