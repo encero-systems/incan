@@ -1,10 +1,10 @@
 //! The grammar each checker record field's values follow, family by family; native objects never enter it.
 
-use crate::call_artifact_codecs::{CallArtifactCodec, call_artifact_codec};
+use crate::call_artifact_codecs::call_artifact_codec;
 pub use crate::checker_record_models::{CanonicalField, CodecFault};
 use crate::checker_record_rust_calls::rust_artifact_end;
 pub(crate) use crate::checker_record_types::{checked_type_end as type_end, parameters_end};
-use crate::input_fields::{input_field_end, method_call_end};
+use crate::input_fields::{call_artifact_end, input_field_end};
 use CodecFault::Malformed;
 
 /// The complete checked identifier classification shared with native record restoration.
@@ -364,10 +364,7 @@ fn call_artifact_field_end(field: &CanonicalField) -> Result<usize, CodecFault> 
         return Err(Malformed);
     }
     match call_artifact_codec(selector) {
-        Some(CallArtifactCodec::SpanType) => type_end(values, 0, 0),
-        Some(CallArtifactCodec::Method) => method_call_end(values),
-        Some(codec) if codec.admits_plain_values(values) => Ok(values.len()),
-        Some(_) => Err(Malformed),
+        Some(codec) => call_artifact_end(codec, values),
         None => Err(CodecFault::Unsupported(selector.to_owned())),
     }
 }

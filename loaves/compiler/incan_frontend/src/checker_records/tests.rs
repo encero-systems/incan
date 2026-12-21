@@ -17,6 +17,7 @@ use crate::library_manifest::LibraryManifest;
 use crate::loaf_index::LoafIndex;
 use crate::typechecker::TypeChecker;
 
+mod call_artifacts;
 mod graph_bodies;
 
 #[test]
@@ -569,20 +570,22 @@ fn checked_overload_reader_names_the_candidates_it_consulted() -> Result<(), Box
     Ok(())
 }
 
-/// Frame raw producer headers the same way as the Incan codec's native-fields projection.
+/// Pass one owner's rows through the record codec as a build does, so a row the record schema refuses fails here
+/// instead of making every build check that owner again.
 fn selected_graph_record(
-    mut owner: super::CheckedOwnerRecordFields,
+    owner: super::CheckedOwnerRecordFields,
 ) -> Result<super::GraphBodyRecord, Box<dyn std::error::Error>> {
-    for (fields, family) in [(&mut owner.local, "local"), (&mut owner.final_value, "final")] {
-        fields
-            .first_mut()
-            .ok_or("missing checked record header")?
-            .insert(3, family.into());
-    }
+    let refused = |family: &str, fault| format!("{} has a refused {family} record: {fault:?}", owner.name);
+    let local = internal_models_native::from_native_local_fields(&owner.local)
+        .and_then(|record| internal_models_native::native_fields(&record))
+        .map_err(|fault| refused("local", fault))?;
+    let final_value = internal_models_native::from_native_final_fields(&owner.final_value)
+        .and_then(|record| internal_models_native::native_fields(&record))
+        .map_err(|fault| refused("final", fault))?;
     Ok(super::GraphBodyRecord {
         identity: owner.identity,
-        local: owner.local.into(),
-        final_value: owner.final_value.into(),
+        local: local.into(),
+        final_value: final_value.into(),
         body_ir: None,
     })
 }

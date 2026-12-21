@@ -4,6 +4,10 @@ use crate::CodecFault::{self, Malformed};
 use crate::checker_field_grammar::{CanonicalField, at, number, parameters_end, type_end};
 use std::cmp::Ordering;
 
+mod call_artifacts;
+
+pub(crate) use call_artifacts::call_artifact_end;
+
 type Checked<T> = Result<T, CodecFault>;
 
 struct Reader<'a> {
@@ -459,42 +463,4 @@ fn read_input_flow(r: &mut Reader<'_>, version: &str, capture_snapshots: bool) -
         },
     }
     Ok(())
-}
-
-/// Read the selected method, its trait dispatch and all implementation-bound associated types.
-pub(crate) fn method_call_end(values: &[String]) -> Checked<usize> {
-    let mut r = Reader {
-        tokens: values,
-        pos: 0,
-        strict: true,
-        max_node: 0,
-        tuple_slots: false,
-    };
-    r.handle()?;
-    r.tag(&["trait"])?;
-    r.handle()?;
-    if r.tag(&["some", "none"])? == "some" {
-        for _ in 0..r.count()? {
-            r.handle()?;
-        }
-    }
-    for _ in 0..r.count()? {
-        r.value_type()?;
-    }
-    for _ in 0..r.count()? {
-        r.handle()?;
-        for _ in 0..r.count()? {
-            r.handle()?;
-            for _ in 0..r.count()? {
-                r.value_type()?;
-            }
-            for _ in 0..r.count()? {
-                r.handle()?;
-                r.value_type()?;
-            }
-            r.tag(&["standard", "rust-capability", "source-callable"])?;
-        }
-    }
-    r.flag()?;
-    Ok(r.pos)
 }
