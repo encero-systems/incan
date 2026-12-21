@@ -7,8 +7,6 @@ use std::path::Path;
 use incan_mir_plan_native::{Callee, ExternalFunction, Function, FunctionSlot, NativeBodyUse, PlanType};
 use incan_semantics_core::wire_digest::WireDigest;
 
-use crate::callable_methods::boxed_adopters;
-
 /// The file that carries a unit's staged products beside its checked receipt.
 const PRODUCTS: &str = "native-products";
 
@@ -17,8 +15,6 @@ pub(super) struct FrameHeader {
     declaration: FunctionSlot,
     effects: Vec<Callee>,
     rust_items: Vec<String>,
-    /// Each nominal the product boxes into a callable view, with that view's signature.
-    pub(super) adopters: Vec<(i64, Vec<PlanType>)>,
 }
 
 impl From<&Function> for FrameHeader {
@@ -36,9 +32,6 @@ impl From<&Function> for FrameHeader {
             declaration,
             effects,
             rust_items,
-            adopters: boxed_adopters(product)
-                .map(|(owner, signature)| (owner, signature.to_vec()))
-                .collect(),
         }
     }
 }
@@ -79,10 +72,38 @@ impl FrameHeader {
 /// One frame ready to enter the unit's roster: its declaration and whatever its product reaches.
 pub(super) struct DeclaredFrame {
     pub(super) function: DeclaredFunction,
-    /// Native functions the frame and its helpers call, before any runtime facade redirects them.
+    /// Each native function the frame and its helpers call, once, before any runtime facade redirects it.
     pub(super) externals: Vec<ExternalFunction>,
     /// The functions this frame's lowering synthesizes, in the order its product holds them.
     pub(super) helpers: Vec<DeclaredFunction>,
+}
+
+impl DeclaredFrame {
+    /// Declare a frame whose product stays where an earlier build or publication left it.
+    pub(super) fn unstaged(function: &Function, externals: Vec<ExternalFunction>, helpers: &[Function]) -> Self {
+        Self {
+            function: DeclaredFunction::unstaged(function),
+            externals: distinct_calls(externals),
+            helpers: helpers.iter().map(DeclaredFunction::unstaged).collect(),
+        }
+    }
+}
+
+/// Keep each native call's first declaration. A frame that calls one function many times declares it once.
+fn distinct_calls(externals: Vec<ExternalFunction>) -> Vec<ExternalFunction> {
+    let mut distinct: Vec<ExternalFunction> = Vec::new();
+    for external in externals {
+        let declared = distinct.iter().any(|first| {
+            first.path == external.path
+                && first.type_arguments == external.type_arguments
+                && first.parameters == external.parameters
+                && first.return_type == external.return_type
+        });
+        if !declared {
+            distinct.push(external);
+        }
+    }
+    distinct
 }
 
 /// One declared function and its staged product. A declaration read from an earlier product has none yet.
@@ -98,6 +119,11 @@ impl DeclaredFunction {
             header: FrameHeader::from(product),
             product: None,
         }
+    }
+
+    /// Copy what the function declares, as another build can store it.
+    pub(super) fn declaration(&self) -> Function {
+        self.header.declaration().clone()
     }
 
     /// Name the declared native symbol.
@@ -199,6 +225,24 @@ impl StagedProducts {
             .open(directory.join(PRODUCTS))?;
         file.write_all(bytes)?;
         file.flush()
+    }
+
+    /// Stage a lowered frame and its helpers, and return what they declare.
+    pub(super) fn stage_frame(
+        &mut self,
+        function: &Function,
+        externals: Vec<ExternalFunction>,
+        helpers: &[Function],
+        requests: Option<Result<Vec<Vec<u8>>, String>>,
+    ) -> Result<DeclaredFrame, String> {
+        Ok(DeclaredFrame {
+            function: self.stage(function, &externals, requests)?,
+            helpers: helpers
+                .iter()
+                .map(|helper| self.stage(helper, &[], None))
+                .collect::<Result<_, _>>()?,
+            externals: distinct_calls(externals),
+        })
     }
 
     /// Stage a lowered product and return what it declares.

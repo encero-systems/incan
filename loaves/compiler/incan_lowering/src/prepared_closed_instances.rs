@@ -16,6 +16,7 @@ use crate::function_frames::{FrameSelection, LoweredFrame};
 use crate::generic_callable_defaults::{GenericCallableDefault, name_default_instance};
 use crate::namespace_executable::NamespaceBodyDemand;
 use crate::options::retain_instance_carriers;
+use crate::plan_product_inputs::NativeExecutableInput;
 use crate::program_context::ProgramContext;
 use crate::type_parameters::{Instance, callable_storage_arguments, instantiate_declaration};
 
@@ -252,14 +253,31 @@ impl ClosedInstanceFrame {
         Ok(generator.then_some(&self.body))
     }
 
+    /// Lend the declaration this instance closes.
+    pub(super) fn declaration(&self) -> &Body {
+        &self.body
+    }
+
+    /// Prove which executable the instance's template lowers from, without opening it.
+    pub(super) fn executable<'a>(
+        &self,
+        scope: FrameScope<'a>,
+        source: usize,
+    ) -> Result<Option<NativeExecutableInput<'a>>, String> {
+        let template = self.role.body(scope.context, self.template)?;
+        scope.executable_input(template, self.role.decorator_frame().checked_role(), source)
+    }
+
     /// Bind one instance to the template's executable, the receiver it specializes and the exact arguments that
     /// close its declared storage.
-    pub(super) fn input(&self, scope: FrameScope<'_>, source: usize) -> Result<Option<String>, String> {
+    pub(super) fn digest(
+        &self,
+        scope: FrameScope<'_>,
+        source: usize,
+        input: NativeExecutableInput<'_>,
+    ) -> Result<String, String> {
         let template = self.role.body(scope.context, self.template)?;
         let role = self.role.decorator_frame().checked_role();
-        let Some(input) = scope.executable_input(template, role, source)? else {
-            return Ok(None);
-        };
         let input = (
             "incan.checked-native-instance/2",
             &template.canonical,
@@ -287,7 +305,7 @@ impl ClosedInstanceFrame {
             digest = semantic_digest(&("incan.checked-decorated-instance/1", role, digest))
                 .map_err(|why| why.to_string())?;
         }
-        Ok(Some(digest))
+        Ok(digest)
     }
 
     /// Lower the template's executable under this instance's declaration and ABI.

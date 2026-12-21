@@ -823,7 +823,7 @@ pub fn admitted_function(
 }
 
 /// Admit deferred call demands only during ordinary planning, where the current sealed scope will resolve them.
-fn restore_scalar_product(
+pub(crate) fn restore_scalar_product(
     placed: &PlacedRecord,
     resolved: &[NominalReference],
     linked: &BTreeSet<String>,
@@ -867,7 +867,7 @@ pub(crate) fn publish_record(directory: &str, inputs: &[String], encoded: &[u8])
 }
 
 /// Write a complete immutable capture by replacing its destination only after the write closes.
-fn publish_capture(path: &Path, encoded: &[u8]) -> std::io::Result<()> {
+pub(crate) fn publish_capture(path: &Path, encoded: &[u8]) -> std::io::Result<()> {
     let (mut output, pending) = PendingRecord::create(path)?;
     output.write_all(encoded)?;
     drop(output);

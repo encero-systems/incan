@@ -193,6 +193,21 @@ pub(super) struct OrdinaryProducts {
 }
 
 impl OrdinaryProducts {
+    /// Lend the unit's named declarations and linked crates, which bind every product this unit reads or keeps.
+    pub(super) fn authority(&self) -> (&UnitNominals, &BTreeSet<String>) {
+        (&self.nominals, &self.linked)
+    }
+
+    /// Name the compiler generation whose lowering the unit's products come from.
+    pub(super) fn generation(&self) -> &str {
+        &self.generation
+    }
+
+    /// Describe the carriers that closed instances added to the unit since the last product was read or kept.
+    pub(super) fn describe_carriers(&mut self, intrinsics: &[EnumDeclaration]) {
+        sync_carriers(&mut self.nominals, intrinsics);
+    }
+
     /// Lend the already admitted positioned pages without reopening any module or issuing publication notes.
     pub(super) fn selected_pages(&self) -> impl Iterator<Item = (&str, [u8; 32])> {
         self.positioned.selected_pages()

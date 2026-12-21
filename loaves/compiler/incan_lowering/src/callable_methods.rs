@@ -1,7 +1,7 @@
 //! Native callable forwarding selected from complete checked standard adoptions.
 
 use incan_lang::lang::callables;
-use incan_mir_plan_native::{EnumDeclaration, Function, ModelDeclaration, PlanType, RvalueKind, StatementKind};
+use incan_mir_plan_native::{EnumDeclaration, ModelDeclaration, PlanType};
 use incan_semantics_core::body_ir::{BodyIrModule, callable_slot_owner};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 
@@ -96,28 +96,6 @@ pub fn callable_methods(
         }
     }
     Err("unsupported Body IR unavailable native callable source body".into())
-}
-
-/// List each nominal that a lowered function boxes into a callable view, with the signature the view calls it by.
-pub(crate) fn boxed_adopters(function: &Function) -> impl Iterator<Item = (i64, &[PlanType])> {
-    let statements = function.blocks.iter().flat_map(|block| &block.statements);
-    statements.filter_map(|statement| {
-        let StatementKind::Assign(_, value) = &statement.kind else {
-            return None;
-        };
-        let RvalueKind::UnsizeTraitObject(
-            _,
-            PlanType::Boxed(referent),
-            PlanType::Closure(signature) | PlanType::ExclusiveClosure(signature),
-        ) = &value.kind
-        else {
-            return None;
-        };
-        match referent.as_slice() {
-            [PlanType::Model(owner, _)] => Some((*owner, signature.as_slice())),
-            _ => None,
-        }
-    })
 }
 
 /// Give a nominal its native callable implementation when a lowered frame boxes it into a callable view. Other calls

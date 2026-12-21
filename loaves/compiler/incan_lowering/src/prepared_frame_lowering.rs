@@ -13,6 +13,7 @@ use super::closed_instances::{
 };
 use super::headers::{DeclaredFrame, DeclaredFunction, StagedProducts};
 use super::products::OrdinaryProducts;
+use super::stored_headers::{HeaderKey, KeptFrame, StoredHeaders};
 use super::{FrameAddress, OrdinaryRecipe, PreparedLowering};
 use crate::checked_values::line_starts;
 use crate::classes::body_module_identity;
@@ -27,6 +28,7 @@ use crate::program_context::ProgramContext;
 use crate::program_entries::{no_emitted_frames, ordinary_body};
 use crate::runtime_calls::{module_original_positions, selected_runtime_requirements};
 use crate::static_storage::static_source_position;
+use crate::trace_channel::frame_header;
 use crate::type_parameters::{Instance, InstanceQueue, enqueue_instances};
 use crate::{LoweringError, RuntimeRequirement, SourceInputs};
 
@@ -35,6 +37,9 @@ use crate::{LoweringError, RuntimeRequirement, SourceInputs};
 pub struct NativeFrameStores {
     /// This build's private staging directory, which its products don't outlive.
     pub staging: Option<PathBuf>,
+    /// The directory of the unit's native incremental state, which keeps its frame headers from build to build. A
+    /// unit that rustc compiles from nothing has none.
+    pub incremental: Option<PathBuf>,
 }
 
 /// One source's line starts, shared by every frame it declares.
@@ -167,6 +172,8 @@ pub(super) struct SettledFrames {
     pub(super) staged: StagedProducts,
     pub(super) lines: BTreeMap<usize, SourceLines>,
     pub(super) keyed: Option<OrdinaryProducts>,
+    /// The headers an earlier build left for the frames it lowered, when this build's products can bind them.
+    stored: Option<StoredHeaders>,
     /// Each ordinary callable's body position and source, in native order.
     pub(super) callables: Vec<(usize, usize)>,
     pub(super) checked: BTreeMap<FrameAddress, DeclaredFrame>,
@@ -187,6 +194,7 @@ impl SettledFrames {
             .map_err(|why| format!("cannot open the frame product store: {why}"))?;
         Ok(Self {
             staged,
+            stored: stores.incremental.as_deref().map(StoredHeaders::beside),
             witnesses: Arc::new(witnesses),
             ..Self::default()
         })
@@ -239,6 +247,16 @@ impl SettledFrames {
         .map_err(Into::into)
     }
 
+    /// Keep the settled frames' headers for the unit's next build. A page that can't be written costs that build its
+    /// lowerings, never this one its result.
+    pub(super) fn keep_headers(&mut self) {
+        if let Some(stored) = self.stored.take()
+            && let Err(reason) = stored.publish()
+        {
+            frame_header("unwritten", &reason);
+        }
+    }
+
     /// Lend the declaration of every settled frame.
     fn frames(&self) -> impl Iterator<Item = &DeclaredFrame> {
         let instances = self.instances.iter().flat_map(SettledInstance::frames);
@@ -249,7 +267,8 @@ impl SettledFrames {
     pub(super) fn boxed_adopters(&self) -> Vec<(i64, Vec<PlanType>)> {
         self.frames()
             .flat_map(|frame| std::iter::once(&frame.function).chain(&frame.helpers))
-            .flat_map(|function| function.header.adopters.iter().cloned())
+            .flat_map(|function| function.header.declaration().callable_views())
+            .map(|(owner, signature)| (owner, signature.to_vec()))
             .collect()
     }
 
@@ -276,7 +295,9 @@ impl SettledFrames {
         Ok(())
     }
 
-    /// Declare one frame from the product publication already holds for it, or from the product it lowers to now.
+    /// Declare one frame from what an earlier build stored of it, from the product publication already holds for it, or
+    /// from the product it lowers to now. Publication records an ordinary callable's product, so only its header is
+    /// stored; every other frame's product is stored whole.
     fn declare(
         &mut self,
         unit: &UnitScope<'_>,
@@ -285,33 +306,66 @@ impl SettledFrames {
     ) -> Result<DeclaredFrame, LoweringError> {
         let lines = self.lines(unit.sources, source);
         let scope = unit.frames();
-        if let (Some(keyed), OrdinaryRecipe::Checked(FrameAddress::Callable(position))) = (&mut self.keyed, recipe)
-            && let Some((function, externals, mut requests, helpers)) = keyed.published(scope, *position, source)?
-        {
-            enqueue_instances(&mut self.requests, &mut requests);
-            return Ok(DeclaredFrame {
-                function: DeclaredFunction::unstaged(&function),
-                externals,
-                helpers: helpers.iter().map(DeclaredFunction::unstaged).collect(),
-            });
-        }
-        let demand = NamespaceBodyDemand::OrdinaryFrame {
-            page_miss: "native frame declaration",
-        };
-        let (function, externals, mut requests, helpers) = scope.lower(recipe, source, lines, demand)?;
+        let owner = (scope.frame_body(recipe)?, source);
         let recorded = matches!(recipe, OrdinaryRecipe::Checked(FrameAddress::Callable(_))) && self.keyed.is_some();
-        let encoded = recorded.then(|| encode_requests(&requests, scope.context, scope.program));
-        let function = self.staged.stage(&function, &externals, encoded)?;
-        let helpers = helpers
-            .iter()
-            .map(|helper| self.staged.stage(helper, &[], None))
-            .collect::<Result<_, _>>()?;
+        let mut key = None;
+        if let (Some(stored), Some(keyed)) = (&mut self.stored, &mut self.keyed) {
+            keyed.describe_carriers(scope.intrinsics);
+            key = HeaderKey::select(scope, recipe, source, &lines, keyed.generation())?;
+            if let Some(key) = &key
+                && let Some(((function, externals, helpers), mut requests)) = stored.read(scope, keyed, key, owner)?
+            {
+                enqueue_instances(&mut self.requests, &mut requests);
+                return if recorded {
+                    Ok(DeclaredFrame::unstaged(&function, externals, &helpers))
+                } else {
+                    self.staged
+                        .stage_frame(&function, externals, &helpers, None)
+                        .map_err(Into::into)
+                };
+            }
+        }
+        let published = match (&mut self.keyed, recipe) {
+            (Some(keyed), OrdinaryRecipe::Checked(FrameAddress::Callable(position))) => {
+                keyed.published(scope, *position, source)?
+            }
+            _ => None,
+        };
+        let staged = published.is_none();
+        let (function, externals, mut requests, helpers) = match published {
+            Some(product) => product,
+            None => {
+                let demand = NamespaceBodyDemand::OrdinaryFrame {
+                    page_miss: "native frame declaration",
+                };
+                scope.lower(recipe, source, lines, demand)?
+            }
+        };
+        let encoded =
+            (key.is_some() || (staged && recorded)).then(|| encode_requests(&requests, scope.context, scope.program));
+        let frame = if staged {
+            let published = encoded.clone().filter(|_| recorded);
+            self.staged.stage_frame(&function, externals, &helpers, published)?
+        } else {
+            DeclaredFrame::unstaged(&function, externals, &helpers)
+        };
+        if let (Some(stored), Some(keyed), Some(key), Some(encoded)) = (&mut self.stored, &self.keyed, key, encoded) {
+            let kept = KeptFrame {
+                function: if recorded {
+                    frame.function.declaration()
+                } else {
+                    function
+                },
+                externals: &frame.externals,
+                helpers: match recorded {
+                    true => frame.helpers.iter().map(DeclaredFunction::declaration).collect(),
+                    false => helpers,
+                },
+            };
+            stored.keep(keyed, key, owner, kept, &encoded)?;
+        }
         enqueue_instances(&mut self.requests, &mut requests);
-        Ok(DeclaredFrame {
-            function,
-            externals,
-            helpers,
-        })
+        Ok(frame)
     }
 
     /// Lower the exact body one product requested with its own closed arguments, once for the whole unit.

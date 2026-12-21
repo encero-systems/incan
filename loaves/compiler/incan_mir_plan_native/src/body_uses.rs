@@ -4,6 +4,7 @@ use crate::body::{
     Callee, CalleeKind, Constant, Operand, OperandKind, RvalueKind, StatementKind, TerminatorKind, Unwind, block, place,
 };
 use crate::plan::Function;
+use crate::types::PlanType;
 
 /// One selected native declaration effect, lent in the order the frame owns it.
 pub enum NativeBodyUse<'a> {
@@ -38,9 +39,9 @@ impl NativeBodyUseIndex {
         uses
     }
 
-    /// Record the Rust item declaration selected by this positioned statement.
+    /// Record a statement that selects a Rust item, or a nominal's callable view, for the unit to declare.
     pub(crate) fn note_statement(&mut self, block: usize, position: usize, statement: &StatementKind) {
-        if rust_item(statement).is_some() {
+        if rust_item(statement).is_some() || callable_view(statement).is_some() {
             self.0.push(Site {
                 block,
                 statement: Some(position),
@@ -74,8 +75,9 @@ impl NativeBodyUseIndex {
 
 impl Function {
     /// The declaration this function makes: its complete ABI and local carriers, and one block for each native use
-    /// it selects. [`FunctionSlot::native_uses`](crate::FunctionSlot::native_uses) lends the same uses, in the same
-    /// order, from this declaration and from the whole function.
+    /// or callable view it selects. [`FunctionSlot::native_uses`](crate::FunctionSlot::native_uses) and
+    /// [`callable_views`](Self::callable_views) lend the same uses, in the same order, from this declaration and from
+    /// the whole function.
     pub fn declaration(&self) -> Self {
         let blocks = NativeBodyUseIndex::for_body(self)
             .0
@@ -112,6 +114,30 @@ impl Function {
             open_parameters: self.open_parameters.clone(),
             open_owner: self.open_owner.clone(),
         }
+    }
+
+    /// List each nominal this function boxes into a callable view, with the signature the view calls it by.
+    pub fn callable_views(&self) -> impl Iterator<Item = (i64, &[PlanType])> {
+        let statements = self.blocks.iter().flat_map(|block| &block.statements);
+        statements.filter_map(|statement| callable_view(&statement.kind))
+    }
+}
+
+/// Read the nominal an assignment boxes into a callable view, with the signature the view calls it by.
+fn callable_view(statement: &StatementKind) -> Option<(i64, &[PlanType])> {
+    let StatementKind::Assign(_, value) = statement else {
+        return None;
+    };
+    match &value.kind {
+        RvalueKind::UnsizeTraitObject(
+            _,
+            PlanType::Boxed(referent),
+            PlanType::Closure(signature) | PlanType::ExclusiveClosure(signature),
+        ) => match referent.as_slice() {
+            [PlanType::Model(owner, _)] => Some((*owner, signature)),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

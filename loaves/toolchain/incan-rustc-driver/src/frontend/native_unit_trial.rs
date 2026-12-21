@@ -140,11 +140,20 @@ impl CheckedUnit<'_> {
     /// Settle the checked declarations once, then leave all executable demand to the native reader.
     fn prepare_leased_native_trial(
         &mut self,
-        _arguments: &[String],
+        arguments: &[String],
         recorded: Arc<RecordedLayouts>,
         spool: Option<&StagedCheckedBodies>,
         mut publication_surface: Option<LoafSurfaceFragments>,
     ) -> Result<PreparedCheckedNative, Box<dyn std::error::Error>> {
+        // rustc reuses this unit's MIR from its previous build under the same reports, so the frames' headers join it.
+        let incremental = self
+            .dependencies
+            .plan_record_report
+            .as_deref()
+            .filter(|_| self.overflow_checks)
+            .map(|report| crate::adapter::native_state_directory(report, &arguments[1], &self.identity.toolchain))
+            .transpose()?
+            .flatten();
         let TrialDeclarations {
             native,
             published_unions,
@@ -156,6 +165,7 @@ impl CheckedUnit<'_> {
             publication_surface.as_mut(),
             &NativeFrameStores {
                 staging: spool.map(|spool| spool.directory.path().to_owned()),
+                incremental,
             },
         )?;
         self.timing.mark("native_declarations_prepared");

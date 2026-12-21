@@ -39,6 +39,9 @@ use std::sync::{Arc, Mutex, Weak};
 #[path = "active_plan_checked_edits_tests.rs"]
 mod edits;
 
+#[path = "active_plan_checked_header_tests.rs"]
+mod header_tests;
+
 const OWNERS: [&str; 3] = ["zeta", "__incan_async_body_alpha", "alpha"];
 const SOURCE: &str = "enum Shade:\n    Low\n\ndef zeta() -> int:\n    return 17\n\nasync def alpha() -> Option[int]:\n    return Some(23)\n";
 const FRESH_FIXTURE: &str = "INCAN_CHECKED_MIR_TEST_FIXTURE";

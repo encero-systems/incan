@@ -57,6 +57,9 @@ use settling::{FrameScope, SettledFrames, SettledInstance, SourceLines, UnitSele
 mod products;
 use products::OrdinaryProducts;
 
+#[path = "prepared_stored_headers.rs"]
+mod stored_headers;
+
 #[path = "prepared_open_callables.rs"]
 mod open_callables;
 use open_callables::OpenLayoutScope;
@@ -668,6 +671,7 @@ impl PreparedOrdinaryFrames {
             requirements = frames.settle(&mut prepared, &inputs, selection)?;
         }
         if requirements.is_empty() {
+            frames.keep_headers();
             let ready = Self::declare_prepared(prepared, inputs, &sources, pending, frames, kind)?;
             return Ok(CheckedDeclarationAttempt::Ready(Box::new(ready)));
         }

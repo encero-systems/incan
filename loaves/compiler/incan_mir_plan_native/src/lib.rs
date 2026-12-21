@@ -49,6 +49,7 @@ pub use plan::{
 };
 pub use positions::{PositionChange, WirePositions};
 pub use records::codec::{decode_record_plan, encode_entry_binding, encode_record_plan, restore_record_plan};
+pub use records::frame_headers::{encode_frame_headers, read_frame_headers};
 pub use records::function::{
     NamedProduct, PlacedRecord, ProductParts, RestoreApplicability, RestoredSlot, borrowed_product_nominals,
     decode_frames, decode_product, decode_product_parts, decode_runtime, decode_scalar, encode_borrowed_product,

@@ -310,6 +310,19 @@ pub(crate) enum NativeExecutableInput<'a> {
     Inherited(String),
 }
 
+impl NativeExecutableInput<'_> {
+    /// Take the declaration's line out of a positioned input, which then stays equal when the declaration moves.
+    ///
+    /// Read the remaining input outside a producer digest: there each node keeps its authored distance from the
+    /// declaration. An input without node places has no line to take.
+    pub(crate) fn take_line(&mut self) -> Option<i64> {
+        match self {
+            Self::Positioned { placement, .. } => Some(std::mem::replace(&mut placement.line, 1)),
+            Self::Lease(..) | Self::Inherited(_) => None,
+        }
+    }
+}
+
 /// Prove executable admission before using the positioned input that an authored or retained source frame shares.
 /// The frame is the one the product key reads: the graph's, the library's own positioned authored frame, or, without
 /// a Plan record report, the meaning and placements the unit's authored spool captured. An exact lease still supplies

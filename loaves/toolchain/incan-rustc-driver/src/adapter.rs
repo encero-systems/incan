@@ -322,9 +322,7 @@ fn native_incremental(
     let parent = report
         .parent()
         .ok_or_else(|| DriverError::Invocation("native plan report has no private unit directory".into()))?;
-    // Older writers must not populate or retire the receipt-compatible session or its private link output.
-    let compiler = incan_semantics_core::semantic_digest::semantic_digest(&("incan.native-objects/1", toolchain))
-        .map_err(|error| DriverError::Invocation(format!("cannot fingerprint compiler identity: {error}")))?;
+    let compiler = native_objects_generation(toolchain)?;
     let compiler = compiler.trim_start_matches("sha256:");
     let mut private = PrivateOutput::acquire(parent, crate_name, compiler)?;
     let metadata = incan_semantics_core::semantic_digest::semantic_digest(&vec![
@@ -345,6 +343,32 @@ fn native_incremental(
     Ok(private)
 }
 
+/// Name the native objects one compiler writes. Older writers must not populate or retire the receipt-compatible
+/// session, its private link output or its frame headers.
+fn native_objects_generation(toolchain: &str) -> Result<String, DriverError> {
+    incan_semantics_core::semantic_digest::semantic_digest(&("incan.native-objects/1", toolchain))
+        .map_err(|error| DriverError::Invocation(format!("cannot fingerprint compiler identity: {error}")))
+}
+
+/// The directory beside a unit's plan report that keeps the native state of one crate and compiler between builds.
+pub(crate) fn native_state_directory(
+    report: &Path,
+    crate_name: &str,
+    toolchain: &str,
+) -> Result<Option<PathBuf>, DriverError> {
+    let Some(parent) = report.parent() else {
+        return Ok(None);
+    };
+    let compiler = native_objects_generation(toolchain)?;
+    let compiler = compiler.trim_start_matches("sha256:");
+    Ok(Some(private_output_directory(parent, crate_name, compiler)))
+}
+
+/// Name a crate's private output directory beside its unit's incremental session.
+fn private_output_directory(parent: &Path, crate_name: &str, compiler: &str) -> PathBuf {
+    parent.join(format!(".{crate_name}.{compiler}.rustc-output"))
+}
+
 /// The private output of a program compiled with native incremental reuse, named by its crate and compiler alone.
 /// rustc's output filenames are an input of every codegen unit, so compiling to the build's own staging path would
 /// make every unit's code stale on every edit; the executable is published to the requested output afterwards. The
@@ -360,7 +384,7 @@ impl PrivateOutput {
     fn acquire(parent: &Path, crate_name: &str, compiler: &str) -> Result<Option<Self>, DriverError> {
         let failed =
             |error: std::io::Error| DriverError::Invocation(format!("cannot hold private native output: {error}"));
-        let directory = parent.join(format!(".{crate_name}.{compiler}.rustc-output"));
+        let directory = private_output_directory(parent, crate_name, compiler);
         std::fs::create_dir_all(&directory).map_err(failed)?;
         let lock = std::fs::OpenOptions::new()
             .create(true)

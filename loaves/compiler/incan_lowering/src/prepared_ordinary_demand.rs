@@ -9,6 +9,7 @@ use crate::function_frames::LoweredFrame;
 use crate::namespace_executable::NamespaceBodyDemand;
 use crate::plan_product_inputs::{NativeExecutableInput, native_executable_input};
 use crate::type_parameters::Instance;
+use incan_mir_plan_native::Function;
 use incan_semantics_core::body_ir::Body;
 use std::sync::Arc;
 
@@ -44,9 +45,6 @@ impl PreparedOrdinaryFrames {
         if let Some(digest) = recipe.generated_input(&self.context, &self.program)? {
             return Ok(Some(digest));
         }
-        if let OrdinaryRecipe::Instance(instance) = recipe {
-            return instance.input(self.scope(), selected.source);
-        }
         if let OrdinaryRecipe::Lifted { owner } = recipe {
             let Some(input) = self.body_input(*owner)? else {
                 return Ok(None);
@@ -55,36 +53,11 @@ impl PreparedOrdinaryFrames {
                 .map(Some)
                 .map_err(|why| why.to_string());
         }
-        let OrdinaryRecipe::Checked(address) = recipe else {
-            return Err("missing generated ordinary frame input".into());
-        };
         let scope = self.scope();
-        let frame = scope.checked(*address, selected.source)?;
-        let role = address.role();
-        let Some(input) = scope.executable_input(frame.body, role, selected.source)? else {
-            return Ok(None);
-        };
-        // The digest drops the canonical identity's declaration span. The role stands in for the owner node, whose
-        // spelling carries the declaration's byte range, so moving a declaration's bytes leaves its input unchanged.
-        let body_input = (
-            "incan.checked-native-body/3",
-            &frame.body.canonical,
-            role,
-            input,
-            incan_mir_plan_native::logical_span_path(frame.file),
-            self.program.overflow_checks,
-        );
-        let digest = if frame.body.nominal_instantiation.is_empty() {
-            semantic_digest(&body_input)
-        } else {
-            semantic_digest(&(
-                "incan.checked-native-owner-instance/1",
-                body_input,
-                &frame.body.nominal_instantiation,
-            ))
-        }
-        .map_err(|why| why.to_string())?;
-        Ok(Some(digest))
+        scope
+            .frame_input(recipe, selected.source)?
+            .map(|input| scope.frame_digest(recipe, selected.source, input))
+            .transpose()
     }
 
     /// Identify the first generic application whose exact template and arguments were never declared.
@@ -137,6 +110,17 @@ impl PreparedOrdinaryFrames {
         {
             return Err(format!(
                 "checked body of {} synthesizes other functions than it declared",
+                self.pending[owner].name
+            )
+            .into());
+        }
+        let declares = |position: usize, product: &Function| {
+            let header = self.pending[position].header.as_ref();
+            header.is_none_or(|header| *header.declaration() == product.declaration())
+        };
+        if !declares(owner, &function) || !declared.iter().zip(&helpers).all(|(&at, helper)| declares(at, helper)) {
+            return Err(format!(
+                "checked body of {} lowers to other native declarations than it declared",
                 self.pending[owner].name
             )
             .into());
@@ -249,6 +233,68 @@ impl PreparedOrdinaryFrames {
 }
 
 impl<'a> FrameScope<'a> {
+    /// Lend the declaration a checked frame or closed instance lowers under.
+    pub(super) fn frame_body<'r>(self, recipe: &'r OrdinaryRecipe) -> Result<&'r Body, String>
+    where
+        'a: 'r,
+    {
+        match recipe {
+            OrdinaryRecipe::Checked(address) => address.body(self.context),
+            OrdinaryRecipe::Instance(instance) => Ok(instance.declaration()),
+            _ => Err("generated frame has no checked declaration".into()),
+        }
+    }
+
+    /// Prove which executable a checked frame or closed instance lowers, without opening it.
+    pub(super) fn frame_input(
+        self,
+        recipe: &OrdinaryRecipe,
+        source: usize,
+    ) -> Result<Option<NativeExecutableInput<'a>>, String> {
+        match recipe {
+            OrdinaryRecipe::Checked(address) => {
+                self.executable_input(address.body(self.context)?, address.role(), source)
+            }
+            OrdinaryRecipe::Instance(instance) => instance.executable(self, source),
+            _ => Err("missing generated ordinary frame input".into()),
+        }
+    }
+
+    /// Bind a frame's executable to the declaration and unit options it lowers under.
+    pub(super) fn frame_digest(
+        self,
+        recipe: &OrdinaryRecipe,
+        source: usize,
+        input: NativeExecutableInput<'_>,
+    ) -> Result<String, String> {
+        let address = match recipe {
+            OrdinaryRecipe::Checked(address) => address,
+            OrdinaryRecipe::Instance(instance) => return instance.digest(self, source, input),
+            _ => return Err("missing generated ordinary frame input".into()),
+        };
+        let body = address.body(self.context)?;
+        // The digest drops the canonical identity's declaration span. The role stands in for the owner node, whose
+        // spelling carries the declaration's byte range, so moving a declaration's bytes leaves its input unchanged.
+        let body_input = (
+            "incan.checked-native-body/3",
+            &body.canonical,
+            address.role(),
+            input,
+            incan_mir_plan_native::logical_span_path(&self.files[source]),
+            self.program.overflow_checks,
+        );
+        if body.nominal_instantiation.is_empty() {
+            semantic_digest(&body_input)
+        } else {
+            semantic_digest(&(
+                "incan.checked-native-owner-instance/1",
+                body_input,
+                &body.nominal_instantiation,
+            ))
+        }
+        .map_err(|why| why.to_string())
+    }
+
     /// Prove which executable a frame reads and what its checker decided, without opening it.
     pub(super) fn executable_input(
         self,
