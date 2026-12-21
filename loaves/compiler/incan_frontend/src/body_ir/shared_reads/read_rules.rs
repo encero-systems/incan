@@ -4,6 +4,7 @@ use incan_lang::lang::types::collections::CollectionTypeId;
 
 use super::call_proofs::{Checks, Conjunction, Proof};
 use super::match_reads::{match_bindings_proof, pattern_is_read_only, pattern_selects_shared_carrier};
+use super::owned_inputs::holds_reference;
 use super::place_reads::{entry_read, independent_access, independent_value, projection_takes};
 use super::{
     IncanType, ReadContext, argument_type, argument_uses, bir, borrowed, borrowed_temporary, carrier_reads,
@@ -140,6 +141,7 @@ fn argument_proof(
         || ((read_only_callee(callee) || observed_argument(callee, index) || standard_comparison(callee))
             && !through_payload(value))
         || builtin_collection_read(callee, value, context)
+        || lent_to_callable(callee, index, value, context)
     {
         return true.into();
     }
@@ -160,6 +162,32 @@ fn standard_comparison(callee: &bir::Callee) -> bool {
             .into_iter()
             .any(|slot| super::super::source_comparison::is_standard_slot(identity, slot))
     })
+}
+
+/// A callable held in a local reads an argument whose input its type lends, written as `Borrowed` or settled, as a
+/// named callable does ([`Checks::forwards`]). Only a result type that names a reference can hold that loan beyond the
+/// call.
+fn lent_to_callable(callee: &bir::Callee, index: usize, value: &bir::Operand, context: &ReadContext<'_>) -> bool {
+    let bir::Callee::Function(bir::CallableTarget::Local(target)) = callee else {
+        return false;
+    };
+    let Some(IncanType::Function { params, return_type }) =
+        whole_type(&target.operand.place, context.locals).map(IncanType::callable_view_signature)
+    else {
+        return false;
+    };
+    let slot = target.binding.slot_arguments().and_then(|slots| slots.get(index));
+    let Some(input) = slot.and_then(|slot| params.get(slot.slot)) else {
+        return false;
+    };
+    let lent = match &input.ty {
+        IncanType::Ref(lent) => lent.as_ref(),
+        ty if input.input_access.is_shared() => ty,
+        _ => return false,
+    };
+    !holds_reference(return_type)
+        && operand_type(value, context.locals, context.field_types)
+            .is_some_and(|ty| ty == *lent || matches!(&ty, IncanType::Ref(owner) if owner.as_ref() == lent))
 }
 
 /// A builtin function observes a list, set or dictionary argument, or works on a copy it takes at that call, so the

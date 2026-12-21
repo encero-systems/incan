@@ -1149,3 +1149,45 @@ def run() -> int:
     assert_eq!(facts, [bir::OwnershipFact::Move], "{}", run.render_snapshot());
     Ok(())
 }
+
+/// A callable value reads an argument in place where its type writes that input as `Borrowed`, so an item or a payload
+/// handed to it is lent as one that a named reader takes is. A callable whose result names a reference can keep it.
+#[test]
+fn a_borrowed_input_of_a_callable_value_only_reads() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+def items[T](values: list[T], change: Callable[(Borrowed[T]) -> None]) -> None:
+    for item in values:
+        change(item)
+
+def payload[T](slot: Option[T], change: Callable[(int, Borrowed[T]) -> int]) -> int:
+    match slot:
+        Some(value) => return change(1, value)
+        None => return 0
+
+def texts(values: list[str], change: Callable[(Borrowed[str]) -> int]) -> int:
+    mut found = 0
+    for item in values:
+        found += change(item)
+    return found
+
+def taken[T](values: list[T], keep: Callable[(T) -> None]) -> None:
+    for item in values:
+        keep(item)
+"#;
+    let module = settled(source)?;
+    for (name, binding, lent) in [
+        ("items", "item", true),
+        ("payload", "value", true),
+        ("texts", "item", true),
+        ("taken", "item", false),
+    ] {
+        let body = body(&module, name)?;
+        let shown = body.render_snapshot();
+        let local = body.locals.iter().find(|local| local.name.as_deref() == Some(binding));
+        assert_eq!(local.map(|local| local.inferred_loan), Some(lent), "{name}: {shown}");
+        if lent {
+            assert_eq!(copies(body), 0, "{name}: {shown}");
+        }
+    }
+    Ok(())
+}
