@@ -4,7 +4,7 @@ from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
-from check_support import io_result, json_result, make_directory, read, required_items
+from check_support import io_result, json_result, make_directory, read, required_items, required_text
 
 
 pub def fixture_sysroot(toolchain: Path) -> Result[Path, str]:
@@ -46,3 +46,32 @@ pub def selected_abi(toolchain: Path) -> Result[Path, str]:
     paths = [toolchain.joinpath(json_result(cache.expect_str())?) for cache in caches]
     assert [path.stem() for path in paths] == ["alloc", "core", "std"]
     return Ok(paths[2])
+
+
+pub def require_ready_worker(trace: Path, driver: Path) -> Result[None, str]:
+    """Read the launcher's completed worker announcements for this build only."""
+    mut selected: list[str] = []
+    for channel in io_result(trace.glob("engine-oven-*.jsonl"))?:
+        for line in read(channel)?.split("\n"):
+            if line == "":
+                continue
+            row = json_result(JsonValue.parse(line))?
+            if let Some(operation) = row.get("operation"):
+                if operation.as_str().unwrap_or("") == "worker_ready":
+                    selected.append(required_text(row, "key")?)
+    assert len(selected) > 0, f"expected worker {driver.0} from the admitted page"
+    for observed in selected:
+        assert observed == driver.0, f"expected worker {driver.0} from the admitted page, saw {observed}"
+    return Ok(None)
+
+
+pub def handoff_builder() -> str:
+    """Build the probe and stop before the relink can publish a replacement toolchain."""
+    return """#!/bin/sh
+root=$(dirname "$0")
+export INCAN_BAKERY="$root/bakery" OVEN_ENGINE_BINARY="$root/oven"
+if [ "$1" = --internal-readmit ]; then exec "$root/oven" "$@"; fi
+"$root/oven" build "$root/probe.incn" --profile release || exit 1
+echo 'handoff probe built'
+exit 1
+"""

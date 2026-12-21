@@ -1,0 +1,204 @@
+"""Verify the exact release-script test inventory with the installed compiler."""
+
+from rust::std::env import temp_dir
+from rust::std::env::consts import OS
+from std.environ import get_or
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.resident_processes import remove_resident_scratch
+from check_support import io_result, make_directory, read, write
+from oven_tests import (
+    Invocation, PROJECT_RESERVATION_BYTES, PoolOutcome, file_lines, host_memory, listed_tests,
+    release_builder_bakery, run_script_pool, shared_memory,
+)
+from release_script_prerequisites import PrerequisiteCheck
+from shared_residents import shared_places
+
+pub const INVENTORY: str = "release-script-tests.tsv"
+pub const GATE: str = "release-script-tests"
+
+model ScriptInventory:
+    """The source files to run and their declared requirements on the current host."""
+
+    sources: list[Path]
+    requirements: Dict[str, list[str]]
+
+
+pub model ScriptTests:
+    """Run the checkout's release-script tests through the selected installed command."""
+
+    pub root: Path
+    pub oven: Path
+    pub evidence: Path
+    pub jobs: int
+    pub timeout_seconds: int
+
+    pub def run(self) -> Result[None, str]:
+        """
+        1. Check both directions of the inventory and resolve the host prerequisites before starting any test.
+        2. Run every listed file with bounded jobs, memory, process custody, and private scratch.
+        3. Keep the individual logs and file verdicts before refusing a failed inventory run.
+        """
+        # 1. Require one inventory entry and one prerequisite record for every test file.
+        scripts = self.root.joinpath("scripts")
+        declared = inventory(scripts)?
+        if self.jobs < 1 or self.timeout_seconds < 1:
+            return Err(f"{GATE}: positive jobs and per-file timeout are required")
+        physical = host_memory()
+        memory = shared_memory(physical)
+        if memory < 1:
+            probe = match str(OS):
+                "macos" => "/usr/sbin/sysctl -n hw.memsize"
+                "linux" => "/proc/meminfo MemTotal"
+                _ => OS
+            return Err(f"{GATE}: host memory prerequisite {probe} could not report capacity above the release headroom")
+        search = self.oven.parent().0 + ":" + get_or("PATH", "")
+        checked = PrerequisiteCheck(root=self.root, oven=self.oven, search=search)
+        prerequisites = check_prerequisites(checked, declared)?
+
+        # 2. Per-file settlement drains the command and retires its scratch before admitting more work.
+        inherited = io_result(Path(str(temp_dir().display())).resolve())?
+        temporary = TemporaryDirectory.try_new_with("rt-", "", Some(inherited)).map_err(
+            (error) => f"{GATE}: writable temporary directory {inherited.0} is required: {error.message()}",
+        )?
+        scratch = temporary.path()
+        logs = self.evidence.joinpath(GATE)
+        io_result(logs.mkdir(false, false))?
+        write(logs.joinpath("prerequisites.tsv"), prerequisites)?
+        planned = self.plan(declared.sources, logs, scratch, search)?
+        _ = io_result(temporary.persist())?
+        failed = match run_all_failures(self.oven.0, planned, self.jobs, memory, len(planned)):
+            Ok(positions) => positions
+            Err(message) =>
+                return Err(f"{GATE}: {message}; logs: {logs.0}; scratch retained at {scratch.0}")
+
+        # 3. Write results in inventory order before propagating a test refusal.
+        written = retain_results(logs, planned, failed)
+        remove_resident_scratch(self.oven, scratch)?
+        return written
+
+    def plan(self, sources: list[Path], logs: Path, scratch: Path, search: str) -> Result[list[Invocation], str]:
+        """One installed compiler command, one test worker, one deadline and one scratch directory per test file."""
+        bakery = release_builder_bakery()
+        mut environment = {
+            "INCAN": self.oven.0,
+            "OVEN_ENGINE_BINARY": self.oven.0,
+            "INCAN_STDLIB": "",
+            "PATH": search,
+        }
+        if bakery != "":
+            environment["INCAN_BAKERY"] = bakery
+        shared = shared_places(get_or("INCAN_HOME", ""), bakery)
+        mut planned: list[Invocation] = []
+        for source in sources:
+            private = scratch.joinpath(str(len(planned)))
+            make_directory(private)?
+            mut selected = environment.clone()
+            selected["TMPDIR"] = private.0
+            selected["OVEN_TEST_SCRATCH"] = private.0
+            planned.append(
+                Invocation(
+                    arguments=["test", source.0, "--profile", "release", "--fail-on-empty", "-j", "1", "--nocapture"],
+                    directory=self.root.0,
+                    reservation=PROJECT_RESERVATION_BYTES,
+                    log=logs.joinpath(source.stem() + ".log"),
+                    environment=selected,
+                    # The files own their traces and any nested Oven worker projects.
+                    # This outer pool applies the release memory guard.
+                    remove_environment=[
+                        "INCAN_RELEASE_TRACE_DIR", "INCAN_RELEASE_TRACE_PARENT",
+                        "INCAN_ENGINE_TRACE", "INCAN_NATIVE_TIMING", "INCAN_RELEASE_ARCHIVE", "RUSTC_BOOTSTRAP",
+                    ],
+                    timeout_seconds=self.timeout_seconds,
+                    name=source.name(),
+                    shared=shared + [private.0],
+                    scratch=private.0,
+                ),
+            )
+        return Ok(planned)
+
+
+def inventory(scripts: Path) -> Result[ScriptInventory, str]:
+    """Check that the inventory covers exactly the test files present, with no duplicates or empty prerequisites."""
+    manifest = scripts.joinpath(INVENTORY)
+    declared = inventory_requirements(manifest)?
+    files = [source for source in listed_tests(scripts)? if source.is_file()]
+    names = [source.name() for source in files]
+    present = set(names)
+    missing = [name for name in names if name not in declared]
+    stale = sorted([source for source in declared.keys() if source not in present])
+    mut errors: list[str] = []
+    if len(missing) > 0:
+        errors.append("missing inventory entries for " + ", ".join(missing))
+    if len(stale) > 0:
+        errors.append("inventory entries name no test file: " + ", ".join(stale))
+    if len(errors) > 0:
+        return Err(f"{manifest.0}: {"; ".join(errors)}")
+    if len(present) == 0:
+        return Err(f"{manifest.0}: no release-script test files")
+    return Ok(ScriptInventory(sources=files, requirements=declared))
+
+
+def inventory_requirements(manifest: Path) -> Result[Dict[str, list[str]], str]:
+    """Read each unique row and select its shared and current-platform prerequisites."""
+    platform = match str(OS):
+        "macos" => 2
+        "linux" => 3
+        _ => return Err(f"{GATE}: unsupported prerequisite platform {OS}")
+    mut requirements: Dict[str, list[str]] = {}
+    lines = file_lines(read(manifest)?)
+    for index in range(len(lines)):
+        text = lines[index]
+        if text.startswith("#"):
+            continue
+        fields = text.split("\t")
+        if len(fields) != 4 or len([field for field in fields if field.strip() == ""]) > 0:
+            return Err(f"{manifest.0}:{index + 1}: expected a test file and three host-prerequisite fields")
+        name = fields[0]
+        if name in requirements:
+            return Err(f"{manifest.0}:{index + 1}: duplicate inventory entry for {name}")
+        requirements[name] = prerequisite_names(fields[1]) + prerequisite_names(fields[platform])
+    return Ok(requirements)
+
+
+def prerequisite_names(field: str) -> list[str]:
+    """Read comma-separated requirement names or a single dash for a synthetic-only column."""
+    if field.strip() == "-":
+        return []
+    return [name.strip() for name in field.split(",")]
+
+
+def check_prerequisites(check: PrerequisiteCheck, inventory: ScriptInventory) -> Result[str, str]:
+    """Resolve each distinct input once and retain the evidence alongside every file that needs it."""
+    mut rows = "file\tprerequisite\tresolved\n"
+    mut checked: Dict[str, str] = {}
+    for name in ["installed-incan", "process-identities"]:
+        resolved = check.require(name).map_err((error) => f"{GATE}: prerequisite {name}: {error}")?
+        checked[name] = resolved
+        rows += f"{GATE}\t{name}\t{resolved}\n"
+    for source in inventory.sources:
+        for name in inventory.requirements[source.name()]:
+            if name not in checked:
+                checked[name] = check.require(name).map_err(
+                    (error) => f"{GATE}: {source.name()}: prerequisite {name}: {error}",
+                )?
+            rows += f"{source.name()}\t{name}\t{checked[name]}\n"
+    return Ok(rows)
+
+
+def retain_results(logs: Path, planned: list[Invocation], failed: list[int]) -> Result[None, str]:
+    """Keep PASS or FAIL and the corresponding log for every file this run settled."""
+    mut rows = "file\tresult\tlog\n"
+    failed = set(settled.failed)
+    for index in settled.started:
+        item = planned[index]
+        verdict = match index in failed:
+            true => "FAIL"
+            false => "PASS"
+        rows += f"{item.name}\t{verdict}\t{item.log.name()}\n"
+    write(logs.joinpath("results.tsv"), rows)?
+    println(f"{GATE}: {len(settled.started) - len(failed)} files passed, {len(failed)} failed")
+    if len(failed) > 0:
+        paths = ", ".join([planned[index].log.0 for index in settled.failed])
+        return Err(f"{GATE}: failed files, see logs: {paths}")
+    return Ok(None)

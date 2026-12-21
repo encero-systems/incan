@@ -135,12 +135,16 @@ def test_verification_targets_stay_until_every_consumer_finishes() -> Result[Non
             root=root, home=home, oven=home.joinpath("bin/incan"), lsp=home.joinpath("bin/incan-lsp"), run=evidence,
             jobs=1, timeout_seconds=1,
         )
+        if not rust_finishes_first:
+            record_verification_phase(installation, VerificationPhase.ReleaseScripts, 1.0, true)?
         record_verification_phase(installation, VerificationPhase.Oven, 1.0, true)?
         assert oven_target.is_dir() and rust_target.is_dir()
         if rust_finishes_first:
             record_verification_phase(installation, VerificationPhase.RustFacets, 1.0, true)?
             assert oven_target.is_dir() and rust_target.is_dir()
             record_verification_phase(installation, VerificationPhase.DriverIntegration, 1.0, true)?
+            assert not oven_target.exists() and rust_target.is_dir()
+            record_verification_phase(installation, VerificationPhase.ReleaseScripts, 1.0, true)?
         else:
             record_verification_phase(installation, VerificationPhase.DriverIntegration, 1.0, true)?
             assert not oven_target.exists() and rust_target.is_dir()

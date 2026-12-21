@@ -1,0 +1,39 @@
+"""Plan reference census workers and parse the release census's baseline keys and counts."""
+
+from std.regex import Regex
+
+
+pub def reference_census_jobs(release_jobs: int, overlapped: bool = true) -> int:
+    """Reserve at most half the jobs for an overlapping seed census, with at least one."""
+    if not overlapped:
+        return release_jobs
+    if release_jobs <= 2:
+        return 1
+    return release_jobs // 2
+
+
+pub def parse_baseline_keys(text: str, valid: Regex) -> Result[list[str], str]:
+    """Parse unique non-comment baseline keys and reject an empty baseline."""
+    mut keys: list[str] = []
+    for raw in text.split("\n"):
+        line = raw.strip()
+        if line == "" or line.startswith("#"):
+            continue
+        if not valid.is_match(line):
+            return Err(f"invalid baseline key: {line}")
+        if line in keys:
+            return Err(f"duplicate baseline key: {line}")
+        keys.append(line)
+    if len(keys) == 0:
+        return Err("baseline is empty")
+    return Ok(keys)
+
+
+pub def positive_or_zero(value: str) -> Result[int, str]:
+    """Parse one nonnegative decimal count."""
+    if value == "":
+        return Err("count is empty")
+    for character in value:
+        if character not in "0123456789":
+            return Err(f"invalid count: {value}")
+    return Ok(int(value))
