@@ -11,7 +11,7 @@ from loaf.lib import (
 pub def test_executable_publication_admits_only_the_selected_model() -> Result[None, str]:
     """Restore a valid record and retain model and stage when another model is selected."""
     selector = b"exbody\x00"
-    body_model = "compiler.library.checked-body/2"
+    body_model = "compiler.library.checked-body/3"
     encoded = encode_executable_publication(selector, body_model, Metadata.Text("checked body"))?
     match decode_executable_publication(selector, body_model, encoded)?:
         Metadata.Text(value) => assert value == "checked body"
