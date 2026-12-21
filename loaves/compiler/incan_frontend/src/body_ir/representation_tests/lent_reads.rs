@@ -748,6 +748,75 @@ fn a_closure_that_ends_with_its_frame_borrows_its_captures() -> Result<(), Box<d
     Ok(())
 }
 
+/// Generic callers that keep the value they call their callback with, and closures that read, ignore or keep it.
+const CALLBACK_SOURCE: &str = r#"
+model Held:
+    pub name: str
+
+def seen[T](value: T, run: Callable[(T) -> int]) -> T:
+    run(value)
+    return value
+
+def doubled[T](value: T, run: Callable[(T) -> T]) -> list[T]:
+    first = run(value)
+    return [first, run(value)]
+
+def read_text() -> str:
+    return seen("a", (item) => len(item))
+
+def read_model(held: Held) -> Held:
+    return seen(held, (item) => len(item.name))
+
+def read_pair(pair: tuple[str, int]) -> tuple[str, int]:
+    return seen(pair, (item) => len(item[0]) + item[1])
+
+def ignored() -> str:
+    return seen("a", (_item) => 1)
+
+def kept_text() -> list[str]:
+    return doubled("a", (item) => item)
+
+def kept_model(held: Held) -> list[Held]:
+    return doubled(held, (item) => item)
+"#;
+
+/// A callback that a generic caller lends its value to reads that value in place. One that keeps its input takes it by
+/// value, and its callable type still names the loan, so native lowering makes the one copy it needs.
+#[test]
+fn a_closure_reads_the_value_its_caller_lends() -> Result<(), Box<dyn std::error::Error>> {
+    let module = settled(CALLBACK_SOURCE)?;
+    let (lent, owned) = (IncanInputAccess::InferredShared, IncanInputAccess::Inferred);
+    for (name, input) in [
+        ("read_text", lent),
+        ("read_model", lent),
+        ("read_pair", lent),
+        ("ignored", lent),
+        ("kept_text", owned),
+        ("kept_model", owned),
+    ] {
+        let body = body(&module, name)?;
+        let mut inputs = Vec::new();
+        shared_reads::walk(&body.block.stmts, &mut |statement| {
+            if let bir::StatementKind::Assign {
+                place,
+                rvalue: bir::Rvalue::Closure { params, .. },
+            } = &statement.kind
+                && let Some(local) = place.local_id()
+                && let super::IncanType::Function { params: slots, .. } = &body.locals[local.index()].ty
+            {
+                inputs.extend(
+                    params
+                        .iter()
+                        .zip(slots)
+                        .map(|(own, slot)| (own.input_access, slot.input_access)),
+                );
+            }
+        });
+        assert_eq!(inputs, vec![(input, lent)], "{name}: {}", body.render_snapshot());
+    }
+    Ok(())
+}
+
 /// A closure that is returned, or stored in a list or a field, outlives its frame and owns what it captures: the
 /// capture moves in when nothing else reads the value.
 #[test]

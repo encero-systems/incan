@@ -12,15 +12,14 @@ use incan_semantics_core::{IncanCallableParamKind, IncanInputAccess};
 
 use crate::builtins::list_call;
 use crate::callable_values::{CallableView, owned_callable_value};
-use crate::carrier_operands::copied_native_scalar_referent;
 use crate::checked_values::{partial_flags, scalar_place, target_read};
 use crate::closure_constructor::ClosureConstructor;
 use crate::closure_evaluator::ClosureEvaluator;
+use crate::closure_inputs::bind_closure_input;
 use crate::closures::{
     borrowed_capture, callable_signature, closure_arguments, closure_capture_type, closure_constructor,
-    exclusive_capture, function_assignment, packed_input, reference_capture,
+    function_assignment, packed_input, reference_capture,
 };
-use crate::collections::is_owned_collection;
 use crate::dictionary_key_text::is_dictionary_key_formatter;
 use crate::element_places::is_element_place;
 use crate::explicit_arguments::explicit_place_argument;
@@ -37,12 +36,12 @@ use crate::hashed_collections::cloned_collection;
 use crate::list_iteration::frozen_list_snapshot;
 use crate::list_methods::borrowed_list_generator_call;
 use crate::list_values::{list_borrow, value_operand};
-use crate::lists::{is_exclusive_borrow, is_owned_list, list_element, list_shape, parameter_storage_type};
+use crate::lists::{is_owned_list, list_element, list_shape, parameter_storage_type};
 use crate::partial_callables::{bind_defaulted_parameter, default_flags, record_partial, with_supplied_flags};
 use crate::plan_indices::{plan_index, table_position};
 use crate::shared_callables::{record_scalar_closure, scalar_capture};
 use crate::slice_inputs::vector_input_item;
-use crate::statements::{finish_return, is_nominal_type, is_owned_callable, lower_statement, return_operand};
+use crate::statements::{finish_return, is_owned_callable, lower_statement, return_operand};
 use crate::text_plan::clone_text;
 use crate::tuple_iterators::clone_zip;
 use crate::tuples::tuple_has_owners;
@@ -1240,47 +1239,6 @@ fn bind_step_arguments(
         if owned {
             lifted.owned.push(destination);
         }
-    }
-    Ok(())
-}
-
-/// Bind a closure input in the lifted frame using its exact storage. Callable owners move like other owned values,
-/// while borrowed callable inputs retain the supplied loan.
-pub fn bind_closure_input(
-    lifted: &mut Builder,
-    destination: i64,
-    argument: i64,
-    ty: &PlanType,
-    storage: &PlanType,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    if storage != ty {
-        // A settled shared input lends a scalar, as `find` lends the item it returns after its predicate; the body
-        // reads its own copy, as a named function's adapter copies it.
-        let lent = read_place(plan_place(argument, span), false, span);
-        let Some(value) = copied_native_scalar_referent(&lent, ty, storage, span)? else {
-            return Err("invalid Body IR closure argument type".into());
-        };
-        lifted.locals[table_position(destination)].ty = storage.clone();
-        lifted.emit(plan_assign(plan_place(destination, span), RvalueKind::Use(value), span));
-        return Ok(());
-    }
-    lifted.locals[table_position(destination)].ty = storage.clone();
-    // Text and an owned collection, model, enum or carrier input move into the local the body reads, which then owns
-    // them; an exclusive borrow moves in too, and every other input is a copy or a shared view.
-    let owned = *ty == PlanType::String
-        || is_nominal_type(ty)
-        || is_owned_collection(ty)
-        || is_owned_callable(ty)
-        || matches!(ty, PlanType::ZipIterator(..));
-    let value = read_place(
-        plan_place(argument, span),
-        owned || is_exclusive_borrow(ty) || exclusive_capture(ty),
-        span,
-    );
-    lifted.emit(plan_assign(plan_place(destination, span), RvalueKind::Use(value), span));
-    if owned {
-        lifted.owned.push(destination);
     }
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! Read-only captures lent to a closure its frame outlives: one handed at once to a non-escaping callback slot, where
 //! lexical adjacency excludes intervening mutation or argument evaluation, or one its frame binds and only calls
 //! ([`frame_closures`]), when the frame only reads the captured value. Every other closure can leave its frame and
-//! retains its value-capture contract (RFC 164).
+//! retains its value-capture contract (RFC 164). A closure also reads the input that its caller lends it in place.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -416,8 +416,9 @@ pub(super) fn retain(
 struct ClosureLoans {
     /// Each lent capture, by the temporary that creates its closure and its position there.
     captures: HashSet<(bir::LocalId, usize)>,
-    /// The callbacks that borrow the payload they are called with, each by the temporary that creates it.
-    readers: HashSet<bir::LocalId>,
+    /// The closure inputs that borrow the value the closure is called with, each by the temporary that creates the
+    /// closure and its position there.
+    readers: HashSet<(bir::LocalId, usize)>,
     /// The temporaries, of the body or of one of its closures, that borrow what they read.
     observed: HashSet<bir::LocalId>,
 }
@@ -465,7 +466,11 @@ impl ClosureLoans {
             let kept = closures.contains(&destination);
             let immediate = immediate_callback(place, next, &context(destination));
             if immediate && let Some(input) = lent_payload(params, closure, next, &context(destination)) {
-                loans.readers.insert(destination);
+                loans.readers.insert((destination, 0));
+                loans.observed.extend(readers_of(input));
+            }
+            for (index, input) in lent_inputs(params, closure, &context(destination)) {
+                loans.readers.insert((destination, index));
                 loans.observed.extend(readers_of(input));
             }
             for (index, (operand, local)) in captured_operands.iter().zip(&closure.capture_locals).enumerate() {
@@ -508,10 +513,10 @@ impl ClosureLoans {
             } = &mut statement.kind
                 && let Some(destination) = place.local_id()
             {
-                if self.readers.contains(&destination)
-                    && let [input] = params.as_mut_slice()
-                {
-                    input.input_access = incan_semantics_core::IncanInputAccess::InferredShared;
+                for (index, input) in params.iter_mut().enumerate() {
+                    if self.readers.contains(&(destination, index)) {
+                        input.input_access = incan_semantics_core::IncanInputAccess::InferredShared;
+                    }
                 }
                 // An environment holding a loan never promises an auto trait, so the checked storage has nothing to
                 // add.
@@ -532,10 +537,10 @@ impl ClosureLoans {
             lend_temporaries(statements, &mut body.locals, &self.observed);
         }
         // The callable value names its evaluator's input, so both publish the loan.
-        for closure in self.readers {
+        for (closure, index) in self.readers {
             if let Some(local) = body.locals.get_mut(closure.index())
                 && let IncanType::Function { params, .. } = &mut local.ty
-                && let [input] = params.as_mut_slice()
+                && let Some(input) = params.get_mut(index)
             {
                 input.input_access = incan_semantics_core::IncanInputAccess::InferredShared;
             }
@@ -561,6 +566,40 @@ fn lent_payload(
         && input.ty.lends_in_place()
         && capture_is_read_only(closure, input.local, context))
     .then_some(input.local)
+}
+
+/// The inputs that a closure only reads and that its callable type lends, because a caller keeps the value it calls the
+/// closure with ([`super::callable_slots`]). The closure then reads each one in place. An input it keeps stays owned,
+/// and native lowering copies the lent value once as the call starts.
+fn lent_inputs(
+    params: &[bir::CallableParam],
+    closure: &bir::ClosureBody,
+    context: &ReadContext<'_>,
+) -> Vec<(usize, bir::LocalId)> {
+    let Some(IncanType::Function { params: slots, .. }) = context
+        .locals
+        .get(context.local.index())
+        .map(|local| local.ty.callable_view_signature())
+    else {
+        return Vec::new();
+    };
+    if closure.function_item {
+        return Vec::new();
+    }
+    params
+        .iter()
+        .zip(slots)
+        .enumerate()
+        .filter(|(_, (input, slot))| {
+            slot.input_access == incan_semantics_core::IncanInputAccess::InferredShared
+                && input.input_access == incan_semantics_core::IncanInputAccess::Inferred
+                && !input.mutable
+                && matches!(input.default, bir::CallableParamDefault::Required)
+                && input.ty.lends_in_place()
+                && capture_is_read_only(closure, input.local, context)
+        })
+        .map(|(index, (input, _))| (index, input.local))
+        .collect()
 }
 
 /// Whether a closure that never leaves its frame can borrow this capture: its owner is lent to the frame, which then

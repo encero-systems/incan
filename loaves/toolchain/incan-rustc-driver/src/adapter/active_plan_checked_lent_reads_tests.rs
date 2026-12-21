@@ -316,6 +316,50 @@ def main() -> int:
     return 0
 "#;
 
+/// Callbacks that a generic caller calls with a value it still needs, with controls that keep that value.
+const LENT_CALLBACKS: &str = r#"
+model Held:
+    pub name: str
+
+def seen[T](value: T, run: Callable[(T) -> None]) -> T:
+    run(value)
+    return value
+
+def measured[T](value: T, run: Callable[(T) -> int]) -> int:
+    first = run(value)
+    return first + run(value)
+
+def doubled[T](value: T, run: Callable[(T) -> T]) -> list[T]:
+    first = run(value)
+    return [first, run(value)]
+
+def noted(size: int) -> None:
+    assert size == 2
+
+def filled(slot: Option[str]) -> int:
+    if slot.is_some():
+        return 1
+    return 0
+
+def reads(name: str, held: Held, pair: tuple[str, int], slot: Option[str]) -> int:
+    texts = measured(name, (item) => len(item)) + measured(name, (_item) => 1)
+    models = measured(held, (item) => len(item.name)) + measured(pair, (item) => item[1])
+    return texts + models + measured(slot, (item) => filled(item))
+
+def kept(name: str) -> list[str]:
+    return doubled(name, (item) => item)
+
+def kept_model(held: Held) -> list[Held]:
+    return doubled(held, (item) => item)
+
+def main() -> int:
+    assert reads("abc", Held(name="ab"), ("a", 1), Some("abcd")) == 6 + 2 + 4 + 2 + 2
+    assert kept("ab") == ["ab", "ab"]
+    assert kept_model(Held(name="ab"))[1].name == "ab"
+    assert seen("ab", (item) => noted(len(item))) == "ab"
+    return 0
+"#;
+
 /// Loops that match on their item and only read what it holds, with controls that keep a payload.
 const MATCHED_ITEMS: &str = r#"
 model Held:
@@ -564,6 +608,22 @@ fn a_closure_that_ends_with_its_frame_copies_no_capture() -> Result<(), Box<dyn 
             ("inputs", 1, 0),
             ("owned", 1, 1),
             ("places", 1, 0),
+        ],
+    )
+}
+
+/// A callback reads the value that its caller lends it in place. One that keeps the value copies it once in each call,
+/// next to the list its caller answers with.
+#[test]
+fn a_callback_copies_no_value_it_is_lent() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(LENT_CALLBACKS, "lent-callbacks")?;
+    assert_owned_answers(
+        LENT_CALLBACKS,
+        &[
+            ("measured", 4, 0),
+            ("reads", 1, 0),
+            ("kept", 1, 2),
+            ("kept_model", 1, 2),
         ],
     )
 }

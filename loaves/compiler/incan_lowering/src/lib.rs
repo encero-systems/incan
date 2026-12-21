@@ -50,6 +50,7 @@ mod class_inheritance;
 mod classes;
 mod closure_constructor;
 mod closure_evaluator;
+mod closure_inputs;
 mod closure_lifting;
 mod closures;
 mod collections;

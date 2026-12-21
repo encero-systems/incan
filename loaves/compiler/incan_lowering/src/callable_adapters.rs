@@ -343,20 +343,29 @@ fn forward_input(
             IncanInputAccess::Shared,
             span,
         ),
-        InputTransfer::Materialize => {
-            let operand = match provided {
-                PlanType::ListRef(..) => read_place(cloned_list(builder, source, span)?, true, span),
-                PlanType::SetRef(_) | PlanType::DictRef(..) => cloned_collection(builder, source, span)?,
-                _ => boundary_plan_operand(builder, read_place(source, false, span), required, span)?,
-            };
-            if value_type(builder, &operand)? != *required {
-                return Err(format!(
-                    "invalid native callable input materialization for {required:?}"
-                ));
-            }
-            Ok(operand)
-        }
+        InputTransfer::Materialize => materialize_input(builder, source, provided, required, span),
     }
+}
+
+/// Copy the value that a callable type lends once, for a function or closure that takes it owned.
+pub(crate) fn materialize_input(
+    builder: &mut Builder,
+    source: incan_mir_plan_native::Place,
+    provided: &PlanType,
+    required: &PlanType,
+    span: &SourceSpan,
+) -> Result<incan_mir_plan_native::Operand, String> {
+    let operand = match provided {
+        PlanType::ListRef(..) => read_place(cloned_list(builder, source, span)?, true, span),
+        PlanType::SetRef(_) | PlanType::DictRef(..) => cloned_collection(builder, source, span)?,
+        _ => boundary_plan_operand(builder, read_place(source, false, span), required, span)?,
+    };
+    if value_type(builder, &operand)? != *required {
+        return Err(format!(
+            "invalid native callable input materialization for {required:?}"
+        ));
+    }
+    Ok(operand)
 }
 
 /// The argument transfer selected by the checked pair of callable input contracts.
