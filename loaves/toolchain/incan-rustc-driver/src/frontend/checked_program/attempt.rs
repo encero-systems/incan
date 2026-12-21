@@ -1252,7 +1252,7 @@ impl AttemptProducts {
             CheckedProgram {
                 signature_documentation: self.signature_documentation,
                 authored_declaration_sources: self.authored_declaration_sources,
-                native_documentation: self.native_documentation,
+                native_documentation: self.native_documentation.into(),
                 body_evaluations: self.body_evaluations,
                 cacheable_bodies: self.cacheable_bodies,
                 member_owners: self.member_owners,

@@ -17,7 +17,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use incan_mir_plan_native::{
-    ExternalFunction, Function, PositionChange, WirePositions, encode_frame_headers, open_plan_function_record,
+    EnumDeclaration, ExternalFunction, Function, WirePositions, encode_frame_headers, open_plan_function_record,
     place_mapped_product_record, plan_function_digest, read_frame_headers, resolve_nominals,
 };
 use incan_semantics_core::body_ir::Body;
@@ -25,21 +25,26 @@ use incan_semantics_core::semantic_digest::semantic_digest;
 use internal_models_bindings::MappedView;
 
 use super::products::OrdinaryProducts;
-use super::{FrameAddress, FrameScope, OrdinaryRecipe};
+use super::settling::FrameScope;
+use super::staged_products::{ProductExtent, RecordPlacement, RetainedFrame, StagedProducts};
+use super::{FrameAddress, OrdinaryRecipe};
 use crate::attributes::native_attributes;
 use crate::checked_values::indexed_location;
 use crate::computed_statics::static_initializer_name;
-use crate::instance_products::restore_requests;
+use crate::function_frames::{FrameRequests, LoweredFrame};
 use crate::nominal_records::encode_named_scalar;
+use crate::options::retain_carrier;
 use crate::plan_indices::plan_index;
-use crate::scalar_store::{publish_capture, restore_scalar_product};
+use crate::scalar_store::{event_reference, publish_capture, restore_scalar_product};
 use crate::trace_channel::frame_header;
-use crate::type_parameters::Instance;
 
 /// The directory of a unit's stored headers, beside the incremental state they were stored with.
 const HEADERS: &str = "frame-headers";
 /// Separates a header's key from every other use of a frame's checked input.
-const HEADER_KEY: &str = "incan.native-frame-header/1";
+const HEADER_KEY: &str = "incan.native-frame-header/2";
+/// How a row names a whole product, which rustc can read, and a declaration, whose product publication holds.
+const WHOLE: &str = "product";
+const DECLARED: &str = "declaration";
 
 /// What a stored header is read by, and where the frame's source places the frame now.
 pub(super) struct HeaderKey {
@@ -141,20 +146,22 @@ impl StoredHeaders {
         }
     }
 
-    /// Declare a frame from its stored header. A header that names a declaration, an instance or a crate this unit no
-    /// longer has is a miss.
+    /// Declare a frame from its stored header, and stage the row that holds its whole product. A header that names a
+    /// declaration, an instance or a crate this unit no longer has is a miss.
     pub(super) fn read(
         &mut self,
         scope: FrameScope<'_>,
-        products: &OrdinaryProducts,
+        intrinsics: &mut Vec<EnumDeclaration>,
+        products: &mut OrdinaryProducts,
         key: &HeaderKey,
         (body, source): (&Body, usize),
-    ) -> Result<Option<RestoredHeader>, String> {
+        staged: &mut StagedProducts,
+    ) -> Result<Option<(LoweredFrame, Option<ProductExtent>)>, String> {
         let page = self.page(source, &key.file)?;
         let Some(row) = page.stored.get(&key.digest) else {
             return Ok(None);
         };
-        let mut restored = match restore_header(scope, products, key, row) {
+        let (mut product, whole) = match restore_header(scope, intrinsics, products, key, row, body) {
             Ok(restored) => restored,
             Err(reason) => {
                 frame_header("unread", &format!("{} {reason}", body.name));
@@ -162,11 +169,14 @@ impl StoredHeaders {
             }
         };
         page.current.insert(key.digest.clone(), CurrentRow::Stored);
-        let ((function, _, _), _) = &mut restored;
+        let function = &mut product.0;
         function.is_async = body.is_async;
         function.attributes = native_attributes(body);
         frame_header("read", &function.name);
-        Ok(Some(restored))
+        let record = whole
+            .map(|frame| staged.retain(&function.name, row.0.as_bytes(), &frame))
+            .transpose()?;
+        Ok(Some((product, record)))
     }
 
     /// Keep a frame's header, or its whole product, for the next build. A frame whose declaration can't be named
@@ -242,43 +252,62 @@ impl SourcePage {
     }
 }
 
-/// A header's function, its external calls and its helpers, with the instances they request.
-pub(super) type RestoredHeader = ((Function, Vec<ExternalFunction>, Vec<Function>), Vec<Instance>);
-
 /// What a frame leaves for the next build: its function and helpers, whole or as they declare, and the calls they make.
 pub(super) struct KeptFrame<'a> {
     pub(super) function: Function,
     pub(super) externals: &'a [ExternalFunction],
     pub(super) helpers: Vec<Function>,
+    pub(super) whole: bool,
 }
 
 /// Read one stored header where the source places the frame now, in this unit's declarations, or tell why it can't be.
+/// The carriers its frame's callbacks return join the unit first, as they did when the frame was lowered.
 fn restore_header(
     scope: FrameScope<'_>,
-    products: &OrdinaryProducts,
+    intrinsics: &mut Vec<EnumDeclaration>,
+    products: &mut OrdinaryProducts,
     key: &HeaderKey,
     row: &MappedView,
-) -> Result<RestoredHeader, String> {
+    body: &Body,
+) -> Result<(LoweredFrame, Option<RetainedFrame>), String> {
     let (record, function) = open_plan_function_record(row)?;
-    let [digest, line] = record.inputs.as_slice() else {
-        return Err("header has no key and line".into());
+    let [digest, line, form] = record.inputs.as_slice() else {
+        return Err("header has no key, line and form".into());
     };
     if *digest != key.digest || plan_function_digest(function.0.as_bytes(), &record.requests)? != record.digest {
         return Err("header differs from the one its key stored".into());
     }
-    let positions = if *line == key.line.to_string() {
-        WirePositions::preserve()
+    let requests = FrameRequests::restore(&record.requests, scope.context, scope.program)
+        .ok_or("header asks for an instance this unit no longer has")?;
+    for carrier in &requests.carriers {
+        retain_carrier(
+            &scope.program.constructors,
+            scope.context,
+            intrinsics,
+            carrier,
+            &key.file,
+        )?;
+    }
+    products.describe_carriers(intrinsics);
+    let placement = if *line == key.line.to_string() {
+        RecordPlacement::Kept
     } else {
-        WirePositions::new(PositionChange::Relocate(String::new(), 0, key.file.clone(), key.line))
+        RecordPlacement::Moved {
+            file: key.file.clone(),
+            line: key.line,
+        }
     };
-    let placed = place_mapped_product_record(&function, &positions)?;
+    let placed = place_mapped_product_record(&function, &WirePositions::from(&placement))?;
     let (nominals, linked) = products.authority();
     let resolved =
         resolve_nominals(placed.nominals(), nominals).ok_or("header names a type this unit no longer declares")?;
-    let restored = restore_scalar_product(&placed, &resolved, linked, Some(scope.context))?;
-    let requests = restore_requests(&record.requests, scope.context, Some(scope.program))
-        .ok_or("header asks for an instance this unit no longer has")?;
-    Ok((restored, requests))
+    let (function, externals, helpers) = restore_scalar_product(&placed, &resolved, linked, Some(scope.context))?;
+    let whole = (form == WHOLE).then(|| RetainedFrame {
+        placement,
+        references: resolved.iter().map(event_reference).collect(),
+        declared: Some((body.is_async, native_attributes(body))),
+    });
+    Ok(((function, externals, requests, helpers), whole))
 }
 
 /// Encode what a frame leaves. Its coroutine state and native attributes are its checked declaration's own, so the
@@ -294,13 +323,15 @@ fn encode_header(
         mut function,
         externals,
         helpers,
+        whole,
     } = kept;
     if function.is_async != body.is_async {
         return Err("coroutine state differs from the checked declaration".into());
     }
     function.is_async = false;
     function.attributes.clear();
-    let inputs = [key.digest.clone(), key.line.to_string()];
+    let form = if whole { WHOLE } else { DECLARED };
+    let inputs = [key.digest.clone(), key.line.to_string(), form.to_owned()];
     let (_, encoded) = encode_named_scalar(
         &function,
         externals,

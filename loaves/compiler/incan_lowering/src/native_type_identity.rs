@@ -29,46 +29,34 @@ pub use incan_semantics_core::OWNED_CALLABLE_STORAGE;
 ///
 /// Open binder scopes are local to the defining Loaf while it places the selected generic callables. Detached
 /// readers receive those placed products and only reopen the ordinary constructor tables.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default)]
 pub struct ConstructorIndex {
-    #[serde(with = "crate::receipt_fields")]
     tables: Arc<ConstructorTables>,
     /// Checked type binders in scope while lowering an open native frame.
-    #[serde(skip)]
     pub(crate) binders: Arc<[String]>,
     /// Generic layouts and Self selected by this open frame, separate from the closed nominal tables.
-    #[serde(skip)]
     pub(crate) open_layouts: Arc<BTreeMap<String, String>>,
     /// Positions in the source-owned layout table, ambiguous names carry no position.
-    #[serde(skip)]
     pub(crate) open_layout_positions: Arc<BTreeMap<String, Option<usize>>>,
-    #[serde(skip)]
     pub(crate) open_self: Option<incan_mir_plan_native::PlanType>,
     /// Exact declaration paths an open frame can call without requesting a closed instance.
-    #[serde(skip)]
     pub(crate) open_callees: Arc<BTreeMap<CanonicalSymbolId, String>>,
     /// Checked declaration headers for inherent calls, independent of closed-specialization pruning.
-    #[serde(skip)]
     pub(crate) open_method_headers: Arc<BTreeMap<CanonicalSymbolId, Arc<crate::open_method_calls::Header>>>,
     /// Source-trait dispatch authorized by the checked slot identities in the defining library.
-    #[serde(skip)]
     pub(crate) open_trait_slots: Arc<BTreeMap<CanonicalSymbolId, Arc<crate::open_source_traits::NativeSourceSlot>>>,
     /// Checked field requirements admitted in the current source default with its own Self binder.
-    #[serde(skip)]
     pub(crate) open_trait_fields: Arc<BTreeMap<CanonicalSymbolId, Arc<crate::open_source_traits::NativeSourceField>>>,
     /// Exact checked primitive adapter payload and the borrow its implementation can use in place.
-    #[serde(skip)]
     pub(crate) open_primitive_receiver: Option<(CanonicalSymbolId, incan_mir_plan_native::PlanType)>,
     /// Original nominal field declarations shared by all applied layouts in the open unit.
-    #[serde(skip)]
     pub(crate) open_templates: Option<Arc<incan_semantics_core::body_ir::BodyIrModule>>,
     /// Actual native arguments while projecting one field of a generic nominal.
-    #[serde(skip)]
     pub(crate) layout_arguments: Arc<BTreeMap<String, incan_mir_plan_native::PlanType>>,
 }
 
 /// Nominal identity tables shared by closed frames and by each open frame's binder scope.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default)]
 pub struct ConstructorTables {
     pub owners: HashMap<String, usize>,
     pub generic_owners: HashMap<String, usize>,

@@ -29,7 +29,7 @@ use crate::plan_indices::plan_index;
 use crate::static_storage::{snapshot_owns, static_carrier};
 
 /// How a guarded accessor takes one field's value out of the borrowed static.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone)]
 pub enum FieldCopy {
     /// A plain value, copied out of its place.
     Copy,
@@ -246,7 +246,7 @@ pub(crate) fn guarded_collection_declaration(
 }
 
 /// The copy a field copier's declaration selected, with the native declaration the copy calls, if any.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone)]
 pub(crate) struct DeclaredFieldCopy {
     pub(crate) copy: FieldCopy,
     pub(crate) declaration: Option<ExternalFunction>,
@@ -268,14 +268,11 @@ impl DeclaredFieldCopy {
 }
 
 /// The helper signature fixed by a checked guarded read.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct GuardedReadSignature {
     pub(crate) name: String,
     pub(crate) parameters: Vec<Parameter>,
     pub(crate) result: PlanType,
     pub(crate) span: SourceSpan,
-    /// The copy a field copier's body is built from, selected once when the copier is declared.
-    pub(crate) field_copy: Option<DeclaredFieldCopy>,
 }
 
 impl GuardedReadSignature {
@@ -299,7 +296,6 @@ impl GuardedReadSignature {
             parameters,
             result,
             span: span.clone(),
-            field_copy: None,
         }
     }
 
@@ -331,7 +327,6 @@ impl GuardedReadSignature {
             parameters,
             result,
             span: span.clone(),
-            field_copy: None,
         }
     }
 }

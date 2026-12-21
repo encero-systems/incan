@@ -524,6 +524,13 @@ impl PlacedRecord {
         restore_for_unit(&self.stored, references, linked, None).map(|(restored, _)| restored)
     }
 
+    /// Restore a product whose linked crates and runtime calls the unit admitted when it selected the record.
+    pub fn restore_admitted(&self, references: &[NominalReference]) -> Result<RestoredProduct, String> {
+        let (function, runtime, _) = restore_noted_product(&self.stored, references, None)?;
+        let (frames, _) = restore_noted_frames(&self.stored, references, None)?;
+        Ok((function, runtime, frames))
+    }
+
     /// Restore ordinary frames while preserving exact recorded external demands the caller will resolve before
     /// completing the unit. Only call targets in the product's own runtime inventory can use this admission.
     /// Linkage for constants, static accesses, and other calls must already be established.

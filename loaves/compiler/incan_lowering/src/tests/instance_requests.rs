@@ -17,11 +17,12 @@ use internal_models_native::library_declaration_rows::LibraryDeclarationKey;
 
 use super::bodies::empty_body;
 use super::model_types::nominal;
+use crate::function_frames::FrameRequests;
 use crate::instance_products::{InstanceProducts, InstanceSource, instance_key, request_identity, restore_requests};
 use crate::native_type_identity::constructor_index;
 use crate::nominal_instances::{close_owner_body_at, retain_frame_nominals};
 use crate::nominal_records::{PlanDependencySource, product_nominal_table, sync_product_models, unit_product_nominals};
-use crate::program_context::{retain_nominal_tables, synthetic_program_context};
+use crate::program_context::{ProgramContext, retain_nominal_tables, synthetic_program_context};
 use crate::symbols::model_symbol;
 use crate::type_parameters::{Instance, instantiate, instantiate_declaration, merge_instance_requests};
 
@@ -348,6 +349,22 @@ fn generic_instance_requests_select_the_exact_overload() -> Result<(), String> {
     verify_frozen_member()
 }
 
+/// A product's requests keep the carriers its callbacks return, in order and apart from its instances.
+fn verify_callback_carriers(request: Instance, module: &BodyIrModule, program: &ProgramContext) -> Result<(), String> {
+    let field = |payload| {
+        let stored = generic("Option".into(), vec![IncanType::Primitive(payload)]);
+        generic("Result".into(), vec![stored, IncanType::Named("CrumbError".into())])
+    };
+    let requests = FrameRequests {
+        instances: vec![request],
+        carriers: vec![field(IncanPrimitiveType::Str), field(IncanPrimitiveType::Int)],
+    };
+    let encoded = requests.encode(module, program)?;
+    assert_eq!(encoded.len(), 3);
+    assert_eq!(FrameRequests::restore(&encoded, module, program), Some(requests));
+    Ok(())
+}
+
 /// A checked dependency retains a method closed over its own parameters or over its receiver's parameters.
 fn verify_frozen_member() -> Result<(), String> {
     use std::sync::Arc;
@@ -384,7 +401,11 @@ fn verify_frozen_member() -> Result<(), String> {
     program.body_indices = body_index(&module);
     let request = instance(member);
     let encoded = encode_requests(std::slice::from_ref(&request), &module, &program)?;
-    assert_eq!(restore_requests(&encoded, &module, Some(&program)), Some(vec![request]));
+    assert_eq!(
+        restore_requests(&encoded, &module, Some(&program)),
+        Some(vec![request.clone()])
+    );
+    verify_callback_carriers(request, &module, &program)?;
     module.bodies.push(module.bodies[0].clone());
     program.body_indices = body_index(&module);
     assert!(restore_requests(&encoded, &module, Some(&program)).is_none());

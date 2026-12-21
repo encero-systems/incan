@@ -12,7 +12,6 @@ use crate::frame::read_place;
 use crate::plan_indices::plan_index;
 
 /// The ABI of a checked field projection that forwards one call within a static guard.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct StaticProjectionForwarder {
     name: String,
     parameters: Vec<Parameter>,

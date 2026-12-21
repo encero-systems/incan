@@ -9,11 +9,11 @@ use std::sync::Arc;
 use incan_lowering::{RecordedLayouts, SpooledExecutables, UnitBodySpool, UnitBodySpoolInputs};
 use incan_semantics_core::CompilerNodeId;
 use incan_semantics_core::body_ir::BodyIrModule;
-use serde::{Deserialize, Serialize};
 
 /// One unit's staged archive and the independently issued receipt for its exact contents and owner set.
 /// The caller owns the staging directory until the last native consumer returns.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
+#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct CheckedUnitSpool {
     file_name: String,
     authority: UnitBodySpool,
@@ -60,12 +60,6 @@ pub(super) fn staged_path(staging: &Path, name: &str) -> Result<PathBuf, String>
 }
 
 impl CheckedUnitSpool {
-    /// Open the exact checked encoding for library publication before handing the lease to the native process.
-    pub(super) fn publication_reader(&self, staging: &Path) -> Result<SpooledExecutables<File>, String> {
-        let backing = File::open(staged_path(staging, &self.file_name)?).map_err(|why| why.to_string())?;
-        self.authority.publication_reader(backing)
-    }
-
     /// Reserve a source for every authored role before releasing its executable fields.
     ///
     /// Published roles keep their existing authority. Any other role joins one immutable archive, and a failed
@@ -143,7 +137,20 @@ impl CheckedUnitSpool {
         Ok(Self { file_name, authority })
     }
 
-    /// Reopen the issued archive with the same role-aware reader in either native process placement.
+    /// Install the archive and unlink it. Its open reader is the only user that it has left, so the directory that the
+    /// unit's products are handed over in never holds a checked body.
+    pub(super) fn claim(
+        self,
+        staging: &Path,
+        layouts: &mut RecordedLayouts,
+    ) -> Result<Arc<SpooledExecutables<File>>, String> {
+        let archive = staged_path(staging, &self.file_name)?;
+        let reader = self.install(staging, layouts)?;
+        std::fs::remove_file(archive).map_err(|why| format!("cannot unlink the checked unit archive: {why}"))?;
+        Ok(reader)
+    }
+
+    /// Open the issued archive with its role-aware reader.
     pub(crate) fn install(
         self,
         staging: &Path,

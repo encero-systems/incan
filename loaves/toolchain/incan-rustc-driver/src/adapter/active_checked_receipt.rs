@@ -1,4 +1,4 @@
-//! Authenticated transport for already positioned native declarations and executable recipes.
+//! Authenticated transport for already positioned native declarations and settled bodies.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -6,23 +6,23 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use incan_lowering::{PreparedOrdinaryFrames, RecordedLayouts};
+use incan_lowering::NativeBodies;
 use incan_mir_plan_native::Plan;
 use serde::{Deserialize, Serialize};
 
-use super::{CheckedBodyProvider, CheckedNativeCompilation, CheckedNativeRoster};
+use super::{CheckedNativeCompilation, CheckedNativeRoster};
 use crate::native_declarations::{CallableHeader, DeclarationIndexes};
 use crate::native_plan_report::PlanDigest;
 use crate::native_requirements::{InjectedBody, NativeRequirements};
 
 const ROSTER: &str = "native-roster";
-const RECIPES: &str = "native-recipes";
+const BODIES: &str = "native-bodies";
 
-/// The request packet binds the exact checked extents before the worker opens their declarations or recipes.
+/// The request packet binds the exact checked extents before the worker opens their declarations or bodies.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct CheckedNativeReceipt {
     roster: Extent,
-    recipes: Extent,
+    bodies: Extent,
 }
 
 /// The byte count and hash produced as the owner writes an extent.
@@ -40,15 +40,13 @@ struct RosterReceipt {
     requirements: NativeRequirements,
     indexes: DeclarationIndexes,
     injected: BTreeMap<String, InjectedBody>,
-    source_enums: i64,
 }
 
 impl CheckedNativeCompilation {
-    /// Seal the same native declarations and body reader that reached the process-selection boundary.
+    /// Seal the unit's native declarations, and where each settled body lies. No body is encoded or hashed here: each
+    /// is named by its frame's position and the digest it was staged under.
     pub(crate) fn stage(&self, directory: &Path) -> Result<CheckedNativeReceipt, Box<dyn std::error::Error>> {
         let roster = self.roster();
-        let bodies = self.body_provider();
-        let pending = bodies.pending.lock().map_err(|why| why.to_string())?;
         let roster = Extent::write(&directory.join(ROSTER), |writer| {
             postcard::to_io(
                 &(
@@ -57,42 +55,36 @@ impl CheckedNativeCompilation {
                     roster.requirements.as_ref(),
                     roster.indexes.as_ref(),
                     roster.injected.as_ref(),
-                    bodies.source_enums,
                 ),
                 writer,
             )?;
             Ok(())
         })?;
-        let recipes = Extent::write(&directory.join(RECIPES), |writer| {
-            pending
-                .write_native_receipt(writer, directory)
-                .map_err(|why| format!("encode checked native recipes: {why}"))?;
+        let settled = self.body_provider();
+        let bodies = Extent::write(&directory.join(BODIES), |writer| {
+            settled
+                .write(writer, directory)
+                .map_err(|why| format!("encode the unit's settled bodies: {why}"))?;
             Ok(())
         })?;
-        pending.stage_native_page_selection(directory)?;
-        Ok(CheckedNativeReceipt { roster, recipes })
+        settled.stage_page_selection(directory)?;
+        Ok(CheckedNativeReceipt { roster, bodies })
     }
 }
 
 impl CheckedNativeReceipt {
-    /// Attach the selected authorities without running the native declaration planner again.
+    /// Reopen the unit's declarations and bodies. `records` is this process's copy of the unit's published products.
     pub(crate) fn open(
         self,
         directory: &Path,
-        recorded: Arc<RecordedLayouts>,
-        products: Option<(&Path, &Path)>,
+        records: Option<&Path>,
     ) -> Result<CheckedNativeCompilation, Box<dyn std::error::Error>> {
         let roster: RosterReceipt = postcard::from_bytes(&self.roster.open(&directory.join(ROSTER))?)
             .map_err(|why| format!("decode checked native roster: {why}"))?;
-        let recipes = self.recipes.open(&directory.join(RECIPES))?;
-        let frames = PreparedOrdinaryFrames::read_native_receipt(&recipes, directory, recorded, products)
-            .map_err(|why| format!("decode checked native recipes: {why}"))?;
-        if !roster.declarations.functions.is_empty()
-            || !frames
-                .owners()
-                .eq(roster.callables.iter().map(|header| header.name.as_str()))
-        {
-            return Err("native declaration roster and checked recipes disagree".into());
+        let bodies = NativeBodies::read(&self.bodies.open(&directory.join(BODIES))?, directory, records)
+            .map_err(|why| format!("decode the unit's settled bodies: {why}"))?;
+        if !roster.declarations.functions.is_empty() || bodies.len() != roster.callables.len() {
+            return Err("native declaration roster and settled bodies disagree".into());
         }
         Ok(CheckedNativeCompilation::from_receipt(
             CheckedNativeRoster {
@@ -102,7 +94,7 @@ impl CheckedNativeReceipt {
                 indexes: Arc::new(roster.indexes),
                 injected: Arc::new(roster.injected),
             },
-            CheckedBodyProvider::new(frames, roster.source_enums),
+            bodies,
         ))
     }
 }

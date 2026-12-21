@@ -9,13 +9,12 @@ use crate::computed_statics::{ModuleInitializationCall, linked_static_item, modu
 use crate::plan_indices::plan_index;
 
 /// The first admitted entry and locally forced cells of each module, shared across its frames.
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default)]
 pub(crate) struct ModuleInitializers(BTreeMap<String, ModuleInitialization>);
 
 /// The module's entry binding and its local computed cells in declaration order.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone)]
 struct ModuleInitialization {
-    #[serde(with = "crate::receipt_fields")]
     entry: Arc<ModuleInitializationCall>,
     forced: Vec<i64>,
 }

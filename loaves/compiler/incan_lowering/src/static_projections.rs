@@ -206,6 +206,7 @@ fn project_mutation(
     forget_owned(&mut frame, 0);
     drop_all_owned(&mut frame, span);
     frame.finish(TerminatorKind::Return, span);
+    builder.adopt_carriers(&mut frame);
     merge_instance_requests(&mut builder.instances, frame.instances);
     builder.externals.extend(frame.externals);
     builder.synthesized.extend(frame.synthesized);

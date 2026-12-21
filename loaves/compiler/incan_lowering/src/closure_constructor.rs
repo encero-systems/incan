@@ -9,7 +9,6 @@ use crate::closures::{borrowed_capture, exclusive_capture, owned_capture};
 use crate::plan_indices::plan_index;
 
 /// Exact parameters and native callback of a boxed closure, with no executable blocks or captured operands.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub struct ClosureConstructor {
     name: String,
     parameters: Vec<Parameter>,

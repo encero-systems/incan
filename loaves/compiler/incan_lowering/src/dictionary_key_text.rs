@@ -101,7 +101,6 @@ impl<'a> DictionaryProbe<'a> {
 }
 
 /// A missing-key function whose signature and effect are known before the dictionary lookup is emitted.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct DictionaryKeyFormatter {
     name: String,
     parameters: [Parameter; 1],

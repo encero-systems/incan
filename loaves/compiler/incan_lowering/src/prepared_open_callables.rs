@@ -84,19 +84,7 @@ impl PreparedOrdinaryFrames {
 
     /// Lend the header and effect index of an already placed open generic.
     pub fn open_product(&self, position: usize) -> Option<&FunctionSlot> {
-        match self.pending.get(position)?.declaration.as_ref()? {
-            OrdinaryRecipe::Open(product) => Some(product),
-            _ => None,
-        }
-    }
-
-    /// Move the selected open product to rustc, which verifies it against the separately admitted header.
-    pub fn claim_open_product(&mut self, position: usize) -> Option<FunctionSlot> {
-        let owner = self.pending.get_mut(position)?;
-        if !matches!(owner.declaration, Some(OrdinaryRecipe::Open(_))) {
-            return None;
-        }
-        match owner.declaration.take()? {
+        match &self.pending.get(position)?.declaration {
             OrdinaryRecipe::Open(product) => Some(product),
             _ => None,
         }

@@ -8,7 +8,6 @@ use crate::frame::read_place;
 use crate::native_calls::ClaimedCall;
 
 /// A checked integer evaluator's process entry wrapper. Its result is program metadata, so the wrapper returns unit.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct IntegerEntry {
     name: String,
     evaluator: String,
@@ -58,7 +57,7 @@ impl IntegerEntry {
 }
 
 /// Run a declared coroutine constructor using the executor ABI selected by its checked output.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize)]
 pub(crate) struct AsyncRunner {
     name: String,
     constructor: String,

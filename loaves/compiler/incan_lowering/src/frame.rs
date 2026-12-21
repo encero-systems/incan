@@ -102,6 +102,8 @@ pub struct Builder {
     pub intrinsics: Vec<EnumDeclaration>,
     pub generator_handle: i64,
     pub instances: Vec<Instance>,
+    /// The carriers that the callbacks this frame's generated code calls return.
+    pub callback_carriers: Vec<IncanType>,
     pub type_parameters: Vec<String>,
     pub type_arguments: Vec<IncanType>,
     pub callable_type_arguments: Vec<IncanType>,
@@ -139,6 +141,21 @@ pub struct Builder {
 }
 
 impl Builder {
+    /// Continue with the carriers of a frame that started from this one's, now that it is complete.
+    pub(crate) fn adopt_carriers(&mut self, nested: &mut Self) {
+        self.intrinsics = std::mem::take(&mut nested.intrinsics);
+        self.keep_callback_carriers(std::mem::take(&mut nested.callback_carriers));
+    }
+
+    /// Note each carrier once among those the frame's callbacks return.
+    pub(crate) fn keep_callback_carriers(&mut self, carriers: impl IntoIterator<Item = IncanType>) {
+        for carrier in carriers {
+            if !self.callback_carriers.contains(&carrier) {
+                self.callback_carriers.push(carrier);
+            }
+        }
+    }
+
     /// The module's specialized nominal table, shared with the program context.
     pub fn nominals(&self) -> &[NominalDeclaration] {
         &self.program.nominals

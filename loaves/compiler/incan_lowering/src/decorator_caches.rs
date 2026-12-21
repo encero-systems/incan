@@ -19,7 +19,7 @@ use crate::string_input::{SyntheticFrame, synthetic_builder};
 use crate::text_plan::owned_literal;
 
 /// Checked decorator identity and storage policy shared by all native frames.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone)]
 pub(crate) struct DecoratorDeclaration {
     pub(crate) canonical: Option<CanonicalSymbolId>,
     pub(crate) binding_component: Option<String>,
@@ -191,7 +191,6 @@ pub fn reified_pointer(builder: &mut Builder, name: &str, signature: &[PlanType]
 }
 
 /// One closed decorated instance's guarded storage and independently executable cache declarations.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct CachedBinding {
     base: String,
     original: String,
@@ -204,7 +203,7 @@ pub(crate) struct CachedBinding {
 }
 
 /// The three distinct executable roles selected by the cache's declaration.
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, serde::Serialize)]
 pub(crate) enum BindingFrame {
     /// Seed the cell with the original without running user code.
     Seed,
@@ -229,9 +228,7 @@ impl BindingFrame {
 }
 
 /// One declared operation of an independently demanded decorator cache.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct CachedBindingFrame {
-    #[serde(with = "crate::receipt_fields")]
     binding: Arc<CachedBinding>,
     role: BindingFrame,
     name: String,

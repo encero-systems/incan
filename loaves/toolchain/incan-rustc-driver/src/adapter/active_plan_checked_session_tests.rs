@@ -6,10 +6,7 @@ use std::process::Command;
 
 use incan_driver::unit::{ToolchainAccess, UnitDescription, UnitKind};
 
-use super::{
-    check_fixture_for, eager_fixture_plan_for, fixture_layouts, fixture_native_inputs, issue_fixture_module,
-    prepare_frames,
-};
+use super::{check_fixture_for, eager_fixture_plan_for, fixture_native_inputs, issue_fixture_module, prepare_frames};
 use crate::adapter::active_plan::checked_frames::CheckedNativeRoster;
 use crate::adapter::{CheckedNativeReceipt, CompilationSession, NativePlacement};
 use crate::native_requirements::NativeRequirements;
@@ -121,7 +118,9 @@ fn checked_session(
     }
     let mut requested = checked.requested.lock().map_err(|why| why.to_string())?.clone();
     requested.sort_unstable();
-    // Whole-interface publication requests every plan body, including constructors whose MIR rustc emits itself.
+    // rustc reads the bodies whose MIR it builds. Whole-interface publication reads every plan body, including
+    // constructors whose MIR rustc emits itself.
+    requested.dedup();
     let expected = (0..roster.callables.len()).collect::<Vec<_>>();
     assert_eq!(requested, expected);
     assert!(
@@ -142,10 +141,9 @@ fn transferred_session(
     output: &Path,
     inputs: &SessionInputs,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (_, layouts, _) = fixture_layouts(directory)?;
     let bytes = std::fs::read(directory.join("native-receipt"))?;
     let receipt: CheckedNativeReceipt = postcard::from_bytes(&bytes)?;
-    let native = receipt.open(directory, layouts, None)?;
+    let native = receipt.open(directory, None)?;
     let report = output.with_extension("interface");
     std::fs::create_dir(&report)?;
     let resumed = native.compile_at(inputs.session(output, Some(&report)), None, fixture_placement())?;
@@ -298,7 +296,7 @@ fn native_session_compiles_the_same_checked_receipt_in_either_process() -> Resul
         directory.join("positioned-fixture"),
         postcard::to_allocvec(&positioned)?,
     )?;
-    let (prepared, _) = fixture_native_inputs(directory, "library", &[])?;
+    let (prepared, _, _) = fixture_native_inputs(directory, "library", &[])?;
     let prepared = prepared.into_compilation()?;
     let reach = prepared
         .compile_at(inputs.session(&output, None), None, NativePlacement::Retiring)?
@@ -312,15 +310,27 @@ fn native_session_compiles_the_same_checked_receipt_in_either_process() -> Resul
         &output.with_extension("interface"),
         &directory.join("fresh").join(LIBRARY).with_extension("interface"),
     )?;
-    let (_, layouts, _) = fixture_layouts(directory)?;
-    let recipe = directory.join("native-recipes");
-    let mut bytes = std::fs::read(&recipe)?;
-    *bytes.first_mut().ok_or("missing checked recipe bytes")? ^= 1;
-    std::fs::write(recipe, bytes)?;
+    let reopened = receipt.open(directory, None)?;
+    let products = directory.join("native-products");
+    let mut bytes = std::fs::read(&products)?;
+    *bytes.first_mut().ok_or("missing settled products")? ^= 1;
+    std::fs::write(products, bytes)?;
+    let refusals: Vec<_> = (0..reopened.body_provider().len())
+        .filter_map(|position| reopened.body_provider().open(position).err())
+        .collect();
+    assert_eq!(
+        refusals,
+        ["staged frame product differs from the one its frame settled"]
+    );
+    let receipt: CheckedNativeReceipt = postcard::from_bytes(&std::fs::read(directory.join("native-receipt"))?)?;
+    let settled = directory.join("native-bodies");
+    let mut bytes = std::fs::read(&settled)?;
+    *bytes.first_mut().ok_or("missing settled body receipt")? ^= 1;
+    std::fs::write(settled, bytes)?;
     let refusal = receipt
-        .open(directory, layouts, None)
+        .open(directory, None)
         .err()
-        .ok_or("the worker accepted replaced checked recipe bytes")?;
+        .ok_or("the worker accepted a replaced body receipt")?;
     assert_eq!(
         refusal.to_string(),
         "checked native extent differs from its issued bytes"

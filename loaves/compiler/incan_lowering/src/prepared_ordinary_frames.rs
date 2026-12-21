@@ -1,4 +1,4 @@
-//! A checked ordinary roster that can lower one executable without opening its siblings.
+//! A unit's checked roster: every frame's native declaration, and the products the native session reads.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -35,6 +35,7 @@ use crate::runtime_frames::RuntimeAdapter;
 use crate::runtime_layouts::runtime_zip_carriers;
 use crate::static_link_exports::{ScalarAccessor, declare_static_accessors};
 use crate::static_storage::{LiteralStatic, declare_computed_cell, static_source_position};
+use crate::type_parameters::Instance;
 use crate::{LoweringError, RuntimeInputs, RuntimeRequirement, SourceInputs};
 
 #[path = "prepared_closed_instances.rs"]
@@ -43,16 +44,28 @@ use closed_instances::{ClosedInstanceFrame, DeclaredInstances};
 
 #[path = "prepared_frame_headers.rs"]
 mod headers;
-use headers::{DeclaredFrame, FrameHeader, FrameProduct, ProductExtent, StagedProducts};
+use headers::{DeclaredFrame, FrameHeader};
+
+#[path = "prepared_staged_products.rs"]
+mod staged_products;
+use staged_products::{NativeProduct, StagedProducts};
+
+#[path = "prepared_frame_inputs.rs"]
+mod frame_inputs;
+pub use frame_inputs::LibraryProjection;
 
 #[path = "prepared_frame_lowering.rs"]
 mod settling;
 pub use settling::NativeFrameStores;
-use settling::{FrameScope, SettledFrames, SettledInstance, SourceLines, UnitSelection, computed_statics};
+use settling::{FrameScope, SettledFrames, SettledInstance, UnitSelection, computed_statics};
 
 #[path = "prepared_ordinary_products.rs"]
 mod products;
 use products::OrdinaryProducts;
+
+#[path = "prepared_positioned_modules.rs"]
+mod positioned_modules;
+use positioned_modules::ModuleLease;
 
 #[path = "prepared_stored_headers.rs"]
 mod stored_headers;
@@ -61,11 +74,9 @@ mod stored_headers;
 mod open_callables;
 use open_callables::OpenLayoutScope;
 
-#[path = "prepared_ordinary_demand.rs"]
-mod demand;
-
-#[path = "prepared_ordinary_receipt.rs"]
-mod receipt;
+#[path = "prepared_native_bodies.rs"]
+mod native_bodies;
+pub use native_bodies::NativeBodies;
 
 /// A checked frame's declaration inputs, lent without granting executable reads.
 pub struct OrdinaryFrameSignature<'a> {
@@ -130,7 +141,7 @@ pub struct OrdinaryDeclarationTables {
 
 /// A checked declaration roster is complete, or awaits the runtime providers named by its declaration prefix.
 pub enum CheckedDeclarationAttempt {
-    /// The driver can inject these declarations before opening any selected executable.
+    /// The driver can inject these declarations before rustc asks for any executable.
     Ready(Box<(PreparedOrdinaryFrames, OrdinaryDeclarationTables)>),
     /// The frontend must supply the exact runtime delta before continuing the same declaration work.
     NeedsRuntime(Box<CheckedDeclarationContinuation>, Vec<RuntimeRequirement>),
@@ -235,28 +246,25 @@ impl CheckedDeclarationContinuation {
 }
 
 /// One checked unit's selected ordinary frame declarations and their shared prepared lowering inputs.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub struct PreparedOrdinaryFrames {
-    #[serde(with = "crate::native_recipe_context")]
     context: Arc<BodyIrModule>,
     program: ProgramContext,
     intrinsics: Vec<EnumDeclaration>,
     unions: Vec<IncanType>,
     files: Vec<String>,
     checked_witnesses: BTreeMap<CompilerNodeId, String>,
+    /// The checked meaning of each callable that closes a dependency's receiver template, by its position.
+    inherited: Arc<BTreeMap<usize, String>>,
     /// The line starts of every source that declares a checked frame.
-    lines: BTreeMap<usize, SourceLines>,
+    lines: BTreeMap<usize, Arc<[i64]>>,
     instances: DeclaredInstances,
-    /// The products this build lowered while it declared their frames.
-    #[serde(skip)]
+    /// The products of the frames that are settled.
     staged: StagedProducts,
-    /// Products lowered on demand together with the one rustc asked for, until rustc asks for them too.
-    #[serde(skip)]
-    late: BTreeMap<usize, FrameProduct>,
     runtime: RuntimeRedirects,
     pending: Vec<PendingFrame>,
     products: Option<OrdinaryProducts>,
-    #[serde(skip)]
+    /// The module pages that the unit admitted whole.
+    modules: Vec<ModuleLease>,
     open_scope: Option<OpenLayoutScope>,
 }
 
@@ -309,7 +317,7 @@ impl Roster {
             name: Arc::from(frame.function.name()),
             source,
             runtime_inputs,
-            declaration: Some(recipe),
+            declaration: recipe,
             header: Some(frame.function.header),
             product: frame.function.product,
             helpers: Vec::new(),
@@ -318,16 +326,16 @@ impl Roster {
         for helper in frame.helpers {
             if let Some(&shared) = self.positions.get(helper.name())
                 && let PendingFrame {
-                    declaration: Some(OrdinaryRecipe::Lifted { .. }),
+                    declaration: OrdinaryRecipe::Lifted { .. },
                     header: Some(header),
                     product,
                     ..
                 } = &self.pending[shared]
             {
-                let same = match (product, &helper.product) {
-                    (Some(first), Some(second)) => first.holds(second),
-                    _ => header.declaration() == helper.header.declaration(),
-                };
+                let lowered = product.as_ref().zip(helper.product.as_ref());
+                let same = lowered
+                    .and_then(|(first, second)| first.same_lowering(second))
+                    .unwrap_or_else(|| header.declaration() == helper.header.declaration());
                 if !same {
                     return Err(format!(
                         "invalid Body IR synthesized function collision {}",
@@ -341,7 +349,7 @@ impl Roster {
                 name: Arc::from(helper.name()),
                 source,
                 runtime_inputs: Vec::new(),
-                declaration: Some(OrdinaryRecipe::Lifted { owner }),
+                declaration: OrdinaryRecipe::Lifted { owner },
                 header: Some(helper.header),
                 product: helper.product,
                 helpers: Vec::new(),
@@ -363,7 +371,7 @@ impl Roster {
             name: Arc::from(name),
             source,
             runtime_inputs,
-            declaration: Some(recipe),
+            declaration: recipe,
             header: None,
             product: None,
             helpers: Vec::new(),
@@ -380,25 +388,21 @@ impl Roster {
     }
 }
 
-/// One declared frame in its source scope, still waiting for its executable reader.
-#[derive(serde::Serialize, serde::Deserialize)]
+/// One declared frame in its source scope.
 struct PendingFrame {
-    #[serde(with = "crate::receipt_fields")]
     name: Arc<str>,
     source: usize,
     runtime_inputs: Vec<CalleeKind>,
-    declaration: Option<OrdinaryRecipe>,
-    /// What the frame's product declares. The native roster carries it to a detached worker.
-    #[serde(skip)]
+    declaration: OrdinaryRecipe,
+    /// What the frame's product declares. A generated frame declares itself.
     header: Option<FrameHeader>,
-    /// The frame's staged product, absent when the declaration came from an earlier product.
-    product: Option<ProductExtent>,
+    /// Where the frame's product lies. A frame that was declared from a stored header settles its product later.
+    product: Option<NativeProduct>,
     /// Positions of the functions this frame's lowering synthesizes, in product order.
     helpers: Vec<usize>,
 }
 
 /// One selected checked body or an independent wrapper generated entirely from its declaration.
-#[derive(serde::Serialize, serde::Deserialize)]
 enum OrdinaryRecipe {
     Checked(FrameAddress),
     Instance(Box<ClosedInstanceFrame>),
@@ -419,7 +423,7 @@ enum OrdinaryRecipe {
 }
 
 /// Address one checked frame in the unit's authored or computed-storage roster.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum FrameAddress {
     Callable(usize),
     StaticInitializer(usize),
@@ -534,7 +538,7 @@ impl PreparedOrdinaryFrames {
         kind: &str,
     ) -> Result<CheckedDeclarationAttempt, LoweringError> {
         let sources = Cow::Owned(std::mem::take(&mut inputs.sources));
-        Self::start_with_sources(modules, inputs, sources, &NativeFrameStores::default(), entry, kind)
+        Self::start_with_sources(modules, inputs, sources, NativeFrameStores::default(), entry, kind)
     }
 
     /// Lend the checker's text until its declarations settle. A runtime continuation retains its current input.
@@ -542,7 +546,7 @@ impl PreparedOrdinaryFrames {
         modules: &[BodyIrModule],
         inputs: SourceInputs,
         sources: &[String],
-        stores: &NativeFrameStores,
+        stores: NativeFrameStores,
         entry: i64,
         kind: &str,
     ) -> Result<CheckedDeclarationAttempt, LoweringError> {
@@ -554,7 +558,7 @@ impl PreparedOrdinaryFrames {
         modules: &[BodyIrModule],
         mut inputs: SourceInputs,
         sources: Cow<'_, [String]>,
-        stores: &NativeFrameStores,
+        stores: NativeFrameStores,
         entry: i64,
         kind: &str,
     ) -> Result<CheckedDeclarationAttempt, LoweringError> {
@@ -650,13 +654,14 @@ impl PreparedOrdinaryFrames {
             unions,
             files: std::mem::take(&mut inputs.files),
             checked_witnesses: BTreeMap::new(),
+            inherited: Arc::default(),
             lines: BTreeMap::new(),
             instances: DeclaredInstances::default(),
             staged: StagedProducts::default(),
-            late: BTreeMap::new(),
             runtime: RuntimeRedirects::default(),
             pending: Vec::new(),
             products: None,
+            modules: Vec::new(),
             open_scope: None,
         };
         let adopters = frames.boxed_adopters();
@@ -736,6 +741,7 @@ impl PreparedOrdinaryFrames {
             (&owners[entry], kind, &inputs.tests),
             &positions,
         )?;
+        prepared.admit_modules(&declarations)?;
         if inputs.open_native_layouts && kind == "library" {
             prepared.open_scope = Some(OpenLayoutScope::new(template_constructors, source_context));
         }
@@ -802,6 +808,7 @@ impl PreparedOrdinaryFrames {
             declared,
             instances,
             witnesses,
+            inherited,
             ..
         } = settled;
         self.staged = staged;
@@ -809,6 +816,7 @@ impl PreparedOrdinaryFrames {
         self.products = keyed;
         self.instances = declared;
         self.checked_witnesses = Arc::unwrap_or_clone(witnesses);
+        self.inherited = inherited;
         let mut roster = Roster::default();
         for root in roots {
             let name = root.signature().name.to_owned();
@@ -1096,27 +1104,34 @@ impl PreparedOrdinaryFrames {
         self.pending.iter().map(|frame| frame.name.as_ref())
     }
 
-    /// Lend the declarations and layouts this unit's frames lower against.
+    /// Lend the declarations this unit's frames lower against.
     fn scope(&self) -> FrameScope<'_> {
         FrameScope {
             context: &self.context,
             program: &self.program,
-            intrinsics: &self.intrinsics,
             unions: &self.unions,
             files: &self.files,
             witnesses: &self.checked_witnesses,
+            inherited: &self.inherited,
         }
     }
 
-    /// Lend a selected ABI before opening its body or consuming the declaration.
+    /// Identify the first generic application whose exact template and arguments were never declared.
+    fn unadmitted_instance<'a>(&self, requests: &'a [Instance]) -> Option<&'a Instance> {
+        requests
+            .iter()
+            .find(|request| !self.instances.contains(&self.context, &self.program, request))
+    }
+
+    /// Lend a frame's ABI.
     pub fn signature(&self, position: usize) -> Result<OrdinaryFrameSignature<'_>, LoweringError> {
         let frame = self.pending.get(position).ok_or("missing ordinary frame declaration")?;
-        match frame.declaration.as_ref().ok_or("ordinary frame was already claimed")? {
+        match &frame.declaration {
             OrdinaryRecipe::Checked(_) | OrdinaryRecipe::Instance(_) | OrdinaryRecipe::Lifted { .. } => frame
                 .header
                 .as_ref()
                 .map(FrameHeader::signature)
-                .ok_or_else(|| "a lowered frame's declaration travels in the native roster".into()),
+                .ok_or_else(|| "a checked frame has no lowered declaration".into()),
             OrdinaryRecipe::Open(_) => Err("open functions have a placed callable header".into()),
             OrdinaryRecipe::Generated(root) => Ok(root.signature()),
             OrdinaryRecipe::RuntimeAdapter(adapter) => Ok(adapter.signature()),
@@ -1134,9 +1149,6 @@ impl PreparedOrdinaryFrames {
     /// in its signature.
     pub fn local_types(&self, position: usize) -> Result<Option<impl Iterator<Item = &PlanType>>, String> {
         let frame = self.pending.get(position).ok_or("missing ordinary frame declaration")?;
-        if frame.declaration.is_none() {
-            return Err("ordinary frame was already claimed".into());
-        }
         Ok(frame.header.as_ref().map(FrameHeader::local_types))
     }
 }

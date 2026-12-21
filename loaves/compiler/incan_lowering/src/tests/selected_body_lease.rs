@@ -141,7 +141,7 @@ fn prepared_frames_open_and_release_only_the_demanded_body() -> Result<(), Strin
                 .clone()
         };
         assert!(witness.upgrade().is_some(), "open frame lost its checked storage");
-        let (function, ..) = opened.lower().map_err(String::from)?;
+        let (function, ..) = opened.lower(&mut Vec::new()).map_err(String::from)?;
         assert_eq!(function.name, expected.name);
         assert!(
             function

@@ -12,7 +12,7 @@ use crate::native_calls::ClaimedCall;
 use crate::plan_indices::plan_index;
 
 /// A checked forwarding frame, including every conversion its runtime facade has authorized.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize)]
 pub(crate) struct RuntimeAdapter {
     name: String,
     parameters: Vec<Parameter>,
@@ -25,14 +25,14 @@ pub(crate) struct RuntimeAdapter {
 
 /// The frame an adapter forwards to: a compiled runtime frame, the one native call its header holds, or a closed
 /// source instance.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize)]
 pub(crate) enum ForwardedFrame {
     Native(ExternalFunction),
     Instance(String),
 }
 
 /// One forwarded argument's storage operation, established independently of its executable operand.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize)]
 enum RuntimeArgument {
     Move,
     Alias(PlanType),

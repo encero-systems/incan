@@ -19,7 +19,6 @@ use crate::program_context::ProgramContext;
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 
 /// Native guarded storage and the declaration of its effect-free collection initializer.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct LiteralStatic {
     cell: StaticCell,
     source: usize,

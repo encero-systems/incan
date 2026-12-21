@@ -33,10 +33,7 @@ use crate::loaf_index::{LoafIdentity, LoafIndex, LoafIndexError};
 mod inheritance;
 mod published_callable;
 
-pub use published_callable::{
-    PublishedCallableError, PublishedCallableFiles, PublishedCallableLease, PublishedCallableRanges,
-    PublishedCallableRefusal,
-};
+pub use published_callable::{PublishedCallableLease, PublishedCallableRanges};
 
 mod native_symbols;
 pub use native_symbols::resolve_loaf_native_symbols;

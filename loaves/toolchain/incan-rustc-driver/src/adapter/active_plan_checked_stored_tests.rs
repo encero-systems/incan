@@ -1,6 +1,6 @@
 //! Compare stored operations' checked declarations to the native calls requested by demand lowering.
 
-use incan_mir_plan_native::{Callee, CalleeKind, Plan, TerminatorKind};
+use incan_mir_plan_native::{Callee, CalleeKind, Plan, Projection, TerminatorKind};
 
 use super::{CheckedNativeCompilation, NativeBodySource};
 use crate::native_declarations::{CallableDeclarations, CallableHeader, DeclarationInputs};
@@ -686,12 +686,17 @@ fn verify_stored_operations(native: &CheckedNativeCompilation) -> Result<(), Box
         let mut borrowed_metadata = false;
         let mut targets = Vec::new();
         for block in &body.blocks {
-            let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
+            let TerminatorKind::Call(callee, _, destination, ..) = &block.terminator.kind else {
                 continue;
             };
             match &callee.kind {
                 CalleeKind::Planned(owner) => {
-                    assert!(declarations.function(owner).is_some(), "{name} did not declare {owner}");
+                    let declared = declarations.function(owner);
+                    let declared = declared.ok_or_else(|| format!("{name} did not declare {owner}"))?;
+                    if destination.projection == Projection::Whole {
+                        let stored = &body.locals[usize::try_from(destination.local)?].ty;
+                        assert_eq!(stored, declared.return_type, "{name} stores the result of {owner}");
+                    }
                     if let Some(header) = headers.iter().find(|header| &header.name == owner) {
                         targets.push((&header.name, &header.span));
                         if &header.span.file == source && authored_at(header.span.line, first_callback) {

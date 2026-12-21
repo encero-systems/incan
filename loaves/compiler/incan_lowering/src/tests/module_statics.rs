@@ -248,7 +248,7 @@ fn checked_binary_storage_operands() -> Result<(), String> {
     let (function, ..) = selection()
         .prepare(" ", &[])
         .open(demand)?
-        .lower()
+        .lower(&mut Vec::new())
         .map_err(|why| why.to_string())?;
     let observed = function.blocks.iter().filter(|block| {
         matches!(&block.terminator.kind, TerminatorKind::Call(callee, ..)
@@ -348,7 +348,7 @@ fn checked_call_storage_operands(
     let (function, ..) = selection()
         .prepare(" ", &[])
         .open(demand)?
-        .lower()
+        .lower(&mut Vec::new())
         .map_err(|why| why.to_string())?;
     assert_eq!(planned_calls(&function), ["take_static_inputs"]);
     // `LEFT` is written first and binds the second parameter: it is read first and passed second.

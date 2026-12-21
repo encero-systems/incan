@@ -20,7 +20,6 @@ use super::graph_scope_access::GraphScopeAccess;
 use super::namespace_admission::{FrameAccess, PlanningFrames, ResidentInterfaces, admit_header};
 use super::namespace_crumb;
 use super::namespace_layout_pages::{LayoutPages, admit_layouts, needs_layouts, reference_for};
-use super::namespace_lease::{ModulePlanningLease, NamespaceLease, NamespaceLeases};
 use crate::byte_lengths::recorded_length;
 
 const RETAINED_BODY_BYTES: usize = 128 * 1024 * 1024;
@@ -536,29 +535,6 @@ impl NamespacePages {
         project: &Path,
         output: &Path,
     ) -> Result<Arc<incan_lowering::RecordedLayouts>, String> {
-        self.prepare_layouts_from(program, project, output, None)
-    }
-
-    /// Supply the same authored and selected graph addresses to a worker that will retire before rustc runs.
-    pub(super) fn prepare_leased_layouts(
-        &self,
-        program: &mut CheckedProgram,
-        project: &Path,
-        output: &Path,
-    ) -> Result<(Arc<incan_lowering::RecordedLayouts>, NamespaceLeases), String> {
-        let mut leases = NamespaceLeases::issued_by(&self.scope_access);
-        let layouts = self.prepare_layouts_from(program, project, output, Some(&mut leases))?;
-        Ok((layouts, leases))
-    }
-
-    /// Prepare each checked layout from its own selected authority and optionally issue handles to those readers.
-    fn prepare_layouts_from(
-        &self,
-        program: &mut CheckedProgram,
-        project: &Path,
-        output: &Path,
-        mut leases: Option<&mut NamespaceLeases>,
-    ) -> Result<Arc<incan_lowering::RecordedLayouts>, String> {
         let Some(layouts) = &self.layouts else {
             if !program.deferred_namespaces.is_empty() {
                 return Err("selected executable namespaces have no planning companions".into());
@@ -583,7 +559,7 @@ impl NamespacePages {
             if let Some(current) = checked.get_mut(source.as_ref())
                 && let Some(preparation) = current.preparation.take()
             {
-                let published = layouts.publish(
+                layouts.publish(
                     &source,
                     (ir, text),
                     &admitted,
@@ -592,9 +568,6 @@ impl NamespacePages {
                     output,
                     &mut recorded,
                 )?;
-                if let Some(leases) = &mut leases {
-                    leases.record(ModulePlanningLease::Authored(published))?;
-                }
                 continue;
             }
             let deferred = program.deferred_namespaces.remove(ir.module_id.path());
@@ -629,15 +602,6 @@ impl NamespacePages {
                 } else {
                     None
                 };
-                if let Some(leases) = &mut leases {
-                    leases.record(ModulePlanningLease::Published(NamespaceLease::issue(
-                        ir,
-                        namespace,
-                        &planning,
-                        frames.as_ref(),
-                        &rebound,
-                    )?))?;
-                }
                 recorded.select_plan_frames(ir.module_id.path(), planning.clone(), Arc::clone(&rebound))?;
                 if let Some(frames) = frames {
                     let executable = super::namespace_preparation::SelectedExecutable {

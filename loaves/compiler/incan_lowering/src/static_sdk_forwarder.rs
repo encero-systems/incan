@@ -73,7 +73,6 @@ pub(crate) fn static_sdk_delegation<'m>(
 }
 
 /// The ABI of one forwarder: the guarded receiver, then the ordinary inputs the caller already evaluated.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct StaticSdkForwarder {
     name: String,
     path: String,

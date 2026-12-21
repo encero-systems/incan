@@ -1,7 +1,6 @@
 //! Lower one function: its body builder, frame parameters, locals, scopes, and entrypoint effects.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
@@ -46,16 +45,23 @@ pub(crate) use storage::frame_parameter_type_for_frame;
 use storage::{frame_local_storage, frame_parameters_at};
 pub use storage::{frame_parameter_type, frame_parameters};
 
-/// A lowered frame with the runtime externals it calls, the instances it requests and the functions it lifted.
-pub type LoweredFrame = (Function, Vec<ExternalFunction>, Vec<Instance>, Vec<Function>);
+/// A lowered frame with the runtime externals it calls, what it asks of its unit and the functions it lifted.
+pub type LoweredFrame = (Function, Vec<ExternalFunction>, FrameRequests, Vec<Function>);
+
+/// What a frame's product needs from its unit.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FrameRequests {
+    /// The generic instances it calls.
+    pub instances: Vec<Instance>,
+    /// The carriers its generated callbacks return. Only the frame's own lowering selects those callbacks, so no
+    /// declaration of the unit has to name their carriers.
+    pub carriers: Vec<IncanType>,
+}
 
 /// The checked callable's native ABI, source location, and decorator role. It owns no executable storage.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct FrameDeclaration {
-    #[serde(skip)]
     line_starts: Arc<[i64]>,
     module_identity: Result<String, String>,
-    #[serde(with = "crate::receipt_fields::maybe_shared")]
     module_initializer: Option<Arc<ModuleInitializationCall>>,
     parameters: Vec<Parameter>,
     return_type: PlanType,
@@ -70,7 +76,6 @@ pub(crate) struct FrameDeclaration {
     attributes: Vec<NativeAttribute>,
     retained_result_source: i64,
     signature_loans: Result<FrameSignatureLoans, String>,
-    locals: Option<CheckedFrameLocals>,
 }
 
 /// The entry setup calls one frame declaration selected, in the order its entry block makes them.
@@ -86,40 +91,16 @@ struct FramePrologue {
 }
 
 /// The generator's checked native symbol and hidden yield input, shared by frame storage and the native signature.
-#[derive(serde::Serialize, serde::Deserialize)]
 struct ProducerDeclaration {
     name: String,
     yield_parameter: Parameter,
 }
 
-/// Native local carriers resolved from a checked declaration and its authenticated iteration facts.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct CheckedFrameLocals {
-    /// Return slot and source locals in checked order.
-    types: Vec<PlanType>,
-    /// Final carriers whose constructors still need their provisional type during lowering.
-    final_carriers: BTreeMap<usize, PlanType>,
-    /// The slots polled by this frame, in checked local numbering.
-    iteration: Vec<i64>,
-}
-
 /// Lifetime inputs of the frame's native declaration. They can be prepared from the checked signature alone.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Default)]
 struct FrameSignatureLoans {
     lifetimes: SignatureLoans,
     generic: Vec<GenericLoan>,
-}
-
-/// Inputs moved or borrowed from a declaration to open an executable builder.
-struct FrameStart<'a> {
-    line_starts: Arc<[i64]>,
-    module_identity: Result<String, String>,
-    parameters: &'a [Parameter],
-    return_type: &'a PlanType,
-    generator: bool,
-    selected_name: String,
-    cached_decorator: i64,
-    initializing_decorator: Option<CanonicalSymbolId>,
 }
 
 /// The former variable of the trace category that counts lowered bodies.
@@ -154,7 +135,7 @@ pub fn lower_function(
     }
     .prepare(source, intrinsics)
     .open(NamespaceBodyDemand::GenericInstance)?
-    .lower_with_defaults(callable_defaults)
+    .lower_with_defaults(callable_defaults, intrinsics)
 }
 
 /// Checked scope and placement of one ordinary frame or closed instance.
@@ -171,28 +152,26 @@ pub(crate) struct FrameSelection<'a> {
 /// One selected owner after ABI preparation, with its executable still unopened.
 pub(crate) struct PreparedFrame<'a> {
     frame: FrameSelection<'a>,
-    intrinsics: &'a [EnumDeclaration],
     declaration: Result<FrameDeclaration, crate::method_refusals::FrameRefusal>,
 }
 
 /// The selected checked payload, lent by the current unit or restored by its record reader.
 pub(crate) struct OpenFrame<'a> {
     frame: FrameSelection<'a>,
-    intrinsics: &'a [EnumDeclaration],
     declaration: Result<FrameDeclaration, crate::method_refusals::FrameRefusal>,
     executable: Cow<'a, Body>,
 }
 
 impl<'a> FrameSelection<'a> {
     /// Prepare a single source frame and leave the body lease untouched.
-    pub(crate) fn prepare(self, source: &str, intrinsics: &'a [EnumDeclaration]) -> PreparedFrame<'a> {
+    pub(crate) fn prepare(self, source: &str, intrinsics: &[EnumDeclaration]) -> PreparedFrame<'a> {
         self.prepare_at(line_starts(source).into(), intrinsics)
     }
 
     /// Prepare a checked frame using the position index shared by its source owner.
-    pub(crate) fn prepare_at(self, starts: Arc<[i64]>, intrinsics: &'a [EnumDeclaration]) -> PreparedFrame<'a> {
+    pub(crate) fn prepare_at(self, starts: Arc<[i64]>, intrinsics: &[EnumDeclaration]) -> PreparedFrame<'a> {
         let declaration = self.declare(starts, intrinsics);
-        self.with_declaration(intrinsics, declaration)
+        self.with_declaration(declaration)
     }
 
     /// Determine the declaration inputs independently of the executable reader.
@@ -222,12 +201,10 @@ impl<'a> FrameSelection<'a> {
     /// Rejoin the prepared declaration with this exact scope ahead of demand.
     pub(crate) fn with_declaration(
         self,
-        intrinsics: &'a [EnumDeclaration],
         declaration: Result<FrameDeclaration, crate::method_refusals::FrameRefusal>,
     ) -> PreparedFrame<'a> {
         PreparedFrame {
             frame: self,
-            intrinsics,
             declaration,
         }
     }
@@ -263,7 +240,6 @@ impl<'a> PreparedFrame<'a> {
         let executable = self.frame.program.recorded.executable(self.frame.body, demand)?;
         Ok(OpenFrame {
             frame: self.frame,
-            intrinsics: self.intrinsics,
             declaration: self.declaration,
             executable,
         })
@@ -271,15 +247,20 @@ impl<'a> PreparedFrame<'a> {
 }
 
 impl OpenFrame<'_> {
-    /// Consume the selected executable and its prepared ABI. Restored Body IR is released when lowering returns.
-    pub(crate) fn lower(self) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
-        self.lower_with_defaults(&[])
+    /// Consume the selected executable and its prepared ABI, and add the carriers its callbacks return to the unit's.
+    /// Restored Body IR is released when lowering returns.
+    pub(crate) fn lower(
+        self,
+        intrinsics: &mut Vec<EnumDeclaration>,
+    ) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
+        self.lower_with_defaults(&[], intrinsics)
     }
 
     /// Apply the admitted omission authority after opening the exact checked template.
     pub(crate) fn lower_with_defaults(
         mut self,
         defaults: &[crate::generic_callable_defaults::GenericCallableDefault],
+        intrinsics: &mut Vec<EnumDeclaration>,
     ) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
         let frame = self.frame;
         if defaults
@@ -299,7 +280,7 @@ impl OpenFrame<'_> {
             &self.executable,
             frame.unions,
             frame.file,
-            self.intrinsics,
+            intrinsics,
             frame.type_arguments,
             defaults,
             self.declaration?,
@@ -347,6 +328,11 @@ impl FrameDeclaration {
             rust_items: &[],
             future_callee: None,
         })
+    }
+
+    /// Whether this frame lowers as a generator's producer, or would but for its shape's refusal.
+    fn lowers_generator(&self) -> bool {
+        !matches!(&self.producer, Ok(None))
     }
 
     /// Whether this callable declares a separate producer and lazy wrapper.
@@ -500,7 +486,6 @@ pub(crate) fn prepare_frame_declaration(
         attributes: native_attributes(body),
         retained_result_source: retained_result_source(body),
         signature_loans,
-        locals: None,
     })
 }
 
@@ -521,8 +506,9 @@ fn producer_declaration(
     })
 }
 
-/// Emit one checked body against its prepared ABI. Source-order lowering still settles its helper and instance
-/// requests, and signature loan checks retain their original refusal precedence.
+/// Emit one checked body against its prepared ABI, in the unit's own carrier table. A refused body leaves no carrier
+/// there. Source-order lowering still settles its helper and instance requests, and signature loan checks retain their
+/// original refusal precedence.
 #[allow(clippy::too_many_arguments)]
 fn lower_frame_body(
     module: &BodyIrModule,
@@ -530,50 +516,51 @@ fn lower_frame_body(
     body: &Body,
     unions: &[IncanType],
     file: &str,
-    intrinsics: &[EnumDeclaration],
+    intrinsics: &mut Vec<EnumDeclaration>,
     type_arguments: &[IncanType],
     callable_defaults: &[crate::generic_callable_defaults::GenericCallableDefault],
     abi: FrameDeclaration,
 ) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
+    record_lowering(program.observe_work, body, &abi.selected_name, type_arguments, file);
+    if traced(LOWERING_TRACE) {
+        let owner = abi.module_identity.as_deref().unwrap_or_default();
+        let line = format!("lowering: body {owner} {} {}", body.name, body.span.start);
+        emit("lowering", LOWERING_TRACE, &line);
+    }
+    let declared = intrinsics.len();
+    let mut builder = body_builder(module, program, body, unions, file, intrinsics, type_arguments, &abi)?;
+    let lowered = emit_frame_body(module, body, file, callable_defaults, abi, &mut builder);
+    *intrinsics = builder.intrinsics;
+    if lowered.is_err() {
+        intrinsics.truncate(declared);
+    }
+    lowered
+}
+
+/// Emit the prepared frame's executable blocks, then complete the function they belong to.
+fn emit_frame_body(
+    module: &BodyIrModule,
+    body: &Body,
+    file: &str,
+    callable_defaults: &[crate::generic_callable_defaults::GenericCallableDefault],
+    abi: FrameDeclaration,
+    builder: &mut Builder,
+) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
     let prologue = abi.prologue(module, file);
+    let generator = abi.lowers_generator();
     let FrameDeclaration {
-        line_starts,
-        module_identity,
         module_initializer,
         parameters,
         return_type,
         producer,
-        selected_name,
-        cached_decorator,
-        initializing_decorator,
         span,
         is_async,
-        program_entry: _,
         integer_entry,
         attributes,
         retained_result_source,
         signature_loans,
         ..
     } = abi;
-    // ---- Executable locals and blocks ----
-    record_lowering(program.observe_work, body, &selected_name, type_arguments, file);
-    if traced(LOWERING_TRACE) {
-        let owner = module_identity.as_deref().unwrap_or_default();
-        let line = format!("lowering: body {owner} {} {}", body.name, body.span.start);
-        emit("lowering", LOWERING_TRACE, &line);
-    }
-    let generator = !matches!(&producer, Ok(None));
-    let start = FrameStart {
-        line_starts,
-        module_identity,
-        parameters: &parameters,
-        return_type: &return_type,
-        generator,
-        selected_name,
-        cached_decorator,
-        initializing_decorator,
-    };
-    let mut builder = body_builder(module, program, body, unions, file, intrinsics, type_arguments, start)?;
     builder.forwarded_callable_defaults = callable_defaults
         .iter()
         .map(|authority| (body.params[authority.slot].local, authority.source.clone()))
@@ -594,16 +581,16 @@ fn lower_frame_body(
     initialize_body_frame(
         module,
         body,
-        &mut builder,
+        builder,
         &parameters,
         producer.as_ref(),
         (module_initializer, prologue),
         &span,
     )?;
-    lower_frame_block(module, &mut builder, body)?;
-    finish_body_frame(&mut builder, &return_type, &span)?;
+    lower_frame_block(module, builder, body)?;
+    finish_body_frame(builder, &return_type, &span)?;
     // ---- Completed frame and entry wrappers ----
-    crate::callable_optionals::retain_optional_adapters(module, &mut builder)?;
+    crate::callable_optionals::retain_optional_adapters(module, builder)?;
     let mut function = Function::new(
         std::mem::take(&mut builder.name),
         parameters,
@@ -625,7 +612,12 @@ fn lower_frame_body(
     if let Some(entry) = integer_entry {
         builder.synthesized.push(entry.lower());
     }
-    Ok((function, builder.externals, builder.instances, builder.synthesized))
+    let requests = FrameRequests {
+        instances: std::mem::take(&mut builder.instances),
+        carriers: std::mem::take(&mut builder.callback_carriers),
+    };
+    let externals = std::mem::take(&mut builder.externals);
+    Ok((function, externals, requests, std::mem::take(&mut builder.synthesized)))
 }
 
 /// Close the implicit unit return and release its owned locals when the source has no terminal statement.
@@ -772,7 +764,8 @@ fn frame_decorator_role(
     Ok((cached_decorator, initializing_decorator))
 }
 
-/// Construct frame storage and its checked lookup context before any executable block is emitted.
+/// Construct frame storage and its checked lookup context before any executable block is emitted. The builder holds
+/// the unit's carrier table until its frame is complete.
 #[allow(clippy::too_many_arguments)]
 fn body_builder(
     module: &BodyIrModule,
@@ -780,41 +773,41 @@ fn body_builder(
     body: &Body,
     unions: &[IncanType],
     file: &str,
-    intrinsics: &[EnumDeclaration],
+    intrinsics: &mut Vec<EnumDeclaration>,
     type_arguments: &[IncanType],
-    start: FrameStart<'_>,
+    abi: &FrameDeclaration,
 ) -> Result<Builder, String> {
-    let (names, bindings) = frame_type_bindings(module, program, body, type_arguments, start.parameters)?;
+    let (names, bindings) = frame_type_bindings(module, program, body, type_arguments, &abi.parameters)?;
     let mut selected_unions = unions.to_vec();
     retain_body_unions(&mut selected_unions, &program.union_types, body);
     let (scoped_locals, scope_parents) = frame_scopes(body);
     let place_local = |ty, span: &HirSourceSpan| Local {
         ty,
-        span: indexed_location(&start.line_starts, span, file),
+        span: indexed_location(&abi.line_starts, span, file),
     };
     let storage = FrameStorage::of(body);
     let locals = frame_local_storage(
         &program.constructors,
         module,
         body,
-        start.return_type,
+        &abi.return_type,
         file,
         intrinsics,
-        start.generator,
+        abi.lowers_generator(),
         &storage,
         place_local,
     )?;
-    let module_identity = start.module_identity?;
+    let module_identity = abi.module_identity.clone()?;
     let reference_values = reference_value_storage(body, &names, &bindings)?;
     let callable_name_dynamic_profile = callable_name_profile(module, &module_identity)?;
     Ok(Builder {
         program: program.clone(),
         locals,
-        parameter_count: plan_index(start.parameters.len()),
+        parameter_count: plan_index(abi.parameters.len()),
         blocks: Vec::new(),
         current: 0,
         file: file.to_string(),
-        line_starts: Some(start.line_starts),
+        line_starts: Some(Arc::clone(&abi.line_starts)),
         refusal_span: None,
         module_identity,
         callable_identity: body.canonical.clone(),
@@ -839,15 +832,16 @@ fn body_builder(
         unions: selected_unions,
         local_offset: 0,
         consuming_closure_frame: false,
-        intrinsics: intrinsics.to_vec(),
+        intrinsics: std::mem::take(intrinsics),
         generator_handle: -1,
         instances: Vec::new(),
+        callback_carriers: Vec::new(),
         type_parameters: names,
         type_arguments: bindings,
         callable_type_arguments: type_arguments.to_vec(),
         trait_environment: body.trait_default_instantiation.clone(),
         function_pointer_locals: function_pointer_storage(body),
-        name: start.selected_name,
+        name: abi.selected_name.clone(),
         synthesized: Vec::new(),
         helper_sites: Vec::new(),
         guarded_methods: Default::default(),
@@ -866,8 +860,8 @@ fn body_builder(
         moved_tuple_fields: Vec::new(),
         body_identity: body.canonical.clone(),
         checked_local_types: body.locals.iter().map(|local| local.ty.clone()).collect(),
-        initializing_decorator: start.initializing_decorator,
-        cached_decorator: start.cached_decorator,
+        initializing_decorator: abi.initializing_decorator.clone(),
+        cached_decorator: abi.cached_decorator,
         callable_name_dynamic_profile,
         reference_values,
         returned_view: IncanInputAccess::Inferred,

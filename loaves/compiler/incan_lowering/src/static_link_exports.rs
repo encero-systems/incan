@@ -114,7 +114,7 @@ fn export(exports: &mut Vec<PlanExport>, public: &str, local: &str) {
 }
 
 /// A producer's native read or replacement of a selected runtime scalar cell.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize)]
 pub(crate) struct ScalarAccessor {
     name: String,
     source: usize,

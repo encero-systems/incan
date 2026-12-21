@@ -1,16 +1,13 @@
 //! Native runtime layout declarations shared with the checked frame provider.
 
 use incan_lowering::{
-    CheckedDeclarationAttempt, NamespaceBodyDemand, OrdinaryDeclarationTables, OrdinaryFrameSignature,
-    PreparedOrdinaryFrames, RecordedLayouts, RuntimeInputs, SourceInputs,
+    CheckedDeclarationAttempt, NativeBodies, OrdinaryDeclarationTables, OrdinaryFrameSignature, PreparedOrdinaryFrames,
+    RecordedLayouts, RuntimeInputs, SourceInputs,
 };
-use incan_mir_plan_native::{Plan, PlanType, TupleElement, fold_native_product};
+use incan_mir_plan_native::{Plan, PlanType, TupleElement};
 use incan_semantics_core::body_ir::{BodyIrModule, LoafCallable, RuntimeCallableBinding};
 
-use super::{
-    CheckedBodyProvider, CheckedNativeInputs, CheckedUnitSpool, NativeBodySource, check_fixture_for,
-    eager_fixture_plan_for,
-};
+use super::{CheckedNativeInputs, CheckedUnitSpool, NativeBodySource, check_fixture_for, eager_fixture_plan_for};
 use crate::native_declarations::{CallableDeclarations, DeclarationIndexes, DeclarationInputs};
 
 #[path = "active_plan_checked_collection_source.rs"]
@@ -100,8 +97,8 @@ fn compare_checked_race_recipes(directory: &std::path::Path) -> Result<(), Box<d
     std::fs::create_dir(directory)?;
     let module = check_fixture_for(source, Some("proof"))?;
     let eager = eager_fixture_plan_for(directory, source, "library", &[], module.clone())?;
-    let (checked, tables, layouts) = retain_checked_frames(directory, source, module)?;
-    verify_collection_claims(checked, tables, layouts, eager.span)
+    let (checked, tables) = retain_checked_frames(directory, source, module)?;
+    verify_collection_claims(checked, tables, eager.span)
 }
 
 /// Verify that checked collection declarations match lowering after the executable moves into its lease.
@@ -109,12 +106,12 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
     let module = check_fixture_for(COLLECTION_SOURCE, Some("proof"))?;
     verify_collection_nominal_demands(&module)?;
     let placed = eager_fixture_plan_for(directory, COLLECTION_SOURCE, "library", &[], module.clone())?;
-    let (checked, tables, layouts) = retain_checked_frames(directory, COLLECTION_SOURCE, module)?;
+    let (checked, tables) = retain_checked_frames(directory, COLLECTION_SOURCE, module)?;
     verify_collection_runtime_calls(&placed, &checked, &tables)?;
     verify_projected_collection_reads(&placed, &tables)?;
     verify_static_observation_effects(&placed, &checked)?;
     verify_collection_callback_adapters(&placed, &checked)?;
-    verify_collection_claims(checked, tables, layouts, placed.span)
+    verify_collection_claims(checked, tables, placed.span)
 }
 
 /// Prepare the checked declaration and spool authorities through the same fixture entry point for both placements.
@@ -122,46 +119,34 @@ fn retain_checked_frames(
     directory: &std::path::Path,
     source: &str,
     mut module: BodyIrModule,
-) -> Result<
-    (
-        PreparedOrdinaryFrames,
-        OrdinaryDeclarationTables,
-        std::sync::Arc<RecordedLayouts>,
-    ),
-    Box<dyn std::error::Error>,
-> {
+) -> Result<(PreparedOrdinaryFrames, OrdinaryDeclarationTables), Box<dyn std::error::Error>> {
     use std::sync::Arc;
     let file = directory.join("lease.incn");
     let mut layouts = RecordedLayouts::default();
     let lease = CheckedUnitSpool::issue(directory, &mut layouts, std::slice::from_mut(&mut module))?
         .ok_or("missing checked collection caller's spool")?;
     let _spool = lease.install(directory, &mut layouts)?;
-    let layouts = Arc::new(layouts);
     let inputs = SourceInputs {
         sources: vec![source.into()],
         files: vec![file.to_str().ok_or("invalid collection fixture path")?.to_owned()],
-        recorded_layouts: Arc::clone(&layouts),
+        recorded_layouts: Arc::new(layouts),
         ..Default::default()
     };
-    let (checked, tables) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, "library")?;
-    Ok((checked, tables, layouts))
+    Ok(PreparedOrdinaryFrames::prepare(&[module], inputs, 0, "library")?)
 }
 
 /// Claim every fixture frame from both placements against the roster built before any frame was claimed.
 fn verify_collection_claims(
     frames: PreparedOrdinaryFrames,
     tables: OrdinaryDeclarationTables,
-    layouts: std::sync::Arc<RecordedLayouts>,
     span: incan_mir_plan_native::SourceSpan,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let source_enums = tables.source_enums;
+    let native = CheckedNativeInputs::prepare(frames, tables, None, span)?
+        .ok_or("checked collection library has no native declarations")?;
     let handoff = tempfile::tempdir()?;
     let mut encoded = Vec::new();
-    frames.write_native_receipt(&mut encoded, handoff.path())?;
-    let transferred = PreparedOrdinaryFrames::read_native_receipt(&encoded, handoff.path(), layouts, None)?;
-    let transferred = CheckedBodyProvider::new(transferred, source_enums);
-    let native = CheckedNativeInputs::prepare(frames, tables, span)?
-        .ok_or("checked collection library has no native declarations")?;
+    native.bodies.write(&mut encoded, handoff.path())?;
+    let transferred = NativeBodies::read(&encoded, handoff.path(), None)?;
     let indexes = DeclarationIndexes::for_names(
         native.callables.iter().map(|header| header.name.as_str()),
         &native.declarations.externals,
@@ -709,7 +694,7 @@ fn compare_runtime_declaration_continuation(directory: &std::path::Path) -> Resu
     };
     let (fresh, fresh_tables) = PreparedOrdinaryFrames::prepare(&modules, inputs, 0, "library")?;
     assert!(resumed.0.owners().eq(fresh.owners()));
-    assert_eq!(resumed.0.body_input(0)?, fresh.body_input(0)?);
+    assert_eq!(resumed.0.body_inputs()?, fresh.body_inputs()?);
     assert_eq!(resumed.1.externals, fresh_tables.externals);
     Ok(())
 }
@@ -745,7 +730,7 @@ fn compare_compiled_runtime_frame(directory: &std::path::Path) -> Result<(), Box
         recorded_layouts: Arc::new(layouts),
         ..Default::default()
     };
-    let (mut checked, tables) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, "library")?;
+    let (checked, tables) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, "library")?;
     assert_eq!(tables.externals, placed.externals);
     assert!(tables.externals.iter().any(|external| external.path == target));
     assert!(tables.externals.iter().all(|external| external.path != FACADE));
@@ -755,17 +740,11 @@ fn compare_compiled_runtime_frame(directory: &std::path::Path) -> Result<(), Box
             .owners()
             .eq(placed.functions.iter().map(|frame| frame.name.as_str()))
     );
+    let bodies = checked.into_native_bodies(tables.source_enums, None)?;
     for (position, expected) in placed.functions.iter().enumerate() {
-        assert!(checked.body_input(position)?.is_some());
-        let (function, mut externals, instances, helpers) = checked.lower(
-            position,
-            NamespaceBodyDemand::OrdinaryFrame {
-                page_miss: "declared runtime fixture",
-            },
-        )?;
-        assert!(instances.is_empty() && helpers.is_empty());
-        let product = fold_native_product(function, &mut externals, tables.source_enums)?;
-        assert_eq!(&*product, &**expected);
+        assert!(bodies.input(position)?.is_some());
+        let (product, _) = bodies.open(position)?;
+        assert_eq!(&**product, &**expected);
     }
     Ok(())
 }

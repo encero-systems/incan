@@ -25,7 +25,7 @@ use crate::frame_instances::{
 };
 use crate::function_frames::FrameSelection;
 use crate::generators::append_generator_constructor;
-use crate::instance_products::{encode_requests, restore_requests};
+use crate::instance_products::restore_requests;
 use crate::lowering::Inventories;
 use crate::method_refusals::FrameRefusal;
 use crate::namespace_executable::NamespaceBodyDemand;
@@ -648,12 +648,12 @@ fn lower_fresh_ordinary_frame(
     let wrapper_declarations = prepared
         .async_evaluator()
         .map(|evaluator| wrappers.prepare(evaluator, intrinsics));
-    let (function, runtime, pending, synthesized) = prepared.open(demand)?.lower()?;
+    let (function, runtime, pending, synthesized) = prepared.open(demand)?.lower(intrinsics)?;
     finish_producer(attempt, "produced");
     record_lowered_ordinary(
         body,
         (&function, &runtime, &synthesized),
-        encode_requests(&pending, context, program),
+        pending.encode(context, program),
         intrinsics,
         ProductWriter {
             directory: keyed.directory,
@@ -664,10 +664,16 @@ fn lower_fresh_ordinary_frame(
         inputs,
         effects,
     )?;
-    Ok((function.into(), runtime, pending, synthesized, wrapper_declarations))
+    Ok((
+        function.into(),
+        runtime,
+        pending.instances,
+        synthesized,
+        wrapper_declarations,
+    ))
 }
 
-/// Retain the keyed product of a fresh ordinary frame and report its disposition.
+/// Retain the keyed product of a fresh ordinary frame and report its disposition. Return whether it was retained.
 pub(crate) fn record_lowered_ordinary(
     body: &Body,
     (function, runtime, synthesized): (&Function, &[ExternalFunction], &[Function]),
@@ -677,7 +683,7 @@ pub(crate) fn record_lowered_ordinary(
     owner: &RecordOwner,
     inputs: Option<&ProductInputs<'_>>,
     effects: Option<&mut modules::ModuleEffects>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let mut kept = false;
     match requests {
         Ok(requests) => {
@@ -744,7 +750,7 @@ pub(crate) fn record_lowered_ordinary(
     if inputs.is_some() {
         frame_product(if kept { "lowered" } else { "unkept" }, "ordinary", &frame_label(body));
     }
-    Ok(())
+    Ok(kept)
 }
 
 /// Exact named table and output request shared by the positioned and checked native product producers.

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use incan_mir_plan_native::{
     AdmittedFunction, AdmittedModule, EnumDeclaration, EventReference, ExternalFunction, Function, FunctionSlot,
-    ModelDeclaration, PLAN_MODULE_REUSE_REPORT, PlanModuleReuse, PlanModuleReuseMember, PositionChange, RestoredSlot,
-    UnitNominals, WirePositions, open_positioned_event, place_mapped_product_record,
+    ModelDeclaration, PLAN_MODULE_REUSE_REPORT, PlacedRecord, PlanModuleReuse, PlanModuleReuseMember, PositionChange,
+    RestoredSlot, UnitNominals, WirePositions, open_positioned_event, place_mapped_product_record,
 };
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::semantic_digest::semantic_digest;
@@ -429,6 +429,73 @@ pub(crate) fn restore_positioned_member(
     context: &BodyIrModule,
     linked: &BTreeSet<String>,
 ) -> Result<(RestoredSlot, AdmittedFunction, AdmittedProduct), String> {
+    let (placed, references, digest) = placed_member(member, page, owner, file)?;
+    let resolved = nominal_references(&references)?;
+    let restored =
+        admitted_function(&AdmittedPlanFunction::Bound(placed), &resolved, linked, context).map_err(|reason| {
+            format!(
+                "positioned Plan module {owner} function {} cannot restore: {reason}",
+                member.function
+            )
+        })?;
+    if restored.slot.name != member.function
+        || restored
+            .frames
+            .iter()
+            .map(|frame| &frame.name)
+            .ne(member.helpers.iter())
+    {
+        return Err("positioned Plan module differs from its recorded function or helpers".into());
+    }
+    let selected = page
+        .event(&member.function)
+        .ok_or("positioned module reuse names another function")?;
+    let admitted = AdmittedFunction {
+        function: member.function.clone(),
+        identity: selected.symbol.clone(),
+        references,
+        placement: None,
+    };
+    let product = AdmittedProduct {
+        key: selected.key.clone(),
+        digest,
+        helpers: member.helpers.clone(),
+    };
+    Ok((restored, admitted, product))
+}
+
+/// Read a member that names no declaration, helper or runtime call of its unit, so its module's page alone restores it.
+pub(crate) fn restore_whole_member(
+    member: &PlanModuleReuseMember,
+    page: &ModulePage,
+    owner: &str,
+    file: &str,
+) -> Result<FunctionSlot, String> {
+    let (placed, _, _) = placed_member(member, page, owner, file)?;
+    let restored = placed.restore_slot(&[], &BTreeSet::new(), None).map_err(|reason| {
+        format!(
+            "positioned Plan module {owner} function {} cannot restore: {reason}",
+            member.function
+        )
+    })?;
+    if restored.slot.name != member.function
+        || !restored.slot.keeps_placement()
+        || !restored.frames.is_empty()
+        || !restored.runtime.is_empty()
+    {
+        return Err("positioned module member changes its admitted native declaration inventory".into());
+    }
+    Ok(restored.slot)
+}
+
+/// Open one member's record in its verified page and place it in the module's current file, with the declarations it
+/// names and its product's digest.
+fn placed_member(
+    member: &PlanModuleReuseMember,
+    page: &ModulePage,
+    owner: &str,
+    file: &str,
+) -> Result<(PlacedRecord, Vec<EventReference>, String), String> {
     let selected = page
         .event(&member.function)
         .ok_or("positioned module reuse names another function")?;
@@ -452,35 +519,7 @@ pub(crate) fn restore_positioned_member(
         member.line,
     ));
     let placed = place_mapped_product_record(&event.function, &positions)?;
-    let resolved = nominal_references(&references)?;
-    let restored =
-        admitted_function(&AdmittedPlanFunction::Bound(placed), &resolved, linked, context).map_err(|reason| {
-            format!(
-                "positioned Plan module {owner} function {} cannot restore: {reason}",
-                member.function
-            )
-        })?;
-    if restored.slot.name != member.function
-        || restored
-            .frames
-            .iter()
-            .map(|frame| &frame.name)
-            .ne(member.helpers.iter())
-    {
-        return Err("positioned Plan module differs from its recorded function or helpers".into());
-    }
-    let admitted = AdmittedFunction {
-        function: member.function.clone(),
-        identity: selected.symbol.clone(),
-        references,
-        placement: None,
-    };
-    let product = AdmittedProduct {
-        key: selected.key.clone(),
-        digest: event.digest,
-        helpers: member.helpers.clone(),
-    };
-    Ok((restored, admitted, product))
+    Ok((placed, references, event.digest))
 }
 
 /// A contiguous source module's ordinary contribution to one Plan.

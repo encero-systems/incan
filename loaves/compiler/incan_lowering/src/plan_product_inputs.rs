@@ -53,7 +53,7 @@ impl<'a> ProductInputs<'a> {
 }
 
 /// A pre-report scalar product uses the exact serialized body and its declaration's physical location.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug)]
 pub(crate) struct AuthoredScalarInput {
     exact: String,
     line: i64,
@@ -63,7 +63,7 @@ pub(crate) struct AuthoredScalarInput {
 
 /// The checked meaning and node placements of a source frame, which identify its native executable without the byte
 /// offsets that the exact serialized body carries, as a positioned frame does.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug)]
 struct AuthoredNativeFrame {
     meaning: String,
     positions: Vec<(i64, i64)>,
@@ -306,7 +306,7 @@ pub(crate) enum NativeExecutableInput<'a> {
     Lease(Option<&'a str>, CheckedExecutableIdentity<'a>),
     /// A dependency's authenticated receiver template closed over one of this unit's classes. No spool of either
     /// unit holds the instantiation, so the unit lowers it live and its checked meaning is the input.
-    Inherited(String),
+    Inherited(&'a str),
 }
 
 impl NativeExecutableInput<'_> {

@@ -239,7 +239,7 @@ impl StaticObservation {
             finish_return(&mut observer, value, span)
         });
         builder.unions = std::mem::take(&mut observer.unions);
-        builder.intrinsics = std::mem::take(&mut observer.intrinsics);
+        builder.adopt_carriers(&mut observer);
         emitted?;
         builder.externals.append(&mut observer.externals);
         builder.synthesized.append(&mut observer.synthesized);

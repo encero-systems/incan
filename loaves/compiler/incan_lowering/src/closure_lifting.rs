@@ -813,6 +813,7 @@ pub fn lifted_frame<'a>(
         intrinsics: builder.intrinsics.clone(),
         generator_handle: -1,
         instances: Vec::new(),
+        callback_carriers: Vec::new(),
         type_parameters: builder.type_parameters.clone(),
         type_arguments: builder.type_arguments.clone(),
         callable_type_arguments: Vec::new(),
@@ -850,8 +851,10 @@ pub fn lifted_frame<'a>(
     lifted
 }
 
-/// Transfer a lifted frame's runtime signatures, checked instantiations and guard selections to its enclosing plan.
+/// Transfer a lifted frame's runtime signatures, checked instantiations, carriers and guard selections to its enclosing
+/// plan.
 pub fn adopt_lifted(builder: &mut Builder, lifted: &mut Builder) {
+    builder.adopt_carriers(lifted);
     builder.externals.append(&mut lifted.externals);
     merge_instance_requests(&mut builder.instances, std::mem::take(&mut lifted.instances));
     builder.guarded_methods.append(&mut lifted.guarded_methods);

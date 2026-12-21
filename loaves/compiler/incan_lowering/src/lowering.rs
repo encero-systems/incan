@@ -65,8 +65,8 @@ use generated_roots::{GeneratedRoot, generated_roots};
 #[path = "prepared_ordinary_frames.rs"]
 mod prepared_ordinary_frames;
 pub use prepared_ordinary_frames::{
-    CheckedDeclarationAttempt, CheckedDeclarationContinuation, NativeFrameStores, OrdinaryDeclarationTables,
-    OrdinaryFrameSignature, PreparedOrdinaryFrames,
+    CheckedDeclarationAttempt, CheckedDeclarationContinuation, LibraryProjection, NativeBodies, NativeFrameStores,
+    OrdinaryDeclarationTables, OrdinaryFrameSignature, PreparedOrdinaryFrames,
 };
 
 /// Ordinary-frame work retained while the frontend resolves only the runtime declarations that work selected.

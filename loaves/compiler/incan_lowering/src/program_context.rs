@@ -19,7 +19,7 @@ use crate::runtime_calls::RuntimeDeclarations;
 use crate::signature_lifetimes::NominalSignatures;
 
 /// One validated source body or SDK item rendering a retained nominal through a shared receiver.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DisplayFunction {
     pub owner: i64,
     pub selection: DisplaySelection,
@@ -27,7 +27,7 @@ pub struct DisplayFunction {
 
 /// The display method selected once for a nominal: its checked source body, or the native entry an SDK item
 /// publishes. Declaration preparation and lowering both read this value; neither selects again.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum DisplaySelection {
     /// The checked source body's function symbol.
     Source(String),
@@ -36,62 +36,44 @@ pub enum DisplaySelection {
 }
 
 /// Checked tables, body positions, arithmetic policy and diagnostic policy shared across frames.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone)]
 pub struct ProgramContext {
     pub body_indices: BodyIndex,
     /// Demand-selected constants shared by functions lowering the same closed type in this request.
-    #[serde(with = "crate::receipt_fields")]
     pub(crate) stored_shapes: Arc<Mutex<BTreeMap<IncanType, SharedShape>>>,
     /// Runtime facade declarations for the same checked scope as the body index.
-    #[serde(with = "crate::receipt_fields")]
     pub(crate) runtime: Arc<RuntimeDeclarations>,
     /// Signature slots computed while nominal method frames still retain their declaration binders.
-    #[serde(with = "crate::receipt_fields")]
     pub(crate) nominal_signatures: Arc<NominalSignatures>,
     /// The request's existing authenticated checker names for closed member frame admission.
-    #[serde(with = "crate::receipt_fields")]
     pub member_owners: Arc<BTreeMap<CanonicalSymbolId, String>>,
     /// This immutable copy keeps the specialized module's order, so the checked index selects the same facts.
-    #[serde(with = "crate::receipt_fields")]
     pub display_functions: Arc<Vec<DisplayFunction>>,
     /// Ordered storage declarations. A computed initializer's executable stays with its checked module.
-    #[serde(with = "crate::native_recipe_context::statics")]
     pub statics: Arc<Vec<StaticDeclaration>>,
     /// Module initialization authority from the same checked storage generation.
-    #[serde(with = "crate::receipt_fields")]
     pub(crate) initializers: Arc<ModuleInitializers>,
-    #[serde(with = "crate::receipt_fields")]
     pub comparison_functions: Arc<Vec<Vec<String>>>,
     /// Source enum positions whose native Plan layout retained a checked equality bridge.
-    #[serde(with = "crate::receipt_fields")]
     pub enum_equality_bridges: Arc<BTreeSet<i64>>,
-    #[serde(with = "crate::receipt_fields")]
     pub union_types: Arc<BTreeSet<IncanType>>,
     /// Layouts are immutable after specialization; frames retain shared owners rather than copying checked tables.
-    #[serde(with = "crate::native_recipe_context::nominals")]
     pub nominals: Arc<Vec<NominalDeclaration>>,
     /// Positions borrow exactly the nominal inventory published beside them.
-    #[serde(with = "crate::receipt_fields")]
     pub constructors: Arc<ConstructorIndex>,
-    #[serde(with = "crate::native_recipe_context::enums")]
     pub enums: Arc<Vec<EnumDeclaration>>,
-    #[serde(with = "crate::receipt_fields")]
     pub value_enums: Arc<Vec<ValueEnumDeclaration>>,
     /// Callable binding metadata for storage and dispatch, in the checked module's order.
-    #[serde(with = "crate::receipt_fields")]
     pub(crate) decorated_bindings: Arc<Vec<DecoratorDeclaration>>,
     /// Lifted functions share their unit's ordinary integer policy along with its checked declaration tables.
     pub overflow_checks: bool,
     /// The diagnostic policy, observed once per context rather than for every frame.
     pub observe_work: bool,
     /// The rows of these tables a product nominal table has described, shared by the contexts that copy this one.
-    #[serde(with = "crate::receipt_fields")]
     pub described: Arc<DescribedNominals>,
     /// The layout witnesses the program's namespaces recorded, which describe their declarations without a digest.
-    #[serde(skip)]
     pub recorded: Arc<RecordedLayouts>,
     /// Authenticated positions and coverage reasons for the dependencies of this request.
-    #[serde(with = "crate::receipt_fields")]
     pub dependency_diagnostics: Arc<ExecutableDiagnosticFacts>,
 }
 

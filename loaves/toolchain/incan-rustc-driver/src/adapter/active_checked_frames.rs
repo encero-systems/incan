@@ -1,12 +1,14 @@
-//! Materialize one admitted checked owner when rustc requests its executable.
+//! Declare a unit's settled frames to rustc, and read each one's product when rustc or the unit's publication asks.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use incan_lowering::{NamespaceBodyDemand, OrdinaryDeclarationTables, PreparedOrdinaryFrames};
-use incan_mir_plan_native::{Plan, PlanType, PositionedFunction, SourceSpan, fold_native_product, fold_native_type};
+use incan_lowering::{
+    LibraryProjection, LoweringError, NativeBodies, OrdinaryDeclarationTables, PreparedOrdinaryFrames,
+};
+use incan_mir_plan_native::{Plan, PlanType, PositionedFunction, SourceSpan, fold_native_type};
 
 use super::super::{CompilationSession, DriverError};
-use super::{NativeBodyError, NativeBodySource};
+use super::NativeBodySource;
 use crate::native_declarations::{CallableHeader, DeclarationInputs, NativeBodyDeclarations, NativeUnitDeclarations};
 use crate::native_requirements::{InjectedBody, NativeRequirements};
 use std::collections::BTreeMap;
@@ -15,16 +17,16 @@ use std::collections::BTreeMap;
 mod receipt;
 pub(crate) use receipt::CheckedNativeReceipt;
 
-/// Native declaration tables and the separately owned checked executable provider of one unit.
+/// Native declaration tables and the separately owned settled bodies of one unit.
 pub(crate) struct CheckedNativeInputs {
     /// Placed layout and linkage tables, with no executable products.
     pub(super) declarations: Plan,
-    /// Placed callable ABI in the same order as the provider's executable addresses.
+    /// Placed callable ABI in the same order as the unit's bodies.
     pub(super) callables: Vec<CallableHeader>,
     /// Checked storage needed for declaration preflight, before executable lowering creates any temporaries.
     pub(super) locals: Vec<Option<Vec<PlanType>>>,
-    /// The single source of all checked executable demands.
-    pub(super) bodies: CheckedBodyProvider,
+    /// The single source of every native body.
+    pub(super) bodies: NativeBodies,
 }
 
 /// Native layouts, callables and storage prepared before rustc opens a checked executable.
@@ -76,12 +78,14 @@ impl CheckedNativeRoster {
 }
 
 impl CheckedNativeInputs {
-    /// Place the checked headers and tables once. A program without a selected entry needs no native session.
+    /// Place the checked headers and tables once, then settle every body and give up the checked declarations. A
+    /// program without a selected entry needs no native session.
     pub(crate) fn prepare(
         frames: PreparedOrdinaryFrames,
         tables: OrdinaryDeclarationTables,
+        library: Option<&LibraryProjection<'_>>,
         span: SourceSpan,
-    ) -> Result<Option<Self>, String> {
+    ) -> Result<Option<Self>, LoweringError> {
         let Some(programs) = tables.programs else {
             return Ok(None);
         };
@@ -95,10 +99,7 @@ impl CheckedNativeInputs {
                 locals.push(Some(product.locals.iter().map(|local| local.ty.clone()).collect()));
                 continue;
             }
-            callables.push(CallableHeader::try_from((
-                frames.signature(position).map_err(String::from)?,
-                source_enums,
-            ))?);
+            callables.push(CallableHeader::try_from((frames.signature(position)?, source_enums))?);
             locals.push(
                 frames
                     .local_types(position)?
@@ -129,7 +130,7 @@ impl CheckedNativeInputs {
             declarations,
             callables,
             locals,
-            bodies: CheckedBodyProvider::new(frames, source_enums),
+            bodies: frames.into_native_bodies(source_enums, library)?,
         }))
     }
 
@@ -142,15 +143,15 @@ impl CheckedNativeInputs {
     }
 }
 
-/// A checked declaration roster together with the provider that lends its executable owners to rustc.
+/// A checked declaration roster together with the settled bodies it declares.
 pub(crate) struct CheckedNativeCompilation {
     roster: CheckedNativeRoster,
-    bodies: Arc<CheckedBodyProvider>,
+    bodies: Arc<NativeBodies>,
 }
 
 impl CheckedNativeCompilation {
-    /// Rejoin independently verified native declarations and executable recipes.
-    fn from_receipt(roster: CheckedNativeRoster, bodies: CheckedBodyProvider) -> Self {
+    /// Rejoin independently verified native declarations and settled bodies.
+    fn from_receipt(roster: CheckedNativeRoster, bodies: NativeBodies) -> Self {
         Self {
             roster,
             bodies: Arc::new(bodies),
@@ -162,8 +163,8 @@ impl CheckedNativeCompilation {
         &self.roster
     }
 
-    /// Lend the existing reader without claiming any executable.
-    fn body_provider(&self) -> &CheckedBodyProvider {
+    /// Lend the unit's settled bodies.
+    pub(super) fn body_provider(&self) -> &NativeBodies {
         &self.bodies
     }
 
@@ -176,7 +177,7 @@ impl CheckedNativeCompilation {
         )
     }
 
-    /// Bind the checked tables and executable lease to a live mixed rustc session.
+    /// Bind the checked tables and settled bodies to a live mixed rustc session.
     pub(in crate::adapter) fn into_mixed_reader(
         self,
         kind: incan_driver::unit::UnitKind,
@@ -212,7 +213,7 @@ impl CheckedNativeCompilation {
         session.compile_checked_products(self.roster, self.bodies, products)
     }
 
-    /// Return a requested governed transfer before rustc opens the checked executable reader.
+    /// Return a requested governed transfer before rustc reads any body.
     pub(crate) fn compile_at(
         &self,
         session: CompilationSession<'_>,
@@ -228,81 +229,25 @@ impl CheckedNativeCompilation {
     }
 }
 
-/// Each checked frame keeps its executable unopened until its native definition claims it.
-pub(super) struct CheckedBodyProvider {
-    pub(super) pending: Mutex<PreparedOrdinaryFrames>,
-    pub(super) source_enums: i64,
-}
-
-impl CheckedBodyProvider {
-    /// Bind the checked frame roster to the enum positions admitted by native declaration preparation.
-    pub(super) fn new(pending: PreparedOrdinaryFrames, source_enums: i64) -> Self {
-        Self {
-            pending: Mutex::new(pending),
-            source_enums,
-        }
-    }
-}
-
-impl NativeBodySource for CheckedBodyProvider {
-    /// Lend the still-pending ordinary records without requesting any executable body.
-    fn pending_ordinary_products(&self) -> Result<Vec<usize>, String> {
-        self.pending
-            .lock()
-            .map_err(|why| why.to_string())?
-            .pending_ordinary_products()
+impl NativeBodySource for NativeBodies {
+    /// Lend the identity that rustc reuses a frame's MIR under.
+    fn checked_input(&self, position: usize) -> Result<Option<&str>, String> {
+        self.input(position)
     }
 
-    /// Fingerprint the selected checked authority without opening its executable.
-    fn checked_input(&self, position: usize) -> Result<Option<String>, String> {
-        self.pending.lock().map_err(|why| why.to_string())?.body_input(position)
+    /// Lend the identity of a library's frames together.
+    fn library_input(&self) -> Option<[u8; 32]> {
+        NativeBodies::library_input(self)
     }
 
-    /// Preserve the same already settled module notes after either native driver placement.
-    fn take_plan_admissions(&self) -> Result<incan_lowering::PlanAdmissions, String> {
-        self.pending
-            .lock()
-            .map_err(|why| why.to_string())?
-            .take_plan_admissions()
+    /// Lend the module notes that settling the unit left, after either native driver placement.
+    fn plan_admissions(&self) -> Option<&incan_lowering::PlanAdmissions> {
+        Some(self.admissions())
     }
 
-    /// Consume the selected owner, release checked storage, and verify its native declaration requirements.
-    fn claim(
-        &self,
-        position: usize,
-        declarations: &DeclarationInputs<'_>,
-    ) -> Result<Arc<PositionedFunction>, NativeBodyError> {
-        let mut frames = self.pending.lock().map_err(|why| why.to_string())?;
-        if let Some(positioned) = frames.claim_open_product(position) {
-            return Ok(positioned.share_body());
-        }
-        if let Some(positioned) = frames.claim_positioned(position)? {
-            return Ok(positioned.share_body());
-        }
-        let owner = frames.executable_owner(position);
-        let (function, mut externals, instances, helpers) = frames
-            .lower(
-                position,
-                NamespaceBodyDemand::OrdinaryFrame {
-                    page_miss: "native MIR demand",
-                },
-            )
-            .map_err(|reason| NativeBodyError::Lowering { owner, reason })?;
-        if let Some(request) = frames.unadmitted_instance(&instances) {
-            return Err(format!(
-                "checked body selected a native instance outside its declared roster: `{}` with arguments {:?} and owned slots {:?}",
-                request.body.name, request.arguments, request.owned_callable_slots,
-            ).into());
-        }
-        drop(frames);
-        if let Some(helper) = helpers.first() {
-            return Err(format!(
-                "checked body produced a helper outside its declared roster: `{}` at {}:{}:{}",
-                helper.name, helper.span.file, helper.span.line, helper.span.column,
-            )
-            .into());
-        }
-        let placed = fold_native_product(function, &mut externals, self.source_enums)?;
+    /// Read a frame's settled product and hold the calls it makes to the unit's declared native dependencies.
+    fn claim(&self, position: usize, declarations: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String> {
+        let (function, externals) = self.open(position)?;
         for used in &externals {
             if !declarations.externals_for(&used.path).any(|declared| {
                 declared.parameters == used.parameters
@@ -312,11 +257,10 @@ impl NativeBodySource for CheckedBodyProvider {
                 return Err(format!(
                     "checked body selected an undeclared native dependency `{}` at {}:{}:{}",
                     used.path, used.span.file, used.span.line, used.span.column
-                )
-                .into());
+                ));
             }
         }
-        Ok(placed.share_body())
+        Ok(function)
     }
 }
 

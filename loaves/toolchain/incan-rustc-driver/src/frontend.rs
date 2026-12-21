@@ -47,10 +47,8 @@ mod namespace_admission;
 mod namespace_crumb;
 mod namespace_executable;
 mod namespace_layout_pages;
-mod namespace_lease;
 pub(crate) mod namespace_pages;
 mod namespace_preparation;
-mod native_checked_ranges;
 mod native_loaf_receipt;
 mod runtime_plan_records;
 mod signature_documentation;
@@ -187,7 +185,7 @@ struct CheckedProgram {
     /// Encoded exact documentation reads, for the native fact and checker graph publication.
     signature_documentation: Option<Vec<u8>>,
     /// Pure Incan library source spans to normalize after all checked diagnostics complete.
-    native_documentation: crate::spans::NativeDocumentation,
+    native_documentation: Arc<crate::spans::NativeDocumentation>,
     /// Authored files admitted by Oven and identified by the module that checks their exact bytes.
     authored_declaration_sources: incan_frontend::library_manifest::compiler_records::AuthoredDeclarationSources,
     /// The concrete callable bodies checked across this activation's actual attempts.

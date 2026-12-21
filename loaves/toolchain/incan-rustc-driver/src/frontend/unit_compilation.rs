@@ -13,8 +13,6 @@ use incan_driver::loaf_publication::{LoafPublicationStage, StagedLoafPublication
 
 use super::checked_unit_spool::{AuthoredSpoolInput, CheckedSpoolProducts, CheckedUnitSpool};
 
-#[path = "native_body_inputs.rs"]
-mod native_body_inputs;
 #[path = "native_positioned_handoff.rs"]
 mod native_positioned_handoff;
 pub(crate) use native_positioned_handoff::{
@@ -507,7 +505,6 @@ impl<'a> UnitIntake<'a> {
 /// One native unit's checked reader, with custody of the private staging directory through its last consumer.
 struct StagedCheckedBodies {
     reader: Arc<incan_lowering::SpooledExecutables<std::fs::File>>,
-    receipt: CheckedUnitSpool,
     directory: tempfile::TempDir,
 }
 
@@ -531,12 +528,8 @@ impl StagedCheckedBodies {
         let Some(lease) = CheckedUnitSpool::issue_selected(directory.path(), layouts, modules, products)? else {
             return Ok(None);
         };
-        let reader = lease.clone().install(directory.path(), layouts)?;
-        Ok(Some(Self {
-            reader,
-            receipt: lease,
-            directory,
-        }))
+        let reader = lease.claim(directory.path(), layouts)?;
+        Ok(Some(Self { reader, directory }))
     }
 }
 
@@ -550,13 +543,6 @@ struct PlanDependencies {
 
 type RustDefinition = (String, incan_frontend::rust_abi_cache::LibraryDeclarationKey);
 
-/// Exact dependency key components that the prepared worker can use without the producer's Loaf index.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-struct PlanDependencyReceipt {
-    definitions: BTreeMap<String, Option<RustDefinition>>,
-    generations: BTreeMap<String, String>,
-}
-
 impl PlanDependencies {
     /// Retain the checked dependency producer and memoize only demanded key components.
     fn new(loaves: &Arc<incan_frontend::loaf_index::LoafIndex>) -> Self {
@@ -565,26 +551,6 @@ impl PlanDependencies {
             definitions: Mutex::default(),
             generations: Mutex::default(),
         }
-    }
-
-    /// Settle the remaining package keys for the selected published executables and retain earlier native lookups.
-    fn receipt<'a>(&self, published: impl Iterator<Item = &'a str>) -> Result<PlanDependencyReceipt, String> {
-        use incan_lowering::PlanDependencySource;
-        for owner in published {
-            self.package_generation(owner);
-        }
-        let definitions = self.definitions.lock().map_err(|why| why.to_string())?.clone();
-        let generations = self
-            .generations
-            .lock()
-            .map_err(|why| why.to_string())?
-            .iter()
-            .filter_map(|(name, generation)| Some((name.clone(), generation.as_deref()?.to_owned())))
-            .collect();
-        Ok(PlanDependencyReceipt {
-            definitions,
-            generations,
-        })
     }
 }
 
@@ -614,20 +580,6 @@ impl incan_lowering::PlanDependencySource for PlanDependencies {
             .map(|identity| Arc::from(identity.stable_key()));
         generations.insert(library.to_owned(), generation.clone());
         generation
-    }
-}
-
-impl incan_lowering::PlanDependencySource for PlanDependencyReceipt {
-    /// Lend the same definition used when the compiler prepared the native declaration.
-    fn definition(&self, path: &str) -> Option<RustDefinition> {
-        self.definitions.get(path)?.clone()
-    }
-
-    /// Lend the manifest identity of the selected implementation supplier.
-    fn package_generation(&self, library: &str) -> Option<Arc<str>> {
-        self.generations
-            .get(library)
-            .map(|generation| Arc::from(generation.as_str()))
     }
 }
 

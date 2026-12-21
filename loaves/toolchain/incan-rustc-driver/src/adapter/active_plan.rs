@@ -10,6 +10,7 @@ use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, OnceLock};
 
 #[path = "active_checked_frames.rs"]
@@ -141,48 +142,23 @@ impl From<&CallableHeader> for NativeQueryOwner {
 
 /// Supply the positioned executable selected by a native query owner. Declaration readers never call this source.
 pub(super) trait NativeBodySource: Send + Sync {
-    /// Name pending keyed bodies that the native publication needs even when rustc reused their MIR.
-    fn pending_ordinary_products(&self) -> Result<Vec<usize>, String> {
-        Ok(Vec::new())
-    }
-
-    /// Lend the checked identity when this source owns a declared executable that is still pending.
-    fn checked_input(&self, _position: usize) -> Result<Option<String>, String> {
+    /// Lend the checked identity of a declared executable, when this source settles checked frames.
+    fn checked_input(&self, _position: usize) -> Result<Option<&str>, String> {
         Ok(None)
     }
 
-    /// Move any compact module admissions into the request's ordered publication.
-    fn take_plan_admissions(&self) -> Result<incan_lowering::PlanAdmissions, String> {
-        Ok(incan_lowering::PlanAdmissions::default())
+    /// Lend the identity of every checked frame of a library together.
+    fn library_input(&self) -> Option<[u8; 32]> {
+        None
     }
 
-    /// Claim one body for MIR conversion without retaining a source lock across rustc queries.
-    fn claim(
-        &self,
-        position: usize,
-        declarations: &DeclarationInputs<'_>,
-    ) -> Result<Arc<PositionedFunction>, NativeBodyError>;
-}
-
-/// A pending source can refuse during checked lowering or fail native admission for the requested owner.
-#[derive(Debug, thiserror::Error)]
-pub(super) enum NativeBodyError {
-    /// Loss of the checked authority or a mismatch with the native declaration roster.
-    #[error("{0}")]
-    Admission(String),
-    /// The original typed lowering refusal, including the authoring site.
-    #[error("{reason}")]
-    Lowering {
-        owner: usize,
-        reason: incan_lowering::LoweringError,
-    },
-}
-
-impl From<String> for NativeBodyError {
-    /// Keep a reader or placement error on its requested native declaration.
-    fn from(reason: String) -> Self {
-        Self::Admission(reason)
+    /// Lend the module admissions that the unit's publication notes.
+    fn plan_admissions(&self) -> Option<&incan_lowering::PlanAdmissions> {
+        None
     }
+
+    /// Read one body for MIR conversion without retaining a source lock across rustc queries.
+    fn claim(&self, position: usize, declarations: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String>;
 }
 
 /// One offer per checked owner whose executable product has already been positioned.
@@ -190,17 +166,25 @@ pub(super) struct PositionedBodySource(pub(super) Mutex<Vec<Option<Arc<Positione
 
 impl NativeBodySource for PositionedBodySource {
     /// Transfer the selected positioned product out of its slot so another demand cannot consume it twice.
-    fn claim(&self, position: usize, _: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, NativeBodyError> {
+    fn claim(&self, position: usize, _: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String> {
         let mut executable = self
             .0
             .lock()
             .map_err(|_| "native body provider state is unavailable".to_owned())?;
-        executable.get_mut(position).and_then(Option::take).ok_or_else(|| {
-            "native body requested without a pending executable product"
-                .to_owned()
-                .into()
-        })
+        executable
+            .get_mut(position)
+            .and_then(Option::take)
+            .ok_or_else(|| "native body requested without a pending executable product".to_owned())
     }
+}
+
+/// What a checked body has been used for. Its settled product stays readable by position for the whole session.
+#[derive(Default)]
+pub(super) struct BodyUse {
+    /// The body agreed with its declaration and the unit's native requirements.
+    verified: AtomicBool,
+    /// rustc's MIR provider took the body.
+    placed: AtomicBool,
 }
 
 /// The callable declarations available to one session and any typed validation they authorize.
@@ -214,7 +198,7 @@ enum ReaderDeclarations {
         library: bool,
         validation: Arc<BodyValidation>,
         report: Option<Arc<Mutex<Option<CheckedPlanReport>>>>,
-        placements: Arc<[Mutex<Option<Result<(), super::PlanError>>>]>,
+        uses: Arc<[BodyUse]>,
     },
 }
 
@@ -340,10 +324,9 @@ impl PlanReader {
         let validation = BodyValidation::prepare(&declarations, library)?;
         let query_owners = headers.iter().map(NativeQueryOwner::from).collect();
         let alias_inputs = Self::layout_inputs(&plan).map_err(DriverError::Invocation)?;
-        let report = CheckedPlanReport::requested(headers.len(), interface_report, product_records)
-            .map_err(DriverError::Invocation)?
+        let report = CheckedPlanReport::requested(interface_report, product_records)
             .map(|report| Arc::new(Mutex::new(Some(report))));
-        let placements = (0..headers.len()).map(|_| Mutex::new(None)).collect();
+        let uses = headers.iter().map(|_| BodyUse::default()).collect();
         let open_methods = Self::index_open_methods(headers.iter().map(|header| header.open_owner.as_ref()));
         Ok(Self {
             static_names: Arc::new(crate::static_native_names::StaticNativeNames::new(
@@ -356,7 +339,7 @@ impl PlanReader {
                 library,
                 validation: Arc::new(validation),
                 report,
-                placements,
+                uses,
             },
             inferred_externals: None,
             indexes,
@@ -377,21 +360,20 @@ impl PlanReader {
         let ReaderDeclarations::Checked { headers, .. } = &self.declarations else {
             return Err("native library metadata requires checked callable declarations".into());
         };
+        let bodies = self
+            .executable
+            .library_input()
+            .ok_or("native library metadata requires its checked body inputs")?;
         let mut digest = crate::native_plan_report::PlanDigest::new(std::io::sink());
         incan_mir_plan_native::with_logical_span_paths(root, || {
             postcard::to_io(
-                &("incan.library-checked-inputs/1", &*self.plan, &**headers),
+                &("incan.library-checked-inputs/2", &*self.plan, &**headers, bodies),
                 &mut digest,
             )
-            .map_err(|why| why.to_string())?;
-            for (position, owner) in self.query_owners.iter().enumerate() {
-                if owner.has_executable(self.injected_bodies.get(&owner.name)) {
-                    let input = self.checked_body_input(position, &owner.name)?;
-                    postcard::to_io(&(position, input), &mut digest).map_err(|why| why.to_string())?;
-                }
-            }
-            Ok::<_, String>(digest.finish().1)
-        })
+            .map(|_| ())
+            .map_err(|why| why.to_string())
+        })?;
+        Ok(digest.finish().1)
     }
 
     /// Issue independent HIR input owners for a request with an incremental session.
@@ -454,7 +436,7 @@ impl PlanReader {
                 headers,
                 library,
                 report,
-                placements,
+                uses,
                 ..
             } => {
                 let declarations = self.declarations_for(&plan);
@@ -463,7 +445,7 @@ impl PlanReader {
                     library: *library,
                     validation: Arc::new(BodyValidation::prepare(&declarations, *library)?),
                     report: report.clone(),
-                    placements: Arc::clone(placements),
+                    uses: Arc::clone(uses),
                 }
             }
         };

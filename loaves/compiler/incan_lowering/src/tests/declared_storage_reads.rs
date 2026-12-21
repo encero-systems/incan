@@ -130,7 +130,7 @@ fn lowered_for(module: &BodyIrModule, body: &Body, type_arguments: &[IncanType])
         .open(NamespaceBodyDemand::OrdinaryFrame {
             page_miss: "declared read fixture",
         })?
-        .lower()
+        .lower(&mut Vec::new())
         .map_err(|why| why.to_string())?;
     Ok(function)
 }

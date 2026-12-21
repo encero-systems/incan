@@ -172,7 +172,7 @@ pub(crate) fn publish(
             )
         });
         let (mut frame, externals) = match result {
-            Ok((frame, externals, instances, lifted)) if instances.is_empty() && lifted.is_empty() => {
+            Ok((frame, externals, requests, lifted)) if requests.instances.is_empty() && lifted.is_empty() => {
                 (frame, externals)
             }
             Ok(_) => {
@@ -760,10 +760,10 @@ fn lower(
         DecoratorFrame::Normal,
         &[],
     );
-    if !matches!(&lowered, Ok((_, _, instances, lifted)) if instances.is_empty() && lifted.is_empty()) {
+    if !matches!(&lowered, Ok((_, _, requests, lifted)) if requests.instances.is_empty() && lifted.is_empty()) {
         intrinsics.truncate(previous);
     }
-    let (mut frame, externals, instances, lifted) = lowered.map_err(|reason| reason.to_string())?;
+    let (mut frame, externals, requests, lifted) = lowered.map_err(|reason| reason.to_string())?;
     frame.open_parameters = parameters;
     frame.open_owner = owner.map(|mut method| {
         if method.public {
@@ -772,7 +772,7 @@ fn lower(
         method
     });
     infer_predicates(&mut frame, layouts, &externals, native_slots);
-    Ok((frame, externals, instances, lifted))
+    Ok((frame, externals, requests, lifted))
 }
 
 /// Resolve authored predicate arguments before retaining or lowering the frame's owned carrier inventory.

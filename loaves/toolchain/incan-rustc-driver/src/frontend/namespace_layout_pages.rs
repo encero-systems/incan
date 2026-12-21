@@ -28,7 +28,6 @@ use sha2::{Digest, Sha256};
 
 use super::graph_scope_access::GraphScopeAccess;
 use super::namespace_admission::FrameAccess;
-use super::namespace_lease::AuthoredNamespaceCompanion;
 
 #[derive(Debug)]
 pub(super) struct LayoutPages {
@@ -91,20 +90,6 @@ impl SelectedPlanning {
             defaults: OnceLock::new(),
             receiver_rows: Mutex::new(None),
         }
-    }
-
-    /// Lend the pinned address for another compiler process that will own the request's native reads.
-    pub(super) fn address(&self) -> &NamespaceReference {
-        &self.reference
-    }
-
-    /// Select only the scope ranges used by the already admitted companion.
-    pub(super) fn scope_extents(&self) -> Result<Vec<NamespaceReference>, String> {
-        let source = &self.reference.key.identity;
-        self.roster()?
-            .scope_digests()?
-            .map(|digest| self.scopes.locate(source, digest).map_err(String::from))
-            .collect()
     }
 
     /// Share the admitted roster extent between the declaration, scope and default consumers.
@@ -346,7 +331,7 @@ impl LayoutPages {
         mut preparation: NamespacePlanningProjection,
         output: &Path,
         recorded: &mut RecordedLayouts,
-    ) -> Result<AuthoredNamespaceCompanion, String> {
+    ) -> Result<(), String> {
         let candidate = if needs_layouts(ir) {
             reference_for(&self.previous, source).and_then(|reference| self.select(source, reference).ok().flatten())
         } else {
@@ -405,7 +390,7 @@ impl LayoutPages {
         )
         .map_err(|why| format!("publish namespace layouts for {}: {why}", ir.module_id.path()))?;
         let revision = hex::encode(Sha256::digest(&bytes));
-        recorded.record_plan_frames(ir.module_id.path(), frames, nominal_frames, revision.clone())?;
+        recorded.record_plan_frames(ir.module_id.path(), frames, nominal_frames, revision)?;
         let directory = output.join(namespace_layout_output_directory());
         std::fs::create_dir_all(&directory).map_err(|error| {
             format!(
@@ -416,13 +401,7 @@ impl LayoutPages {
         let key = hex::encode(Sha256::digest(source.as_bytes()));
         let page = directory.join(key);
         std::fs::write(&page, bytes)
-            .map_err(|error| format!("cannot write namespace layout page {}: {error}", page.display()))?;
-        Ok(AuthoredNamespaceCompanion::new(
-            ir.module_id.clone(),
-            page,
-            digest,
-            revision,
-        ))
+            .map_err(|error| format!("cannot write namespace layout page {}: {error}", page.display()))
     }
 }
 

@@ -16,13 +16,12 @@ use super::namespace_admission::FrameAccess;
 use super::namespace_pages::EXECUTABLE_NAMESPACE;
 
 /// One body address in its original namespace list. Instances share a decoded template for the request.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug)]
 struct BodySlot {
     position: usize,
     static_scope: Option<usize>,
     canonical: Option<CanonicalSymbolId>,
     witness: Option<usize>,
-    #[serde(skip)]
     template: OnceLock<Result<BodyExecution, String>>,
 }
 
@@ -31,13 +30,12 @@ pub(super) struct NamespaceExecutableFrames {
     reference: NamespaceReference,
     access: FrameAccess,
     scopes: Arc<GraphScopeAccess>,
-    directory: Arc<ExecutableNamespaceRoster>,
+    directory: ExecutableNamespaceRoster,
     rows: OnceLock<Result<GraphExecutableBodyRows, String>>,
 }
 
 /// The authenticated positions of every ordinary or specialized role in the selected namespace.
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(super) struct ExecutableNamespaceRoster {
+struct ExecutableNamespaceRoster {
     module: CompilerNodeId,
     body_count: usize,
     scope_count: usize,
@@ -104,37 +102,16 @@ impl NamespaceExecutableFrames {
             reference,
             access,
             scopes,
-            directory: Arc::new(ExecutableNamespaceRoster {
+            directory: ExecutableNamespaceRoster {
                 module: roster.module_id.clone(),
                 body_count: roster.bodies.len(),
                 scope_count,
                 owners,
                 specialized,
                 witnesses: witnesses.to_vec(),
-            }),
+            },
             rows: OnceLock::new(),
         })
-    }
-
-    /// Share the already selected role directory with the native receipt writer.
-    pub(super) fn roster(&self) -> Arc<ExecutableNamespaceRoster> {
-        Arc::clone(&self.directory)
-    }
-
-    /// Keep a detached role directory under its exact rebound namespace and scope ranges.
-    pub(super) fn from_roster(
-        reference: NamespaceReference,
-        access: FrameAccess,
-        scopes: Arc<GraphScopeAccess>,
-        directory: Arc<ExecutableNamespaceRoster>,
-    ) -> Self {
-        Self {
-            reference,
-            access,
-            scopes,
-            directory,
-            rows: OnceLock::new(),
-        }
     }
 
     /// Resolve the selected frame with both its direct-call and canonical declaration identities.

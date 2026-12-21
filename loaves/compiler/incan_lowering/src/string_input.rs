@@ -116,6 +116,7 @@ pub fn synthetic_builder(program: ProgramContext, frame: SyntheticFrame) -> Buil
         intrinsics: frame.intrinsics,
         generator_handle: -1,
         instances: Vec::new(),
+        callback_carriers: Vec::new(),
         type_parameters: Vec::new(),
         type_arguments: Vec::new(),
         callable_type_arguments: Vec::new(),

@@ -36,6 +36,6 @@ fn inherited_dependency_templates_have_a_checked_input() -> Result<(), Box<dyn s
         .iter()
         .position(|owner| owner.contains("_adopter") && owner.contains("_method_4_114_101_97_100"))
         .ok_or_else(|| format!("no inherited read frame among {owners:?}"))?;
-    assert!(prepared.body_input(adopter)?.is_some(), "{}", owners[adopter]);
+    assert!(prepared.body_inputs()?[adopter].is_some(), "{}", owners[adopter]);
     Ok(())
 }

@@ -1,6 +1,8 @@
 //! Observe rustc query reuse over the authenticated checked inputs of a fresh native process.
 
-use super::{CheckedUnitSpool, check_fixture_for, checked_fixture_callbacks, compilation_arguments, issue_fixture};
+use super::{
+    CheckedUnitSpool, NATIVE_STATE, check_fixture_for, checked_fixture_callbacks, compilation_arguments, issue_fixture,
+};
 use crate::adapter::{Callbacks, active_plan};
 use incan_driver::unit::UnitKind;
 use incan_lowering::{
@@ -23,6 +25,8 @@ const EDIT_CASE: &str =
     "adapter::active_plan::checked_source_tests::edits::checked_native_inputs_reuse_equal_rustc_mir";
 const LIBRARY: &str = "libchecked_edits.rlib";
 const PLAN_REPORT: &str = "plan-report";
+/// Holds how many checked executables the latest native process lowered from.
+const OPENED: &str = "opened";
 
 /// Run a native-only activation, opening the same checked record transport as the order fixture.
 fn compile_checked_edit(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -41,10 +45,11 @@ fn compile_checked_edit(directory: &Path) -> Result<(), Box<dyn std::error::Erro
     );
     let session = session.to_str().ok_or("invalid checked fixture session path")?;
     args.extend(["-C".to_owned(), format!("incremental={session}")]);
-    let (native, _) = checked_fixture_callbacks(directory)?;
+    let (native, checked) = checked_fixture_callbacks(directory)?;
     let mut callbacks = EditQueries(native);
     rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(&args, &mut callbacks))
         .map_err(|_| "checked edit's native session refused")?;
+    std::fs::write(directory.join(OPENED), checked.spool.opened()?.to_string())?;
     Ok(())
 }
 
@@ -171,6 +176,26 @@ fn checked_native_inputs_reuse_equal_rustc_mir() -> Result<(), Box<dyn std::erro
         warm_plan == std::fs::read(directory.join(PLAN_REPORT))?,
         "checked incremental and independently fresh Plan reports differ after the result edit"
     );
+
+    // A stored header never tells that rustc has the frame. Without its saved session rustc asks for every function,
+    // and gets the product each header holds.
+    std::fs::create_dir(directory.join(NATIVE_STATE))?;
+    std::fs::write(
+        directory.join(NATIVE_STATE).join("producer-profile"),
+        "edit test generation",
+    )?;
+    for lowered in ["2", "0"] {
+        std::fs::remove_dir_all(directory.join("incremental"))?;
+        let verdicts = observe_edit(directory)?;
+        assert_eq!(std::fs::read_to_string(directory.join(OPENED))?, lowered, "{verdicts}");
+        for owner in ["answer", "other"] {
+            assert_eq!(query_row(&verdicts, owner, "mir_built")?.1, "true", "{verdicts}");
+        }
+        assert!(
+            warm == std::fs::read(directory.join(LIBRARY))?,
+            "archives differ after a build that lowered {lowered} functions"
+        );
+    }
     Ok(())
 }
 
@@ -235,10 +260,8 @@ fn frame_inputs(
     let (prepared, _) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, "library")?;
     let read = || -> Result<BTreeMap<String, String>, String> {
         let mut inputs = BTreeMap::new();
-        for (position, owner) in prepared.owners().enumerate() {
-            let input = prepared
-                .body_input(position)?
-                .ok_or("positioned fixture frame has no checked input")?;
+        for (owner, input) in prepared.owners().zip(prepared.body_inputs()?) {
+            let input = input.ok_or("positioned fixture frame has no checked input")?;
             inputs.insert(owner.to_owned(), input);
         }
         Ok(inputs)

@@ -23,7 +23,7 @@ use crate::string_input::{owned_string_frame, string_ingress_signature};
 use crate::type_parameters::{Instance, request_instance};
 
 /// A checked deserialization root with the exact source hook and runtime conversion ABI already resolved.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize)]
 pub(crate) struct CheckedIngress {
     name: String,
     parameter: Parameter,

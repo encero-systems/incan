@@ -369,11 +369,9 @@ fn probe_declaration(
 }
 
 /// Retain a comparison callback's exact key loans in the ordinary checked helper roster.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct FrozenKeyPredicate {
     name: String,
     parameters: [Parameter; 2],
-    span: SourceSpan,
 }
 
 impl FrozenKeyPredicate {
@@ -389,11 +387,7 @@ impl FrozenKeyPredicate {
             ty: ty.clone(),
             span: span.clone(),
         });
-        Ok(Self {
-            name,
-            parameters,
-            span: span.clone(),
-        })
+        Ok(Self { name, parameters })
     }
 }
 

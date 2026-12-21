@@ -61,6 +61,8 @@ pub(crate) struct RetainedModuleScalar {
     /// Digest of the checked function product and its encoded generic requests.
     pub(crate) digest: String,
     pub(crate) product: RetainedProduct,
+    /// The record inside the page, which the product was read from.
+    pub(crate) record: MappedView,
 }
 
 /// Bind a native product to its checked body, consumed signatures, physical frame and diagnostic provenance.
@@ -108,6 +110,13 @@ pub(crate) struct KeyedCapture<'a> {
     key: String,
     encoded: Vec<u8>,
     placed: PlacedRecord,
+}
+
+impl KeyedCapture<'_> {
+    /// Lend the record that the product was read from.
+    pub(crate) fn encoded(&self) -> &[u8] {
+        &self.encoded
+    }
 }
 
 /// Read, verify and restore a keyed function once, returning its exact capture or the first failed condition.
@@ -180,6 +189,7 @@ pub(crate) fn retained_module_scalar(
         digest: payload.digest,
         coordinates_match: payload.coordinates_match,
         product: (function, runtime, resolved, frames, payload.requests),
+        record: payload.record,
     })
 }
 
@@ -725,7 +735,7 @@ pub(crate) fn admitted_payload(
         event: payload.event,
         coordinates_match: payload.coordinates_match,
         digest: payload.digest,
-        wire_bytes: payload.wire_bytes,
+        wire_bytes: payload.record.0.as_bytes().len(),
     })
 }
 
@@ -736,7 +746,7 @@ struct PlacedModulePayload {
     coordinates_match: bool,
     digest: String,
     requests: Vec<Vec<u8>>,
-    wire_bytes: usize,
+    record: MappedView,
 }
 
 /// Admit the selected event and bind its relative positions once, after the route verifies the complete input key.
@@ -767,7 +777,7 @@ fn place_selected_payload(
         coordinates_match,
         digest: record.digest,
         requests: record.requests,
-        wire_bytes: product.0.as_bytes().len(),
+        record: product,
     })
 }
 

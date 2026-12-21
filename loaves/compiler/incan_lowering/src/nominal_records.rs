@@ -29,17 +29,16 @@ use crate::symbols::model_symbol;
 ///
 /// Source tables grow within one planning. Intrinsic carriers also grow, but a suspended attempt can withdraw its
 /// speculative suffix. Reusing those rows checks the current carrier meaning before keeping a description.
-#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, PartialEq)]
 pub struct DescribedNominals {
     models: Vec<(ProductNominal, String)>,
     enums: Vec<(ProductNominal, String)>,
     statics: Vec<ProductNominal>,
-    #[serde(with = "crate::receipt_fields")]
     carriers: Arc<Vec<DescribedCarrier>>,
 }
 
 /// The exact checked inputs to one carrier description. Its current native name belongs to the unit's slot.
-#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq)]
 struct DescribedCarrier {
     key: Option<CheckedType>,
     variants: Vec<(String, usize)>,
@@ -88,8 +87,8 @@ pub struct RecordedLayouts {
 }
 
 /// Product key inputs captured while the native unit still owns its authored checked executable fields.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-pub struct AuthoredProductInputs {
+#[derive(Clone, Debug, Default)]
+struct AuthoredProductInputs {
     positions: BTreeMap<String, Vec<PlanFrameWitness>>,
     scalars: BTreeMap<CompilerNodeId, crate::plan_product_inputs::AuthoredScalarInput>,
 }
@@ -187,66 +186,6 @@ impl RecordedPlanFrames {
 }
 
 impl RecordedLayouts {
-    /// Encode already admitted layout witnesses and authored product inputs for a deferred native session.
-    pub fn native_layout_witnesses(&self) -> Result<Vec<u8>, String> {
-        postcard::to_allocvec(&(&self.models, &self.enums, self.authored_products.as_ref()))
-            .map_err(|why| why.to_string())
-    }
-
-    /// Restore the admitted layout facts without repeating layout validation against source declarations.
-    pub fn from_native_layout_witnesses(bytes: &[u8]) -> Result<Self, String> {
-        let (models, enums, inputs) = postcard::from_bytes(bytes).map_err(|why| why.to_string())?;
-        Ok(Self {
-            models,
-            enums,
-            authored_products: Arc::new(inputs),
-            ..Self::default()
-        })
-    }
-
-    /// Lend the local nominal tapes that have no independently selected graph companion.
-    pub fn native_authored_nominals(&self) -> impl Iterator<Item = (&str, &[NominalFrameFacts])> {
-        self.frames.iter().filter_map(|(owner, frame)| match frame.as_ref() {
-            RecordedPlanFrames::Produced {
-                nominals,
-                revision: None,
-                ..
-            } => Some((owner.as_str(), nominals.as_slice())),
-            _ => None,
-        })
-    }
-
-    /// Lend the positioned rosters this process already read from selected companions, by module, so a native worker
-    /// can adopt them in place of opening the same companions again.
-    pub fn opened_plan_frames(&self) -> impl Iterator<Item = (&str, &[PlanFrameWitness])> {
-        self.frames.iter().filter_map(|(module, frames)| match frames.as_ref() {
-            RecordedPlanFrames::Selected { opened, .. } => match opened.get() {
-                Some(Ok(frames)) => Some((module.as_str(), frames.as_ref())),
-                _ => None,
-            },
-            RecordedPlanFrames::Produced { .. } => None,
-        })
-    }
-
-    /// Adopt the roster the preparing process already read from this module's selected companion. The companion
-    /// stays selected for the facts a later consumer may still request.
-    pub fn adopt_opened_plan_frames(&self, module: &str, frames: Vec<PlanFrameWitness>) -> Result<(), String> {
-        let Some(RecordedPlanFrames::Selected { opened, .. }) = self.frames.get(module).map(AsRef::as_ref) else {
-            return Err(format!("adopted Plan frames of {module} have no selected companion"));
-        };
-        opened
-            .set(Ok(frames.into()))
-            .map_err(|_| format!("Plan frames of {module} were read before adoption"))
-    }
-
-    /// Lend the already admitted nominal tape for a dependency executable.
-    pub fn native_dependency_nominals(&self, owner: &str) -> Option<&[NominalFrameFacts]> {
-        match self.dependency_frames.get(owner)?.as_ref() {
-            RecordedPlanFrames::Produced { nominals, .. } => Some(nominals),
-            RecordedPlanFrames::Selected { .. } => None,
-        }
-    }
-
     /// Bind Plan products to the same admitted declarations and provider generations the checker used.
     pub fn select_dependencies(&mut self, source: Arc<dyn PlanDependencySource>) {
         self.dependencies = Some(source);
@@ -325,17 +264,6 @@ impl RecordedLayouts {
         self.authored_products.scalars.get(id)
     }
 
-    /// Move the invocation's captured product inputs into the checked handoff before the compiler worker retires.
-    pub fn take_authored_products(&mut self) -> Result<AuthoredProductInputs, String> {
-        Arc::try_unwrap(std::mem::take(&mut self.authored_products))
-            .map_err(|_| "checked handoff product inputs still have another reader".into())
-    }
-
-    /// Attach the same product inputs in the rustc process without reopening the checked executable.
-    pub fn install_authored_products(&mut self, inputs: AuthoredProductInputs) {
-        self.authored_products = Arc::new(inputs);
-    }
-
     /// Lend the exact declaration facts already produced for a module that has no selected graph companion.
     pub fn authored_nominals(&self, module: &str) -> Option<&[NominalFrameFacts]> {
         match self.frames.get(module)?.as_ref() {
@@ -346,18 +274,6 @@ impl RecordedLayouts {
             } => Some(nominals),
             _ => None,
         }
-    }
-
-    /// Restore a source declaration's nominal facts after its executable moved to an independent archive.
-    pub fn install_authored_nominals(&mut self, module: &str, nominals: Vec<NominalFrameFacts>) -> Result<(), String> {
-        self.add_plan_frames(
-            module,
-            RecordedPlanFrames::Produced {
-                frames: Vec::new(),
-                nominals,
-                revision: None,
-            },
-        )
     }
 
     /// Install transferred Loaf declaration facts without assigning authored graph or instance-product identity.

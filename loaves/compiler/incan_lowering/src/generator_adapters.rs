@@ -272,7 +272,6 @@ fn mapping_step_name(owner: &str, suffix: &str) -> String {
 }
 
 /// The checked native helper that maps an item and emits a single-item cursor.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct ModelMapStep {
     name: String,
     parameters: Vec<Parameter>,

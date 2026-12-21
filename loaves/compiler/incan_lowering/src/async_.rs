@@ -193,7 +193,7 @@ pub fn boxed_future_constructor(
 }
 
 /// A boxed future's native signature and the declared callee rustc invokes to create it.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize)]
 pub(crate) struct BoxedFutureDeclaration {
     name: String,
     parameters: Vec<Parameter>,

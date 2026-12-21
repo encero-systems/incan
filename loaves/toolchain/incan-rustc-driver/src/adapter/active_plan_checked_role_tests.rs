@@ -5,7 +5,6 @@ use crate::adapter::active_plan::NativeBodySource;
 use incan_frontend::checker_records::NamespaceDeclarationUse;
 use incan_frontend::typechecker::executable_frames::ExecutableScopeRecords;
 use incan_lowering::{NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts, namespace_nominal_frames};
-use incan_mir_plan_native::fold_native_frame;
 use incan_semantics_core::body_ir::BodyIrModule;
 
 pub(super) const STATIC_OPERATIONS: &str = concat!(
@@ -281,21 +280,14 @@ fn module_decorator_declares_distinct_checked_frames_before_demand() -> Result<(
     for position in selected {
         assert!(checked.checked_input(position)?.is_some());
         let header = &headers[position];
-        let mut pending = checked.native.pending.lock().map_err(|why| why.to_string())?;
-        let (mut function, _, _, _) = pending.lower(
-            position,
-            NamespaceBodyDemand::OrdinaryFrame {
-                page_miss: "checked fixture",
-            },
-        )?;
-        fold_native_frame(&mut function, checked.native.source_enums)?;
+        let function = checked.claim_from(position, &tables)?;
         assert!(header.matches(&function));
         let eager = eager
             .functions
             .iter()
             .find(|frame| frame.name == header.name)
             .ok_or("missing eager decorator frame")?;
-        assert_eq!(postcard::to_allocvec(&function)?, postcard::to_allocvec(&**eager)?);
+        assert_eq!(postcard::to_allocvec(&**function)?, postcard::to_allocvec(&**eager)?);
         assert_eq!(checked.spool.opened()?, opened, "a claim opened an executable again");
     }
     Ok(())

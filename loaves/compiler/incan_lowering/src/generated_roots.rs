@@ -8,7 +8,7 @@ use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::semantic_digest::semantic_digest;
 
 use crate::checked_json::{CheckedIngress, visit_checked_deserialize};
-use crate::function_frames::LoweredFrame;
+use crate::function_frames::{FrameRequests, LoweredFrame};
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::NominalInstance;
 use crate::string_conversion::{StringConversionRoot, visit_string_conversions};
@@ -16,7 +16,7 @@ use crate::type_parameters::Instance;
 use crate::{OrdinaryFrameSignature, RecordedLayouts};
 
 /// One generated callable whose executable depends on its checked ingress declaration.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize)]
 pub(crate) enum GeneratedRoot {
     CheckedJson(CheckedIngress),
     StringConversion(StringConversionRoot),
@@ -55,7 +55,7 @@ impl GeneratedRoot {
             Self::CheckedJson(root) => root.lower(constructors, module, intrinsics)?,
             Self::StringConversion(root) => root.lower(constructors, module, intrinsics)?,
         };
-        Ok((function, externals, Vec::new(), Vec::new()))
+        Ok((function, externals, FrameRequests::default(), Vec::new()))
     }
 }
 

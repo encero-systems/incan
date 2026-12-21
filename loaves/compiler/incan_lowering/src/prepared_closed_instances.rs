@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use incan_mir_plan_native::EnumDeclaration;
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
@@ -21,19 +22,17 @@ use crate::program_context::ProgramContext;
 use crate::type_parameters::{Instance, callable_storage_arguments, instantiate_declaration};
 
 /// A checked template closed for one exact application, and the ABI its arguments select.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ClosedInstanceFrame {
     template: usize,
     role: InstanceRole,
     application: InstanceApplication,
     storage_arguments: Option<Vec<IncanType>>,
-    #[serde(with = "crate::native_recipe_context::body")]
     body: Body,
     abi: Option<InstanceAbi>,
 }
 
 /// One executable role of a closed instance and the binding that supplies its checked source.
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy)]
 pub(super) enum InstanceRole {
     Callable,
     Original(usize),
@@ -68,11 +67,9 @@ impl InstanceRole {
 }
 
 /// The complete generic application key shared by frame placement and executable admission.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone)]
 pub(super) struct InstanceApplication {
-    #[serde(with = "crate::receipt_fields")]
     arguments: Arc<[IncanType]>,
-    #[serde(with = "crate::receipt_fields")]
     owned_callable_slots: Arc<[i64]>,
     callable_defaults: Vec<GenericCallableDefault>,
 }
@@ -117,8 +114,8 @@ pub(super) fn closes_nothing(request: &Instance) -> bool {
         && demanded(&request.callable_defaults).next().is_none()
 }
 
-/// Stable instance authority, including applications whose executable has already been claimed.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+/// Every application the unit declares, by the template it closes.
+#[derive(Default)]
 pub(super) struct DeclaredInstances {
     applications: BTreeMap<usize, Vec<InstanceApplication>>,
     /// Ordinary callables that another product also requests as they stand.
@@ -265,7 +262,8 @@ impl ClosedInstanceFrame {
         source: usize,
     ) -> Result<Option<NativeExecutableInput<'a>>, String> {
         let template = self.role.body(scope.context, self.template)?;
-        scope.executable_input(template, self.role.decorator_frame().checked_role(), source)
+        let callable = matches!(self.role, InstanceRole::Callable).then_some(self.template);
+        scope.executable_input(callable, template, self.role.decorator_frame().checked_role(), source)
     }
 
     /// Bind one instance to the template's executable, the receiver it specializes and the exact arguments that
@@ -314,6 +312,7 @@ impl ClosedInstanceFrame {
         scope: FrameScope<'_>,
         source: usize,
         lines: Arc<[i64]>,
+        intrinsics: &mut Vec<EnumDeclaration>,
     ) -> Result<LoweredFrame, LoweringError> {
         let role = self.role.decorator_frame();
         let file = scope.files[source].as_str();
@@ -340,10 +339,10 @@ impl ClosedInstanceFrame {
             type_arguments: self.storage_arguments.as_deref().unwrap_or(&self.application.arguments),
             role,
         }
-        .prepare_at(lines, scope.intrinsics)
+        .prepare_at(lines, intrinsics)
         .with_instance_abi(self.abi.clone())
         .open(NamespaceBodyDemand::GenericInstance)?
-        .lower_with_defaults(defaults)
+        .lower_with_defaults(defaults, intrinsics)
         .map_err(|refusal| refusal.in_frame(&self.body.name, file))
     }
 }

@@ -11,7 +11,7 @@ use incan_lowering::{
     NativeFrameStores, OrdinaryDeclarationTables, PreparedOrdinaryFrames, RecordedLayouts, SourceInputs,
     SpooledExecutables,
 };
-use incan_mir_plan_native::Function;
+use incan_mir_plan_native::PositionedFunction;
 use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation, LoafCallable, RuntimeCallableBinding};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::semantic_digest::body_semantic_digest;
@@ -139,9 +139,9 @@ impl Build {
         let stores = NativeFrameStores {
             staging: Some(private.path().to_owned()),
             incremental: Some(state.join("native")),
+            pages: None,
         };
-        let attempt =
-            PreparedOrdinaryFrames::start_borrowed(&[module], inputs, &[source.to_owned()], &stores, 0, kind)?;
+        let attempt = PreparedOrdinaryFrames::start_borrowed(&[module], inputs, &[source.to_owned()], stores, 0, kind)?;
         let CheckedDeclarationAttempt::Ready(ready) = attempt else {
             return Err("header fixture asked for a runtime module".into());
         };
@@ -186,18 +186,17 @@ impl Build {
         Ok(declared)
     }
 
-    /// Take every declared function as rustc would ask for it, then name the executables that took. The initializers
-    /// and closed instances, which follow the unit's callables, are taken first.
-    fn claim_all(mut self) -> TestResult<(Vec<Function>, Vec<String>)> {
+    /// Settle every declared function and read each one's product, then name the executables that settling read. The
+    /// products of the initializers and closed instances, which follow the unit's callables, are read first.
+    fn claim_all(self) -> TestResult<(Vec<Arc<PositionedFunction>>, Vec<String>)> {
+        let bodies = self.frames.into_native_bodies(self.tables.source_enums, None)?;
+        let settled = self.log.read.lock().map_err(|why| why.to_string())?.len();
         let mut products = Vec::new();
-        let count = self.frames.owners().len();
-        for position in (0..count).rev() {
-            let demand = NamespaceBodyDemand::OrdinaryFrame {
-                page_miss: "header fixture",
-            };
-            products.push(self.frames.lower(position, demand)?.0);
+        for position in (0..bodies.len()).rev() {
+            products.push(bodies.open(position)?.0);
         }
         let read = self.log.read.lock().map_err(|why| why.to_string())?;
+        assert_eq!(read.len(), settled, "reading a product opened an executable");
         Ok((products, read[self.declared_from.len()..].to_vec()))
     }
 }
@@ -214,6 +213,15 @@ fn member_owners(module: &BodyIrModule) -> BTreeMap<CanonicalSymbolId, String> {
 /// Check the unit's source as a program, or as the library that publishes it.
 fn check(source: &str, kind: &str) -> TestResult<BodyIrModule> {
     check_fixture_for(source, (kind == "library").then_some("proof"))
+}
+
+/// Count the products that the unit's builds gave to publication.
+fn published(state: &Path) -> TestResult<usize> {
+    let events = std::fs::read_dir(state.join("reports"))?.collect::<Result<Vec<_>, _>>()?;
+    let events = events
+        .iter()
+        .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "event"));
+    Ok(events.count())
 }
 
 /// Declare the unit in its retained state, and again in an empty one, and require the same declarations.
@@ -259,14 +267,8 @@ fn unchanged_frames_declare_from_their_stored_headers() -> TestResult<()> {
             "one lowering for each instance: {:?}",
             first.declared_from
         );
-
-        let unchanged = rebuild(&state, &unit, kind)?;
-        assert_eq!(unchanged.declared_from, [""; 0], "{kind} unchanged");
-        let (late, reads) = unchanged.claim_all()?;
-        // Publication holds an ordinary callable's product, which this fixture has none of. The rest is stored whole. A
-        // program checks a method of each closed model it names; a library closes the method for each instance.
-        let mut reads = reads;
-        reads.sort();
+        // Publication holds an ordinary callable's product. The rest is stored whole. A program checks a method of each
+        // closed model it names; a library closes the method for each instance.
         let names = match kind {
             "program" => "double doubled first held held held_values lifted main unchanged",
             _ => "double doubled first held_values lifted unchanged",
@@ -275,16 +277,22 @@ fn unchanged_frames_declare_from_their_stored_headers() -> TestResult<()> {
             .split(' ')
             .map(|name| format!("Callable {name}"))
             .collect::<Vec<_>>();
+        assert_eq!(published(&state)?, ordinary.len(), "{kind} published products");
+
+        // This fixture's publication lost what the first build gave it, so each of those callables lowers again.
+        let unchanged = rebuild(&state, &unit, kind)?;
+        assert_eq!(unchanged.declared_from, [""; 0], "{kind} unchanged");
+        std::fs::remove_dir_all(state.join("reports"))?;
+        let (late, mut reads) = unchanged.claim_all()?;
+        reads.sort();
         assert_eq!(reads, ordinary, "{kind}");
-        let reports = state.join("reports");
-        std::fs::remove_dir_all(&reports)?;
-        let (fresh, _) = first.claim_all()?;
-        assert_eq!(late, fresh, "{kind} products");
-        let events = std::fs::read_dir(&reports)?.collect::<Result<Vec<_>, _>>()?;
-        let events = events
-            .iter()
-            .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "event"));
-        assert_eq!(events.count(), ordinary.len(), "{kind} published products");
+        assert_eq!(published(&state)?, ordinary.len(), "{kind} published products again");
+        let (fresh, reads) = first.claim_all()?;
+        assert_eq!(reads, [""; 0], "{kind} settled when it was declared");
+        assert!(
+            late.iter().map(|body| &***body).eq(fresh.iter().map(|body| &***body)),
+            "{kind} products"
+        );
 
         // The longer body moves every declaration below it.
         let edited = unit.replace("return value + 1\n", "return value + 100\n");

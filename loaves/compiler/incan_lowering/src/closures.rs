@@ -564,7 +564,6 @@ fn forwarded_input(ty: &PlanType, local: i64, span: &SourceSpan) -> Operand {
 }
 
 /// Declaration of a boxed callable evaluator that forwards through a copied function pointer.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct PointerForwarder {
     name: String,
     parameters: Vec<Parameter>,
@@ -643,7 +642,6 @@ impl PointerForwarder {
 }
 
 /// The synchronous evaluator of a call-owned envelope that lends a checked callable input.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct BorrowedCallableForwarder {
     name: String,
     parameters: Vec<Parameter>,

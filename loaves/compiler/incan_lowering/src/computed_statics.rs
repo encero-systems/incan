@@ -165,10 +165,8 @@ mod initializer_tests {
 
     /// Each forced static of the claimed frame unwinds into one cleanup block that releases the claim and resumes.
     #[test]
-    fn a_claimed_initializer_releases_its_claim_when_a_static_unwinds() {
-        let function = ModuleInitializer::checked("beta", 7, &[3, 4], &source_span("beta.incn", 1, 1))
-            .lower()
-            .expect("the initializer claims its header protocol");
+    fn a_claimed_initializer_releases_its_claim_when_a_static_unwinds() -> Result<(), String> {
+        let function = ModuleInitializer::checked("beta", 7, &[3, 4], &source_span("beta.incn", 1, 1)).lower()?;
         let call = |index: usize| match &function.blocks[index].terminator.kind {
             TerminatorKind::Call(callee, _, _, target, unwind) => Some((callee.kind.clone(), *target, unwind.clone())),
             _ => None,
@@ -192,16 +190,17 @@ mod initializer_tests {
         ));
         assert!(function.blocks[release].cleanup && function.blocks[release + 1].cleanup);
         assert!(function.blocks[release + 1].terminator.kind == TerminatorKind::UnwindResume);
+        Ok(())
     }
 
     /// The initializer body calls the claim protocol its header declared, never a path chosen while lowering.
     #[test]
-    fn the_initializer_calls_the_protocol_its_header_declares() {
+    fn the_initializer_calls_the_protocol_its_header_declares() -> Result<(), String> {
         let mut initializer = ModuleInitializer::checked("gamma", 3, &[], &source_span("gamma.incn", 1, 1));
         for (position, declaration) in initializer.protocol.iter_mut().enumerate() {
             declaration.path = format!("selected::claim_{position}");
         }
-        let function = initializer.lower().expect("the initializer claims its header protocol");
+        let function = initializer.lower()?;
         let paths: Vec<_> = function
             .blocks
             .iter()
@@ -214,11 +213,12 @@ mod initializer_tests {
             })
             .collect();
         assert_eq!(paths, ["selected::claim_0", "selected::claim_1", "selected::claim_2"]);
+        Ok(())
     }
 }
 
 /// A checked module enters its own initializer or the one published by its declaring Loaf.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize)]
 pub(crate) enum ModuleInitializationCall {
     Local(String),
     Linked(String),
@@ -348,7 +348,7 @@ fn initializer_call(
 
 /// A module's once-only initialization order, fixed by its checked static declarations, and the runtime claim
 /// protocol selected with it: begin, end and fail, in that order.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize)]
 pub(crate) struct ModuleInitializer {
     name: String,
     key: i64,

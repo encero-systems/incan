@@ -95,7 +95,6 @@ impl BorrowedArgumentFrame {
 }
 
 /// Captures followed by the checked explicit inputs, before the evaluator opens its executable.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct ClosureEvaluator {
     name: String,
     parameters: Vec<Parameter>,

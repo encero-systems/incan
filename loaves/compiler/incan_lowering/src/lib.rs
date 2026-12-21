@@ -131,7 +131,6 @@ mod native_arguments;
 mod native_callables;
 mod native_calls;
 mod native_interface;
-mod native_recipe_context;
 mod native_traits;
 mod native_type_identity;
 mod open_callables;
@@ -258,8 +257,9 @@ pub use explicit_arguments::reference_contract;
 pub use incan_mir_plan_native::{Plan, PlanType, SourceSpan};
 pub use layout_types::context_free_type;
 pub use lowering::{
-    CheckedDeclarationAttempt, CheckedDeclarationContinuation, NativeFrameStores, OrdinaryDeclarationTables,
-    OrdinaryFrameSignature, PreparedOrdinaryFrames, ReadyUnit, UnitAttempt, UnitContinuation, UnitPlanning,
+    CheckedDeclarationAttempt, CheckedDeclarationContinuation, LibraryProjection, NativeBodies, NativeFrameStores,
+    OrdinaryDeclarationTables, OrdinaryFrameSignature, PreparedOrdinaryFrames, ReadyUnit, UnitAttempt,
+    UnitContinuation, UnitPlanning,
 };
 pub use method_refusals::{LoafDiagnosticSite, LoafLoweringRefusal, LoafProducerSite};
 pub use namespace_executable::{
@@ -267,7 +267,7 @@ pub use namespace_executable::{
     UnitBodySpool, UnitBodySpoolInputs,
 };
 pub use nominal_frames::namespace_nominal_frames;
-pub use nominal_records::{AuthoredProductInputs, PlanDependencySource, PlanFrameSource, RecordedLayouts};
+pub use nominal_records::{PlanDependencySource, PlanFrameSource, RecordedLayouts};
 pub use plan_modules::{AuthenticatedWholeAdmission, PlanAdmissions, PlanModuleSelection};
 pub use plan_product_inputs::namespace_plan_frames;
 pub use record_plan_outputs::{PublicationBodies, PublishedPlanAdmissions, read_native_definition_events};

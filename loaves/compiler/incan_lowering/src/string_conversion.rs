@@ -76,7 +76,7 @@ fn underlying_field(declaration: &NominalDeclaration) -> Result<&IncanType, Stri
 }
 
 /// A stored conversion root selected by one checked newtype, with its input ABI and callee already resolved.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize)]
 pub(crate) struct StringConversionRoot {
     name: String,
     span: SourceSpan,

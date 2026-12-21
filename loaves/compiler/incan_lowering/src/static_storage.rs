@@ -111,7 +111,7 @@ pub fn lower_computed_statics(
             inventories.functions.push(original.into());
             append_synthesized(&mut inventories.functions, &mut names, synthesized)?;
             inventories.merge_externals(runtime)?;
-            merge_instance_requests(&mut inventories.instances, pending);
+            merge_instance_requests(&mut inventories.instances, pending.instances);
         }
         match &declaration.initial {
             StaticInitializer::Computed(body) => {
@@ -203,9 +203,9 @@ fn computed_static_cell(
         (!keys.contains(&key)).then(|| ModuleInitializer::checked(&owner, key, forced, frame.span()));
     let cell = declare_computed_cell(module, program, unions, intrinsics, lowered.slot, key, frame.span());
     let (mut initializer, runtime, pending, synthesized) = selection
-        .with_declaration(intrinsics, Ok(frame))
+        .with_declaration(Ok(frame))
         .open(NamespaceBodyDemand::StaticInitializer)?
-        .lower()?;
+        .lower(intrinsics)?;
     // Keep an invalid initializer body ahead of the cell's carrier refusal.
     let cell = cell?;
     if initializer.return_type != cell.ty {
@@ -221,7 +221,7 @@ fn computed_static_cell(
     inventories.functions.push(initializer.into());
     append_synthesized(&mut inventories.functions, names, synthesized)?;
     inventories.merge_externals(runtime)?;
-    merge_instance_requests(&mut inventories.instances, pending);
+    merge_instance_requests(&mut inventories.instances, pending.instances);
     Ok(cell)
 }
 

@@ -31,13 +31,13 @@ use crate::type_parameters::{Instance, instantiate_declaration, request_instance
 use crate::unions::collect_unions;
 
 /// Runtime facade declarations captured before executable frames are opened.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct RuntimeDeclarations {
     facades: BTreeMap<String, Result<usize, FacadeConflict>>,
     compiled: BTreeMap<CanonicalSymbolId, Vec<usize>>,
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug)]
 enum FacadeConflict {
     Owner,
     Ambiguous,

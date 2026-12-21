@@ -1,67 +1,148 @@
-//! Lend the selected whole-module Plan's exact members to individual native requests.
+//! Read a unit's selected module pages: whole modules rustc can claim members of, and single members that still match.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
 use incan_mir_plan_native::{AdmittedFunction, AdmittedModule, FunctionSlot};
-use incan_semantics_core::body_ir::BodyIrModule;
 
-use super::super::{FrameAddress, OrdinaryDeclarationTables, OrdinaryRecipe, PreparedOrdinaryFrames};
-use super::OrdinaryProducts;
+use super::staged_products::NativeProduct;
+use super::{FrameAddress, OrdinaryDeclarationTables, OrdinaryRecipe, PreparedOrdinaryFrames};
 use crate::classes::body_module_identity;
-use crate::plan_modules::{AdmittedProduct, ModulePage, PlanAdmissions, SettledMembers, admitted_page, settle_members};
-use crate::program_entries::modules::{
-    ModuleContext, ModuleInput, matching_positioned_reuse, restore_positioned_member,
+use crate::plan_modules::{
+    AdmittedProduct, ModulePage, PlanAdmissions, PlanModuleSelection, SettledMembers, admitted_page, report_admitted,
+    settle_members,
 };
+use crate::program_entries::modules::{ModuleContext, ModuleInput, matching_positioned_reuse, restore_whole_member};
 use crate::program_entries::no_emitted_frames;
 
-/// Exact executable addresses and selected module pages that can lend their separately keyed members.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-pub(super) struct PositionedNativeProducts {
-    modules: Vec<ModuleLease>,
-    owners: BTreeMap<usize, (usize, usize)>,
+/// The module pages publication selected for this unit, and what their members gave it.
+#[derive(Default)]
+pub(super) struct SelectedPages {
+    admissions: PlanAdmissions,
+    /// Each page the unit asked for, opened once. A module without a current page has none.
+    pages: BTreeMap<String, Option<Arc<ModulePage>>>,
+    /// The members that the unit read one by one, by module and by the position of the body each lowers.
+    restored: BTreeMap<String, BTreeMap<usize, (AdmittedFunction, AdmittedProduct)>>,
+    /// The modules of which the unit reported a product or a refusal of its own.
+    reported: BTreeSet<String>,
 }
 
-/// An authenticated positioned page and the original source placement of its executables.
+/// A module page that the unit admitted whole, and where the unit's source places its members.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct ModuleLease {
+pub(super) struct ModuleLease {
     owner: String,
     file: String,
     digest: [u8; 32],
     #[serde(skip)]
-    page: Option<ModulePage>,
+    page: Option<Arc<ModulePage>>,
 }
 
-impl PositionedNativeProducts {
-    /// Whether a checked declaration already has its published module product admitted.
-    pub(super) fn contains(&self, position: usize) -> bool {
-        self.owners.contains_key(&position)
+impl SelectedPages {
+    /// Read modules under the selection that Oven staged for this unit.
+    pub(super) fn new(selection: Option<PlanModuleSelection>) -> Self {
+        Self {
+            admissions: PlanAdmissions::with_selection(selection),
+            ..Self::default()
+        }
     }
 
-    /// Lend every exact positioned page selected for whole-module or keyed member reuse.
-    pub(super) fn selected_pages(&self) -> impl Iterator<Item = (&str, [u8; 32])> {
-        self.modules
-            .iter()
-            .filter_map(|lease| lease.page.as_ref()?.staged_selection())
+    /// Open one module's selected page the first time the unit asks for it.
+    pub(super) fn open(
+        &mut self,
+        owner: &str,
+        directory: &str,
+        generation: &str,
+    ) -> Result<Option<&Arc<ModulePage>>, String> {
+        let Some(selected) = self
+            .admissions
+            .selection()
+            .and_then(|selection| selection.module(owner))
+        else {
+            return Ok(None);
+        };
+        if !self.pages.contains_key(owner) {
+            let frames = self.admissions.staged(Path::new(directory))?;
+            let page = admitted_page(Some(frames), owner, Some(generation));
+            let page = page.matches_selection(selected).then(|| Arc::new(page));
+            self.pages.insert(owner.to_owned(), page);
+        }
+        Ok(self.pages.get(owner).and_then(Option::as_ref))
     }
 
-    /// Lend the current authenticated page even when its complete module context could not be reused.
-    pub(super) fn page(&self, owner: &str) -> Option<&ModulePage> {
-        let index = self
-            .modules
-            .binary_search_by(|lease| lease.owner.as_str().cmp(owner))
-            .ok()?;
-        self.modules[index].page.as_ref()
+    /// Note that the unit reported a product or a refusal of its own for a module.
+    pub(super) fn report(&mut self, owner: &str) {
+        if !self.reported.contains(owner) {
+            self.reported.insert(owner.to_owned());
+        }
     }
 
-    /// Pin the selected pages, then certify their whole-module rosters wherever the complete checked context agrees.
-    pub(super) fn select(
-        prepared: &PreparedOrdinaryFrames,
+    /// Keep the evidence that admits one member of a module's page.
+    pub(super) fn restored(&mut self, owner: String, position: usize, evidence: (AdmittedFunction, AdmittedProduct)) {
+        self.restored.entry(owner).or_default().insert(position, evidence);
+    }
+
+    /// Name every selected page the unit read, for its transfer to a worker.
+    pub(super) fn selected(&self) -> Vec<(String, [u8; 32])> {
+        let pages = self.pages.values().flatten();
+        pages
+            .filter_map(|page| page.staged_selection())
+            .map(|(name, digest)| (name.to_owned(), digest))
+            .collect()
+    }
+
+    /// Note each module of which the unit read single members, then give up the unit's admissions.
+    pub(super) fn into_admissions(mut self, report: &str) -> Result<PlanAdmissions, String> {
+        for (owner, members) in std::mem::take(&mut self.restored) {
+            let page = self
+                .pages
+                .get(&owner)
+                .and_then(Option::as_ref)
+                .ok_or("restored member lost its selected Plan page")?;
+            let (functions, evidence) = members.into_values().unzip();
+            report_admitted(
+                &mut self.admissions,
+                Some(report),
+                &owner,
+                functions,
+                evidence,
+                page.events.len(),
+                page.inspect_placement,
+                Some(report),
+                page.positioned_content(),
+            )?;
+        }
+        Ok(self.admissions)
+    }
+}
+
+impl PreparedOrdinaryFrames {
+    /// Admit each selected module whole when its complete checked context still agrees with its page, and address the
+    /// frames that wait for a product by their members. A module of which this unit reported a product of its own
+    /// keeps its members apart, because publication accepts one product for each function.
+    pub(super) fn admit_modules(&mut self, tables: &OrdinaryDeclarationTables) -> Result<(), String> {
+        let Some(mut products) = self.products.take() else {
+            return Ok(());
+        };
+        let admitted = self.admit_selected_modules(tables, &mut products);
+        self.products = Some(products);
+        for (position, member) in admitted? {
+            self.pending[position].product.get_or_insert(member);
+        }
+        Ok(())
+    }
+
+    /// Certify each selected module against the unit's declarations, and return its members by native position.
+    fn admit_selected_modules(
+        &mut self,
         tables: &OrdinaryDeclarationTables,
-        products: &OrdinaryProducts,
-        admissions: &mut PlanAdmissions,
-    ) -> Result<Self, String> {
+        products: &mut super::products::OrdinaryProducts,
+    ) -> Result<Vec<(usize, NativeProduct)>, String> {
+        let mut admitted = Vec::new();
+        let candidates = self.positioned_candidates(&products.pages.admissions)?;
+        if candidates.is_empty() {
+            return Ok(admitted);
+        }
         let source_enums = usize::try_from(tables.source_enums).map_err(|why| why.to_string())?;
         let enums = tables
             .enums
@@ -70,68 +151,55 @@ impl PositionedNativeProducts {
         let Some(mut layout) = ModuleContext::from_declarations(
             &tables.models,
             enums,
-            &prepared.context,
-            &products.nominals,
+            &self.context,
+            products.authority().0,
             &products.checked_links,
-            Some(&products.generation),
-            prepared.program.overflow_checks,
+            Some(products.generation()),
+            self.program.overflow_checks,
         ) else {
-            return Ok(Self::default());
+            return Ok(admitted);
         };
-        let Some(layout) = layout.witness(&prepared.intrinsics) else {
-            return Ok(Self::default());
+        let Some(layout) = layout.witness(&self.intrinsics) else {
+            return Ok(admitted);
         };
         let emitted = no_emitted_frames();
-        let candidates = positioned_candidates(prepared, admissions)?;
-        let frames = Arc::clone(admissions.staged(Path::new(&products.directory))?);
-        let mut selected = Self::default();
+        let (directory, generation) = (products.directory().to_owned(), products.generation().to_owned());
         for (owner, (source, positions)) in candidates {
-            let page = admitted_page(Some(&frames), &owner, Some(&products.generation));
-            let Some(authority) = admissions.selection().and_then(|selection| selection.module(&owner)) else {
+            // A page whose members can move is read member by member.
+            let whole = products
+                .pages
+                .admissions
+                .selection()
+                .and_then(|selection| selection.module(&owner))
+                .is_some_and(|selected| selected.positioned);
+            let reported = products.pages.reported.contains(&owner);
+            let Some(page) = products.pages.open(&owner, &directory, &generation)?.cloned() else {
                 continue;
             };
-            if !page.matches_selection(authority) {
+            if !whole || reported {
                 continue;
             }
-            let whole = authority.positioned;
-            let module = selected.modules.len();
-            let (_, digest) = page.staged_selection().ok_or("selected Plan page has no content pin")?;
-            selected.modules.push(ModuleLease {
-                owner,
-                file: prepared.files[source].clone(),
-                digest,
-                page: Some(page),
-            });
-            // The keyed reader can relocate these members. Whole-module reuse requires current positions.
-            if !whole {
-                continue;
-            }
-            let lease = &selected.modules[module];
-            let owner = &lease.owner;
-            let page = lease
-                .page
-                .as_ref()
-                .ok_or("selected positioned Plan page has no backing")?;
             let body_positions = positions
                 .iter()
-                .map(|&position| match &prepared.pending[position].declaration {
-                    Some(OrdinaryRecipe::Checked(FrameAddress::Callable(body))) => Ok(*body),
+                .map(|&position| match &self.pending[position].declaration {
+                    OrdinaryRecipe::Checked(FrameAddress::Callable(body)) => Ok(*body),
                     _ => Err("positioned module no longer names its checked callable"),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            let file = &self.files[source];
             let Ok(input) = ModuleInput::resolve(
-                owner,
-                &lease.file,
+                &owner,
+                file,
                 &body_positions,
-                &prepared.context,
-                &prepared.program,
+                &self.context,
+                &self.program,
                 &emitted,
-                &prepared.checked_witnesses,
+                &self.checked_witnesses,
                 layout,
             ) else {
                 continue;
             };
-            let Some(reuse) = matching_positioned_reuse(&input, page, owner)? else {
+            let Some(reuse) = matching_positioned_reuse(&input, &page, &owner)? else {
                 continue;
             };
             if !reuse.externals.is_empty()
@@ -148,101 +216,98 @@ impl PositionedNativeProducts {
                 continue;
             }
             for (&body, member) in input.positions.iter().zip(&reuse.members) {
-                if crate::async_::evaluator_name(&prepared.context, &prepared.context.bodies[body]) != member.function {
+                if crate::async_::evaluator_name(&self.context, &self.context.bodies[body]) != member.function {
                     return Err("positioned Plan reuse changes the ordered function set".into());
                 }
             }
-            let members = ModuleLease::evidence(owner, page, &reuse.members)?;
+            let members = ModuleLease::evidence(&owner, &page, &reuse.members)?;
+            let content = page.positioned_content();
+            let lease = ModuleLease {
+                owner: owner.clone(),
+                file: file.clone(),
+                digest: page
+                    .staged_selection()
+                    .ok_or("selected Plan page has no content pin")?
+                    .1,
+                page: Some(Arc::clone(&page)),
+            };
             settle_members(
-                admissions,
+                &mut products.pages.admissions,
                 &products.report,
-                &products.directory,
+                &directory,
                 &members,
-                page.positioned_content(),
+                content,
             )?;
-            for (member, position) in positions.into_iter().enumerate() {
-                selected.owners.insert(position, (module, member));
-            }
+            products.pages.restored.remove(&owner);
+            let module = self.modules.len();
+            self.modules.push(lease);
+            admitted.extend(
+                positions
+                    .into_iter()
+                    .enumerate()
+                    .map(|(member, position)| (position, NativeProduct::Positioned { module, member })),
+            );
         }
-        Ok(selected)
+        Ok(admitted)
     }
 
-    /// Reopen each transferred page under the same independent selection and exact content pin.
-    pub(super) fn rebind(
+    /// Group the selected checked callables by module, in their native order.
+    fn positioned_candidates(
+        &self,
+        admissions: &PlanAdmissions,
+    ) -> Result<BTreeMap<String, (usize, Vec<usize>)>, String> {
+        let mut candidates = BTreeMap::<_, (usize, Vec<usize>)>::new();
+        let Some(selection) = admissions.selection() else {
+            return Ok(candidates);
+        };
+        for (position, pending) in self.pending.iter().enumerate() {
+            let OrdinaryRecipe::Checked(FrameAddress::Callable(body)) = &pending.declaration else {
+                continue;
+            };
+            let owner = body_module_identity(&self.context.bodies[*body])?;
+            if selection.module(&owner).is_some() {
+                candidates
+                    .entry(owner)
+                    .or_insert_with(|| (pending.source, Vec::new()))
+                    .1
+                    .push(position);
+            }
+        }
+        Ok(candidates)
+    }
+}
+
+impl ModuleLease {
+    /// Reopen the page in a worker, under the same selection and the same content.
+    pub(super) fn reopen(
         &mut self,
-        directory: &str,
+        directory: &Path,
         generation: &str,
         admissions: &PlanAdmissions,
     ) -> Result<(), String> {
-        let frames = admissions.staged(Path::new(directory))?;
-        for held in &mut self.modules {
-            let page = admitted_page(Some(frames), &held.owner, Some(generation));
-            let exact = admissions
-                .selection()
-                .and_then(|selection| selection.module(&held.owner))
-                .is_some_and(|selected| page.matches_selection(selected));
-            if !exact || page.staged_selection().map(|(_, digest)| digest) != Some(held.digest) {
-                return Err("selected Plan page differs from the checked recipe receipt".into());
-            }
-            held.page = Some(page);
+        let page = admitted_page(Some(admissions.staged(directory)?), &self.owner, Some(generation));
+        let exact = admissions
+            .selection()
+            .and_then(|selection| selection.module(&self.owner))
+            .is_some_and(|selected| page.matches_selection(selected));
+        if !exact || page.staged_selection().map(|(_, digest)| digest) != Some(self.digest) {
+            return Err("selected Plan page differs from the one the unit admitted".into());
         }
+        self.page = Some(Arc::new(page));
         Ok(())
     }
 
-    /// Open only the native function rustc or the ordered publication reader currently needs.
-    pub(super) fn claim(
-        &mut self,
-        position: usize,
-        context: &BodyIrModule,
-        linked: &BTreeSet<String>,
-    ) -> Result<Option<FunctionSlot>, String> {
-        let Some((module, member)) = self.owners.remove(&position) else {
-            return Ok(None);
-        };
-        let lease = self
-            .modules
-            .get(module)
-            .ok_or("positioned owner has no selected page")?;
-        let page = lease.page.as_ref().ok_or("positioned page has no admitted backing")?;
+    /// Read one member's native function from the page.
+    pub(super) fn member(&self, member: usize) -> Result<FunctionSlot, String> {
+        let page = self.page.as_ref().ok_or("positioned page has no admitted backing")?;
         let member = page
             .reuse
             .as_ref()
             .and_then(|reuse| reuse.members.get(member))
             .ok_or("positioned module omits a leased member")?;
-        let (restored, _, _) = restore_positioned_member(member, page, &lease.owner, &lease.file, context, linked)?;
-        if !restored.slot.keeps_placement() || !restored.frames.is_empty() || !restored.runtime.is_empty() {
-            return Err("positioned module member changes its admitted native declaration inventory".into());
-        }
-        Ok(Some(restored.slot))
+        restore_whole_member(member, page, &self.owner, &self.file)
     }
-}
 
-/// Group the selected checked callable addresses by owner, preserving their source and declaration order.
-fn positioned_candidates(
-    prepared: &PreparedOrdinaryFrames,
-    admissions: &PlanAdmissions,
-) -> Result<BTreeMap<String, (usize, Vec<usize>)>, String> {
-    let mut candidates = BTreeMap::<_, (usize, Vec<usize>)>::new();
-    for (position, pending) in prepared.pending.iter().enumerate() {
-        let Some(OrdinaryRecipe::Checked(FrameAddress::Callable(body))) = &pending.declaration else {
-            continue;
-        };
-        let Some(selection) = admissions.selection() else {
-            break;
-        };
-        let owner = body_module_identity(&prepared.context.bodies[*body])?;
-        if selection.module(&owner).is_some() {
-            candidates
-                .entry(owner)
-                .or_insert_with(|| (pending.source, Vec::new()))
-                .1
-                .push(position);
-        }
-    }
-    Ok(candidates)
-}
-
-impl ModuleLease {
     /// Retain the compact publication proof from each member's authenticated record header.
     fn evidence(
         owner: &str,

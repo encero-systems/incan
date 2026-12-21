@@ -12,7 +12,6 @@ use crate::layout_types::mutable_receiver_type;
 const REPLACE: &str = "core::mem::replace";
 
 /// The exact native header and field layout of a guarded replacement.
-#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct StaticFieldWriter {
     name: String,
     parameters: [Parameter; 2],

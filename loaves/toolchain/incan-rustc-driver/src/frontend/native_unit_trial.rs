@@ -1,17 +1,16 @@
-//! Development trial of the ordinary unit entering rustc from checked declaration and body leases.
+//! Development trial of the ordinary unit entering rustc from its settled native frames.
 
 use std::sync::Arc;
 
 use incan_driver::loaf_publication::{LoafPublicationStage, StagedLoafPublication};
 
 use incan_lowering::{
-    CheckedDeclarationAttempt, NativeFrameStores, PreparedOrdinaryFrames, RecordedLayouts, RuntimeInputs, SourceInputs,
-    SpooledExecutables,
+    CheckedDeclarationAttempt, LibraryProjection, NativeFrameStores, PreparedOrdinaryFrames, RecordedLayouts,
+    RuntimeInputs, SourceInputs, SpooledExecutables,
 };
 use incan_mir_plan_native::source_span;
 use incan_semantics_core::executable_representation::{CompiledSurfaceBodies, PreparedSurface};
 
-use super::native_body_inputs::PreparedBodyInputs;
 use super::native_positioned_handoff::{PositionedNativeHandoff, publish_companions, stage_descriptor};
 use super::{
     AuthoredSpoolInput, CheckedSpoolProducts, CheckedUnit, PlanDependencies, StagedCheckedBodies, library_publication,
@@ -26,7 +25,7 @@ use crate::library_exports::{FacadeDeclarations, resolve_facades};
 use crate::native_declarations::CallableDeclarations;
 use std::path::PathBuf;
 
-/// Keep the checked reader, selected outputs, and exact native bindings together until rustc takes custody.
+/// Keep the settled frames, selected outputs, and exact native bindings together until rustc takes custody.
 pub(super) struct PreparedCheckedNative {
     pub(super) native: CheckedNativeCompilation,
     pub(super) report: Option<PathBuf>,
@@ -40,7 +39,6 @@ pub(super) struct PreparedCheckedNative {
     pub(super) captured_texts: std::collections::BTreeMap<String, String>,
     pub(super) native_documentation: Arc<crate::spans::NativeDocumentation>,
     pub(super) staging: Option<tempfile::TempDir>,
-    body_inputs: PreparedBodyInputs,
     tests: Option<serde_json::Value>,
     capabilities: Option<Vec<incan_semantics_core::authority::CapabilityGrantDeclaration>>,
     externs: Vec<(String, PathBuf)>,
@@ -50,7 +48,7 @@ pub(super) struct PreparedCheckedNative {
 
 #[cfg(test)]
 impl PreparedCheckedNative {
-    /// Exercise the worker's native and checked-body admission against the fixture's sealed extents.
+    /// Exercise the worker's admission of the declarations and settled bodies against the fixture's sealed extents.
     pub(super) fn reopen_fixture_transfer(
         self,
         output: &std::path::Path,
@@ -58,9 +56,7 @@ impl PreparedCheckedNative {
         let stage = prepare_handoff_directory(output, self.staging)?;
         let directory = stage.path();
         let native = self.native.stage(directory)?;
-        let bodies = self.body_inputs.stage(directory)?;
-        let layouts = bodies.bind(directory, &directory.join("checked-frames"))?;
-        Ok((native.open(directory, layouts, None)?, stage))
+        Ok((native.open(directory, None)?, stage))
     }
 }
 
@@ -81,20 +77,16 @@ impl CheckedUnit<'_> {
         self.compile_prepared(arguments, prepared, placement, description)
     }
 
-    /// Issue the resident checked body lease used by both ordinary and mixed rustc.
+    /// Settle the unit's native frames for both ordinary and mixed rustc.
     pub(super) fn prepare_checked_native(
         &mut self,
         arguments: &[String],
     ) -> Result<PreparedCheckedNative, Box<dyn std::error::Error>> {
         let program = &mut self.program;
-        let (mut recorded, namespaces) =
-            match (&self.dependencies.namespace_pages, &self.dependencies.graph_body_output) {
-                (Some(pages), Some(output)) => {
-                    let (selected, namespaces) = pages.prepare_leased_layouts(program, &self.project_root, output)?;
-                    (selected, Some(namespaces))
-                }
-                _ => (Arc::default(), None),
-            };
+        let mut recorded = match (&self.dependencies.namespace_pages, &self.dependencies.graph_body_output) {
+            (Some(pages), Some(output)) => pages.prepare_layouts(program, &self.project_root, output)?,
+            _ => Arc::default(),
+        };
         let file = program
             .files
             .get(program.entry)
@@ -103,10 +95,7 @@ impl CheckedUnit<'_> {
         let layouts = incan_lowering::layout_runtime_requirements(&program.modules, file.clone());
         prepare_runtime_layouts(program, layouts)?;
         let fragments = prepare_native_executable_surface(program)?;
-        let published = crate::frontend::native_loaf_receipt::install_resident_loaf_receipts(
-            program,
-            Arc::make_mut(&mut recorded),
-        )?;
+        crate::frontend::native_loaf_receipt::install_resident_loaf_receipts(program, Arc::make_mut(&mut recorded))?;
         let mut retained = program
             .retained_namespaces
             .iter()
@@ -128,16 +117,11 @@ impl CheckedUnit<'_> {
         );
         let spool = StagedCheckedBodies::issue(self.output, Arc::make_mut(&mut recorded), outgoing, products)?;
         let mut prepared = self.prepare_leased_native_trial(arguments, recorded, spool.as_ref(), fragments)?;
-        if let Some(spool) = spool {
-            prepared.staging = Some(spool.directory);
-            prepared.body_inputs.spool = Some(spool.receipt);
-        }
-        prepared.body_inputs.namespace = namespaces;
-        prepared.body_inputs.published = published;
+        prepared.staging = spool.map(|spool| spool.directory);
         Ok(prepared)
     }
 
-    /// Settle the checked declarations once, then leave all executable demand to the native reader.
+    /// Settle the checked declarations and every native frame, then give up the checked program they came from.
     fn prepare_leased_native_trial(
         &mut self,
         arguments: &[String],
@@ -154,20 +138,16 @@ impl CheckedUnit<'_> {
             .map(|report| crate::adapter::native_state_directory(report, &arguments[1], &self.identity.toolchain))
             .transpose()?
             .flatten();
+        let stores = NativeFrameStores {
+            staging: spool.map(|spool| spool.directory.path().to_owned()),
+            incremental,
+            // Oven selects plan pages only for a unit compiled with records; a library applies them as a program does.
+            pages: self.selection.take(),
+        };
         let TrialDeclarations {
             native,
             published_unions,
-            layouts: recorded,
-            loaves,
-            product_dependencies,
-        } = self.prepare_trial_declarations(
-            recorded,
-            publication_surface.as_mut(),
-            &NativeFrameStores {
-                staging: spool.map(|spool| spool.directory.path().to_owned()),
-                incremental,
-            },
-        )?;
+        } = self.prepare_trial_declarations(recorded, publication_surface.as_mut(), stores)?;
         self.timing.mark("native_declarations_prepared");
         let program = &mut self.program;
         let (declarations, callables, requirements) = native.declarations();
@@ -219,7 +199,7 @@ impl CheckedUnit<'_> {
             crate::frontend::signature_documentation::write(directory, Some(&documentation))?;
         }
         let captured_texts = native_source_texts(program);
-        let native_documentation = Arc::new(std::mem::take(&mut program.native_documentation));
+        let native_documentation = std::mem::take(&mut program.native_documentation);
         let capabilities = (self.kind != UnitKind::Library).then(|| std::mem::take(&mut program.capabilities));
         if publication.is_none() {
             checked_program::return_retained_namespaces(program, &dependencies.graph_body_records);
@@ -246,14 +226,6 @@ impl CheckedUnit<'_> {
             captured_texts,
             native_documentation,
             staging: None,
-            body_inputs: PreparedBodyInputs {
-                layouts: recorded,
-                loaves,
-                namespace: None,
-                published: Default::default(),
-                spool: None,
-                dependencies: product_dependencies,
-            },
             tests,
             capabilities,
             externs,
@@ -262,12 +234,12 @@ impl CheckedUnit<'_> {
         })
     }
 
-    /// Select declaration frames and settle their exact runtime requirements before opening rustc.
+    /// Settle the declarations, the runtime requirements and every native frame before opening rustc.
     fn prepare_trial_declarations(
         &mut self,
         mut recorded: Arc<RecordedLayouts>,
         publication_surface: Option<&mut LoafSurfaceFragments>,
-        stores: &NativeFrameStores,
+        stores: NativeFrameStores,
     ) -> Result<TrialDeclarations, Box<dyn std::error::Error>> {
         if let Some(activation) = self.dependencies.caller_activation.take() {
             let manifest = self
@@ -278,14 +250,10 @@ impl CheckedUnit<'_> {
             self.dependencies.open_native_callables = activation.select(manifest, self.mixed_name.is_some())?;
         }
         let program = &mut self.program;
-        let product_dependencies = self
-            .native_products
-            .is_some()
-            .then(|| Arc::new(PlanDependencies::new(&program.dependencies.loaves)));
-        if let Some(dependencies) = &product_dependencies {
-            Arc::make_mut(&mut recorded).select_dependencies(dependencies.clone());
+        if self.native_products.is_some() {
+            let dependencies = Arc::new(PlanDependencies::new(&program.dependencies.loaves));
+            Arc::make_mut(&mut recorded).select_dependencies(dependencies);
         }
-        let loaves = Arc::clone(&program.dependencies.loaves);
         let file = program
             .files
             .get(program.entry)
@@ -312,7 +280,7 @@ impl CheckedUnit<'_> {
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned()),
             linked_static_exports,
-            recorded_layouts: Arc::clone(&recorded),
+            recorded_layouts: recorded,
             dependency_diagnostics: Arc::clone(&program.dependencies.diagnostics),
         };
         let mut attempt = PreparedOrdinaryFrames::start_borrowed(
@@ -342,10 +310,6 @@ impl CheckedUnit<'_> {
                 }
             }
         };
-        // Oven selects plan pages only for a unit compiled with records; a library applies them as a program does.
-        if let Some(selection) = self.selection.take() {
-            frames.select_plan_pages(selection, &tables)?;
-        }
         let mut open_callables = crate::rust_caller_open::OpenCallables::select(
             program.manifest.as_ref(),
             self.dependencies.open_native_callables,
@@ -364,15 +328,16 @@ impl CheckedUnit<'_> {
         } else {
             Vec::new()
         };
-        let native = CheckedNativeInputs::prepare(frames, tables, source_span(&file, 1, 1))?
+        let library = (self.kind == UnitKind::Library).then(|| LibraryProjection {
+            root: &self.project_root,
+            positions: &program.native_documentation,
+        });
+        let native = CheckedNativeInputs::prepare(frames, tables, library.as_ref(), source_span(&file, 1, 1))?
             .ok_or_else(|| self.receipt.missing_entrypoint(&self.source_path))?
             .into_compilation()?;
         Ok(TrialDeclarations {
             native,
             published_unions,
-            layouts: recorded,
-            loaves,
-            product_dependencies,
         })
     }
 
@@ -500,7 +465,6 @@ impl DeferredTrial<'_> {
             publication,
             native_documentation,
             staging,
-            body_inputs,
             tests,
             capabilities,
             externs,
@@ -539,7 +503,6 @@ impl DeferredTrial<'_> {
             descriptor: stage_descriptor(staging.path(), description)?,
             arguments: arguments.to_vec(),
             native: native.stage(staging.path())?,
-            bodies: body_inputs.stage(staging.path())?,
             // This serialization borrows the selected invocation below until the macro proof settles.
             externs: externs.clone(),
             directories: directories.clone(),
@@ -583,13 +546,10 @@ impl DeferredTrial<'_> {
     }
 }
 
-/// The settled native declaration and runtime inputs needed by a checked trial's publication phase.
+/// The settled native unit and the unions that a checked trial's publication phase names.
 struct TrialDeclarations {
     native: CheckedNativeCompilation,
     published_unions: Vec<incan_semantics_core::body_ir::NativeUnionDeclaration>,
-    layouts: Arc<RecordedLayouts>,
-    loaves: Arc<incan_frontend::loaf_index::LoafIndex>,
-    product_dependencies: Option<Arc<PlanDependencies>>,
 }
 
 /// Stage the selected library surface while its authored bodies and exact native declarations remain available.
@@ -645,7 +605,7 @@ fn stage_trial_publication(
         .transpose()
 }
 
-/// Keep the request's existing checked spool beside the new native declarations and recipes.
+/// Keep the unit's staged frame products beside its native declarations.
 fn prepare_handoff_directory(
     output: &std::path::Path,
     staging: Option<tempfile::TempDir>,

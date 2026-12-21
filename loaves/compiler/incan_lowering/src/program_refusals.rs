@@ -212,7 +212,7 @@ fn ordinary_refusals(
             );
             match lowered {
                 Ok((function, runtime, pending, synthesized)) => {
-                    merge_instance_requests(&mut inventories.instances, pending);
+                    merge_instance_requests(&mut inventories.instances, pending.instances);
                     inventories.functions.push(function.into());
                     inventories.functions.extend(synthesized.into_iter().map(Into::into));
                     if let Err(error) = inventories.merge_externals(runtime) {

@@ -288,7 +288,7 @@ pub(crate) fn declare_generator_constructor(
 }
 
 /// Exact ABI of the lazy constructor and the producer rustc can inject before either executable is available.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize)]
 pub(crate) struct GeneratorConstructor {
     name: String,
     parameters: Vec<Parameter>,

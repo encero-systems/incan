@@ -216,7 +216,7 @@ impl InstanceSignature {
 }
 
 /// The generic part of a native signature, settled against the same layouts as the frame's regular inputs.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone)]
 pub(crate) struct InstanceAbi {
     /// Override the default binders only when the checked template supplies stored signature lifetimes.
     pub(crate) lifetimes: SignatureLoans,
@@ -337,7 +337,7 @@ fn lower_instance_frame(
                 frame.is_generator(program)?,
             )?;
             inventories.merge_externals(product.runtime)?;
-            return Ok(product.requests);
+            return Ok(product.requests.instances);
         }
     }
     frame.attach_live_execution(program)?;
@@ -364,7 +364,7 @@ fn lower_instance_frame(
     .prepare(frame.source, intrinsics)
     .with_instance_abi(abi)
     .open(NamespaceBodyDemand::GenericInstance)?;
-    let (function, runtime, pending, synthesized) = executable.lower().map_err(|refusal| {
+    let (function, runtime, pending, synthesized) = executable.lower(intrinsics).map_err(|refusal| {
         if frame.source.is_empty()
             && let Some(identity) = &frame.body.canonical
             && let Some(diagnostic) = crate::method_refusals::instance_refusal(
@@ -384,12 +384,7 @@ fn lower_instance_frame(
     }
     if let (Some(transport), Some(key)) = (products, &key) {
         sync_carriers(nominals, intrinsics);
-        let lowered = (
-            &function,
-            runtime.as_slice(),
-            synthesized.as_slice(),
-            pending.as_slice(),
-        );
+        let lowered = (&function, runtime.as_slice(), synthesized.as_slice(), &pending);
         retain_instance_product(
             transport,
             context,
@@ -412,7 +407,7 @@ fn lower_instance_frame(
         frame.is_generator(program)?,
     )?;
     inventories.merge_externals(runtime)?;
-    Ok(pending)
+    Ok(pending.instances)
 }
 
 /// Resolve the native storage of each binder the signature uses. A metadata-only type argument has no storage slot.
@@ -525,18 +520,18 @@ fn retain_generic_decorator_frames(
         })();
         // Keep the original frame and initializer's own failures ahead of a cache declaration refusal.
         let demand = NamespaceBodyDemand::GenericInstance;
-        let (function, runtime, pending, synthesized) = original.open(demand)?.lower()?;
+        let (function, runtime, pending, synthesized) = original.open(demand)?.lower(intrinsics)?;
         retain_instance(&mut inventories.functions, names, function)?;
         append_synthesized(&mut inventories.functions, names, synthesized)?;
         inventories.merge_externals(runtime)?;
-        merge_instance_requests(instances, pending);
+        merge_instance_requests(instances, pending.instances);
         let (init_function, init_runtime, init_pending, init_synthesized) =
-            initializer.map_err(Clone::clone)?.open(demand)?.lower()?;
+            initializer.map_err(Clone::clone)?.open(demand)?.lower(intrinsics)?;
         let cache = cache?;
         retain_instance(&mut inventories.functions, names, init_function)?;
         append_synthesized(&mut inventories.functions, names, init_synthesized)?;
         inventories.merge_externals(init_runtime)?;
-        merge_instance_requests(instances, init_pending);
+        merge_instance_requests(instances, init_pending.instances);
         cells.push(cache.cell());
         for role in BindingFrame::ORDER {
             let (frame, runtime) = cache.lower(role, program)?;
