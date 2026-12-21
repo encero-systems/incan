@@ -332,14 +332,8 @@ impl TypeChecker {
         let identity = manifest
             .contract_metadata
             .identity_graph
-            .exports
-            .iter()
-            .find(|identity| {
-                identity
-                    .canonical
-                    .as_ref()
-                    .is_some_and(|value| value.represents(canonical))
-            })?;
+            .entries_for_declaration(canonical)
+            .next()?;
         let declaration = Self::api_declaration_for_target_path(&manifest, &identity.source_path)?;
         let mut kind = self.symbol_kind_from_api_declaration(manifest.contract_metadata.api.as_ref(), declaration)?;
         let root_remapping = self.public_library_canonical_type_remapping(&library);
@@ -403,15 +397,8 @@ impl TypeChecker {
         let identity = manifest
             .contract_metadata
             .identity_graph
-            .exports
-            .iter()
-            .find(|identity| {
-                identity.kind == crate::library_manifest::ExportIdentityKind::Trait
-                    && identity
-                        .canonical
-                        .as_ref()
-                        .is_some_and(|value| value.represents(canonical))
-            })?;
+            .entries_for_declaration(canonical)
+            .find(|identity| identity.kind == crate::library_manifest::ExportIdentityKind::Trait)?;
         let kind = if identity.public_path.len() == 2 {
             manifest
                 .exports

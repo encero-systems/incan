@@ -33,6 +33,7 @@ use super::{OWNERSHIP_MANIFEST_FORMAT, ownership, type_projection, with_checked_
 
 mod checked_conversion;
 mod declaration_exports;
+mod export_identities;
 mod identity_graph;
 mod manifest_impls;
 mod provider_metadata;
@@ -55,6 +56,7 @@ pub use declaration_exports::{
     ParamDefaultCallSignatureExport, ParamDefaultDictEntryExport, ParamDefaultExport, ParamExport, ParamKindExport,
     StaticExport, TraitExport, TypeAliasExport,
 };
+pub use export_identities::ExportIdentities;
 pub(in crate::library_manifest) use identity_graph::legacy_library_contract_metadata;
 use identity_graph::legacy_library_identity_graph;
 pub(crate) use identity_graph::validate_source_signature;

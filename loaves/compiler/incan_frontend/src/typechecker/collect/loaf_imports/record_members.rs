@@ -374,7 +374,7 @@ impl TypeChecker {
         source_path: &[String],
     ) -> Option<(SymbolKind, Option<CanonicalSymbolId>)> {
         let graph = LibraryIdentityGraph {
-            exports,
+            exports: exports.into(),
             ..Default::default()
         };
         let identities = graph.identities_for_public_source_path(public_path, source_path);
