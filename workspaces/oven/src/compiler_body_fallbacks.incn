@@ -20,7 +20,7 @@ pub def fallback_lowering_event(
     identity: str,
 ) -> Result[bool, str]:
     """Whether a self-describing lowering event names an explicit full-source fallback owner."""
-    owner = match event_owner(identity)?:
+    owner = match event_owner(unit, identity)?:
         None => return Ok(false)
         Some(value) => value
 
@@ -37,7 +37,7 @@ pub def retained_namespace_event(unit: UnitDescription, rechecked: list[str], id
     The compiler restores the module from its namespace record. A scalar without a separate checker record needs
     the checked namespace authority its lowering inputs selected.
     """
-    owner = match event_owner(identity)?:
+    owner = match event_owner(unit, identity)?:
         None => return Ok(false)
         Some(value) => value
 
@@ -54,8 +54,11 @@ model EventOwner:
     name: str
 
 
-def event_owner(identity: str) -> Result[Option[EventOwner], str]:
-    """Read the project module and declaration from a canonical event identity; any other origin names no owner."""
+def event_owner(unit: UnitDescription, identity: str) -> Result[Option[EventOwner], str]:
+    """
+    Read the module and declaration of `unit` that a canonical event identity names. A program names its modules
+    alone, and a library names them under its own package. Any other origin names no owner.
+    """
     decoded = decode_checked_declaration_identity(identity).map_err((error) => str(error))?
     selected = match decoded:
         None => return Ok(None)
@@ -63,6 +66,10 @@ def event_owner(identity: str) -> Result[Option[EventOwner], str]:
 
     match selected.origin:
         SymbolOrigin.Module(path) => return Ok(Some(EventOwner(module="/".join(path), name=selected.declaration_name)))
+        SymbolOrigin.Package(library=library, module_path=path) =>
+            if library != unit.package:
+                return Ok(None)
+            return Ok(Some(EventOwner(module="/".join(path), name=selected.declaration_name)))
         _ => return Ok(None)
 
 
@@ -141,7 +148,7 @@ pub def member_namespace(unit: UnitDescription, namespaces: list[str], identity:
     The module, among those this request staged a namespace record for, whose namespace record carries the Body IR of
     the member a lowering event names. None when the member's module staged no namespace record.
     """
-    owner = match event_owner(identity)?:
+    owner = match event_owner(unit, identity)?:
         None => return Ok(None)
         Some(value) => value
 
