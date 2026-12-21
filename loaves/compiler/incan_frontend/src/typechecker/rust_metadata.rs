@@ -21,24 +21,35 @@ impl TypeChecker {
     pub(super) fn record_rust_metadata_query(&self, canonical_path: &str) {
         let canonical_path = Self::normalize_rust_namespace_path(canonical_path);
         if let Some(lookup_path) = Self::rust_metadata_lookup_path(canonical_path) {
-            let mut queries = self.native_queries.rust_metadata_queries.borrow_mut();
-            if !queries.contains(lookup_path) {
-                queries.insert(lookup_path.to_string());
-            }
+            self.record_rust_lookup_path(lookup_path);
+        }
+    }
+
+    /// Retain the item path of a successful lookup, already normalized by [`Self::rust_metadata_lookup_path`].
+    fn record_rust_lookup_path(&self, lookup_path: &str) {
+        let mut queries = self.native_queries.rust_metadata_queries.borrow_mut();
+        if !queries.contains(lookup_path) {
+            queries.insert(lookup_path.to_string());
         }
     }
 
     /// Resolve Rust metadata through the selected shipped ABI or inspection authority and retain successful demand.
     pub fn rust_item_metadata_for_path(&self, canonical_path: &str) -> Option<Arc<RustItemMetadata>> {
-        let metadata = self.lookup_rust_item_metadata_for_path(canonical_path)?;
-        self.record_rust_metadata_query(canonical_path);
+        let lookup_path = Self::rust_metadata_lookup_path(Self::normalize_rust_namespace_path(canonical_path))?;
+        let metadata = self.read_rust_lookup_path(lookup_path)?;
+        self.record_rust_lookup_path(lookup_path);
         Some(metadata)
     }
 
     /// Return Rust item metadata from the shipped ABI of the Loaves the checker reaches.
     pub(super) fn lookup_rust_item_metadata_for_path(&self, canonical_path: &str) -> Option<Arc<RustItemMetadata>> {
-        let canonical_path = Self::normalize_rust_namespace_path(canonical_path);
-        let lookup_path = Self::rust_metadata_lookup_path(canonical_path)?;
+        self.read_rust_lookup_path(Self::rust_metadata_lookup_path(Self::normalize_rust_namespace_path(
+            canonical_path,
+        ))?)
+    }
+
+    /// Read the item at a path already normalized by [`Self::rust_metadata_lookup_path`], and observe the read.
+    fn read_rust_lookup_path(&self, lookup_path: &str) -> Option<Arc<RustItemMetadata>> {
         self.loaves
             .read_rust_abi_item(lookup_path, |found, declaration, witness| {
                 self.observe_rust_record(lookup_path, found, declaration, witness);
@@ -101,7 +112,8 @@ impl TypeChecker {
             return None;
         }
         let principal = base.strip_prefix("dyn ").unwrap_or(base);
-        if principal.is_empty() || principal.contains(['{', '}', '(', ')', '[', ']', ',', ' ']) {
+        let names_no_item = |byte: &u8| matches!(byte, b'{' | b'}' | b'(' | b')' | b'[' | b']' | b',' | b' ');
+        if principal.is_empty() || principal.as_bytes().iter().any(names_no_item) {
             return None;
         }
         Some(base)
