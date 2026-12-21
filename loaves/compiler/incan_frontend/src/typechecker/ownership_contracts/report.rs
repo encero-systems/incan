@@ -88,7 +88,7 @@ pub(super) fn conflicts(graph: &Graph, analysis: &Analysis, facts: &TypeCheckInf
         };
         let error = CompileError::type_error(message.into(), operation.span).with_stable_code("INCAN-T0126");
         let error = match conflict.kind {
-            ConflictKind::Permission => permission_origin(error, graph, &operation.event),
+            ConflictKind::Permission => permission_origin(error, graph, facts, &operation.event),
             ConflictKind::Moved(origin) => error
                 .with_related_span(graph.nodes[origin].span, "ownership transferred here")
                 .with_hint("Use the value before transferring it, or reinitialize the moved place before using it"),
@@ -449,14 +449,15 @@ pub(super) fn display_place(place: &super::flow::Place) -> String {
 
 /// Explain the exact source grant used for permission checking. A reborrow derives access from its parent rather
 /// than upgrading to its original owner's permissions; local mutability cannot grant shared storage writes.
-fn permission_origin(error: CompileError, graph: &Graph, event: &Event) -> CompileError {
+fn permission_origin(error: CompileError, graph: &Graph, facts: &TypeCheckInfo, event: &Event) -> CompileError {
     let (place, through, request) = match event {
         Event::Borrow(id) => {
             let loan = &graph.loans[id.0];
             (
                 &loan.source,
                 loan.parent,
-                "Borrowing does not upgrade the source's access permission",
+                writable_alias_hint(graph, facts, *id)
+                    .unwrap_or_else(|| "Borrowing does not upgrade the source's access permission".into()),
             )
         }
         Event::Access { place, access, through } => (
@@ -466,7 +467,8 @@ fn permission_origin(error: CompileError, graph: &Graph, event: &Event) -> Compi
                 Access::Read => "Preserve the source's declared access permission",
                 Access::Write | Access::Replace => "Writing requires a writable owner or a writable exclusive borrow",
                 Access::Move => "A borrowed place does not grant ownership transfer",
-            },
+            }
+            .into(),
         ),
         Event::Nothing => return error,
     };
@@ -482,6 +484,38 @@ fn permission_origin(error: CompileError, graph: &Graph, event: &Event) -> Compi
         },
     };
     error.with_hint(request)
+}
+
+/// Name the `mut` local that would be a writable alias of a read-only binding (RFC 129), and the two spellings that
+/// run: a copy of the value, or a writable source. Only a whole binding aliased by a declared local has this hint.
+fn writable_alias_hint(graph: &Graph, facts: &TypeCheckInfo, borrow: LoanId) -> Option<String> {
+    use incan_semantics_core::SemanticSourceTargetKind;
+
+    let loan = graph.loans.get(borrow.0)?;
+    let Root::Binding(source) = &loan.source.root else {
+        return None;
+    };
+    if !loan.writable || !loan.source.projection.is_empty() {
+        return None;
+    }
+    let alias = graph
+        .local_loans
+        .iter()
+        .find_map(|(local, id)| (*id == borrow).then_some(&local.declaration_name))?;
+    let name = &source.declaration_name;
+    let writable = match source.kind {
+        SemanticSourceTargetKind::Parameter => format!(
+            "receive it writable with `def {}(mut {name}: {})`",
+            graph.owner.declaration_name,
+            facts.checked_signature_type_name(facts.expr_type(loan.span)?)
+        ),
+        SemanticSourceTargetKind::Local => format!("declare it writable with `mut {name} = ...`"),
+        _ => return None,
+    };
+    Some(format!(
+        "`mut {alias} = {name}` makes `{alias}` a writable alias of `{name}`, which is read-only here; copy the value \
+         with `mut {alias} = {name}.clone()`, or {writable}"
+    ))
 }
 
 /// Recover the original shared field loan only through the captured binding and its checked parent.
