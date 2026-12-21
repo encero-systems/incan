@@ -65,11 +65,11 @@ macro_rules! native_interface {
 native_interface!(NATIVE_PLAN, "incan.native-plan/6");
 native_interface!(
     OPEN_PLAN,
-    "incan.native-plan/7",
+    "incan.native-plan/8",
     field(
         b"opcall",
         "open_callables",
-        "list<tuple<i64,list<tuple<string,list<tuple<string,list<enum@67656e747970>>>>>,option<tuple<string,string,i64,boolean,boolean>>>>"
+        "list<tuple<i64,list<tuple<string,list<tuple<string,list<enum@67656e747970>>>>>,option<tuple<string,string,i64,boolean,boolean,list<string>,option<tuple<string,list<i64>>>>>>>"
     ),
     field(
         b"optrai",

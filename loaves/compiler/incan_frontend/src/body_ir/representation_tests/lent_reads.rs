@@ -8,7 +8,7 @@ use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_semantics_core::IncanInputAccess;
 
 /// Settle every shared read of `source`.
-fn settled(source: &str) -> Result<bir::BodyIrModule, Box<dyn std::error::Error>> {
+pub(super) fn settled(source: &str) -> Result<bir::BodyIrModule, Box<dyn std::error::Error>> {
     let (_, _, mut module) = super::seed::checked_callable_seed(source)?;
     shared_reads::retain_modules(
         std::slice::from_mut(&mut module),
@@ -18,7 +18,7 @@ fn settled(source: &str) -> Result<bir::BodyIrModule, Box<dyn std::error::Error>
 }
 
 /// The body named `name`.
-fn body<'module>(module: &'module bir::BodyIrModule, name: &str) -> Result<&'module bir::Body, String> {
+pub(super) fn body<'module>(module: &'module bir::BodyIrModule, name: &str) -> Result<&'module bir::Body, String> {
     module
         .bodies
         .iter()
@@ -29,7 +29,7 @@ fn body<'module>(module: &'module bir::BodyIrModule, name: &str) -> Result<&'mod
 /// How many reads of a body and its closures copy a value: a clone, an owned temporary that takes a part of its source,
 /// or an owned loop item. A builtin operation reads its inputs in place, so the ownership its call names for them
 /// copies nothing.
-fn copies(body: &bir::Body) -> usize {
+pub(super) fn copies(body: &bir::Body) -> usize {
     let mut statements = body.block.stmts.to_vec();
     let mut copies = 0;
     let owns = |place: &bir::Place| {

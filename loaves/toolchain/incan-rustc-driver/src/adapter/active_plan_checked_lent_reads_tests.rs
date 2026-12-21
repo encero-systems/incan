@@ -439,6 +439,78 @@ def main() -> int:
     return 0
 "#;
 
+/// Generic frames that hand the payload of an input to a callback for the last time, called with a text and with a
+/// model, and the Result methods that do the same. `observed` still needs its payload after the callback has seen it.
+const HANDED_PAYLOADS: &str = r#"
+@derive(Clone)
+model Held:
+    pub name: str
+
+def named(held: Held) -> int:
+    return len(held.name)
+
+def shown(text: str) -> None:
+    println(text)
+
+def shown_name(held: Held) -> None:
+    println(held.name)
+
+def mapped_error[E](result: Result[int, E], f: Callable[(E) -> int]) -> Result[int, int]:
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(f(error))
+
+def mapped[T](result: Result[T, int], f: Callable[(T) -> int]) -> Result[int, int]:
+    match result:
+        Ok(value) => return Ok(f(value))
+        Err(error) => return Err(error)
+
+def chained[T](result: Result[T, int], f: Callable[(T) -> Result[int, int]]) -> Result[int, int]:
+    match result:
+        Ok(value) => return f(value)
+        Err(error) => return Err(error)
+
+def recovered[E](result: Result[int, E], f: Callable[(E) -> int]) -> int:
+    match result:
+        Ok(value) => return value
+        Err(error) => return f(error)
+
+def observed[E](result: Result[int, E], f: Callable[(E) -> None]) -> Result[int, E]:
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) =>
+            f(error)
+            return Err(error)
+
+def filled[T](slot: Option[T], f: Callable[(T) -> int]) -> Option[int]:
+    match slot:
+        Some(value) => return Some(f(value))
+        None => return None
+
+def through_methods[E](result: Result[int, E], f: Callable[(E) -> int]) -> Result[int, int]:
+    return result.map_err(f)
+
+def handed_on(result: Result[int, Held]) -> Result[int, Held]:
+    return result.map((value) => value + 1)
+
+def main() -> int:
+    held = Held(name="abc")
+    assert recovered(mapped_error(Err("ab"), (text) => len(text)), (length) => length) == 2
+    assert recovered(mapped_error(Err(held.clone()), named), (length) => length) == 3
+    assert mapped(Ok("ab"), (text) => len(text)) == Ok(2)
+    assert mapped(Ok(held.clone()), named) == Ok(3)
+    assert chained(Ok("ab"), (text) => Ok(len(text))) == Ok(2)
+    assert chained(Ok(held.clone()), (value) => Ok(named(value))) == Ok(3)
+    assert recovered(observed(Err("ab"), shown), (text) => len(text)) == 2
+    assert recovered(observed(Err(held.clone()), shown_name), named) == 3
+    assert filled(Some("ab"), (text) => len(text)) == Some(2)
+    assert filled(Some(held.clone()), named) == Some(3)
+    assert recovered(through_methods(Err("ab"), (text) => len(text)), (length) => length) == 2
+    assert recovered(through_methods(Err(held.clone()), named), (length) => length) == 3
+    assert recovered(handed_on(Err(held)), named) == 3
+    return 0
+"#;
+
 /// A text item, payload, input or field handed to a reader by a frame without type parameters.
 const TEXT_READERS: &str = r#"
 model Held:
@@ -640,6 +712,26 @@ fn a_match_on_a_loop_item_copies_no_element() -> Result<(), Box<dyn std::error::
             ("nested", 1, 0),
             ("generic", 2, 0),
             ("kept", 1, 2),
+        ],
+    )
+}
+
+/// A payload handed to a callback for the last time moves out of the input it came from, and so does one that a Result
+/// method hands on, so no frame copies it.
+#[test]
+fn a_payload_handed_to_a_callback_is_no_copy() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(HANDED_PAYLOADS, "handed-payloads")?;
+    assert_owned_answers(
+        HANDED_PAYLOADS,
+        &[
+            ("mapped_error", 2, 0),
+            ("mapped", 2, 0),
+            ("chained", 2, 0),
+            ("recovered", 3, 0),
+            ("observed", 2, 0),
+            ("filled", 2, 0),
+            ("through_methods", 2, 0),
+            ("handed_on", 1, 0),
         ],
     )
 }

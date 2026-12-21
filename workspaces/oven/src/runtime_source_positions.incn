@@ -24,6 +24,7 @@ from loaf.view_lock import read_view_lock
 from loaf.toolchain import Toolchain
 from loaf.unit import UnitDescription
 from loaf.unit_publication import record_payload, verified_payload
+from loaf.verification_execution_layout import execution_file
 
 
 pub def library_position_sources(unit: Borrowed[UnitDescription], toolchain: Borrowed[Toolchain]) -> list[str]:
@@ -62,6 +63,12 @@ pub def positioned_image_key(code: str, rows: str, debug: bool) -> Result[str, s
     if debug and targets_apple():
         return fingerprint(["incan.positioned-executable.darwin-debug/2", code, rows])
     return fingerprint(["incan.positioned-executable/1", code, rows])
+
+
+pub def positioned_file(output: Path, identity: str, code: str, rows: str) -> Result[Path, str]:
+    """Name the image of `output` that carries the positions in `rows` beside its baked code."""
+    debug = output.parent().parent().name() == "debug"
+    return execution_file(output, identity, positioned_image_key(code, rows, debug)?)
 
 
 pub def view_positioned_image(

@@ -1,12 +1,14 @@
 //! The base's read-only rule for published callables. A published callable's parameter passing is part of the
 //! signature that Rust callers and other packages are compiled against, so it must not follow the private
 //! "never consumed" rule. An input of a published callable borrows only when its whole body reads it, settled under
-//! the same hypothesis the base settled every callable with, so the published signature is the base's.
+//! the same hypothesis the base settled every callable with, so the published signature is the base's. A Result that a
+//! method takes a value out of is no such input.
 
 use std::collections::HashSet;
 
 use super::call_proofs::Checks;
 use super::closure_reads::FrameClosures;
+use super::consumed_reads::keeps_carrier_proof;
 use super::read_rules::readonly_proof;
 use super::settlement::Settlement;
 use super::{Candidate, FieldTypes, ReadContext, Signatures, bir};
@@ -39,7 +41,9 @@ pub(super) fn read_only_parameters(
             cursor: false,
             derived: false,
         };
-        settlement.record(candidate, readonly_proof(&body.block.stmts, &read, checks), &candidates);
+        let statements = &body.block.stmts;
+        let proof = readonly_proof(statements, &read, checks).and(|| keeps_carrier_proof(statements, &read, checks));
+        settlement.record(candidate, proof, &candidates);
     }
     settlement.settle(&mut candidates);
     candidates

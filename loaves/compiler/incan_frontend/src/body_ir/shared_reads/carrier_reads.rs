@@ -2,6 +2,7 @@
 //! temporary. When the method hands on a scalar, a new carrier, or a value that is itself only read, that temporary can
 //! be a loan of the carrier, and the payload or default the method hands on can be a loan too (RFC 164).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use incan_lang::lang::builtins::BuiltinMethodId;
@@ -131,6 +132,92 @@ pub(super) fn method_call_proof(
         lendable_result(place, context)
             .map_or_else(|| false.into(), |result| result_proof(statements, &result, checks)),
     )
+}
+
+/// The closures a frame builds, each by the temporary that holds it, so that a method call can look its callback up.
+#[derive(Default)]
+pub(super) struct Callbacks<'a>(HashMap<bir::LocalId, (&'a [bir::CallableParam], &'a bir::ClosureBody)>);
+
+impl<'a> Callbacks<'a> {
+    /// Record the closure that a statement builds.
+    pub(super) fn record(&mut self, statement: &'a bir::Statement) {
+        if let bir::StatementKind::Assign {
+            place,
+            rvalue: bir::Rvalue::Closure { params, body, .. },
+        } = &statement.kind
+            && place.projection.is_empty()
+            && let Some(local) = place.local_id()
+        {
+            self.0.insert(local, (params, body));
+        }
+    }
+
+    /// Whether calling `callback` with the receiver's payload leaves that payload where it is.
+    fn reads_payload(&self, callback: &bir::Operand, context: &ReadContext<'_>, checks: Checks<'_>) -> Proof {
+        let bir::Operand::Place(read) = callback else {
+            return false.into();
+        };
+        let Some(local) = read.place.local_id().filter(|_| read.place.projection.is_empty()) else {
+            return false.into();
+        };
+        if let Some((params, closure)) = self.0.get(&local) {
+            return closure_reads::payload_reads(params, closure, context, checks)
+                .map_or_else(|| false.into(), |(_, reads)| reads);
+        }
+        let lent = context
+            .locals
+            .get(local.index())
+            .is_some_and(|local| match local.ty.callable_view_signature() {
+                IncanType::Function { params, .. } => params
+                    .first()
+                    .is_some_and(|input| input.input_access.is_shared() || matches!(input.ty, IncanType::Ref(_))),
+                _ => false,
+            });
+        lent.into()
+    }
+}
+
+/// Prove that a method which builds a new carrier leaves its whole receiver, the local of `context`, where it is. The
+/// method hands on the payload its callback is not called with, and an `inspect` hands on both, so such a payload must
+/// be Copy. The callback must only read the payload it receives. When either takes a value out, the receiver gives that
+/// value up at its last use, and lending the receiver would copy it instead. Any other statement is no such call.
+pub(super) fn handover_proof(
+    statement: &bir::Statement,
+    context: &ReadContext<'_>,
+    callbacks: &Callbacks<'_>,
+    checks: Checks<'_>,
+) -> Option<Proof> {
+    let (CarrierMethod::Carrier, destination) = method_call(statement, context)? else {
+        return None;
+    };
+    let bir::StatementKind::Call {
+        callee: bir::Callee::Method(target),
+        args,
+        ..
+    } = &statement.kind
+    else {
+        return None;
+    };
+    let receiver = context.locals.get(context.local.index())?;
+    let Some((CollectionTypeId::Result, [present, error])) = receiver.ty.collection() else {
+        return None;
+    };
+    let copies = |ty: &IncanType| ty.abi_v0_facts().ownership.is_trivially_copy();
+    let method = target.builtin_result()?;
+    let (called, other) = match method {
+        ResultMethodId::Map | ResultMethodId::AndThen | ResultMethodId::Inspect => (present, error),
+        _ => (error, present),
+    };
+    let observes = matches!(method, ResultMethodId::Inspect | ResultMethodId::InspectErr);
+    let handed_on = copies(other) && (copies(called) || !observes);
+    if destination.is_some() && !handed_on {
+        return Some(false.into());
+    }
+    if copies(called) {
+        return Some(true.into());
+    }
+    let callback = args.get(1).and_then(bir::ArgumentElement::as_one)?;
+    Some(callbacks.reads_payload(callback, context, checks))
 }
 
 /// The compiler temporary that receives a method's payload, when it can hold a loan of it.

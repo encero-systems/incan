@@ -23,7 +23,7 @@ from rust::incan_authority::authority import LaunchAuthority
 from std.fs import Path
 from std.tempfile import NamedTemporaryFile, TemporaryDirectory
 from loaf.runtime_source_positions import (
-    bundle_path, library_position_sources, positioned_image_key, runtime_positions, view_positioned_image,
+    bundle_path, library_position_sources, positioned_file, runtime_positions, view_positioned_image,
 )
 from std.primitives.locking import LockGuard
 from rust::std::rc import Rc
@@ -75,7 +75,7 @@ from project_library import (
 )
 from provider_body_work import ProviderBodyWork
 from scratch import scratch_directory
-from verification_execution_layout import require_short_test_path, selected_test_directory, verification_execution_root
+from verification_execution_layout import execution_file, require_short_test_path, verification_execution_root
 from toolchain import Toolchain
 from unit import UnitDescription
 from unit_compiler import (
@@ -792,15 +792,6 @@ pub def test_report(binary: Path) -> Path:
     return Path(f"{binary.0}.tests.json")
 
 
-pub def execution_file(output: Path, identity: str, digest: str) -> Result[Path, str]:
-    """Name an entry's exact payload, even when two entries link the same bytes."""
-    if let Some(root) = verification_execution_root()?:
-        selected = selected_test_directory(root, [output.0, identity, digest])?
-        return require_short_test_path(selected.joinpath(output.name()))
-    selected = output.parent().joinpath(".selected").joinpath(identity).joinpath(digest)
-    return Ok(selected.joinpath(output.name()))
-
-
 pub def place_executable(
     store: Path, fact: Fact, output: Path, kind: str, shared: bool, execution: bool, positions: list[str] = [],
 ) -> Result[Path, str]:
@@ -815,8 +806,7 @@ pub def place_executable(
             None => return Err(f"the selected unit has no executable named {output.name()}")
         if not member.program:
             return Err(f"the selected unit member {output.name()} is not executable")
-        key = positioned_image_key(member.digest, rows, debug)?
-        destination = execution_file(output, fact.identity, key)?
+        destination = positioned_file(output, fact.identity, member.digest, rows)?
     view_executable(store, fact, destination, kind, shared, rows, debug)?
     if selected_view:
         publish_execution_aliases(output, destination, fact, kind, shared)?
@@ -931,10 +921,7 @@ pub class ProgramLaunch:
         store: Path, binary: Path, identity: str, digest: str, positions: list[str] = [],
     ) -> Result[ProgramLaunch, str]:
         """Resolve the image selected by the native descriptor while the build's lease still holds."""
-        rows = runtime_positions(positions)?
-        debug = binary.parent().parent().name() == "debug"
-        key = positioned_image_key(digest, rows, debug)?
-        program = execution_file(binary, identity, key)?
+        program = positioned_file(binary, identity, digest, runtime_positions(positions)?)?
         return ProgramLaunch.retain_view(store, binary, identity, digest, program)
 
     @staticmethod

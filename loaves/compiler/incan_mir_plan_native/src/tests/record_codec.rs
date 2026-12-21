@@ -5,7 +5,8 @@ use crate::body::{Callee, CalleeKind, Parameter, Projection, Terminator, Termina
 use crate::nominal::{NominalKind, ProductNominal};
 use crate::plan::{
     Carrier, EnumDeclaration, EnumVariant, ExternalFunction, GenericEnumDeclaration, GenericEnumVariant,
-    GenericLayoutField, GenericLayoutType, GenericModelDeclaration, ModelDeclaration, Plan, PlanExport, StaticCell,
+    GenericLayoutField, GenericLayoutType, GenericModelDeclaration, ModelDeclaration, OpenForwarder, OpenOwner,
+    OpenParameter, Plan, PlanExport, StaticCell,
 };
 use crate::record_types::{CheckedPrimitiveType, CheckedType};
 use crate::records::codec::{decode_record_plan, encode_record_plan};
@@ -436,6 +437,48 @@ fn whole_plan_keeps_its_own_runtime_inventory() -> Result<(), String> {
         read_wire(&keyed[0], b"mirpln\x00", schema).is_err(),
         "a function product was accepted under the unit plan selector"
     );
+    Ok(())
+}
+
+/// An open method keeps the by-value method that Rust callers see, with or without documented defaults.
+#[test]
+fn an_open_method_keeps_its_by_value_method() -> Result<(), String> {
+    let span = source_span("open_methods.incn", 1, 1);
+    for (default_docs, forwarder) in [
+        (Vec::new(), None),
+        (vec!["`count` defaults to 1.".to_owned()], None),
+        (
+            Vec::new(),
+            Some(OpenForwarder {
+                method: "get".to_owned(),
+                owned: vec![1],
+            }),
+        ),
+        (
+            vec!["`count` defaults to 1.".to_owned()],
+            Some(OpenForwarder {
+                method: "get".to_owned(),
+                owned: vec![1, 2],
+            }),
+        ),
+    ] {
+        let mut function = empty_function("__incan_open_get", PlanType::Unit, &span);
+        function.open_parameters = vec![OpenParameter {
+            name: "T".to_owned(),
+            bounds: Vec::new(),
+        }];
+        function.open_owner = Some(OpenOwner {
+            item: "Shelf".to_owned(),
+            method: "__incan_open_get".to_owned(),
+            binders: 1,
+            receiver: true,
+            public: forwarder.is_none(),
+            default_docs,
+            forwarder,
+        });
+        let plan = Plan::new(Vec::new(), Vec::new(), vec![function], Vec::new(), span.clone());
+        assert!(decode_record_plan(&encode_record_plan(&plan)?)? == plan);
+    }
     Ok(())
 }
 

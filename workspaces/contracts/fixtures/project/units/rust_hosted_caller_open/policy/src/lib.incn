@@ -17,6 +17,38 @@ pub model Packet[T with Clone]:
         return 1
 
 
+@derive(Clone)
+pub model Shelf[T with Clone]:
+    """Keep the caller's payloads in a native list that a method can copy as a whole."""
+
+    items: list[T] = []
+
+    @staticmethod
+    pub def of(value: T) -> Self:
+        """Start a shelf with one payload."""
+        return Shelf[T](items=[value])
+
+    pub def put(mut self, value: T) -> None:
+        """Add a payload."""
+        self.items.append(value)
+
+    pub def copied(self) -> Self:
+        """Return a clone of the shelf while the caller keeps the original."""
+        return self.clone()
+
+    pub def size(self) -> int:
+        """Return the number of payloads."""
+        return len(self.items)
+
+    pub def size_with(self, other: Shelf[T]) -> int:
+        """Return the size of both shelves together, only reading the other one."""
+        return len(self.items) + len(other.items)
+
+    pub def growth(self, other: Shelf[T]) -> int:
+        """Lend the other shelf on to `size_with`, as another method of the same library does."""
+        return self.size_with(other) - len(self.items)
+
+
 pub def number_packet(value: int) -> Packet[int]:
     """Keep an integer in the producer's packet."""
     return Packet[int](value=value)
