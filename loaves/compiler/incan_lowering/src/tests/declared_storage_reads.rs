@@ -72,6 +72,7 @@ fn local(body: &mut Body, ty: IncanType) -> LocalId {
         name: None,
         identity: None,
         ty,
+        inferred_loan: false,
         origin: LocalOrigin::Temporary,
         scope: ScopeId(0),
         span: body.span,
