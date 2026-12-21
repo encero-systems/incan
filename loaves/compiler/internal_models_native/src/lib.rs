@@ -148,7 +148,7 @@ pub use checker_record_types::{canonical_decimal, checked_type_end, parameters_e
 pub use checker_records::{
     CHECKER_PROFILE, CHECKER_SCHEMA, callable_checker_fields, checker_fields, content_digest, decode_graph_body_page,
     decode_graph_body_values, decode_graph_checking_inputs, decode_graph_namespace_value, decode_graph_namespace_view,
-    decode_owned_namespace_view, decode_owned_record, decode_record, encode_graph_body_values,
+    decode_owned_namespace_view, decode_owned_record, decode_record, decoded_checker_fields, encode_graph_body_values,
     encode_graph_checking_pair, encode_graph_namespace_value, encode_record, from_checker_fields, from_native_fields,
     from_native_final_fields, from_native_local_fields, record_root, semantic_digest, validate_package_roots,
 };

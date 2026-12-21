@@ -2,7 +2,7 @@
 //! one named owner source and the owner's own value, with the other declarations as an immutable environment.
 
 use internal_models_native::checker_record_models::{CheckedFamily, CodecFault};
-use internal_models_native::checker_records::{CHECKER_PROFILE, CheckerFields, checker_fields, decode_record};
+use internal_models_native::checker_records::{CHECKER_PROFILE, CheckerFields, decode_record, decoded_checker_fields};
 use internal_models_native::record_scope::{ReadReceipt, ReadScope, RecordRead, RecordReads, RecordRequest};
 use internal_models_native::record_service::prepared_reader;
 use internal_models_native::store_record_source::StoreRecordSource;
@@ -155,7 +155,7 @@ pub fn read_local_activation(activation: &ResolvedCheckingActivation) -> Result<
             if record.family != CheckedFamily::Declaration {
                 return Err("local activation requires declaration-family environment values".to_owned());
             }
-            let fields = checker_fields(&record).map_err(|_| "local declaration fields are invalid".to_owned())?;
+            let fields = decoded_checker_fields(&record);
             if key.identity == output.identity {
                 if declaration.is_some() {
                     return Err("local activation has more than one own declaration".to_owned());
@@ -235,7 +235,7 @@ pub fn read_final_activation(activation: &ResolvedCheckingActivation) -> Result<
             if record.family != CheckedFamily::Local {
                 return Err("final activation requires a local-family input".to_owned());
             }
-            local = Some(checker_fields(&record).map_err(|_| "final local fields are invalid".to_owned())?);
+            local = Some(decoded_checker_fields(&record));
         } else if key.family == "declaration" && !key.context.is_empty() {
             let record = decode_record(&found, CHECKER_PROFILE, &key.identity, &key.context)
                 .map_err(|_| "final declaration record is invalid".to_owned())?;
@@ -243,8 +243,7 @@ pub fn read_final_activation(activation: &ResolvedCheckingActivation) -> Result<
                 return Err("final activation requires declaration-family environment values".to_owned());
             }
             if key.identity != output.identity {
-                let fields = checker_fields(&record).map_err(|_| "final declaration fields are invalid".to_owned())?;
-                shared.environment_value(request, fields);
+                shared.environment_value(request, decoded_checker_fields(&record));
             }
         } else if !selector_family(&key.family) {
             return Err("final activation prepared an unsupported input family".to_owned());
