@@ -578,14 +578,17 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         })
     }
 
-    /// A rest pack's elements are stored in this frame, so its checked element type spells the frame's own type
-    /// parameters as placeholders, as the frame's locals do.
+    /// A rest pack's elements are stored in this frame, so its element type is the checked parameter type the frame's
+    /// locals have: a rusttype alias is its backing native type, and the frame's own type parameters are placeholders.
+    /// A held callable's slot already has its Body IR type and only keeps the frame's placeholders.
     fn frame_pack_slots(&self, mut slots: Vec<DeclaredSlot>) -> Vec<DeclaredSlot> {
-        if !self.type_parameters.is_empty() {
-            for slot in slots
-                .iter_mut()
-                .filter(|slot| slot.kind != IncanCallableParamKind::Normal)
-            {
+        for slot in slots
+            .iter_mut()
+            .filter(|slot| slot.kind != IncanCallableParamKind::Normal)
+        {
+            if let Some(element) = slot.rest_element.take() {
+                slot.ty = parameter_types::checked_parameter_type(&element, self.type_info, &self.type_parameters);
+            } else if !self.type_parameters.is_empty() {
                 let ty = std::mem::replace(&mut slot.ty, IncanType::Unknown);
                 slot.ty = parameter_types::retain_parameter_type(ty, &self.type_parameters);
             }

@@ -254,6 +254,39 @@ fn a_rusttype_is_built_as_its_backing_value() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+/// A rest pack stores a rusttype's elements at its backing native type: the type the caller's locals and the callee's
+/// rest parameter have, never the alias spelling, which has no layout of its own.
+#[test]
+fn a_rest_pack_stores_rusttype_elements_at_their_backing_type() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "from rust::demo import CopyNumber\n\npub type Number = rusttype CopyNumber:\n    \"\"\"A native number.\"\"\"\n\ndef count(*numbers: Number) -> int:\n    return len(numbers)\n\ndef both(first: Number, second: Number) -> int:\n    return count(first, second)\n";
+    let module = copy_number_module(source)?;
+    let body = |name: &str| {
+        module
+            .bodies
+            .iter()
+            .find(|body| body.name == name)
+            .ok_or(format!("missing body {name}"))
+    };
+    let (caller, callee) = (body("both")?, body("count")?);
+    let element = &caller.locals[caller.params[0].local.index()].ty;
+    let rest = &callee.locals[callee.params[0].local.index()].ty;
+    let pack = caller
+        .locals
+        .iter()
+        .map(|local| &local.ty)
+        .find(|ty| matches!(ty, incan_semantics_core::IncanType::Generic { base, .. } if base == "List"))
+        .ok_or("missing rest pack")?;
+    assert_eq!(
+        pack,
+        &incan_semantics_core::IncanType::Generic {
+            base: "List".into(),
+            args: vec![element.clone()],
+        }
+    );
+    assert_eq!(pack, rest);
+    Ok(())
+}
+
 /// A borrowed `Copy` value is copied, never cloned: through a by-value receiver, a by-value argument, a return, a
 /// stored element and a field write. This is the `borrowed_rust_enum_payload` contract's `CopyNumber`, whose `Clone`
 /// prints, behind the same `&CopyNumber` parameters.

@@ -129,6 +129,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                                 kind: IncanCallableParamKind::Normal,
                                 ty,
                                 is_mut: false,
+                                rest_element: None,
                             })
                             .collect()
                     })
