@@ -441,7 +441,7 @@ const STATIC_FIELD_MODULE_CASES: &[MutRow<BodyIrModule, String>] = &[
             );
             assert!(
         callees(&accessor.blocks).iter().any(
-            |kind| matches!(kind, CalleeKind::Instantiated(path, _) if path == "incan_native_runtime::default_dict")
+            |kind| matches!(kind, CalleeKind::Instantiated(path, _) if path == "incan_std_primitives::collections::dict_find_or")
         ),
         "the accessor does not look the key up"
     );

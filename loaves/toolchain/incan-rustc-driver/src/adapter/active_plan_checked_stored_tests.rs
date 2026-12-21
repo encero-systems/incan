@@ -309,7 +309,7 @@ fn stored_operations_declare_the_calls_they_lower() -> Result<(), Box<dyn std::e
         &native,
         "add_indexed_set",
         &[
-            "incan_native_runtime::borrow_mut_dict_with_key_text",
+            "incan_std_primitives::collections::dict_get_mut_with_key_text",
             "incan_native_runtime::insert_set",
         ],
     )?;
@@ -323,8 +323,8 @@ fn stored_operations_declare_the_calls_they_lower() -> Result<(), Box<dyn std::e
         &["incan_std_primitives::collections::dict_get_with_key_text"],
     )?;
     for (name, method) in [
-        ("nested_default", "incan_native_runtime::default_dict"),
-        ("nested_optional", "incan_native_runtime::optional_dict"),
+        ("nested_default", "incan_std_primitives::collections::dict_find_or"),
+        ("nested_optional", "incan_std_primitives::collections::dict_find"),
         ("nested_keys", "incan_native_runtime::keys_dict"),
         ("nested_values", "incan_native_runtime::values_dict"),
     ] {
@@ -337,7 +337,7 @@ fn stored_operations_declare_the_calls_they_lower() -> Result<(), Box<dyn std::e
     verify_body_externals(
         &native,
         "append_entries",
-        &["incan_native_runtime::get_dict_with_key_text"],
+        &["incan_std_primitives::collections::dict_get_with_key_text"],
     )?;
     verify_body_externals(
         &native,

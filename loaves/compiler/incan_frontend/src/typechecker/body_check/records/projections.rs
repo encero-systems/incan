@@ -315,6 +315,7 @@ pub(super) fn project_expressions(
         ("assignment", &expressions.assignment_binding_types),
         ("destination", &expressions.value_destination_types),
         ("nominal-callable", &expressions.nominal_callable_projections),
+        ("numeric-conversion", &expressions.numeric_conversion_destinations),
     ] {
         for (span, ty) in values {
             let selector = if selector == "expr" && expressions.unchecked_vocabulary_spans.contains(span) {
@@ -421,9 +422,10 @@ fn type_identity_path(path: &[usize]) -> String {
     path.iter().map(usize::to_string).collect::<Vec<_>>().join(".")
 }
 
-/// Every unrepresented family is explicitly refused before a canonical value can escape.
+/// Every unrepresented family is explicitly refused before a canonical value can escape. The effects an accepted body
+/// read are not a fact of their own: its arguments restore them, and settlement compares them with the module's.
 pub(super) fn validate(view: &CheckedBodyView) -> Result<(), NodeBindingError> {
-    if !view.effect_reads.is_empty()
+    if view.effect_reads != view.local.mutation.accepted_effect_reads()
         || !view.mutation.is_empty()
         || !view.dictionary.is_empty()
         || !view.open.is_empty()

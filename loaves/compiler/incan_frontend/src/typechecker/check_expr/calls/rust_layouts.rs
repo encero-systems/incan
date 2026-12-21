@@ -36,7 +36,7 @@ impl TypeChecker {
     /// Read a complete native enum template for both construction and matching. Exact field displays retain Box and
     /// reference storage; named slots follow metadata order. Neither caller may invent a partial executable layout.
     /// Unconditional Copy capability remains a separate checked fact from the open payload templates.
-    pub(in crate::typechecker::check_expr) fn checked_rust_enum_layout(
+    pub(in crate::typechecker) fn checked_rust_enum_layout(
         &self,
         path: &str,
         info: &RustTypeInfo,

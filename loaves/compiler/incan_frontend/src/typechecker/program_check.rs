@@ -238,6 +238,7 @@ impl TypeChecker {
         self.record_positions.pending.clear();
         self.record_positions.types.clear();
         self.record_positions.source.clear();
+        self.record_positions.module_members.clear();
         self.checked_bodies.clear();
         self.checked_declarations.clear();
         self.produced_declaration_records.clear();
@@ -328,6 +329,7 @@ impl TypeChecker {
             self.public_library_type_identities.clear();
             self.transitive_pub_traits.clear();
             self.cached_pub_libraries.clear();
+            self.registered_libraries.forget();
             self.foreign_pub_type_remappings.clear();
             self.pub_library_declaration_scopes.clear();
         }

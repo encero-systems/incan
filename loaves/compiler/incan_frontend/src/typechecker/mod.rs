@@ -79,6 +79,7 @@ mod helpers;
 mod json_member_requirements;
 mod lowering_facts;
 mod member_bindings;
+mod member_owners;
 mod module_imports;
 mod mut_marker;
 mod native_call_state;
@@ -91,7 +92,9 @@ pub(crate) use native_storage::native_frozen_constructor;
 mod namespace_resolution;
 pub(crate) use namespace_resolution::ResolvedNamespaceMemberKind;
 mod nominal_identities;
+mod nominal_names;
 mod nominal_scope;
+mod nominal_scope_index;
 mod nominal_type_param_bounds;
 mod open_native_owners;
 mod ownership_contracts;
@@ -102,6 +105,7 @@ pub(crate) use ownership_contracts::{CallInputOverlaps, OverlapRepair, settled_c
 pub use stored_callable_contracts::{StoredCallableContracts, StoredCallableEvidence};
 mod overload_candidate;
 mod program_check;
+mod public_library_types;
 mod rust_metadata;
 mod rust_record_reads;
 mod rust_signatures;
@@ -117,6 +121,10 @@ mod type_resolution;
 pub(crate) use ownership_contracts::projection::{CheckedInputBody, CheckedInputInvocation, CheckedInputSource};
 pub(crate) use ownership_contracts::{byte_slice_view, carried_view_binding};
 mod reachability;
+use public_library_types::{PUBLIC_LIBRARY_NAMESPACE, PUBLIC_LIBRARY_TYPE_PREFIX};
+pub use public_library_types::{
+    PublicLibraryTypeIdentity, canonical_public_library_type_name, split_canonical_public_library_type_name,
+};
 mod receiver_change;
 mod record_identities;
 mod rename_history;
@@ -397,98 +405,7 @@ pub(super) enum DependencyMemberResolutionFailure {
     LinkLoop { links: Vec<DependencyMemberLinkLocation> },
 }
 
-/// Canonical identity for one type or trait exported through a compiled public-library dependency.
-///
-/// Local aliases and provider-qualified internal signature spellings map to this value. Admitted artifacts compare
-/// by their exact selected instance and canonical declaration. Legacy metadata without canonical evidence retains
-/// its provider-local source path; a consumer route is used only by metadata-only compatibility adapters.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct PublicLibraryTypeIdentity {
-    dependency_key: String,
-    source_path: Vec<String>,
-    /// Declaration identity retained from the admitted manifest, including provider-only signature types.
-    canonical: Option<CanonicalSymbolId>,
-    /// Exact admitted artifact instance; aliases and bridge routes do not participate in this identity.
-    selected_provider: Option<LoafIdentity>,
-}
-
-impl PartialEq for PublicLibraryTypeIdentity {
-    /// Compare exact declaring instances independently of consumer aliases, retaining legacy source-path distinction.
-    fn eq(&self, other: &Self) -> bool {
-        match (&self.selected_provider, &other.selected_provider) {
-            (Some(left), Some(right)) => {
-                left == right
-                    && match (&self.canonical, &other.canonical) {
-                        (Some(left), Some(right)) => left == right,
-                        (None, None) => self.source_path == other.source_path,
-                        _ => false,
-                    }
-            }
-            (None, None) => self.dependency_key == other.dependency_key && self.source_path == other.source_path,
-            _ => false,
-        }
-    }
-}
-
-impl Eq for PublicLibraryTypeIdentity {}
-
-impl std::hash::Hash for PublicLibraryTypeIdentity {
-    /// Hash the same selected instance and canonical or legacy source declaration used by equality.
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        if let Some(provider) = &self.selected_provider {
-            std::hash::Hash::hash(&true, state);
-            std::hash::Hash::hash(&provider.stable_key(), state);
-            if let Some(canonical) = &self.canonical {
-                std::hash::Hash::hash(&true, state);
-                std::hash::Hash::hash(canonical, state);
-            } else {
-                std::hash::Hash::hash(&false, state);
-                std::hash::Hash::hash(&self.source_path, state);
-            }
-        } else {
-            std::hash::Hash::hash(&false, state);
-            std::hash::Hash::hash(&self.dependency_key, state);
-            std::hash::Hash::hash(&self.source_path, state);
-        }
-    }
-}
-
-impl PublicLibraryTypeIdentity {
-    /// Build one provider-qualified identity from the active dependency key and manifest source path.
-    pub fn new(dependency_key: &str, source_path: &[String]) -> Self {
-        Self {
-            dependency_key: dependency_key.to_string(),
-            source_path: source_path.to_vec(),
-            canonical: None,
-            selected_provider: None,
-        }
-    }
-
-    /// Retain the declaration identity already supplied by this checked provider type binding.
-    fn with_canonical(mut self, canonical: Option<CanonicalSymbolId>) -> Self {
-        self.canonical = canonical;
-        self
-    }
-}
-
-const PUBLIC_LIBRARY_NAMESPACE: &str = "pub";
-const PUBLIC_LIBRARY_TYPE_PREFIX: &str = "pub::";
 type RustTypeIdentity = (String, Option<String>, Vec<ResolvedType>, Vec<Option<ResolvedType>>);
-
-/// Encode one provider-owned public type as an internal `ResolvedType` spelling without adding a new enum variant.
-///
-/// The encoded spelling remains source-unspellable because `pub::` is import syntax, but it preserves enough context
-/// for type compatibility and can be lowered to the provider-qualified Rust nominal path.
-pub fn canonical_public_library_type_name(dependency_key: &str, public_name: &str) -> String {
-    format!("{PUBLIC_LIBRARY_TYPE_PREFIX}{dependency_key}::{public_name}")
-}
-
-/// Decode an internal provider-qualified public type spelling into its dependency key and public export name.
-pub fn split_canonical_public_library_type_name(name: &str) -> Option<(&str, &str)> {
-    let remainder = name.strip_prefix(PUBLIC_LIBRARY_TYPE_PREFIX)?;
-    let (dependency_key, public_name) = remainder.split_once("::")?;
-    (!dependency_key.is_empty() && !public_name.is_empty()).then_some((dependency_key, public_name))
-}
 
 /// Declaration context that determines how `yield` expressions are interpreted.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -899,6 +816,8 @@ pub struct TypeChecker {
     /// The graph is immutable after declaration collection. Caching its transitive view-type result prevents every
     /// callable, field and constructor from recursively rescanning the same cyclic declaration closure.
     view_type_cache: RefCell<ownership_contracts::borrow_layouts::BorrowLayoutCache>,
+    /// Answers about value types, kept while one body's ownership graph is built and absent at any other time.
+    graph_type_answers: RefCell<Option<ownership_contracts::type_answers::TypeAnswers>>,
     /// Mutation witness for the current nominal module's declaration binding context.
     borrow_layout_source_revision: InventoryRevision,
     /// Current source-order boundary for borrowed declaration/environment readers.
@@ -966,11 +885,13 @@ pub struct TypeChecker {
     /// Nominal bindings captured in a source declaration's own scope before its signature enters a consumer.
     /// Contextual empty values use these bindings rather than the caller's same-spelled declarations. A declaration
     /// and its members share one immutable snapshot instead of retaining a full map for every member.
-    declaration_nominal_scopes: HashMap<CanonicalSymbolId, Arc<std::collections::BTreeMap<String, CanonicalSymbolId>>>,
+    declaration_nominal_scopes: HashMap<CanonicalSymbolId, Arc<nominal_names::DeclarationScope>>,
     /// Carrier contributions of retained declaration scopes, indexed once per immutable scope admission. The owning
     /// scopes are append-only, so this inventory contains one spelling per retained canonical nominal, not
     /// generations.
     retained_nominal_carriers: std::collections::BTreeMap<CanonicalSymbolId, String>,
+    /// The current module's nominal scope, brought up to date by each import with the names that changed.
+    nominal_scope_index: nominal_scope_index::NominalScopeIndex,
     /// Private value-composition snapshot after declaration collection; lexical alias shadows invalidate it.
     checking_nominal_scope: RefCell<Option<CheckingNominalScope>>,
     /// Original callable signatures before receiver or trait arguments replace their declaration-owned binders.
@@ -1060,6 +981,8 @@ pub struct TypeChecker {
     /// that names another declaration.
     pub(in crate::typechecker) pub_library_declaration_scopes:
         HashMap<String, HashMap<Vec<String>, HashMap<String, String>>>,
+    /// The compiled libraries whose declarations a member lookup needn't register again.
+    pub(in crate::typechecker) registered_libraries: collect::declaration_scopes::RegisteredLibraries,
     /// Whether a manual [`Self::import_module`] call prepared dependency-only semantics for the next program check.
     dependency_semantics_pending: bool,
     /// Header-only ownership facts from imported source modules. Replayed into a fresh program check separately
@@ -1124,6 +1047,8 @@ pub struct TypeChecker {
     native_queries: NativeQueryState,
     /// Checked Rust import rows and successful ABI witnesses for this module's publication boundaries.
     rust_public_path_inventory: RefCell<nominal_scope::RustPublicPathInventory>,
+    /// Which type declares each field and enum variant, for the dependencies that a record names.
+    member_owners: RefCell<member_owners::MemberOwners>,
 }
 
 /// Hash-key requirements retained from collection through checked signature publication.

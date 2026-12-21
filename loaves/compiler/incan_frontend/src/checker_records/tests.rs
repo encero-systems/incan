@@ -21,6 +21,7 @@ use crate::typechecker::TypeChecker;
 
 mod call_artifacts;
 mod graph_bodies;
+mod recorded_bodies;
 
 #[test]
 fn scalar_scope_requires_checked_types_and_a_closed_return() -> Result<(), Box<dyn std::error::Error>> {
@@ -66,12 +67,14 @@ fn program(source: &str) -> Result<crate::ast::Program, Box<dyn std::error::Erro
 
 /// Build one checked provider artifact so the consumer reads a real package declaration identity.
 fn provider_index(source: &str) -> Result<(Arc<LoafIndex>, tempfile::TempDir), Box<dyn std::error::Error>> {
-    let (loaves, directory, _) = provider_index_with_identities(source)?;
+    let (loaves, directory, _) = installed_provider("provider", source)?;
     Ok((loaves, directory))
 }
 
-/// Publish the provider's checked declarations and install record so consumers can resolve canonical trait layouts.
-fn provider_index_with_identities(
+/// Publish the checked declarations and install record of `package`, which consumers import as `pub::provider`, so
+/// they can resolve canonical trait layouts.
+fn installed_provider(
+    package: &str,
     source: &str,
 ) -> Result<
     (
@@ -81,7 +84,6 @@ fn provider_index_with_identities(
     ),
     Box<dyn std::error::Error>,
 > {
-    let package = "provider";
     let provider = program(source)?;
     let module_path = vec!["lib".into()];
     let mut checker = TypeChecker::new();
@@ -116,10 +118,12 @@ fn provider_index_with_identities(
     let install = manifest.prepare_install_record(&record, false)?;
     let header = manifest.publication_header()?;
     let directory = tempfile::tempdir()?;
-    let path = directory.path().join("provider.incnlib");
+    let path = directory
+        .path()
+        .join(format!("{}.incnlib", incan_loaf_names::artifact_stem(package)));
     manifest.write_test_loaf_facts(&path.with_extension("incnfacts"), &header, Some(install))?;
     std::fs::write(path, header)?;
-    let loaves = LoafIndex::deferred([(package.into(), package.into(), directory.path().to_path_buf(), false)])?;
+    let loaves = LoafIndex::deferred([("provider".into(), package.into(), directory.path().to_path_buf(), false)])?;
     Ok((Arc::new(loaves), directory, identities))
 }
 
@@ -127,7 +131,7 @@ fn provider_index_with_identities(
 #[test]
 fn program_owner_publishes_exact_package_declaration_read() -> Result<(), Box<dyn std::error::Error>> {
     let (loaves, _directory, provider_identities) =
-        provider_index_with_identities("pub def value() -> int:\n    return 41\n")?;
+        installed_provider("provider", "pub def value() -> int:\n    return 41\n")?;
     let source = "from pub::provider import value\n\ndef main() -> int:\n    return value()\n";
     let consumer = program(source)?;
     let mut checker = TypeChecker::new();

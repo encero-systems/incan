@@ -53,10 +53,12 @@ mod legacy;
 mod param_bodies_and_views;
 #[cfg(test)]
 mod record_projection;
+mod recorded;
 
 pub(in crate::typechecker) use super::flow::{MutationEffects, MutationForward as MutParamForward};
 use crate::typechecker::helpers::collection_type_id;
 use crate::typechecker::receiver_change::ReceiverChange;
+pub(in crate::typechecker) use recorded::{MarkedCallees, MarkedParameters, RecordedMutation, marked_parameters};
 
 /// Exact callee/parameter projections selected by one caller's recorded pending arguments.
 pub(in crate::typechecker) type MutationEffectReads = HashMap<(CanonicalSymbolId, String), Option<bool>>;
@@ -73,8 +75,8 @@ pub(crate) struct DeclaredParamSlot {
 }
 
 /// How one argument for a caller-visible `mut` parameter relates to the caller's own storage.
-#[derive(Debug, Clone)]
-enum ArgumentPlace {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::typechecker) enum ArgumentPlace {
     /// A literal, a call result or another value only the callee will hold.
     Temporary,
     /// A place the caller may change: a `mut` binding or parameter, `self` in a `mut self` method, or a field of one.
@@ -99,26 +101,26 @@ pub(crate) enum MutArgumentCallee<'a> {
 }
 
 /// One argument recorded at a call, resolved once every body of the module has been checked.
-#[derive(Debug, Clone)]
-struct PendingMutArgument {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::typechecker) struct PendingMutArgument {
     /// Legacy argument traversal order, independent of producer completion.
-    order: usize,
+    pub(in crate::typechecker) order: usize,
     /// The callee's declaration identity, when the call resolved to one; `None` for a callable known only by its type.
-    callee: Option<CanonicalSymbolId>,
+    pub(in crate::typechecker) callee: Option<CanonicalSymbolId>,
     /// The callee's name as the refusal names it.
-    callee_name: String,
-    param: String,
+    pub(in crate::typechecker) callee_name: String,
+    pub(in crate::typechecker) param: String,
     /// The parameter's 1-based position, which names it when its callable type gives it no name.
-    position: usize,
-    place: ArgumentPlace,
+    pub(in crate::typechecker) position: usize,
+    pub(in crate::typechecker) place: ArgumentPlace,
     /// The argument's type, spelled for the refusal, when a value of it cannot be copied (a `Generator`, a type
     /// holding one); decided at the call, where the caller's type parameters are in scope.
-    uncopyable_type: Option<String>,
+    pub(in crate::typechecker) uncopyable_type: Option<String>,
     /// Whether a public native field is still reached through a shared native owner and cannot grant exclusive access.
-    shared_native_field: bool,
-    span: Span,
+    pub(in crate::typechecker) shared_native_field: bool,
+    pub(in crate::typechecker) span: Span,
     /// The declaration span of the local the call went through (`f(items)` after `f = extend`), when it did.
-    through_local: Option<Span>,
+    pub(in crate::typechecker) through_local: Option<Span>,
 }
 
 /// What a binding is a view into, and how the view was bound.
@@ -282,19 +284,6 @@ pub(in crate::typechecker) struct MutationSource {
     pub(in crate::typechecker) changed: HashMap<CanonicalSymbolId, HashSet<String>>,
     pub(in crate::typechecker) forwards: Vec<MutParamForward>,
     pub(in crate::typechecker) reassigned_locals: HashSet<Span>,
-}
-
-/// Deterministically ordered, completed mutation facts accepted by the checker record adapter.
-/// Empty changed-parameter sets remain explicit owner entries. Canonical owners and source spans still belong to
-/// this check; the record adapter must bind them to stable identities and anchors before persistence.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(in crate::typechecker) struct RecordedMutation {
-    /// Source bodies whose mutation effects are known, including bodies that change no parameter.
-    pub(in crate::typechecker) bodies: BTreeSet<CanonicalSymbolId>,
-    /// Exact direct changed-parameter sets; an owner with an empty set is not omitted.
-    pub(in crate::typechecker) changed: BTreeMap<CanonicalSymbolId, BTreeSet<String>>,
-    /// Exact reassigned binding spans, retaining any generated-source expansion identity.
-    pub(in crate::typechecker) reassigned: BTreeSet<Span>,
 }
 
 /// Return the caller-facing parameters of a function or its stored callable view.
@@ -602,6 +591,15 @@ impl TypeChecker {
 }
 
 impl MutationFacts {
+    /// Exchange the local bindings that hold a callable. Such a local resolves the calls of its own frame only, so each
+    /// body starts without any and gives its enclosing body's back.
+    pub(in crate::typechecker) fn replace_function_values(
+        &mut self,
+        values: HashMap<Span, CanonicalSymbolId>,
+    ) -> HashMap<Span, CanonicalSymbolId> {
+        std::mem::replace(&mut self.function_values, values)
+    }
+
     /// Return whether the active callable contributes caller-visible mutation facts or argument obligations.
     /// Ordinary bodies with none of these facts do not activate ownership-graph construction.
     pub(in crate::typechecker) fn activates_graph(&self, owner: &CanonicalSymbolId) -> bool {
@@ -780,47 +778,6 @@ impl MutationLocal {
 }
 
 impl MutationLocal {
-    /// Rebuild transient callable graph projections from the authenticated mutation record.
-    ///
-    /// Forwarding edges and pending arguments make a body unrecordable, so every restorable projection is complete:
-    /// known bodies, direct changes and callable-local invalidations. Existing explicit-flow graphs remain the one
-    /// graph for their callable; other owners receive a minimal canonical graph.
-    pub(in crate::typechecker) fn restore_flow_graphs(
-        &self,
-        protocols: &mut crate::typechecker::type_info::ProtocolArtifacts,
-    ) {
-        let mut owners = self
-            .source
-            .bodies_checked
-            .iter()
-            .chain(self.source.changed.keys())
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        if !self.source.reassigned_locals.is_empty() {
-            owners.extend(protocols.explicit_input_flow.keys().cloned());
-        }
-        for owner in owners {
-            let mutation = super::flow::MutationBody {
-                known: self.source.bodies_checked.contains(&owner),
-                changed: self.source.changed.get(&owner).cloned().unwrap_or_default(),
-                forwards: Vec::new(),
-                reassigned_locals: self.source.reassigned_locals.clone(),
-            };
-            let existing = protocols.explicit_input_flow.get_mut(&owner);
-            match existing {
-                Some(super::InputFlow::Checked { graph, .. } | super::InputFlow::Invalid { graph, .. }) => {
-                    graph.mutation = mutation;
-                }
-                Some(super::InputFlow::Unavailable(_)) | None => {
-                    protocols.mutation_flows.insert(
-                        owner.clone(),
-                        super::flow::Graph::mutation_only(owner.clone(), owner.declaration_span, mutation),
-                    );
-                }
-            }
-        }
-    }
-
     /// Remove finalized argument obligations while retaining all local effect, forwarding and reassignment evidence.
     pub(in crate::typechecker) fn clear_pending_arguments(&mut self) {
         self.pending.clear();
@@ -831,25 +788,39 @@ impl MutationLocal {
     /// Retain only effect projections that can change this caller's refusal. Reassigned and unknown callees remain
     /// conservative and do not subscribe to a known body's more permissive effect projection.
     pub(in crate::typechecker) fn effect_reads(&self, effects: &MutationEffects) -> MutationEffectReads {
-        self.pending
-            .iter()
-            .filter_map(|argument| {
-                if matches!(argument.place, ArgumentPlace::Temporary | ArgumentPlace::Mutable { .. })
-                    || argument
-                        .through_local
-                        .is_some_and(|local| effects.reassigned_locals.contains(&local))
-                {
-                    return None;
-                }
-                let callee = argument.callee.as_ref()?;
-                let key = (callee.clone(), argument.param.clone());
+        self.subscribed_effects(&effects.reassigned_locals)
+            .map(|(callee, param)| {
+                let key = (callee.clone(), param.to_owned());
                 let value = effects
                     .bodies_checked
                     .contains(callee)
                     .then(|| effects.changed.contains(&key));
-                Some((key, value))
+                (key, value)
             })
             .collect()
+    }
+
+    /// The effect projections an accepted body read: every callee it subscribed to is known not to change the
+    /// parameter, because any other answer refuses the argument. Only this body can reassign its own locals.
+    pub(in crate::typechecker) fn accepted_effect_reads(&self) -> MutationEffectReads {
+        self.subscribed_effects(&self.source.reassigned_locals)
+            .map(|(callee, param)| ((callee.clone(), param.to_owned()), Some(false)))
+            .collect()
+    }
+
+    /// The callee parameters whose effect can still refuse one of this caller's arguments.
+    fn subscribed_effects<'a>(
+        &'a self,
+        reassigned: &'a HashSet<Span>,
+    ) -> impl Iterator<Item = (&'a CanonicalSymbolId, &'a str)> {
+        self.pending.iter().filter_map(|argument| {
+            if matches!(argument.place, ArgumentPlace::Temporary | ArgumentPlace::Mutable { .. })
+                || argument.through_local.is_some_and(|local| reassigned.contains(&local))
+            {
+                return None;
+            }
+            Some((argument.callee.as_ref()?, argument.param.as_str()))
+        })
     }
 }
 
@@ -886,59 +857,6 @@ impl MutationLocal {
         Self {
             source: MutationSource {
                 bodies_checked: bodies.into_iter().collect(),
-                ..MutationSource::default()
-            },
-            ..Self::default()
-        }
-    }
-}
-
-impl MutationLocal {
-    /// Project completed facts only when every capability absent from the record shape is empty. Forwarding edges,
-    /// callable bindings, loop views, pending decisions and an active frame are refused rather than silently lost.
-    /// Ordered collections remove hash iteration order without flattening empty changed-owner entries.
-    pub(in crate::typechecker) fn record_projection(&self) -> Option<RecordedMutation> {
-        let Self {
-            source,
-            function_values,
-            loop_variables,
-            pending,
-            current,
-        } = self;
-        if !source.forwards.is_empty()
-            || !function_values.is_empty()
-            || !loop_variables.is_empty()
-            || !pending.is_empty()
-            || current.is_some()
-        {
-            tracing::debug!(target: "incan::invocation", forwards = source.forwards.len(),
-                function_values = function_values.len(), loop_variables = loop_variables.len(),
-                pending = pending.len(), current = current.is_some(), "mutation facts outside the record shape");
-            return None;
-        }
-        Some(RecordedMutation {
-            bodies: source.bodies_checked.iter().cloned().collect(),
-            changed: source
-                .changed
-                .iter()
-                .map(|(owner, parameters)| (owner.clone(), parameters.iter().cloned().collect()))
-                .collect(),
-            reassigned: source.reassigned_locals.iter().copied().collect(),
-        })
-    }
-
-    /// Restore all completed facts after the record adapter has rebound their identities and source anchors.
-    /// Unsupported capabilities are empty because the projection admits none, not because restoration drops them.
-    pub(in crate::typechecker) fn from_record_projection(record: RecordedMutation) -> Self {
-        Self {
-            source: MutationSource {
-                bodies_checked: record.bodies.into_iter().collect(),
-                changed: record
-                    .changed
-                    .into_iter()
-                    .map(|(owner, parameters)| (owner, parameters.into_iter().collect()))
-                    .collect(),
-                reassigned_locals: record.reassigned.into_iter().collect(),
                 ..MutationSource::default()
             },
             ..Self::default()

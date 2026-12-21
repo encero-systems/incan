@@ -26,7 +26,7 @@ use crate::list_methods::materialized_receiver;
 use crate::list_values::{element_read, list_borrow, value_operand};
 use crate::lists::{is_list, is_mutable_list_reference, is_owned_list};
 use crate::model_construction::lower_string_field_assignment;
-use crate::model_values::{debug_model_operand, display_model_place};
+use crate::model_values::{debug_model, debug_model_operand, display_model_place};
 use crate::numerics::{has_sized_numeric, numeric_carrier};
 use crate::option_tests::is_union_carrier;
 use crate::options::format_carrier;
@@ -106,10 +106,11 @@ fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan
                 return format_borrowed_storage(builder, place, &ty, true, span);
             }
         } else if read.place.global().is_none() {
-            let place = scalar_place(builder, &read.place, span)?;
+            let source = scalar_place(builder, &read.place, span)?;
+            let place = lent_nominal(builder, source, span)?;
             let ty = place_type(&builder.locals, &place);
             match ty {
-                PlanType::Model(..) => return debug_model_operand(builder, value, span),
+                PlanType::Model(..) => return debug_model(builder, place, span),
                 PlanType::Enum(owner, _) => return debug_enum_operand(builder, place, owner, span),
                 PlanType::ValidationError | PlanType::ValidationErrorRef => {
                     let reference = validation_error_reference(builder, place, span)?;
@@ -152,6 +153,17 @@ fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan
         return debug_plan_operand(builder, operand, span);
     }
     Err("unsupported Body IR nonmodel FormatStyle.Debug".into())
+}
+
+/// The model or enum behind a shared reference, such as a lent loop item, so it formats as its owner does. Any other
+/// place is returned as it is.
+fn lent_nominal(builder: &Builder, place: Place, span: &SourceSpan) -> Result<Place, String> {
+    let ty = place_type(&builder.locals, &place);
+    if !matches!(ty, PlanType::ModelRef(..) | PlanType::EnumRef(..)) {
+        return Ok(place);
+    }
+    let (referent, _) = reference_contract(&ty)?;
+    dereferenced_place(&place, referent, span)
 }
 
 /// Keep an open parameter in its original storage while native formatting borrows it.
@@ -245,6 +257,10 @@ fn display_value_operand(
             return display_plan_value(builder, item, span, type_parameter);
         }
         let place = scalar_place(builder, &read.place, span)?;
+        let lent = lent_nominal(builder, place.clone(), span)?;
+        if lent != place {
+            return display_observed_value(builder, lent, type_parameter, span);
+        }
         let ty = place_type(&builder.locals, &place);
         if open_parameter(&ty) {
             return format_borrowed_storage(builder, place, &ty, false, span);

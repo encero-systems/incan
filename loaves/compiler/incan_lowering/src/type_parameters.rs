@@ -420,23 +420,9 @@ fn lends_instantiated_input(formal: &IncanType, concrete: &IncanType) -> bool {
 /// that closes it.
 pub(crate) fn settle_inferred_loans(template: &[LocalDecl], closed: &mut [LocalDecl]) {
     for (formal, local) in template.iter().zip(closed) {
-        if local.inferred_loan
-            && matches!(formal.ty, IncanType::TypeVar(_))
-            && local.ty.lends_as_type_argument()
-            && !is_rust_item(&local.ty)
-        {
+        if local.inferred_loan && matches!(formal.ty, IncanType::TypeVar(_)) && local.ty.lends_in_place() {
             local.ty = IncanType::Ref(Box::new(local.ty.clone()));
         }
-    }
-}
-
-/// Whether a checked type is a Rust item, plain or instantiated.
-fn is_rust_item(ty: &IncanType) -> bool {
-    match ty {
-        IncanType::Named(path) | IncanType::Generic { base: path, .. } => {
-            incan_semantics_core::body_ir::rust_item_identity(path).is_some()
-        }
-        _ => false,
     }
 }
 

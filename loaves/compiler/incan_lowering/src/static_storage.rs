@@ -10,16 +10,16 @@ use incan_semantics_core::body_ir::{
     Operand as SourceOperand, OwnershipFact, Place as SourcePlace, PlaceElem, Rvalue, StaticDeclaration,
     StaticInitializer,
 };
-use incan_semantics_core::{IncanType, SemanticSourceTargetKind};
+use incan_semantics_core::{IncanInputAccess, IncanType, SemanticSourceTargetKind};
 
 use crate::assignments::lower_local_assignment;
+use crate::call_arguments::call_argument_operand;
 use crate::carrier_operands::element_operand;
 use crate::checked_values::{line_starts, scalar_operand, target_read};
 use crate::closure_lifting::synthesize;
 use crate::closures::callable_copy_type;
 use crate::collections::{
-    begin_collection, collection_arguments, collection_declaration, collection_reference, finish_collection,
-    insert_collection, is_collection, is_owned_collection, owned_runtime_operand,
+    begin_collection, collection_arguments, finish_collection, insert_collection, is_collection, is_owned_collection,
 };
 use crate::computed_statics::{
     ModuleInitializer, guarded_static_call, has_native_static_cell, initialize_module_statics, is_computed_static,
@@ -34,9 +34,10 @@ use crate::frame_instances::{FunctionNames, append_synthesized, function_names, 
 use crate::frozen_plan::frozen_observation_type;
 use crate::function_frames::{FrameSelection, lower_function};
 use crate::hashed_collections::dictionary_value_read;
+use crate::hashed_lookups::{HashedLookup, KeyProbe};
 use crate::layout_types::{mutable_receiver_type, native_source_type, shared_receiver_type};
 use crate::list_methods::set_list_element;
-use crate::list_values::{list_assignment, list_base_place, list_index_operand, projected_element_read, value_operand};
+use crate::list_values::{list_assignment, list_base_place, list_index_operand, projected_element_read};
 use crate::lists::list_element;
 use crate::lowering::Inventories;
 use crate::matches::read_generic_decorator;
@@ -500,10 +501,7 @@ fn read_guarded_dictionary_entry(
         let owner_module = static_owner(&builder.program.statics[slot]);
         initialize_module_statics(builder, &owner_module, span)?;
     }
-    let key = value_operand(builder, index, span)?;
-    let Some(admitted) = owned_runtime_operand(builder, key, key_type, span)? else {
-        return Err("unsupported Body IR collection runtime argument coercion".into());
-    };
+    let key = call_argument_operand(builder, index, key_type, span, false, IncanInputAccess::Inferred)?;
     let name = crate::static_guards::GuardedReadSignature::dictionary_entry_name(
         &builder.name,
         &static_binding_suffix(&builder.program.statics[slot], &builder.program.decorated_bindings),
@@ -525,7 +523,7 @@ fn read_guarded_dictionary_entry(
     }
     let output = temporary(builder, result.clone(), span);
     let callee = guarded_static_call(builder, slot, name, false)?;
-    terminate_call(builder, callee, vec![admitted, formatter_operand], output.clone(), span);
+    terminate_call(builder, callee, vec![key, formatter_operand], output.clone(), span);
     // The cloned value is a new owner, as the value a snapshot's lookup clones is.
     let entry = &result;
     if *entry == PlanType::String || is_owned_collection(entry) || is_nominal_type(entry) {
@@ -534,7 +532,8 @@ fn read_guarded_dictionary_entry(
     Ok(Some(output))
 }
 
-/// Declare the existing copy-under-guard ABI for a dictionary whose key the runtime can observe.
+/// Declare the copy-under-guard ABI for a dictionary whose key the runtime can observe. The accessor's frame forwards
+/// the key, which only the lookup reads, as a reference.
 pub(crate) fn guarded_entry_declaration(
     owner: &PlanType,
     span: &SourceSpan,
@@ -543,17 +542,12 @@ pub(crate) fn guarded_entry_declaration(
         return Ok(None);
     }
     let types = collection_arguments(owner);
-    let [key, value] = types.as_slice() else {
+    let [key, _] = types.as_slice() else {
         return Ok(None);
     };
-    collection_declaration(
-        owner,
-        "get",
-        vec![collection_reference(owner, false), key.clone()],
-        value.clone(),
-        span,
-    )
-    .map(Some)
+    HashedLookup::EntryCopy
+        .declare(owner, &KeyProbe::stored(key)?, None, span)
+        .map(Some)
 }
 
 /// Look one key up in the borrowed dictionary while the enclosing StaticMethod accessor keeps its guard alive.
@@ -565,7 +559,7 @@ fn static_entry_reader(reader: StaticReader, key: &PlanType, formatter: &PlanTyp
         },
         vec![
             read_place(plan_place(1, span), false, span),
-            read_place(plan_place(2, span), snapshot_owns(key), span),
+            read_place(plan_place(2, span), false, span),
             read_place(plan_place(3, span), false, span),
         ],
         plan_place(0, span),

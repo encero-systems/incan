@@ -168,7 +168,17 @@ impl TypeChecker {
             return DeriveSupport::Unknown;
         }
         if derive == DeriveId::Clone {
-            return match paths.iter().find_map(|path| self.native_trait_evidence(ty, path)) {
+            // The paths are spellings of one trait. A spelling without a trait record knows only the type's own
+            // implementations, and a recorded spelling considers those too, so it answers for both.
+            let recorded = |path: &&&str| {
+                let record = self.rust_item_metadata_for_path(path);
+                record.is_some_and(|record| matches!(record.kind, RustItemKind::Trait(_)))
+            };
+            let mut spellings = paths.iter().filter(recorded).copied().collect::<Vec<_>>();
+            if spellings.is_empty() {
+                spellings.extend(paths);
+            }
+            return match spellings.iter().find_map(|path| self.native_trait_evidence(ty, path)) {
                 Some(true) => DeriveSupport::Supported,
                 Some(false) => DeriveSupport::Missing(ty.clone()),
                 None => DeriveSupport::Unknown,
@@ -774,5 +784,122 @@ impl TypeChecker {
             surface_types::from_str(name)
                 .filter(|_| matches!(self.lookup_type_info(name), None | Some(TypeInfo::Builtin)))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use incan_lang::interop::metadata::RustImplPredicateEvidence;
+    use incan_lang::interop::{
+        RustImplTemplate, RustItemMetadata, RustTraitBound, RustTraitInfo, RustTypeInfo, RustVisibility,
+    };
+
+    use super::{DeriveId, DeriveSupport, ResolvedType, RustItemKind, TypeChecker};
+    use crate::loaf_index::LoafIndex;
+    use crate::rust_abi_cache::{RustAbiCache, encode_rust_abi_cache};
+
+    /// How many types the deepest nested type holds one inside the other.
+    const DEPTH: usize = 40;
+
+    /// Checked Rust facts where `demo::Handle` and `others` more types implement Clone, and `demo::Open` doesn't.
+    /// `demo::Nested1` and up implement it when the type one level down does, which each of them requires twice.
+    fn clone_facts(others: usize) -> Result<Arc<LoafIndex>, Box<dyn std::error::Error>> {
+        let clone = "std::clone::Clone";
+        let nested = |level: usize| format!("demo::Nested{level}");
+        let implementations = (0..others)
+            .map(|index| (format!("demo::Other{index}"), None))
+            .chain([("demo::Handle".to_owned(), None), (nested(0), None)])
+            .chain((1..=DEPTH).map(|level| (nested(level), Some(nested(level - 1)))))
+            .map(|(self_type, held)| {
+                let bound = held.map(|self_type| RustTraitBound {
+                    self_type,
+                    path: clone.into(),
+                    type_arguments: Vec::new(),
+                    associated_type_bindings: Vec::new(),
+                });
+                RustImplTemplate {
+                    definition: None,
+                    predicate_evidence: Some(RustImplPredicateEvidence {
+                        static_types: Vec::new(),
+                        native_predicates: Vec::new(),
+                        native_reference: None,
+                        self_regions: None,
+                        complete: true,
+                    }),
+                    path: clone.into(),
+                    mutable_reference: false,
+                    self_type,
+                    type_params: Vec::new(),
+                    const_params: Vec::new(),
+                    type_arguments: Vec::new(),
+                    bounds: [bound.clone(), bound].into_iter().flatten().collect(),
+                    associated_type_bindings: Vec::new(),
+                }
+                .into()
+            })
+            .collect();
+        let relation = RustItemKind::Trait(RustTraitInfo {
+            implementation_templates_complete: false,
+            is_auto_trait: None,
+            compiler_provided: false,
+            is_in_prelude: true,
+            type_params: Vec::new(),
+            bounds: Vec::new(),
+            items: Vec::new(),
+            implementations,
+            derive_macro: None,
+        });
+        let nominals = ["demo::Handle".to_owned(), "demo::Open".to_owned()]
+            .into_iter()
+            .chain((0..=DEPTH).map(nested))
+            .map(|path| (path, RustItemKind::Type(RustTypeInfo::default())));
+        let items = nominals
+            .chain([(clone.to_owned(), relation)])
+            .map(|(path, kind)| {
+                let item = RustItemMetadata {
+                    canonical_path: path.clone(),
+                    definition_path: None,
+                    visibility: RustVisibility::Public,
+                    kind,
+                };
+                (path, item)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut loaves = LoafIndex::default();
+        loaves.add_rust_abi_cache(Arc::new(RustAbiCache::decode_owned(encode_rust_abi_cache(&items)?)?));
+        Ok(Arc::new(loaves))
+    }
+
+    /// A proof reads the type's own Clone implementation, however many other types implement Clone. Only a type
+    /// without a proof is compared with every implementation, because any of them could be the one it needs. A nested
+    /// type's proof settles each type it holds once, or its 40 levels would take 2^40 steps.
+    #[test]
+    fn a_native_clone_proof_reads_only_the_types_own_implementation() -> Result<(), Box<dyn std::error::Error>> {
+        let mut proved = Vec::new();
+        for others in [10, 20] {
+            let loaves = clone_facts(others)?;
+            let ask = |name: &str| {
+                let mut checker = TypeChecker::new();
+                checker.set_loaves(Arc::clone(&loaves));
+                let support = checker.native_derive_support(&ResolvedType::RustPath(name.into()), DeriveId::Clone);
+                let mut reads = Vec::new();
+                checker.native_queries.rust_record_reads.borrow().project(&mut reads);
+                (support, reads)
+            };
+            let (support, reads) = ask("demo::Handle");
+            assert_eq!(support, DeriveSupport::Supported);
+            assert!(reads.len() <= 2, "{reads:?}");
+            let (support, nested_reads) = ask(&format!("demo::Nested{DEPTH}"));
+            assert_eq!(support, DeriveSupport::Supported);
+            proved.push((reads, nested_reads));
+            let (support, reads) = ask("demo::Open");
+            assert_eq!(support, DeriveSupport::Unknown);
+            assert!(reads.len() > others, "{reads:?}");
+        }
+        assert_eq!(proved[0], proved[1]);
+        Ok(())
     }
 }

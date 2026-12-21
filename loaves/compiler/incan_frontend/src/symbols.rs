@@ -7,7 +7,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use crate::ast::{ParamKind, Receiver, Span, Type, TypeConstraintKey};
-use crate::nominal_inventory::InventoryRevision;
+use crate::nominal_inventory::{ChangedNames, InventoryRevision};
 use incan_lang::interop::RustItemMetadata;
 use incan_lang::lang::builtins::{self, BuiltinFnId};
 use incan_lang::lang::conventions;
@@ -35,6 +35,7 @@ mod lookup;
 mod record_identities;
 mod resolved_types;
 mod symbol_kinds;
+pub(crate) use lookup::names_nominal;
 pub(crate) use symbol_kinds::render_callable_parameters;
 mod table_setup;
 mod type_infos;
@@ -57,7 +58,7 @@ pub use type_infos::{
     field_surface_type_name, made_private_from_decorators, members_are_type_private,
 };
 pub(crate) use type_resolution::{
-    is_callable_view_annotation, render_rust_arg_with_nominal_names, render_rust_signature_argument,
+    is_callable_view_annotation, render_rust_arg_with_nominal_names, render_rust_signature_argument, rust_generic_base,
     source_nominal_argument,
 };
 pub use type_resolution::{render_resolved_type_as_rust_arg, resolve_type, resolve_type_with_rust_arg_renderer};
@@ -343,6 +344,8 @@ pub(crate) struct PreparedScope(usize);
 pub struct SymbolTable {
     /// Mutation witness for module types and their lexical shadows, independent of ordinary local values.
     nominal_revision: InventoryRevision,
+    /// The module-level names bound differently since the nominal scope last read this table.
+    changed_nominal_bindings: ChangedNames,
     /// Module type spellings whose shadowing can change a nominal or alias contribution.
     nominal_binding_names: HashSet<String>,
     symbols: Vec<Symbol>,

@@ -1,15 +1,19 @@
+//! Loans for the text and nominal arguments a caller prepares for a call that only reads them.
+
 use std::sync::Arc;
 
+use super::place_reads::stored_part;
 use super::{
     Candidate, FieldTypes, HashMap, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures, argument_type,
-    argument_uses, bir, call_argument_slot, call_input, temporary_is_read_only, walk, walk_mut,
+    argument_uses, bir, call_argument_slot, call_input, lend_temporaries, read_only_callee, temporary_is_read_only,
+    walk,
 };
 use crate::typechecker::TypeCheckInfo;
 
 /// Retain a compiler-created text or nominal argument as a reference when its source and complete use are
-/// observations. This closes the representation gap between an inferred-shared callee and the expression temporary
-/// prepared by its caller, which otherwise copies a read that is not the last, without granting user bindings implicit
-/// aliasing.
+/// observations. This closes the representation gap between a callee that only reads its argument, an inferred-shared
+/// one or a builtin text operation, and the expression temporary prepared by its caller, which otherwise copies a read
+/// that is not the last, without granting user bindings implicit aliasing.
 pub(super) fn retain_shared_call_temporaries(
     body: &mut bir::Body,
     signatures: &Signatures,
@@ -23,8 +27,8 @@ pub(super) fn retain_shared_call_temporaries(
         .filter(|parameter| parameter.input_access.is_shared())
         .map(|parameter| parameter.local)
         .collect::<Vec<_>>();
-    let mut retained = Vec::new();
-    for (local, call_count) in shared_call_counts(&body.block.stmts, &body.locals, signatures, field_types, candidates)
+    let mut retained = HashSet::new();
+    for (local, call_count) in reading_call_counts(&body.block.stmts, &body.locals, signatures, field_types, candidates)
     {
         if call_count != 1 {
             continue;
@@ -40,34 +44,20 @@ pub(super) fn retain_shared_call_temporaries(
             signatures,
             field_types,
             candidates,
+            closures: &HashSet::new(),
             local,
             cursor: false,
             derived: true,
         };
-        if temporary_is_read_only(&body.block.stmts, &context, false)
+        if temporary_is_read_only(&body.block.stmts, &context)
             && has_retainable_initializer(&body.block.stmts, &context, &shared_parameters, facts)
         {
-            retained.push(local);
+            retained.insert(local);
         }
     }
-    for local in &retained {
-        if let Some(declaration) = body.locals.get_mut(local.index()) {
-            declaration.ty = IncanType::Ref(Box::new(declaration.ty.clone()));
-        }
+    if !retained.is_empty() {
+        lend_temporaries(&mut Arc::make_mut(&mut body.block).stmts, &mut body.locals, &retained);
     }
-    walk_mut(&mut Arc::make_mut(&mut body.block).stmts, &mut |statement| {
-        let bir::StatementKind::Assign {
-            place,
-            rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),
-        } = &mut statement.kind
-        else {
-            return;
-        };
-        if place.local_id().is_some_and(|local| retained.contains(&local)) {
-            read.fact = bir::OwnershipFact::Borrow;
-            read.last_use = false;
-        }
-    });
 }
 
 /// Text and named nominals have a reference carrier that lowering lends exactly to an inferred-shared input.
@@ -75,12 +65,13 @@ fn lendable_carrier(ty: &IncanType) -> bool {
     matches!(ty, IncanType::Primitive(IncanPrimitiveType::Str) | IncanType::Named(_))
 }
 
-/// Require the temporary's owned value to come from storage that lowering can lend directly. Index, slice and
-/// narrowed-payload reads materialize values rather than stable places, so their temporary must stay owned even when
-/// its only subsequent use is a shared call. A nominal temporary is retained only from a copy of its source: one that
-/// took the source by a move owns it and must still drop it. A move out of an inferred-shared parameter transfers
-/// nothing, so it does not end the loan. Later argument evaluation may transfer the backing storage through an
-/// aggregate construction or an owning call, before the call that consumes the temporary.
+/// Require the temporary's owned value to come from storage that lowering can lend directly: a field path, which can
+/// pass through the stored elements of a list or a dictionary. Slice and narrowed-payload reads materialize values
+/// rather than stable places, so their temporary must stay owned even when its only subsequent use is a shared call. A
+/// nominal temporary is retained only from a copy of its source: one that took the source by a move owns it and must
+/// still drop it. A move out of an inferred-shared parameter transfers nothing, so it does not end the loan. Later
+/// argument evaluation may transfer the backing storage through an aggregate construction or an owning call, before the
+/// call that consumes the temporary.
 fn has_retainable_initializer(
     statements: &[bir::Statement],
     context: &ReadContext<'_>,
@@ -105,12 +96,7 @@ fn has_retainable_initializer(
             && place.projection.is_empty()
         {
             initializers += 1;
-            retainable &= (text || read.fact == bir::OwnershipFact::Clone)
-                && read
-                    .place
-                    .projection
-                    .iter()
-                    .all(|step| matches!(step, bir::PlaceElem::Field { .. }));
+            retainable &= (text || read.fact == bir::OwnershipFact::Clone) && stored_part(&read.place, context);
             source = Some(read.place.clone());
             live = true;
             return;
@@ -140,7 +126,7 @@ fn has_retainable_initializer(
             return;
         }
         if let Some(source) = &source {
-            retainable &= !transfers_backing(&statement.kind, source, context, shared_parameters);
+            retainable &= !changes_backing(&statement.kind, source, context, shared_parameters);
         }
     });
     let stable_source = source
@@ -151,9 +137,10 @@ fn has_retainable_initializer(
     retainable && consumed && initializers == 1 && stable_source
 }
 
-/// Detect a transfer during evaluation of a later argument. A call transfers only through a selected owning slot;
-/// an already shared parameter retains its referent even when the provisional operand says Move.
-fn transfers_backing(
+/// Detect a transfer or a write of the backing storage during evaluation of a later argument. A call transfers only
+/// through a selected owning slot; an already shared parameter retains its referent even when the provisional operand
+/// says Move.
+fn changes_backing(
     kind: &bir::StatementKind,
     source: &bir::Place,
     context: &ReadContext<'_>,
@@ -167,24 +154,30 @@ fn transfers_backing(
                 .local_id()
                 .is_some_and(|moved| shared_parameters.contains(&moved))
     };
+    let overlaps = |place: &bir::Place| context.field_types.places.overlaps(source, place, context.locals);
+    let mut changed = false;
+    kind.visit_storage_accesses(|access| match access {
+        bir::StorageAccess::Operand(bir::Operand::Place(read), bir::OperandAccess::Write) => {
+            changed |= overlaps(&read.place);
+        }
+        bir::StorageAccess::Destination(place) => changed |= overlaps(place),
+        bir::StorageAccess::Operand(bir::Operand::Place(read), bir::OperandAccess::Move) => {
+            changed |= !matches!(kind, bir::StatementKind::Call { .. }) && transfers(read);
+        }
+        _ => {}
+    });
     if let bir::StatementKind::Call { callee, args, .. } = kind {
-        return args.iter().enumerate().any(|(index, argument)| {
+        changed |= args.iter().enumerate().any(|(index, argument)| {
             matches!(argument.as_one(), Some(bir::Operand::Place(read)) if transfers(read))
                 && super::call_copies::takes_argument(callee, index, context.signatures, context.candidates)
         });
     }
-    let mut transferred = false;
-    kind.visit_storage_accesses(|access| {
-        if let bir::StorageAccess::Operand(bir::Operand::Place(read), bir::OperandAccess::Move) = access {
-            transferred |= transfers(read);
-        }
-    });
-    transferred
+    changed
 }
 
-/// Count selected shared-input calls by whole compiler temporary in one body walk, so bodies with many unrelated
+/// Count the calls that only read each whole compiler temporary in one body walk, so bodies with many unrelated
 /// temporaries do not turn the caller-retention pass into a locals-by-statements scan.
-fn shared_call_counts(
+fn reading_call_counts(
     statements: &[bir::Statement],
     locals: &[bir::LocalDecl],
     signatures: &Signatures,
@@ -203,9 +196,13 @@ fn shared_call_counts(
             let Some(local) = read.place.local_id().filter(|_| read.place.projection.is_empty()) else {
                 continue;
             };
-            if call_input(callee, index, signatures, candidates)
-                .and_then(|input| input.shared_owner(candidates, || argument_type(args, 0, locals, field_types)))
-                .is_some_and(|owner| lendable_carrier(&owner))
+            let text = locals
+                .get(local.index())
+                .is_some_and(|declaration| declaration.ty == IncanType::Primitive(IncanPrimitiveType::Str));
+            if text && read_only_callee(callee)
+                || call_input(callee, index, signatures, candidates)
+                    .and_then(|input| input.shared_owner(candidates, || argument_type(args, 0, locals, field_types)))
+                    .is_some_and(|owner| lendable_carrier(&owner))
             {
                 *counts.entry(local).or_insert(0) += 1;
             }

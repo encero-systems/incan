@@ -499,8 +499,9 @@ impl IncanType {
     }
 
     /// Whether MIR lowering gives an inferred shared input of this checked type a shared executable form: a named
-    /// model, class, enum or native nominal, and an instantiated native item such as `Mutex[int]`, borrow as a nominal
-    /// reference. Text, collections, tuples, Option and Result use references to their native carriers.
+    /// model, class, enum or native nominal, an instantiated one such as `Bin[int]`, and an instantiated native item
+    /// such as `Mutex[int]`, borrow as a nominal reference. Text, collections, tuples, Option and Result use references
+    /// to their native carriers.
     ///
     /// The frontend borrows an input of a callable nothing outside its module can name only at these types, because
     /// lowering materializes that input's owned uses through these forms. Every other type keeps its by-value input
@@ -509,7 +510,12 @@ impl IncanType {
         match self {
             Self::Named(_) => true,
             Self::Tuple(_) => true,
-            Self::Generic { base, .. } if crate::body_ir::rust_item_identity(base).is_some() => true,
+            Self::Generic { base, .. }
+                if base.starts_with(crate::body_ir::NOMINAL_CARRIER_KEY_PREFIX)
+                    || crate::body_ir::rust_item_identity(base).is_some() =>
+            {
+                true
+            }
             Self::Primitive(primitive) => matches!(primitive, IncanPrimitiveType::Str | IncanPrimitiveType::Bytes),
             _ => matches!(
                 self.collection(),
@@ -526,17 +532,22 @@ impl IncanType {
     }
 
     /// Whether an instance lends a value whose declared type is a plain type parameter that this type closes: a type
-    /// with a shared executable form that is not Copy, or an instantiated project or library nominal such as
-    /// `Bin[int]`, which borrows as a nominal reference does. A Copy scalar is cheaper by value, and callable storage,
-    /// an iterator, a reference and a frozen carrier have no shared form of their own.
+    /// with a shared executable form that is not Copy. A Copy scalar is cheaper by value, and callable storage, an
+    /// iterator, a reference and a frozen carrier have no shared form of their own.
     ///
     /// The frontend settles a call into a generic callable by this rule, and lowering closes the callable's instance by
     /// it, so both agree on the arguments the call lends.
     pub fn lends_as_type_argument(&self) -> bool {
-        match self {
-            Self::Generic { base, .. } if base.starts_with(crate::body_ir::NOMINAL_CARRIER_KEY_PREFIX) => true,
-            _ => self.has_shared_executable_form() && !self.abi_v0_facts().ownership.is_trivially_copy(),
-        }
+        self.has_shared_executable_form() && !self.abi_v0_facts().ownership.is_trivially_copy()
+    }
+
+    /// Whether a local can be lent a value of this type that something else keeps, such as a loop item or a payload: a
+    /// type an instance lends ([`Self::lends_as_type_argument`]) that isn't a Rust item. A Rust item can change behind
+    /// a shared reference while the local is still read, so such a local keeps its own copy.
+    pub fn lends_in_place(&self) -> bool {
+        self.lends_as_type_argument()
+            && !matches!(self, Self::Named(path) | Self::Generic { base: path, .. }
+                if crate::body_ir::rust_item_identity(path).is_some())
     }
 
     /// Whether a static literal may be stored in this primitive carrier, alone or as a collection element. Body IR's
@@ -984,7 +995,10 @@ mod tests {
             IncanType::Named("Held".to_string()),
             applied(&model),
         ] {
-            assert!(lent.lends_as_type_argument(), "{lent}");
+            assert!(
+                lent.has_shared_executable_form() && lent.lends_as_type_argument(),
+                "{lent}"
+            );
         }
         for kept in [
             int(),

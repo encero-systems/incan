@@ -13,6 +13,7 @@ impl SymbolTable {
     pub fn new() -> Self {
         let mut table = Self {
             nominal_revision: InventoryRevision::default(),
+            changed_nominal_bindings: Default::default(),
             nominal_binding_names: HashSet::new(),
             symbols: Vec::new(),
             scopes: vec![Scope::new(None, ScopeKind::Module)],

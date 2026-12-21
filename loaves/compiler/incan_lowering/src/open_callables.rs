@@ -922,12 +922,15 @@ fn substitute_bound_type(
 
 /// Project the predicates of the collection operation selected by ordinary lowering.
 fn retain_runtime_predicates(parameters: &mut [OpenParameter], layouts: &OpenLayouts, function: &ExternalFunction) {
-    let Some(operation) = function.path.strip_prefix("incan_native_runtime::") else {
+    let runtime = function.path.strip_prefix("incan_native_runtime::");
+    let Some(operation) = runtime.or_else(|| function.path.strip_prefix("incan_std_primitives::collections::")) else {
         return;
     };
     let Some((key, rest)) = function.type_arguments.split_first() else {
         return;
     };
+    // A lookup names the borrowed form of its key before the dictionary's value.
+    let value = if runtime.is_some() { rest.first() } else { rest.get(1) };
     let mut retain = |ty, bound| retain_predicate(parameters, layouts, ty, bound);
     let clone_bound = CLONE_BOUND;
     let equality = "core::cmp::PartialEq";
@@ -937,7 +940,7 @@ fn retain_runtime_predicates(parameters: &mut [OpenParameter], layouts: &OpenLay
             (true, &[clone_bound][..])
         }
         "clone_set" | "keys_dict" | "nth_dict" | "nth_set" => (false, &[clone_bound][..]),
-        "equal_list" | "unequal_list" | "contains_list" | "count_list" | "index_list" => (false, &[equality][..]),
+        "equal_list" | "unequal_list" | "list_contains" | "list_count" | "list_index" => (false, &[equality][..]),
         "sorted_list" => (false, &[clone_bound, "core::cmp::Ord"][..]),
         _ => (false, &[][..]),
     };
@@ -951,19 +954,32 @@ fn retain_runtime_predicates(parameters: &mut [OpenParameter], layouts: &OpenLay
     }
     const HASH: &[&str] = &["core::cmp::Eq", "core::hash::Hash"];
     match operation {
-        "equal_set" | "unequal_set" | "empty_set" | "insert_set" | "contains_set" | "equal_dict" | "unequal_dict"
-        | "empty_dict" | "insert_dict" | "contains_dict" | "get_dict" | "borrow_mut_dict" | "optional_dict"
-        | "values_dict" | "default_dict" | "extend_list_set" | "extend_set" | "extend_dict" => {
+        "equal_set"
+        | "unequal_set"
+        | "empty_set"
+        | "insert_set"
+        | "set_contains"
+        | "equal_dict"
+        | "unequal_dict"
+        | "empty_dict"
+        | "insert_dict"
+        | "dict_contains_key"
+        | "dict_get_with_key_text"
+        | "dict_copy_with_key_text"
+        | "dict_get_mut_with_key_text"
+        | "dict_find"
+        | "dict_find_or"
+        | "values_dict"
+        | "extend_list_set"
+        | "extend_set"
+        | "extend_dict" => {
             for bound in HASH {
                 retain(key, bound);
             }
         }
         _ => {}
     }
-    if matches!(
-        operation,
-        "get_dict" | "optional_dict" | "default_dict" | "borrow_mut_dict" | "values_dict" | "extend_dict"
-    ) {
+    if matches!(operation, "values_dict" | "extend_dict") {
         retain(key, "core::fmt::Display");
     }
     if matches!(
@@ -972,9 +988,9 @@ fn retain_runtime_predicates(parameters: &mut [OpenParameter], layouts: &OpenLay
     ) {
         retain(key, clone_bound);
     }
-    if let Some(value) = rest.first() {
+    if let Some(value) = value {
         match operation {
-            "get_dict" | "optional_dict" | "default_dict" | "values_dict" | "extend_dict" => {
+            "dict_find" | "dict_find_or" | "dict_copy_with_key_text" | "values_dict" | "extend_dict" => {
                 retain(value, clone_bound);
             }
             "equal_dict" | "unequal_dict" => retain(value, equality),

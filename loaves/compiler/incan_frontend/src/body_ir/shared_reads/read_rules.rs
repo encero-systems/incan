@@ -4,11 +4,11 @@ use incan_lang::lang::types::collections::CollectionTypeId;
 
 use super::call_proofs::{Checks, Conjunction, Proof};
 use super::match_reads::{match_bindings_proof, pattern_is_read_only, pattern_selects_shared_carrier};
-use super::place_reads::{independent_access, independent_value};
+use super::place_reads::{entry_read, independent_access, independent_value, projection_takes};
 use super::{
-    IncanType, ReadContext, argument_type, argument_uses, bir, borrowed, borrowed_temporary, closure_reads,
-    collection_argument_requires_owned, derived_reads, operand_type, place_uses, projection_uses, read_only_callee,
-    scalar_projection, through_payload, uses, walk_neighbors, whole_type,
+    IncanType, ReadContext, argument_type, argument_uses, bir, borrowed, borrowed_temporary, carrier_reads,
+    closure_reads, collection_argument_requires_owned, derived_reads, observed_argument, operand_type, place_uses,
+    read_only_callee, scalar_projection, through_payload, uses, walk_neighbors, whole_type,
 };
 
 /// Prove all uses in this frame against the current callable signatures.
@@ -22,16 +22,14 @@ pub(super) fn readonly_proof(statements: &[bir::Statement], context: &ReadContex
         let mut conditions = Conjunction::default();
         walk_neighbors(statements, &mut |statement, next| {
             if !conditions.refused() {
-                conditions.add(closure_reads::statement_proof(statement, next, context, checks));
+                conditions.add(
+                    carrier_reads::method_call_proof(statements, statement, context, checks)
+                        .unwrap_or_else(|| closure_reads::statement_proof(statement, next, context, checks)),
+                );
             }
         });
         conditions.finish()
     })
-}
-
-/// Check a statement outside an immediate callback assignment against the current callable signatures.
-pub(super) fn shared_statement(statement: &bir::Statement, context: &ReadContext<'_>) -> bool {
-    statement_proof(statement, context, Checks::current(context.candidates)).holds(context.candidates)
 }
 
 /// Admit observations, shared calls and local reference bindings; consuming, exclusive and escaping operations keep
@@ -51,7 +49,7 @@ pub(super) fn statement_proof(statement: &bir::Statement, context: &ReadContext<
                 return false.into();
             }
             if let bir::Rvalue::Use(value) = rvalue {
-                if projection_uses(value, context) {
+                if projection_takes(value, context) {
                     return false.into();
                 }
                 if !uses(value, context) {
@@ -60,6 +58,7 @@ pub(super) fn statement_proof(statement: &bir::Statement, context: &ReadContext<
                 let source = operand_type(value, context.locals, context.field_types);
                 let destination = whole_type(place, context.locals);
                 return (independent_value(value, context)
+                    || entry_read(value, context)
                     || source.as_ref().is_some_and(|source| {
                         destination == Some(&IncanType::Ref(Box::new(source.clone())))
                             || borrowed_temporary(value, place, source, context.locals)
@@ -83,9 +82,9 @@ pub(super) fn statement_proof(statement: &bir::Statement, context: &ReadContext<
         S::Loop { .. } | S::UnsafeRegion { .. } | S::Drop { .. } | S::Continue => true,
         S::Return { value } | S::Break { value } => value
             .as_ref()
-            .is_none_or(|value| !projection_uses(value, context) && independent_value(value, context)),
+            .is_none_or(|value| !projection_takes(value, context) && independent_value(value, context)),
         S::Expr { value } => {
-            !projection_uses(value, context)
+            !projection_takes(value, context)
                 && (!uses(value, context)
                     || !matches!(value, bir::Operand::Place(read) if read.fact == bir::OwnershipFact::Move))
         }
@@ -127,15 +126,19 @@ fn argument_proof(
     let Some(value) = argument.as_one() else {
         return false.into();
     };
-    if projection_uses(value, context) {
+    if projection_takes(value, context) {
         return false.into();
+    }
+    if !uses(value, context) {
+        return true.into();
     }
     if collection_argument_requires_owned(callee, index) {
         return independent_value(value, context).into();
     }
     if scalar_projection(value, context)
         || independent_value(value, context)
-        || ((read_only_callee(callee) || standard_comparison(callee)) && !through_payload(value))
+        || ((read_only_callee(callee) || observed_argument(callee, index) || standard_comparison(callee))
+            && !through_payload(value))
         || builtin_collection_read(callee, value, context)
     {
         return true.into();
@@ -206,7 +209,7 @@ fn rvalue_proof(value: &bir::Rvalue, context: &ReadContext<'_>, checks: Checks<'
             bir::FormatPart::Expr { .. } => true,
         }),
         bir::Rvalue::Match { scrutinee, arms } => {
-            let local = !projection_uses(scrutinee, context)
+            let local = !projection_takes(scrutinee, context)
                 && (!uses(scrutinee, context)
                     || ((borrowed(scrutinee, context) || context.derived)
                         && arms.iter().any(|arm| pattern_selects_shared_carrier(&arm.pattern))

@@ -252,6 +252,7 @@ impl TypeChecker {
         // The invocation and the checker share the same authenticated row fields without copying the selected facts.
         let local_fields = selected.local;
         let final_fields = selected.final_value;
+        self.select_recorded_module_members(&local_fields.rows);
         let positions = Positions::for_decoded_local(self, program, owner, nodes, &local_fields, true)?;
         if !final_fields
             .rows
@@ -267,6 +268,13 @@ impl TypeChecker {
             return Err(NodeBindingError::InvalidField(
                 "body record carried declaration output".into(),
             ));
+        }
+        let local = &restored.view.local;
+        if !self.recorded_mut_arguments_hold(&local.mutation, &local.expressions) {
+            return Err(NodeBindingError::BaselineDifference("mut argument inputs".into()));
+        }
+        if !self.recorded_type_answers_hold(&local.protocols) {
+            return Err(NodeBindingError::BaselineDifference("value type inputs".into()));
         }
         let canonical = self
             .declaration_view()
@@ -293,6 +301,7 @@ impl TypeChecker {
         self.reuse_checked_body(Arc::new(restored.view), current)
             .map_err(|_| NodeBindingError::ChangedBody)?;
         self.type_info.rust.checked_layouts.extend(restored.rust_layouts);
+        self.type_info.rust.checked_enums.extend(restored.rust_enums);
         match restored.ownership {
             Some(contract) => {
                 self.type_info

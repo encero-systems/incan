@@ -16,16 +16,16 @@ use incan_semantics_core::body_ir::{
 use crate::checked_values::scalar_operand;
 use crate::classes::frame_type;
 use crate::collections::{
-    borrow_collection, collection_arguments, collection_owned, collection_reference, emit_collection_declaration,
-    is_collection,
+    borrow_collection, collection_arguments, collection_owned, emit_collection_declaration, is_collection,
 };
 use crate::display_projections::shared_dictionary_element;
 use crate::element_places::{element_place_type, element_prefix_type, is_element_place};
 use crate::explicit_arguments::{explicit_place_argument, reference_contract, require_writable_path};
 use crate::frame::{Builder, appended_field, place_type, read_place, temporary};
+use crate::hashed_lookups::{HashedLookup, KeyProbe};
 use crate::layout_types::mutable_receiver_type;
 use crate::list_methods::materialized_receiver;
-use crate::list_values::{list_borrow, value_operand};
+use crate::list_values::list_borrow;
 use crate::lists::{is_exclusive_borrow, is_list, list_element, require_list_shape};
 use crate::model_lists::{lent_carrier_prefix, prefix_place, structural_prefix};
 use crate::models::field_steps;
@@ -480,12 +480,12 @@ fn borrow_dictionary_value(
     if container.projection != Projection::Whole && collection_owned(&ty) != ty {
         return Err("unsupported Body IR mutable borrow of a projected dictionary value".into());
     }
-    let types = collection_arguments(&ty);
-    if types.len() != 2 {
-        return Err("unsupported Body IR set indexing".into());
-    }
-    let declaration = mutable_dictionary_element_declaration(&ty, types[0].clone(), types[1].clone(), span)?;
-    let key = value_operand(builder, index, span)?;
+    let [key, value] = collection_arguments(&ty)
+        .try_into()
+        .map_err(|_| "unsupported Body IR set indexing")?;
+    let probe = KeyProbe::for_key(&key)?;
+    let declaration = mutable_dictionary_element_declaration(&ty, key, value, span)?;
+    let key = probe.lend(builder, index, span)?;
     let reference = borrow_collection(builder, &container, true, span)?;
     let output = temporary(builder, declaration.return_type.clone(), span);
     emit_collection_declaration(builder, declaration, vec![reference, key], output.clone(), span)?;
@@ -500,13 +500,7 @@ pub(crate) fn mutable_dictionary_element_declaration(
     span: &SourceSpan,
 ) -> Result<ExternalFunction, String> {
     let result = mutable_reference_type(&value)?;
-    crate::collections::collection_declaration(
-        storage,
-        "borrow_mut",
-        vec![collection_reference(storage, true), key],
-        result,
-        span,
-    )
+    HashedLookup::EntryMut.declare(storage, &KeyProbe::for_key(&key)?, Some(result), span)
 }
 
 /// The exclusive reference a reborrowed element takes, retaining a stored reference's own carrier.

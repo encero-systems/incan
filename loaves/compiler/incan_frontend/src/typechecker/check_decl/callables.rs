@@ -550,8 +550,9 @@ impl TypeChecker {
     }
 
     /// Check one callable's statements inside its already bound declaration frame. Defaults and declaration validation
-    /// remain with the caller and are not repeated here. Iterator and C-span flow state belongs to this body and is
-    /// restored before another body enters; checked output and pending decisions stay in the active body's writer.
+    /// remain with the caller and are not repeated here. Iterator, C-span and local callable state belongs to this body
+    /// and is restored before another body enters; checked output and pending decisions stay in the active body's
+    /// writer.
     pub(in crate::typechecker) fn check_callable_body_in_frame(
         &mut self,
         body: &[Spanned<Statement>],
@@ -566,6 +567,7 @@ impl TypeChecker {
         let previous_constructors = std::mem::take(&mut self.unbound_c_abi_span_constructors);
         let previous_spans = std::mem::take(&mut self.c_abi_span_bindings);
         let previous_consumed_spans = std::mem::take(&mut self.consumed_c_abi_span_bindings);
+        let previous_function_values = self.mutation.replace_function_values(Default::default());
 
         self.check_statement_block(body);
         self.finalize_comprehension_collection_sources();
@@ -576,6 +578,7 @@ impl TypeChecker {
         self.unbound_c_abi_span_constructors = previous_constructors;
         self.c_abi_span_bindings = previous_spans;
         self.consumed_c_abi_span_bindings = previous_consumed_spans;
+        self.mutation.replace_function_values(previous_function_values);
         self.in_async_body = previous_async;
         self.current_yield_context = previous_yield;
     }

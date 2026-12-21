@@ -25,6 +25,7 @@ mod construction_order;
 mod equality;
 mod field_hand_over;
 mod index_order;
+mod lent_reads;
 mod metadata;
 mod module_path_newtypes;
 mod native_defaults;

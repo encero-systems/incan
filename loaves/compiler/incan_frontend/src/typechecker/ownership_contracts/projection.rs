@@ -708,8 +708,7 @@ impl TypeCheckInfo {
             self.validate_input_invocations(owner, graph)?;
         }
 
-        // Current-source classifications are exact owner/type facts. Records restore this map empty and cannot
-        // manufacture the authority; a fresh source check supplies it again when one of the new routes is needed.
+        // Current-source classifications are exact owner/type facts, checked here whether they are fresh or restored.
         for (span, value_use) in &graph.value_uses {
             if self.expr_type(*span) != Some(&value_use.value_type) {
                 return Err("value-use classification differs from its checked source type");

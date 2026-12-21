@@ -11,9 +11,7 @@ impl TypeChecker {
     /// must contribute payload identities at the same structural positions that storage publication retains.
     pub fn record_expr_type(&mut self, span: Span, ty: ResolvedType) {
         self.retain_task_join_carrier(&ty);
-        let mut identities = std::collections::BTreeMap::new();
-        let storage = self.rust_storage_resolved(&ty, &self.native_call_type_parameters());
-        self.collect_expression_type_identities(&storage, &mut Vec::new(), &mut identities);
+        let identities = self.expression_type_identities(&ty);
         if identities.is_empty() {
             self.type_info.expressions.expression_type_identities.remove(&span);
         } else {
@@ -24,6 +22,18 @@ impl TypeChecker {
         }
         self.refuse_unbounded_nominal_expression_type(&ty, span);
         self.type_info.expressions.expr_types.insert(span, ty);
+    }
+
+    /// The identity of each component of `ty` in its native storage, which spells out the defaults a Rust generic
+    /// leaves unwritten.
+    pub(super) fn expression_type_identities(
+        &self,
+        ty: &ResolvedType,
+    ) -> std::collections::BTreeMap<Vec<usize>, CanonicalSymbolId> {
+        let mut identities = std::collections::BTreeMap::new();
+        let storage = self.rust_storage_resolved(ty, &self.native_call_type_parameters());
+        self.collect_expression_type_identities(&storage, &mut Vec::new(), &mut identities);
+        identities
     }
 
     /// Project named leaves through their checked module, provider or native binding. Structured native displays
@@ -400,14 +410,20 @@ impl TypeChecker {
     /// The general semantic source-target map remains the authority for all codegraph targets. This narrow retained
     /// view merely records which active callable made a resolved function call so C-ABI tooling can identify a
     /// public facade without reparsing source.
+    ///
+    /// Calls are kept in source order, each once. Checking meets them otherwise: a comprehension's filter comes before
+    /// its element, and an expression can be checked again for a later expected type.
     pub fn record_c_abi_function_call_target(&mut self, span: Span, target: SourceTargetInfo) {
         let Some(caller) = self.current_c_abi_raw_call_owner.clone() else {
             return;
         };
-        self.type_info
-            .c_abi
-            .function_calls
-            .push(CBindingFunctionCall { span, caller, target });
+        let call = CBindingFunctionCall { span, caller, target };
+        let order = |call: &CBindingFunctionCall| (call.span.start, std::cmp::Reverse(call.span.end));
+        let calls = &mut self.type_info.c_abi.function_calls;
+        let place = calls.partition_point(|other| order(other) <= order(&call));
+        if !calls[..place].ends_with(std::slice::from_ref(&call)) {
+            calls.insert(place, call);
+        }
     }
 
     /// Return the canonical declaration origin for a source binding, if it is part of the supported codegraph target

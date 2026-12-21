@@ -265,8 +265,18 @@ impl TraitEvidence<'_> {
             trait_templates = info.implementations.as_slice();
         }
         let owner_templates = info.map_or(&[][..], |info| info.implemented_traits.as_slice());
+        // A type's own implementation settles most proofs. The templates that name the type come first, so a proof
+        // reads none of the trait's other implementations. Only a proof ends the search, so the order can't change
+        // an answer.
+        let names_owner = |implementation: &RustImplementedTrait| match owner {
+            ResolvedType::RustPath(owner) => nominal_name(owner) == nominal_name(&implementation.self_type),
+            _ => false,
+        };
+        let templates = || owner_templates.iter().chain(trait_templates);
+        let own = templates().filter(|implementation| names_owner(implementation));
+        let others = templates().filter(|implementation| !names_owner(implementation));
         let mut unknown = false;
-        for implementation in owner_templates.iter().chain(trait_templates) {
+        for implementation in own.chain(others) {
             if self.checker.rust_trait_identity(&implementation.path) != query.identity {
                 continue;
             }
@@ -756,6 +766,12 @@ fn native_predicate_proof(predicate: &RustNativePredicate, bindings: Option<&Has
             (longer == "'static" || longer == shorter && longer != "'_").then_some(true)
         }
     }
+}
+
+/// The last path segment of the nominal type that a Rust display starts with.
+fn nominal_name(display: &str) -> &str {
+    let head = display.split('<').next().unwrap_or(display).trim_end();
+    head.rsplit("::").next().unwrap_or(head)
 }
 
 /// An exact scalar cannot normalize through a projection or name an owner local to a downstream crate.

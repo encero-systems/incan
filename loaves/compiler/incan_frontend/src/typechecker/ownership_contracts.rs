@@ -33,6 +33,7 @@ pub(super) mod projection;
 mod report;
 mod source;
 mod trait_inputs;
+pub(super) mod type_answers;
 mod view_arguments;
 pub(super) use view_arguments::view_argument_value;
 
@@ -369,6 +370,22 @@ impl TypeChecker {
             }),
             _ => None,
         };
+        self.collect_type_answers();
+        if let Some(body) = body {
+            self.keep_closure_thread_answers(body);
+        }
+        self.record_input_flow(callable, span, body, identity.clone());
+        self.retain_type_answers(&identity);
+    }
+
+    /// Build and publish the input flow of the callable `identity`, when its `body` needs one.
+    fn record_input_flow(
+        &mut self,
+        callable: CallableSource<'_>,
+        span: Span,
+        body: Option<Span>,
+        identity: CanonicalSymbolId,
+    ) {
         let requires_declared_flow = self.type_info.declarations.ownership_contracts.contains_key(&identity)
             || self
                 .type_info

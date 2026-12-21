@@ -33,6 +33,8 @@ pub def input_protocol_controls() -> Result[None, str]:
         input_call_classification(record, source, owner)?
         parameter_requirement_grammar(record)?
         input_copy_grammar(record)?
+        type_answer_grammar(record)?
+        value_use_grammar(record)?
         input_graph_refusals(record)?
         current = checked_fixture(moved, owner, false)?
         assert encoded == encoded_record(current).map_err((_) => "input moved encode")?
@@ -269,9 +271,9 @@ def input_field_refusals(record: CheckedRecord, field: CanonicalField) -> Result
         Err(CodecFault.Malformed) => pass
         _ => return Err("duplicate ownership field accepted")
     mut legacy_versions: list[str] = []
-    if field.family == "input-flow":
+    if field.family == "input-flow" and field.selector == "graph":
         legacy_versions = ["1", "2", "3", "4"]
-    elif field.family == "input-copy":
+    elif field.family == "input-copy" and field.selector == "types":
         legacy_versions = ["1"]
     for version in legacy_versions:
         legacy = CanonicalField(
@@ -582,11 +584,11 @@ def invocation_receiver_grammar(record: CheckedRecord) -> Result[None, str]:
 
 
 def closure_capture_grammar(record: CheckedRecord) -> Result[None, str]:
-    """A closure bound to a local keeps its captures, its loan and the bounded nodes reading its Copy captures."""
+    """A closure keeps its captures, each borrowed capture's loan and the bounded node reading each Copy capture."""
     # One permission, no loans or other inventories, and one closure whose one Copy capture node 1 reads.
     mut prefix = ["5", "checked", "owner", "0", "1", "binding", "source", "false", "false", "false"]
     prefix += ["0", "0", "0", "0", "0", "0", "0"]
-    closure = ["closure-anchor", "add", "1", "source", "none", "1", "1"]
+    closure = ["closure-anchor", "add", "1", "source", "0", "1", "source", "1"]
     mut nodes = ["2", "nothing", "1", "1", "owner", "access", "binding", "source", "0", "read", "none"]
     nodes += ["0", "closure-anchor"]
     retained = CheckedRecord(
@@ -607,10 +609,10 @@ def closure_capture_grammar(record: CheckedRecord) -> Result[None, str]:
     )?
     assert decoded == retained
     malformed = [
-        prefix + ["1", "closure-anchor", "add", "1", "source", "none", "1", "2"] + nodes,
-        prefix + ["1", "closure-anchor", "add", "1", "source", "some", "0", "1", "1"] + nodes,
+        prefix + ["1", "closure-anchor", "add", "1", "source", "0", "1", "source", "2"] + nodes,
+        prefix + ["1", "closure-anchor", "add", "1", "source", "1", "source", "0", "1", "source", "1"] + nodes,
         prefix + ["2"] + closure + closure + nodes,
-        prefix + ["2", "z-closure", "add", "0", "none", "0", "a-closure", "add", "0", "none", "0"] + nodes,
+        prefix + ["2", "z-closure", "add", "0", "0", "0", "a-closure", "add", "0", "0", "0"] + nodes,
     ]
     for values in malformed:
         broken = CheckedRecord(
@@ -661,4 +663,92 @@ def input_copy_grammar(record: CheckedRecord) -> Result[None, str]:
         match encoded_record(broken):
             Err(CodecFault.Malformed) => pass
             _ => return Err("malformed checked Copy decisions accepted")
+    return Ok(None)
+
+
+def type_answer_grammar(record: CheckedRecord) -> Result[None, str]:
+    """The answers a graph was built from are keyed by a closed question and an exact checked type."""
+    values = ["1", "owner", "3", "holds-borrow", "str", "false", "clones", "int", "true", "clones", "str", "true"]
+    retained = CheckedRecord(
+        profile=record.profile,
+        owner=record.owner,
+        root=record.root,
+        family=record.family,
+        fields=[CanonicalField(family="input-copy", node="owner-node", selector="answers", values=values)],
+    )
+    encoded = encoded_record(retained).map_err((_) => "type answer grammar encode")?
+    decoded = decode_record(encoded, CHECKER_PROFILE, retained.owner, retained.root).map_err(
+        (_) => "type answer grammar decode",
+    )?
+    assert decoded == retained
+    malformed = [
+        ["2", "owner", "1", "clones", "int", "true"],
+        ["1", "", "1", "clones", "int", "true"],
+        ["1", "owner", "1", "moves", "int", "true"],
+        ["1", "owner", "1", "clones", "int", "maybe"],
+        ["1", "owner", "2", "clones", "int", "true"],
+        ["1", "owner", "2", "clones", "int", "true", "holds-borrow", "str", "false"],
+        ["1", "owner", "2", "clones", "int", "true", "clones", "int", "false"],
+    ]
+    for payload in malformed:
+        broken = CheckedRecord(
+            profile=record.profile,
+            owner=record.owner,
+            root=record.root,
+            family=record.family,
+            fields=[CanonicalField(family="input-copy", node="owner-node", selector="answers", values=payload)],
+        )
+        match encoded_record(broken):
+            Err(CodecFault.Malformed) => pass
+            _ => return Err("malformed type answers accepted")
+    return Ok(None)
+
+
+def value_use_grammar(record: CheckedRecord) -> Result[None, str]:
+    """Value classifications and guarded reads name graph nodes; their type, use and source role are closed."""
+    mut values = ["1", "2", "read-anchor", "str", "read", "1", "4", "stored", "read", "none"]
+    values += ["scrutinee-anchor", "list", "int", "move", "2", "7", "match-subject", "move", "9", "match-payload", "move"]
+    values += ["some", "call-anchor", "closure-anchor"]
+    retained = CheckedRecord(
+        profile=record.profile,
+        owner=record.owner,
+        root=record.root,
+        family=record.family,
+        fields=[
+            CanonicalField(
+                family="input-flow",
+                node="owner-node",
+                selector="pattern-reads",
+                values=["1", "2", "4", "first-binding", "6", "second-binding"],
+            ),
+            CanonicalField(family="input-flow", node="owner-node", selector="value-uses", values=values),
+        ],
+    )
+    encoded = encoded_record(retained).map_err((_) => "value use grammar encode")?
+    decoded = decode_record(encoded, CHECKER_PROFILE, retained.owner, retained.root).map_err(
+        (_) => "value use grammar decode",
+    )?
+    assert decoded == retained
+    malformed = [
+        ("pattern-reads", ["2", "1", "4", "binding"]),
+        ("pattern-reads", ["1", "1", "04", "binding"]),
+        ("pattern-reads", ["1", "2", "4", "binding"]),
+        ("value-uses", ["2", "1", "anchor", "str", "read", "0", "none"]),
+        ("value-uses", ["1", "1", "anchor", "str", "borrow", "0", "none"]),
+        ("value-uses", ["1", "1", "anchor", "str", "read", "1", "4", "elsewhere", "read", "none"]),
+        ("value-uses", ["1", "1", "anchor", "str", "read", "1", "4", "stored", "none"]),
+        ("value-uses", ["1", "1", "anchor", "str", "call-result", "0", "some", "call-anchor"]),
+        ("value-uses", ["1", "2", "same", "str", "read", "0", "none", "same", "str", "read", "0", "none"]),
+    ]
+    for selector, payload in malformed:
+        broken = CheckedRecord(
+            profile=record.profile,
+            owner=record.owner,
+            root=record.root,
+            family=record.family,
+            fields=[CanonicalField(family="input-flow", node="owner-node", selector=selector, values=payload)],
+        )
+        match encoded_record(broken):
+            Err(CodecFault.Malformed) => pass
+            _ => return Err("malformed value use accepted")
     return Ok(None)

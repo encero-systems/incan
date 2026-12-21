@@ -63,7 +63,7 @@ fn dictionary_alias_write_targets_the_saved_reference() -> Result<(), String> {
     let lookups = builder.blocks.iter().filter(|block| {
         matches!(&block.terminator.kind, TerminatorKind::Call(callee, arguments, ..)
             if arguments.len() == 3 && matches!(&callee.kind, CalleeKind::Instantiated(path, ..)
-                if path == "incan_native_runtime::borrow_mut_dict_with_key_text"))
+                if path == "incan_std_primitives::collections::dict_get_mut_with_key_text"))
     });
     assert_eq!(lookups.count(), 1);
     assert!(

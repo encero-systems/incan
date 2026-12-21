@@ -788,6 +788,65 @@ fn checked_copy_restore_retains_exact_type_decisions() -> Result<(), Box<dyn std
     Ok(())
 }
 
+/// The answers a graph was built from restore by question and type, and no later row can add to or replace them.
+#[test]
+fn type_answers_restore_by_question_and_type() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def keep(value: Owned[int]) -> int:\n    return value\n";
+    let (program, checker, owner) = fixture(source, "keep")?;
+    let positions = Positions::new(&checker, &program, owner, false)?;
+    let identity = checker
+        .checked_body(owner)
+        .and_then(|view| view.local.protocols.explicit_input_copy.keys().next())
+        .ok_or("missing owner")?;
+    let row = |entries: &[&str]| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let mut row = vec![
+            "input-copy".to_owned(),
+            positions.nodes.anchor(owner)?.path,
+            "answers".into(),
+        ];
+        row.extend(["1".to_owned(), positions.identity(identity)?]);
+        row.extend(entries.iter().map(|&token| token.to_owned()));
+        Ok(row)
+    };
+    let empty = || BodyLocal {
+        owner,
+        ..BodyLocal::default()
+    };
+    let answers = row(&[
+        "3",
+        "holds-borrow",
+        "str",
+        "false",
+        "clones",
+        "int",
+        "true",
+        "clones",
+        "str",
+        "true",
+    ])?;
+    let mut restored = empty();
+    restore(&positions, &mut restored, &answers)?;
+    let mut fields = Vec::new();
+    super::project(&positions, &restored, &mut fields)?;
+    assert_eq!(fields, vec![answers.clone()]);
+    assert!(restore(&positions, &mut restored, &answers).is_err());
+    for entries in [
+        &["1", "moves", "int", "true"][..],
+        &["1", "clones", "int", "maybe"],
+        &["1", "clones", "callable", "00", "int", "false"],
+        &["2", "clones", "int", "true", "holds-borrow", "str", "false"],
+        &["2", "clones", "int", "true", "clones", "int", "false"],
+    ] {
+        let mut refused = empty();
+        assert!(
+            restore(&positions, &mut refused, &row(entries)?).is_err(),
+            "restored {entries:?}"
+        );
+        assert!(refused.protocols.explicit_input_type_answers.is_empty());
+    }
+    Ok(())
+}
+
 /// Only the current ownership schemas can restore authority; legacy rows remain a safe fresh-check fallback.
 #[test]
 fn legacy_input_schemas_are_not_restored() -> Result<(), Box<dyn std::error::Error>> {
@@ -860,46 +919,52 @@ fn check_tuple_projection_schema(
     Ok(())
 }
 
-/// A body admitted by current-source value classification publishes no reusable local or final record until that
-/// classification has a wire representation. The next activation therefore checks the body afresh.
+/// A body admitted by current-source value classification records each classification with the graph events it owns. A
+/// record cannot give an event to a classification that the graph's own events contradict.
 #[test]
-fn current_source_value_uses_are_not_projected_as_record_authority() -> Result<(), Box<dyn std::error::Error>> {
+fn current_source_value_uses_restore_with_their_graph_events() -> Result<(), Box<dyn std::error::Error>> {
     let source = "enum Family:\n    Local\ndef read_family(value: str) -> Result[Family, str]:\n    return Ok(Family.Local)\ndef collect(seed: Borrowed[int], proof: Owned[int] = 0) -> Result[Family, str]:\n    header = [\"family\"]\n    family = read_family(header[0])?\n    return Ok(family)\n";
     let (program, checker, owner) = fixture(source, "collect")?;
     let positions = Positions::new(&checker, &program, owner, false)?;
     let view = checker.checked_body(owner).ok_or("missing classified owner body")?;
-    assert!(
-        view.local
-            .protocols
-            .explicit_input_flow
-            .values()
-            .any(|flow| matches!(flow, InputFlow::Checked { graph, .. } if !graph.value_uses.is_empty()))
-    );
+    let checked = |local: &BodyLocal| match local.protocols.explicit_input_flow.values().next() {
+        Some(InputFlow::Checked { graph, .. }) if !graph.value_uses.is_empty() => {
+            Some(format!("{:?}", graph.value_uses))
+        }
+        _ => None,
+    };
+    let classified = checked(&view.local).ok_or("missing classified values")?;
     let mut fields = Vec::new();
-    assert_eq!(
-        super::project(&positions, &view.local, &mut fields),
-        Err(super::NodeBindingError::Unsupported(
-            "current-source value classification"
-        ))
+    super::project(&positions, &view.local, &mut fields)?;
+    let family = |selector: &str| {
+        let mut rows = fields.iter();
+        rows.find(|row| row[0] == "input-flow" && row[2] == selector).cloned()
+    };
+    let graph = family("graph").ok_or("missing recorded graph")?;
+    let uses = family("value-uses").ok_or("missing recorded classifications")?;
+    let empty = || BodyLocal {
+        owner,
+        ..BodyLocal::default()
+    };
+    let mut restored = empty();
+    assert!(
+        restore(&positions, &mut restored, &uses).is_err(),
+        "classifications restored without their graph"
     );
-    assert!(checker.produced_local_record(owner).is_none());
-    assert!(checker.produced_final_record(owner).is_none());
-    assert!(checker.local_record_refusal(owner).is_some());
-    assert_eq!(
-        checker.final_record_refusal(owner),
-        Some(super::NodeBindingError::Unsupported(
-            "current-source value classification"
-        ))
-    );
-
-    let mut fresh = crate::typechecker::TypeChecker::new();
-    fresh.set_graph_body_records(crate::checker_records::GraphBodyRecords::new(Vec::new())?);
-    fresh
-        .check_test_program(&program)
-        .map_err(|errors| format!("{errors:?}"))?;
-    assert_eq!(fresh.check_work().function_bodies, 2);
-    assert_eq!(fresh.check_work().body_view_reuses, 0);
-    assert!(!fresh.restored_body_record(owner));
+    restore(&positions, &mut restored, &graph)?;
+    restore(&positions, &mut restored, &uses)?;
+    assert_eq!(checked(&restored), Some(classified));
+    assert!(restore(&positions, &mut restored, &uses).is_err());
+    let read = uses
+        .iter()
+        .position(|token| token == "read")
+        .ok_or("no classified read")?;
+    let mut contradicted = uses.clone();
+    contradicted[read] = "move".into();
+    let mut refused = empty();
+    restore(&positions, &mut refused, &graph)?;
+    assert!(restore(&positions, &mut refused, &contradicted).is_err());
+    assert!(checker.produced_final_record(owner).is_some());
     Ok(())
 }
 

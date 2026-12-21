@@ -1138,20 +1138,7 @@ impl crate::typechecker::TypeChecker {
             identity.signature = indexed.and_then(|previous| previous.signature.clone());
             return Some(identity);
         }
-        let owner = self
-            .symbols
-            .all_symbols()
-            .iter()
-            .enumerate()
-            .find_map(|(index, symbol)| {
-                let crate::symbols::SymbolKind::Type(info) = &symbol.kind else {
-                    return None;
-                };
-                nominal_type_owns_member(info, dependency)
-                    .then(|| self.symbols.identity_of(index))
-                    .flatten()
-            });
-        if let Some(owner) = owner {
+        if let Some(owner) = self.nominal_member_owner(dependency) {
             return stable_member_identity(dependency, owner, 0);
         }
         if let Some(identity) = indexed {
@@ -1222,27 +1209,6 @@ fn stable_dependency_contexts(
                 .flatten()
         })
         .collect()
-}
-
-/// Test canonical member provenance carried by one checked nominal type; spelling is never consulted.
-fn nominal_type_owns_member(
-    info: &crate::symbols::TypeInfo,
-    dependency: &incan_semantics_core::CanonicalSymbolId,
-) -> bool {
-    match info {
-        crate::symbols::TypeInfo::Class(info) => info
-            .fields
-            .values()
-            .any(|field| field.identity.as_ref() == Some(dependency)),
-        crate::symbols::TypeInfo::Model(info) => info
-            .fields
-            .values()
-            .any(|field| field.identity.as_ref() == Some(dependency)),
-        crate::symbols::TypeInfo::Enum(info) => info.variant_identities.values().any(|identity| identity == dependency),
-        crate::symbols::TypeInfo::Builtin
-        | crate::symbols::TypeInfo::TypeAlias
-        | crate::symbols::TypeInfo::Newtype(_) => false,
-    }
 }
 
 /// Name the first missing producer stage using its retained refusal when one was emitted.

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use incan_lang::lang::derives::DeriveId;
 use incan_semantics_core::CanonicalSymbolId;
 
+use super::type_answers::TypeQuestion;
 use crate::ast::Span;
 use crate::symbols::ResolvedType;
 use crate::typechecker::derive_requirements::DeriveSupport;
@@ -29,10 +30,15 @@ impl TypeChecker {
     /// Shared references copy their address and exclusive references transfer access. Other values use the one
     /// checked derive relation, including nominal, generic and native evidence; an unknown result is not Copy.
     pub(super) fn input_copy_value(&self, ty: &ResolvedType) -> bool {
+        self.answer_type(TypeQuestion::Copies, ty, || self.derived_copy_value(ty))
+    }
+
+    /// Read the derive relation without keeping the answer for the body's record.
+    fn derived_copy_value(&self, ty: &ResolvedType) -> bool {
         match ty {
             ResolvedType::Ref(_) => true,
             ResolvedType::RefMut(_) => false,
-            ResolvedType::Tuple(items) => items.iter().all(|item| self.input_copy_value(item)),
+            ResolvedType::Tuple(items) => items.iter().all(|item| self.derived_copy_value(item)),
             _ => matches!(self.derive_support(ty, DeriveId::Copy), DeriveSupport::Supported),
         }
     }
@@ -77,7 +83,7 @@ impl TypeChecker {
         let decisions: HashMap<_, _> = expressions
             .chain(parameters)
             .chain(locals)
-            .map(|ty| (ty.clone(), self.input_copy_value(ty)))
+            .map(|ty| (ty.clone(), self.derived_copy_value(ty)))
             .collect();
         self.type_info
             .protocols

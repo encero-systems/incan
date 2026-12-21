@@ -1,5 +1,7 @@
 //! Record fixtures for checked declarations and body-owned producers.
 
+use crate::typechecker::ownership_contracts::mutation::MutationLocal;
+
 use super::{
     Arc, BTreeMap, BodyCheckInput, BodyLocal, CheckedBodyView, DiagnosticPositions, Fields, NodeBindingError,
     Positions, Program, SemanticNodeBindings, Span, TypeChecker, call_artifacts_generated, callable_params,
@@ -47,6 +49,19 @@ pub(crate) fn verify_fixture_with_loaves(
 ) -> Result<Vec<String>, NodeBindingError> {
     let (program, checker, owner) = fixture_with_context(source, name, Some((loaves, module_path)))?;
     verify_checked_fixture(source, &mut fields, program, checker, owner)
+}
+
+/// Admit one projected row as the record schema does when a build publishes it.
+#[cfg(test)]
+pub(super) fn admitted_row(row: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let field = internal_models_native::CanonicalField {
+        family: row[0].clone(),
+        node: row[1].clone(),
+        selector: row[2].clone(),
+        values: row[3..].to_vec(),
+    };
+    internal_models_native::validate_field(&field)
+        .map_err(|fault| format!("{} {} is refused: {fault:?}", row[0], row[2]).into())
 }
 
 /// Reconstruct one independently checked owner and compare every native field with its cold checked value.
@@ -132,6 +147,11 @@ fn verify_checked_fixture(
 fn compare_checked_body(mut expected: CheckedBodyView, restored: &CheckedBodyView) -> Result<(), NodeBindingError> {
     let mut restored = restored.clone();
     let expected_local = Arc::make_mut(&mut expected.local);
+    let mutation = expected_local
+        .mutation
+        .record_projection()
+        .ok_or(NodeBindingError::Unsupported("mutation facts"))?;
+    expected_local.mutation = MutationLocal::from_record_projection(mutation);
     expected_local.order = super::super::BodyDiagnosticOrder::default();
     expected_local.rust_record_reads.retain_replayable();
     Arc::make_mut(&mut restored.local).order = super::super::BodyDiagnosticOrder::default();
@@ -596,7 +616,7 @@ pub(super) fn local_fields(positions: &Positions, local: &BodyLocal) -> Result<F
         }
         fields.push(binding);
     }
-    mutation::project(positions, &local.mutation, &mut fields)?;
+    mutation::project(positions, local, &mut fields)?;
     Ok(Fields {
         rows: fields,
         reflections: project_reflections(positions, local)?,

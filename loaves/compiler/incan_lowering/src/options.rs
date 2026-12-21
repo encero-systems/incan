@@ -41,7 +41,9 @@ use crate::nominal_records::RecordedLayouts;
 use crate::numerics::numeric_carrier;
 use crate::plan_indices::{plan_index, table_position};
 use crate::program_entries::frame_label;
+use crate::slice_inputs::shared_list_view;
 use crate::static_matches::binding_carrier;
+use crate::static_observations::borrow_observed_place;
 use crate::trace_channel::{emit, tracing_products};
 use crate::type_parameters::substitute;
 use crate::unions::lower_union_declaration;
@@ -755,7 +757,7 @@ fn retain_generic_carrier(
     Ok(())
 }
 
-/// Retain the checked result and local carrier types once in the open frame's lexical scope.
+/// Retain the checked result, local and hashed iteration carrier types once in the open frame's lexical scope.
 pub(crate) fn retain_open_frame_carriers(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,
@@ -764,10 +766,18 @@ pub(crate) fn retain_open_frame_carriers(
     file: &str,
 ) -> Result<(), String> {
     let mut inventory = CarrierInventory::default();
+    let mut retain =
+        |ty: &IncanType| retain_carrier_with_inventory(constructors, module, declarations, ty, file, &mut inventory);
     for ty in std::iter::once(&body.return_type).chain(body.locals.iter().map(|local| &local.ty)) {
-        retain_carrier_with_inventory(constructors, module, declarations, ty, file, &mut inventory)?;
+        retain(ty)?;
     }
-    Ok(())
+    visit_carrier_reads(body, &mut |read| match read {
+        CarrierRead::StoredWalk(local) => {
+            let local = body.locals.get(local).ok_or("invalid checked hashed walk")?;
+            crate::stored_collection_abi::retain_walk_carriers(&local.ty, &mut retain)
+        }
+        _ => Ok(()),
+    })
 }
 
 /// Name one private callable object alias for each owning callable a carrier's payloads hold, in payload order.
@@ -1048,8 +1058,18 @@ pub fn lower_option_as_mut(
 /// The carrier a method reads, and whether that read is the checked last use of a carrier this frame owns.
 pub struct CarrierSource {
     pub place: Place,
-    /// The carrier is consumed, so its present payload moves out of it instead of being copied.
-    pub consumed: bool,
+    pub payload: PayloadAccess,
+}
+
+/// How a method's result takes the present payload.
+#[derive(Clone, Copy, PartialEq)]
+pub enum PayloadAccess {
+    /// The carrier is consumed, so its payload moves out.
+    Move,
+    /// The carrier keeps its payload and the result owns a copy.
+    Copy,
+    /// The carrier keeps its payload and the result is a shared reference to it, or to the default.
+    Lend,
 }
 
 /// Lower retained carrier predicates and eager defaults using the shared discriminant and payload machinery.
@@ -1087,7 +1107,12 @@ pub fn lower_carrier_method_plan(
 }
 
 /// Project a carrier's payload where the carrier lives, keeping the field or reference path that reached it.
-fn carrier_payload_place(source: &Place, variant: i64, ty: PlanType, span: &SourceSpan) -> Result<Place, String> {
+pub(crate) fn carrier_payload_place(
+    source: &Place,
+    variant: i64,
+    ty: PlanType,
+    span: &SourceSpan,
+) -> Result<Place, String> {
     variant_payload_place(source, variant, 0, ty, span)
 }
 
@@ -1096,17 +1121,18 @@ fn payload_owns(ty: &PlanType) -> bool {
     !numeric_carrier(ty) && *ty != PlanType::Bool && *ty != PlanType::Unit
 }
 
-/// Read the selected payload: a consumed carrier gives it up, any other carrier keeps it and the read copies it.
+/// Read the selected payload: a consumed carrier gives it up, and any other carrier keeps it, copied or lent.
 fn selected_payload(
     builder: &mut Builder,
     source: &CarrierSource,
     payload: Place,
     span: &SourceSpan,
 ) -> Result<PlanOperand, String> {
-    if source.consumed {
-        return Ok(read_place(payload, true, span));
+    match source.payload {
+        PayloadAccess::Move => Ok(read_place(payload, true, span)),
+        PayloadAccess::Copy => carrier_payload_value(builder, payload, span),
+        PayloadAccess::Lend => borrow_observed_place(builder, payload, span),
     }
-    carrier_payload_value(builder, payload, span)
 }
 
 /// Select the active borrowed payload, or fail through the runtime exactly as legacy's `unwrap` does.
@@ -1119,6 +1145,7 @@ fn lower_carrier_unwrap(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let payload_type = declaration.variants[table_position(present)].fields[0].clone();
+    let owns_result = source.payload != PayloadAccess::Lend && payload_owns(&payload_type);
     let selected = builder.new_block(span);
     let missing = builder.new_block(span);
     let incoming = builder.owned.clone();
@@ -1149,7 +1176,7 @@ fn lower_carrier_unwrap(
     track_rvalue_moves(builder, &value);
     let local = target.local;
     builder.emit(plan_assign(target, value, span));
-    if payload_owns(&payload_type) {
+    if owns_result {
         builder.owned.push(local);
     }
     Ok(())
@@ -1180,6 +1207,7 @@ fn lower_carrier_default(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let payload_type = declaration.variants[table_position(present)].fields[0].clone();
+    let owns_result = source.payload != PayloadAccess::Lend && payload_owns(&payload_type);
     let selected = builder.new_block(span);
     let missing = builder.new_block(span);
     let join = builder.new_block(span);
@@ -1188,7 +1216,10 @@ fn lower_carrier_default(
     builder.finish(TerminatorKind::SwitchBool(condition, missing, selected), span);
     builder.select(selected);
     let projected = carrier_payload_place(&source.place, present, payload_type.clone(), span)?;
-    let payload = selected_payload(builder, &source, projected, span)?;
+    let payload = match place_type(&builder.locals, &target) {
+        PlanType::SliceRef(_) => shared_list_view(builder, projected, span)?.0,
+        _ => selected_payload(builder, &source, projected, span)?,
+    };
     let value = RvalueKind::Use(payload);
     track_rvalue_moves(builder, &value);
     builder.emit(plan_assign(target.clone(), value, span));
@@ -1206,7 +1237,7 @@ fn lower_carrier_default(
     builder.finish(TerminatorKind::Goto(join), span);
     builder.select(join);
     builder.owned = retained;
-    if payload_owns(&payload_type) {
+    if owns_result {
         builder.owned.push(local);
     }
     Ok(())

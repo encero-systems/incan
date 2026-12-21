@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::TypeChecker;
+use super::type_answers::TypeQuestion;
 use crate::nominal_inventory::InventoryRevision;
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
 use crate::symbols::{ResolvedType, TypeInfo};
@@ -58,13 +59,18 @@ impl TypeChecker {
     /// source of their storage shape: generic arguments are substituted into fields, variant payloads or a newtype's
     /// underlying type before recursion, and declaration cycles do not manufacture a view.
     pub(in crate::typechecker) fn type_holds_borrow(&self, ty: &ResolvedType) -> bool {
-        self.borrow_layout_query(ty, false)
+        self.answer_type(TypeQuestion::HoldsBorrow, ty, || self.borrow_layout_query(ty, false))
     }
 
     /// Return whether the complete result is one user-defined nominal whose stored layout carries a borrow. Builtin
     /// carriers keep their recursive ownership modes; class, model, enum and newtype values own their aggregate
     /// storage even when one of its fields retains the declared source.
     pub(super) fn direct_nominal_view_type(&self, ty: &ResolvedType) -> bool {
+        self.answer_type(TypeQuestion::NominalView, ty, || self.nominal_stores_borrow(ty))
+    }
+
+    /// Classify a user-defined nominal by the fields it stores; any other type stores no nominal fields.
+    fn nominal_stores_borrow(&self, ty: &ResolvedType) -> bool {
         let name = match ty {
             ResolvedType::Named(name) => name.as_str(),
             ResolvedType::Generic(name, _) if self.explicit_ownership_mode(name).is_none() => name.as_str(),

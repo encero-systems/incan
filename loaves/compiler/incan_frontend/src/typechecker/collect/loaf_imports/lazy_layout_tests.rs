@@ -363,6 +363,36 @@ fn a_loaf_registers_the_declarations_its_install_record_lists() -> TestResult {
     Ok(())
 }
 
+/// A module that takes several names from a compiled Loaf reads the Loaf's recorded declarations once, however many
+/// names it takes and however many modules were imported before it. The end of an import drops the Loaf's type aliases,
+/// so the next one registers them again.
+#[test]
+fn an_import_reads_a_loafs_recorded_declarations_once() -> TestResult {
+    use super::rust_reexport_chain_tests::published_module;
+
+    let parts = (0..11)
+        .map(|index| format!("pub model Part{index}:\n    pub value: int\n\n"))
+        .collect::<String>()
+        + "pub type Saved = Part0\n";
+    let root = tempfile::tempdir()?;
+    let kit = published_module("kit", "parts", &parts, LoafIndex::default(), Vec::new())?;
+    let loaves = Arc::new(LoafIndex::new([installed(root.path(), &kit)?])?);
+    for count in [10, 20] {
+        let mut consumer = checker("consumer", &loaves, &DependencyInterfacePreparationCache::default());
+        for index in 0..count {
+            let module = parse(&format!(
+                "from pub::kit.parts import Part0, Part1, Part2, Saved\n\npub model Own{index}:\n    pub part: Part{}\n    pub saved: Saved\n",
+                index % 3
+            ))?;
+            let before = consumer.registered_libraries.declarations_read;
+            consumer.import_module(&module, &format!("provider{index}"));
+            assert_eq!(consumer.registered_libraries.declarations_read - before, 12);
+        }
+        assert!(consumer.errors.is_empty(), "{:?}", consumer.errors);
+    }
+    Ok(())
+}
+
 /// Installing a compiled Loaf keys its root exports' layouts by the names its install record lists: given a record
 /// that omits one root model, that model gets no root-name entry while the others do.
 #[test]

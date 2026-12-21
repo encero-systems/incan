@@ -132,6 +132,7 @@ impl BodyCheckScope {
         ));
         local.mutation.return_statement_frame(&mut self.enclosing.mutation);
         local.restore_shared_inputs(&mut self.enclosing);
+        local.retain_generated_member_reads(&self.enclosing);
         self.enclosing.install(checker);
         #[cfg(test)]
         let _ = checker.body_enclosing_observations.pop();

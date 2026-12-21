@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use incan_lang::lang::types::ownership::{OWNERSHIP_MODES, OwnershipMode};
 use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::stable_identity::{StableDeclarationContext, StableDeclarationId};
 
@@ -193,6 +194,8 @@ pub enum NodeBindingError {
 pub(crate) struct SemanticNodeBindings {
     owner: StableDeclarationId,
     syntax: OwnerSyntax,
+    /// Ownership mode names that a declaration of the owner's module takes, in vocabulary order.
+    shadowed_modes: Vec<OwnershipMode>,
 }
 
 impl SemanticNodeBindings {
@@ -213,14 +216,11 @@ impl SemanticNodeBindings {
         owner: Span,
         header_only: bool,
     ) -> Result<Self, NodeBindingError> {
-        // The type grammar uses canonical prelude mode tags. Shadowed spellings require a nominal-type profile.
-        for name in ["Borrowed", "BorrowedMut", "Owned", "Reference"] {
-            if checker.explicit_ownership_mode(name).is_none() {
-                return Err(NodeBindingError::Unsupported(
-                    "shadowed ownership type in record profile",
-                ));
-            }
-        }
+        let shadowed_modes = OWNERSHIP_MODES
+            .iter()
+            .copied()
+            .filter(|mode| checker.explicit_ownership_mode(mode.as_str()).is_none())
+            .collect();
         let directory = checker.callable_owner_directory(program);
         if let Some(binding) = checker.declaration_view().method(owner) {
             let member = binding.identity.as_ref().ok_or(NodeBindingError::MissingOwner)?;
@@ -254,7 +254,11 @@ impl SemanticNodeBindings {
             .ok_or(NodeBindingError::MissingOwner)?;
             let syntax = OwnerSyntax::method(method, header_only)
                 .map_err(|_| NodeBindingError::Unsupported("method syntax inventory"))?;
-            return Ok(Self { owner: stable, syntax });
+            return Ok(Self {
+                owner: stable,
+                syntax,
+                shadowed_modes,
+            });
         }
         let declaration = directory
             .declaration(program, owner)
@@ -287,12 +291,22 @@ impl SemanticNodeBindings {
             OwnerSyntax::of(declaration)
         }
         .map_err(|_| NodeBindingError::Unsupported("syntax inventory"))?;
-        Ok(Self { owner, syntax })
+        Ok(Self {
+            owner,
+            syntax,
+            shadowed_modes,
+        })
     }
 
     /// The checked source identity is available before local checking and is independent of body coordinates.
     pub(crate) fn owner(&self) -> &StableDeclarationId {
         &self.owner
+    }
+
+    /// The ownership modes whose names mean something else here. A record's type rows keep the spelling alone, so a
+    /// record holds only while the same modes are shadowed.
+    pub(super) fn shadowed_modes(&self) -> &[OwnershipMode] {
+        &self.shadowed_modes
     }
 
     /// Pair a direct call's complete expression range with its callee from the checked syntax inventory.

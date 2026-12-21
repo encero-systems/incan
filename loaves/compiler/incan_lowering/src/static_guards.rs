@@ -168,57 +168,39 @@ pub fn guarded_collection(
     }))
 }
 
-/// One read-only runtime operation on a guarded collection: its name, the parameters after the collection reference,
-/// its result, and the evaluated operands for those parameters.
-pub struct GuardedOperation<'a> {
-    pub operation: &'a str,
-    pub parameters: Vec<PlanType>,
-    pub result: PlanType,
-    pub operands: Vec<Operand>,
-}
-
 /// Call one read-only operation on a guarded static collection, writing its result to `destination`. The operands
-/// are already evaluated; the accessor borrows the collection under the shared guard and only the result leaves it.
-/// Indexing initializes computed storage before evaluating its key. Method calls initialize it here.
+/// are already evaluated for the declaration's parameters after the collection; the accessor borrows the collection
+/// under the shared guard and only the result leaves it.
 pub fn guarded_collection_call(
     builder: &mut Builder,
     receiver: &GuardedCollection,
-    request: GuardedOperation<'_>,
+    native: ExternalFunction,
+    operands: Vec<Operand>,
     destination: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let GuardedOperation {
-        operation,
-        parameters,
-        result,
-        operands,
-    } = request;
+    let Some((_, parameters)) = native.parameters.split_first() else {
+        return Err("guarded collection operation has no receiver ABI".into());
+    };
     if parameters.len() != operands.len() {
         return Err("unsupported Body IR guarded collection arity".into());
     }
+    let result = native.return_type.clone();
     let mut admitted = Vec::with_capacity(operands.len());
-    for (operand, parameter) in operands.into_iter().zip(&parameters) {
+    for (operand, parameter) in operands.into_iter().zip(parameters) {
         match owned_runtime_operand(builder, operand, parameter, span)? {
             Some(operand) => admitted.push(operand),
             None => return Err("unsupported Body IR collection runtime argument coercion".into()),
         }
     }
     let reference = collection_reference(&receiver.collection, false);
-    let native = guarded_collection_declaration(&receiver.collection, operation, &parameters, &result, span)?;
-    admitted.extend(crate::dictionary_key_text::dictionary_key_text(builder, &native, span)?);
     let name = GuardedReadSignature::name(&builder.name, &builder.static_helper_suffix(receiver.slot));
-    let signature = GuardedReadSignature::new(
-        name.clone(),
-        receiver.root.clone(),
-        &native.parameters[1..],
-        result.clone(),
-        span,
-    );
+    let signature = GuardedReadSignature::new(name.clone(), receiver.root.clone(), parameters, result.clone(), span);
     let callee = builder.claim_declared(native, span)?.callee(builder);
     let accessor = collection_accessor(signature, receiver, reference, callee);
     builder.synthesized.push(accessor);
     let declaration = &builder.program.statics[receiver.slot];
-    if operation != "get" && is_computed_static(declaration) {
+    if is_computed_static(declaration) {
         let owner_module = static_owner(declaration);
         initialize_module_statics(builder, &owner_module, span)?;
     }

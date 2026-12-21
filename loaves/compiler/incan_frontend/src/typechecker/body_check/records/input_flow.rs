@@ -2,13 +2,17 @@
 //! offsets.
 
 use super::types::next;
-use super::{NodeBindingError, Positions, Span};
+use super::{NodeBindingError, Positions, Span, rust_members};
 use crate::typechecker::ownership_contracts::flow::{
     Access, ClosureCaptures, Event, Graph, InputEvaluation, Invocation, InvocationArgument, Loan, LoanId, LoanKind,
     MutationBody, Node, OperandDependency, OperationInputs, OwnedInitialization, Permission, Place, Projection, Root,
 };
-use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess};
+use crate::typechecker::ownership_contracts::native::native_callee;
+use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, SymbolOrigin};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// The prefix of a callee key that names a Rust item instead of a declaration; no declaration kind is spelled so.
+const NATIVE_CALLEE: &str = "native-call:";
 
 /// Append a source anchor selected by the authenticated callable's structural binding map.
 pub(super) fn anchor(positions: &Positions, span: HirSourceSpan) -> Result<String, NodeBindingError> {
@@ -51,7 +55,7 @@ fn place(
     fields.push(value.projection.len().to_string());
     for item in &value.projection {
         match item {
-            Projection::Field(identity) => fields.extend(["field".into(), positions.identity(identity)?]),
+            Projection::Field(identity) => fields.extend(["field".into(), positions.field_identity(identity)?]),
             Projection::Element(span) => fields.extend(["element".into(), anchor(positions, *span)?]),
             Projection::TupleSlot(slot) if tuple_slots && *slot < 100_000 => {
                 fields.extend(["tuple-slot".into(), slot.to_string()]);
@@ -285,6 +289,7 @@ pub(super) fn project(
     for (span, invocation) in &graph.invocations {
         let mut row = vec![anchor(positions, *span)?];
         let key = canonical_key(&row);
+        row.push(callee_key(positions, *span, &invocation.callee)?);
         invocation_fields(positions, invocation, tuple_slots, &mut row)?;
         invocations.push((key, row));
     }
@@ -295,14 +300,29 @@ pub(super) fn project(
     Ok(())
 }
 
-/// One invocation's callee, result requirement, receiver, arguments and completion, after its span.
+/// Key an invocation's callee. A native callee is no declaration a record can bind: its key names the Rust item, and
+/// the restored call at this site must have selected the same one.
+fn callee_key(
+    positions: &Positions,
+    site: HirSourceSpan,
+    callee: &CanonicalSymbolId,
+) -> Result<String, NodeBindingError> {
+    if let SymbolOrigin::RustCrate(segments) = &callee.origin {
+        let path = segments.join("::");
+        if native_callee(&path, site).as_ref() == Some(callee) {
+            return Ok(format!("{NATIVE_CALLEE}{path}"));
+        }
+    }
+    positions.identity(callee)
+}
+
+/// One invocation's result requirement, receiver, arguments and completion, after its span and callee.
 fn invocation_fields(
     positions: &Positions,
     invocation: &Invocation,
     tuple_slots: bool,
     row: &mut Vec<String>,
 ) -> Result<(), NodeBindingError> {
-    row.push(positions.identity(&invocation.callee)?);
     match &invocation.result_requirement {
         Some(ty) => {
             row.push("some".into());
@@ -360,6 +380,16 @@ fn invocation_fields(
     Ok(())
 }
 
+/// The recorded spelling of an event's effect on its place.
+pub(super) fn access_name(access: Access) -> &'static str {
+    match access {
+        Access::Read => "read",
+        Access::Write => "write",
+        Access::Move => "move",
+        Access::Replace => "replace",
+    }
+}
+
 /// Each flow node's event, successors and anchor.
 fn node_fields(
     positions: &Positions,
@@ -378,15 +408,7 @@ fn node_fields(
             } => {
                 fields.push("access".into());
                 place(positions, source, tuple_slots, fields)?;
-                fields.push(
-                    match access {
-                        Access::Read => "read",
-                        Access::Write => "write",
-                        Access::Move => "move",
-                        Access::Replace => "replace",
-                    }
-                    .into(),
-                );
+                fields.push(access_name(*access).into());
                 loan_option(*through, fields);
             }
         }
@@ -445,7 +467,30 @@ impl<'a> Reader<'a> {
     }
     /// Rebind a canonical declaration rather than recovering identity from its display name.
     pub fn identity(&mut self) -> Result<CanonicalSymbolId, NodeBindingError> {
-        self.positions.canonical(next(&mut self.values)?)
+        let key = next(&mut self.values)?;
+        self.bound(key)
+    }
+    /// The declaration a key names. A builtin type's method has no declaration to bind: the compiler's own registry
+    /// supplies it.
+    fn bound(&self, key: &str) -> Result<CanonicalSymbolId, NodeBindingError> {
+        self.positions
+            .canonical(key)
+            .or_else(|error| super::registry_method(key).ok_or(error))
+    }
+    /// Rebind a field a place goes through: a declared field, or the public field of a Rust type.
+    fn field(&mut self) -> Result<CanonicalSymbolId, NodeBindingError> {
+        let key = next(&mut self.values)?;
+        rust_members::bound_field(self.positions.checker, key).map_or_else(|| self.positions.canonical(key), Ok)
+    }
+    /// Read the effect an event has on its place.
+    pub(super) fn access(&mut self) -> Result<Access, NodeBindingError> {
+        match self.token()? {
+            "read" => Ok(Access::Read),
+            "write" => Ok(Access::Write),
+            "move" => Ok(Access::Move),
+            "replace" => Ok(Access::Replace),
+            _ => Err(NodeBindingError::MissingNode),
+        }
     }
     /// Resolve a source anchor against current syntax, including expansion provenance.
     pub fn span(&mut self) -> Result<Span, NodeBindingError> {
@@ -488,7 +533,7 @@ impl<'a> Reader<'a> {
         let tuple_slots = self.graph_schema >= 6;
         for _ in 0..size {
             projection.push(match self.token()? {
-                "field" => Projection::Field(self.identity()?),
+                "field" => Projection::Field(self.field()?),
                 "element" => Projection::Element(self.semantic_span()?),
                 "tuple-slot" if tuple_slots => Projection::TupleSlot(self.tuple_ordinal()?),
                 _ => return Err(NodeBindingError::MissingNode),
@@ -543,10 +588,10 @@ impl<'a> Reader<'a> {
             dependent_locals: self.ordered_map(Self::identity, Self::loan_ids)?,
             dependent_values: self.span_set()?,
             owned_locals: self.ordered_map(Self::identity, Self::owned_initialization)?,
-            // Records never supply current-source classifications. A body that needs one follows fresh checking.
+            // The graph's `value-uses` row names nodes, so it restores after them.
             value_uses: BTreeMap::new(),
             operations: self.ordered_map(Self::semantic_span, Self::operation)?,
-            invocations: self.ordered_map(Self::semantic_span, |reader| reader.invocation(schema))?,
+            invocations: self.invocations(schema)?,
             closures: self.ordered_map(Self::semantic_span, |reader| reader.closure(capture_layout))?,
             mutation: MutationBody::default(),
             nodes: self.list(Self::node)?,
@@ -601,7 +646,7 @@ impl<'a> Reader<'a> {
         Ok(set)
     }
     /// An item written after `some`, or nothing after `none`.
-    fn optional<T>(
+    pub fn optional<T>(
         &mut self,
         item: impl FnOnce(&mut Self) -> Result<T, NodeBindingError>,
     ) -> Result<Option<T>, NodeBindingError> {
@@ -657,11 +702,31 @@ impl<'a> Reader<'a> {
             final_access: self.number()?,
         })
     }
+    /// Every invocation at its call site, which a native callee is anchored to.
+    fn invocations(&mut self, schema: usize) -> Result<BTreeMap<HirSourceSpan, Invocation>, NodeBindingError> {
+        let site = std::cell::Cell::new(HirSourceSpan::new(0, 0));
+        self.ordered_map(
+            |reader| {
+                let span = reader.semantic_span()?;
+                site.set(span);
+                Ok(span)
+            },
+            |reader| reader.invocation(site.get(), schema),
+        )
+    }
+    /// The callee of the invocation at `site`: a native call's Rust item, or a bound declaration.
+    fn callee(&mut self, site: HirSourceSpan) -> Result<CanonicalSymbolId, NodeBindingError> {
+        let key = next(&mut self.values)?;
+        match key.strip_prefix(NATIVE_CALLEE) {
+            Some(path) => native_callee(path, site).ok_or(NodeBindingError::MissingNode),
+            None => self.bound(key),
+        }
+    }
     /// An invocation: its callee, receiver loan and arguments, then how its receiver is evaluated, the node that
     /// completes it and the nodes of its final accesses.
-    fn invocation(&mut self, schema: usize) -> Result<Invocation, NodeBindingError> {
+    fn invocation(&mut self, site: HirSourceSpan, schema: usize) -> Result<Invocation, NodeBindingError> {
         Ok(Invocation {
-            callee: self.identity()?,
+            callee: self.callee(site)?,
             result_requirement: if schema >= 3 {
                 match super::types::next(&mut self.values)? {
                     "none" => None,
@@ -748,13 +813,7 @@ impl<'a> Reader<'a> {
             "borrow" => Ok(Event::Borrow(LoanId(self.number()?))),
             "access" => Ok(Event::Access {
                 place: self.place()?,
-                access: match self.token()? {
-                    "read" => Access::Read,
-                    "write" => Access::Write,
-                    "move" => Access::Move,
-                    "replace" => Access::Replace,
-                    _ => return Err(NodeBindingError::MissingNode),
-                },
+                access: self.access()?,
                 through: self.loan_option()?,
             }),
             _ => Err(NodeBindingError::MissingNode),

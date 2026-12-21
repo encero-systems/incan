@@ -239,6 +239,7 @@ pub(super) fn append_protocols(target: &mut ProtocolArtifacts, local: ProtocolAr
         explicit_input_flow,
         mutation_flows,
         explicit_input_copy,
+        explicit_input_type_answers,
         body_ir_truthiness_receivers,
         body_ir_iterations,
         iterations,
@@ -254,6 +255,7 @@ pub(super) fn append_protocols(target: &mut ProtocolArtifacts, local: ProtocolAr
     target.explicit_input_flow.extend(explicit_input_flow);
     target.mutation_flows.extend(mutation_flows);
     target.explicit_input_copy.extend(explicit_input_copy);
+    target.explicit_input_type_answers.extend(explicit_input_type_answers);
     target.body_ir_truthiness_receivers.extend(body_ir_truthiness_receivers);
     target.body_ir_iterations.extend(body_ir_iterations);
     target.iterations.extend(iterations);
