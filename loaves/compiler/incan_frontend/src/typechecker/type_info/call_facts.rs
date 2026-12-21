@@ -257,9 +257,11 @@ pub struct ProtocolArtifacts {
     /// graph is already present stores its mutation facts there instead, so there is one graph per callable.
     /// Checker records transport the mutation projection separately and restore this transient map empty.
     pub(in crate::typechecker) mutation_flows: BTreeMap<CanonicalSymbolId, super::ownership_contracts::flow::Graph>,
-    /// Body-owned decisions from the checker's Copy relation, independent of the flow graph. Exact checked types
-    /// select their retained decision; missing evidence never falls back to an ABI or source-name heuristic.
-    pub(in crate::typechecker) explicit_input_copy: BTreeMap<CanonicalSymbolId, HashMap<ResolvedType, bool>>,
+    /// Body-owned decisions from the checker's Copy relation, independent of the flow graph, with the other facts the
+    /// graph reads from each type's declaration. Exact checked types select their retained decision; missing evidence
+    /// never falls back to an ABI or source-name heuristic.
+    pub(in crate::typechecker) explicit_input_copy:
+        BTreeMap<CanonicalSymbolId, HashMap<ResolvedType, super::ownership_contracts::InputValueFacts>>,
     /// Receiver value identities retained only for Body IR before synthetic truthiness dispatch reuses their spans.
     /// The legacy reference at that span still selects `__bool__`; this separate record never changes that table.
     pub(crate) body_ir_truthiness_receivers: HashMap<crate::ast::Span, CanonicalSymbolId>,

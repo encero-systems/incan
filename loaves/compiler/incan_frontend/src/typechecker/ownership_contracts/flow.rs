@@ -191,8 +191,9 @@ pub(in crate::typechecker) struct OwnedInitialization {
 
 /// One current-source value classification and the exact graph events that implement it.
 ///
-/// Input records deliberately do not serialize this authority. A restored body that needs one of these observations
-/// follows the existing fresh-check fallback instead of reconstructing a source decision from partial record facts.
+/// A record names each event by its node, and the restored graph supplies the place, access and loan. The facts the
+/// classification read from the value's type travel with the body's Copy decisions, and a restored body is checked
+/// again when the type's current declaration answers differently.
 #[derive(Debug, Clone)]
 pub(in crate::typechecker) struct ValueUse {
     pub value_type: crate::symbols::ResolvedType,
@@ -239,6 +240,15 @@ pub(in crate::typechecker) enum ValueUseKind {
     Move,
     /// Consume a selected call result whose checked dependency contract is empty.
     CallResult,
+}
+
+/// Give a restored graph the classifications its record names, refusing one that no event of the graph implements.
+pub(in crate::typechecker) fn restore_value_uses(
+    graph: &mut Graph,
+    value_uses: BTreeMap<HirSourceSpan, ValueUse>,
+) -> Result<(), InvalidGraph> {
+    graph.value_uses = value_uses;
+    validate_value_uses(graph)
 }
 
 /// Current-source value classifications must name exact compatible events and cannot share one event.
@@ -417,7 +427,7 @@ pub(in crate::typechecker) struct Graph {
     pub dependent_values: BTreeSet<HirSourceSpan>,
     /// Canonical owned destinations are distinct from local aliases and invocation-bounded argument owners.
     pub owned_locals: BTreeMap<CanonicalSymbolId, OwnedInitialization>,
-    /// Current-source classifications consumed by construction and access coverage. Restored graphs leave it empty.
+    /// Current-source classifications consumed by construction and access coverage.
     pub value_uses: BTreeMap<HirSourceSpan, ValueUse>,
     /// Argument-to-loan bindings are retained at construction; lowering must not recover them from similar spans.
     pub invocations: BTreeMap<HirSourceSpan, Invocation>,

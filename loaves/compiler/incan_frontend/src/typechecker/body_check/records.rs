@@ -19,6 +19,7 @@ mod scope_layout;
 pub(in crate::typechecker) use scope_layout::CallableScopeLayout;
 mod rust_artifacts_generated;
 mod types;
+mod value_uses;
 use diagnostics::{project_diagnostics, read_diagnostic};
 use local_restore::{restore_local, restore_reflections};
 mod unsupported;

@@ -104,6 +104,18 @@ const FORMS: &[Form] = &[
         name: "a loop variable, an element and an immutable binding passed to a callee that only reads them",
         source: "def measure(mut values: list[int]) -> int:\n    return len(values)\n\ndef use(rows: list[list[int]]) -> int:\n    held = [1, 2]\n    mut total = measure(held) + measure(rows[0])\n    for row in rows:\n        total += measure(row)\n    return total\n",
     },
+    Form {
+        name: "a value read from a field into a new owner",
+        source: "from shapes import Row\n\ndef use(row: Borrowed[Row], proof: Owned[int] = 0) -> int:\n    first = row.point\n    return first.x\n",
+    },
+    Form {
+        name: "a question mark on a call result",
+        source: "from shapes import Label, label\n\ndef read(value: str) -> Result[Label, str]:\n    return Ok(label(value))\n\ndef use(seed: Borrowed[int], proof: Owned[int] = 0) -> Result[Label, str]:\n    header = [\"family\"]\n    found = read(header[0])?\n    return Ok(found)\n",
+    },
+    Form {
+        name: "a guarded match on a borrowed value",
+        source: "from shapes import Shape\n\ndef use(shape: Borrowed[Shape], limit: int) -> int:\n    match shape:\n        Shape.Sized(label, size) if size > limit => return len(label.text)\n        _ => return 0\n",
+    },
 ];
 
 /// A change of the provider that a body in `source` depends on.
@@ -115,6 +127,18 @@ struct Change {
 }
 
 const CHANGES: &[Change] = &[
+    Change {
+        name: "a type stops being copyable",
+        before: "@derive(Copy)\npub model Point:",
+        after: "pub model Point:",
+        source: "from shapes import Point, Row\n\ndef use(row: Borrowed[Row], proof: Owned[int] = 0) -> Point:\n    return row.point\n",
+    },
+    Change {
+        name: "a type starts holding a borrow",
+        before: "pub model Note:\n    pub text: str\n",
+        after: "pub model Note:\n    pub text: Borrowed[str]\n",
+        source: "from shapes import Note\n\ndef use(notes: list[Note], proof: Owned[int] = 0) -> int:\n    held = notes[0]\n    return len(notes)\n",
+    },
     Change {
         name: "a function starts changing an argument in place",
         before: "pub def size(text: str)",

@@ -287,6 +287,22 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    /// How one value uses its storage: its type, its effect, the nodes that carry it out with their source roles, and
+    /// the `map_err` call and callback that take a call's result.
+    fn value_use(&mut self) -> Checked<()> {
+        self.value_type()?;
+        self.tag(&["read", "move", "call-result"])?;
+        for _ in 0..self.count()? {
+            self.node()?;
+            self.tag(&["stored", "match-subject", "match-payload"])?;
+        }
+        if self.present()? {
+            self.handle()?;
+            self.handle()?;
+        }
+        Ok(())
+    }
+
     /// A closure's destination, its captures, the loan each borrowed capture keeps, the node that reads each copied
     /// capture and the loans that liveness can replace with copies.
     fn closure(&mut self, loans: usize, captures: Captures) -> Checked<()> {
@@ -368,7 +384,7 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
     };
     let family = (field.family.as_str(), field.selector.as_str());
     let version = r.tag(match family {
-        ("input-copy", "types") => &["2"],
+        ("input-copy", "types") => &["3"],
         ("input-flow", "graph") => &["5", "6", "7", "8", "9", "10", "11", "12"],
         ("input-call", _) => &["1", "2"],
         _ => &["1"],
@@ -387,7 +403,12 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
     match family {
         ("input-copy", "types") => {
             r.handle()?;
-            r.map(Reader::value_type, Reader::flag)?;
+            r.map(Reader::value_type, |r| {
+                r.flag()?;
+                r.flag()?;
+                r.flag()?;
+                r.flag()
+            })?;
         }
         ("input-call", "contract") => {
             r.tag(&["explicit", "ordinary", "indirect"])?;
@@ -411,6 +432,13 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
             r.value_type()?;
         }
         ("input-flow", "graph") => read_input_flow(&mut r, version, captures)?,
+        ("input-flow", "pattern-reads") => {
+            for _ in 0..r.count()? {
+                r.node()?;
+                r.handle()?;
+            }
+        }
+        ("input-flow", "value-uses") => r.map(Reader::handle, Reader::value_use)?,
         _ => return Err(Malformed),
     }
     Ok(r.pos)

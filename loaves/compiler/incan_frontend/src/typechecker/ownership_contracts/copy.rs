@@ -8,7 +8,22 @@ use incan_semantics_core::CanonicalSymbolId;
 use crate::ast::Span;
 use crate::symbols::ResolvedType;
 use crate::typechecker::derive_requirements::DeriveSupport;
+use crate::typechecker::type_info::ProtocolArtifacts;
 use crate::typechecker::{TypeCheckInfo, TypeChecker};
+
+/// What a body's ownership graph reads from the declaration of one value type. A body can use a type it never names,
+/// so these facts travel with its record and a restored body compares them with the current declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::typechecker) struct InputValueFacts {
+    /// Reading a stored value copies it and leaves the source usable.
+    pub(in crate::typechecker) copies: bool,
+    /// A value can be cloned into storage of its own.
+    pub(in crate::typechecker) clones: bool,
+    /// A stored value keeps a borrow alive, directly or in a field.
+    pub(in crate::typechecker) holds_borrow: bool,
+    /// A stored value keeps a native loan alive: it is a reference or names a Rust type with lifetime parameters.
+    pub(in crate::typechecker) holds_native_loan: bool,
+}
 
 impl TypeChecker {
     /// Whether a checked value can supply an ordinary callable's separate input when its source is still needed.
@@ -35,6 +50,23 @@ impl TypeChecker {
             ResolvedType::Tuple(items) => items.iter().all(|item| self.input_copy_value(item)),
             _ => matches!(self.derive_support(ty, DeriveId::Copy), DeriveSupport::Supported),
         }
+    }
+
+    /// Read one type's ownership facts in the active lexical type environment.
+    fn input_value_facts(&self, ty: &ResolvedType) -> InputValueFacts {
+        InputValueFacts {
+            copies: self.input_copy_value(ty),
+            clones: self.is_clone_type(ty),
+            holds_borrow: self.type_holds_borrow(ty),
+            holds_native_loan: self.type_holds_native_signature_loan(ty),
+        }
+    }
+
+    /// Whether every value type a restored body's ownership graphs classified still has the recorded facts. The
+    /// body's own type environment must be active, as it was when the facts were captured.
+    pub(in crate::typechecker) fn recorded_input_values_hold(&self, protocols: &ProtocolArtifacts) -> bool {
+        let mut decisions = protocols.explicit_input_copy.values().flatten();
+        decisions.all(|(ty, facts)| self.input_value_facts(ty) == *facts)
     }
 
     /// Capture decisions while this exact body's lexical type environment is still active. Expression values,
@@ -74,11 +106,12 @@ impl TypeChecker {
             .values()
             .filter(|mode| &mode.owner == owner)
             .map(|mode| &mode.value_type);
-        let decisions: HashMap<_, _> = expressions
-            .chain(parameters)
-            .chain(locals)
-            .map(|ty| (ty.clone(), self.input_copy_value(ty)))
-            .collect();
+        let mut decisions = HashMap::new();
+        for ty in expressions.chain(parameters).chain(locals) {
+            if !decisions.contains_key(ty) {
+                decisions.insert(ty.clone(), self.input_value_facts(ty));
+            }
+        }
         self.type_info
             .protocols
             .explicit_input_copy
@@ -98,7 +131,7 @@ impl TypeCheckInfo {
             .explicit_input_copy
             .get(owner)
             .and_then(|decisions| decisions.get(ty))
-            .copied()
+            .map(|facts| facts.copies)
             .ok_or("input value has no body-owned checked Copy decision")
     }
 }

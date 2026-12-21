@@ -28,10 +28,10 @@ Graph body, graph namespace and compiled-output values are Crumb rows whose Body
 | Field family | Retained information |
 | --- | --- |
 | `ownership` | Declaration modes, parameter/result components and an explicitly named result source. |
-| `input-copy` | The callable owner's exact checked Copy decisions by resolved value type, independent of graph event tags or ABI adaptation heuristics. |
+| `input-copy` | Per resolved value type of the callable owner: whether it is copied, whether it can be cloned and whether it holds a borrow or a native loan, independent of graph event tags or ABI adaptation heuristics. |
 | `input-call` | The exact callable owner and callee, explicit-versus-ordinary declaration classification, instantiated parameter contracts and receiver mode. |
 | `input-local` | A canonical local declaration, its callable owner, selected access mode, checked type, write permission and annotation anchor. |
-| `input-flow` | Complete storage permissions, place projections, loans and parent relationships, local loan destinations, owned destinations with exact initializer/source-event relationships, operation completion and ordered operand dependencies, invocation argument bindings, closures bound to locals with their captures, loan and capture reads, graph nodes and control-flow edges. |
+| `input-flow` | Complete storage permissions, place projections, loans and parent relationships, local loan destinations, owned destinations with exact initializer/source-event relationships, operation completion and ordered operand dependencies, invocation argument bindings, closures with their captures, loans and capture reads, graph nodes and control-flow edges. Beside the graph: how each classified value uses its storage, and the reads a guarded `match` arm repeats. |
 | `binding-type` | The checked type of a canonical body binding, or a canonical parameter requirement retaining Some(type) versus an explicit None conflict. |
 | `identifier`, `type` | The checked identifier kind and expression type, including validated namespace positions and vocabulary expressions whose type is governed by their vocabulary. |
 | `mutation` | Completed changed-parameter inventories, reassigned local declarations, parameters forwarded to a callee and each argument a callee may change in place. Empty changed-owner inventories remain distinct from absent ones. |
@@ -46,7 +46,7 @@ The canonical codec tests call the shared codec through its Incan import path an
 
 Invocation controls additionally test exact protocol-field restoration and synthetic Incan codec records, including receiver intervals. Complete owner projection now retains call-related `ExpressionArtifacts.body_ir_parameter_requirements`, including conflicts. Complete-owner round trips cover the supported ordinary fixed-call shapes; synthetic receiver controls do not claim executable method support.
 
-Copy decisions use the checker's existing derive relation while the source scope is active. Restored source-access validation requires the exact owner and type entry; missing evidence cannot turn into an inferred Copy result. The codec preserves these decisions and canonical type ordering without re-running derive resolution or reconstructing decisions from Read/Move events.
+Copy decisions use the checker's existing derive relation while the source scope is active. Restored source-access validation requires the exact owner and type entry; missing evidence cannot turn into an inferred Copy result. The codec preserves these decisions and canonical type ordering without re-running derive resolution or reconstructing decisions from Read/Move events. A restored body compares every decision with the type's current declaration, and is checked again when one differs: a body can use a type it never names.
 
 Whether a call may change an argument in place depends on its callee. A record keeps the argument, the callee and the parameter, and a restored body settles them against the module's current bodies. It is checked again when the callee no longer marks that parameter.
 
