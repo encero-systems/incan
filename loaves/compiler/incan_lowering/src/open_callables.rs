@@ -679,7 +679,7 @@ fn lower(
         .recorded
         .executable(body, crate::NamespaceBodyDemand::GenericInstance)?;
     let body = body.as_ref();
-    // The declaration roster may have released the statements to the checked spool.
+    // The declaration no longer holds the statements when another source supplies them.
     if matches!(declaration.source_self, OpenSelf::TraitDefault)
         && body.block.stmts.is_empty()
         && body.return_type != IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Unit)

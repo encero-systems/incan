@@ -432,52 +432,6 @@ pub fn encode_graph_executable_namespace(
     .map_err(CheckedNamespaceError::Codec)
 }
 
-/// Project the authored declaration tables and frame roster with the same scope directory as the executable.
-///
-/// Statement blocks, panic sites and the lexical scope tree belong to the independently addressed executable.
-/// Parameter defaults remain part of the declaration contract because a different callable can evaluate them.
-pub fn encode_graph_namespace_declarations(
-    source: &str,
-    module: &mut BodyIrModule,
-    scopes: &[Option<String>],
-    slots: &[usize],
-) -> Result<Vec<u8>, CheckedNamespaceError> {
-    use planning_roster::{computed_static_bodies, decorated_bodies, restore_body_execution, take_body_execution};
-
-    let executables: Vec<_> = module.bodies.iter_mut().map(take_body_execution).collect();
-    let statics: Vec<_> = computed_static_bodies(module).map(take_body_execution).collect();
-    let decorators: Vec<_> = decorated_bodies(module).map(take_body_execution).collect();
-    let encoded = encode_graph_executable_namespace(source, module, scopes, slots);
-    for (body, execution) in module.bodies.iter_mut().zip(executables) {
-        restore_body_execution(body, execution);
-    }
-    for (body, execution) in computed_static_bodies(module).zip(statics) {
-        restore_body_execution(body, execution);
-    }
-    for (body, execution) in decorated_bodies(module).zip(decorators) {
-        restore_body_execution(body, execution);
-    }
-    encoded
-}
-
-/// Restore the declaration projection from a verified planning companion and the selected scope directory.
-pub fn restore_graph_namespace_declarations(
-    value: NamespaceAtom,
-    source: &str,
-    resolve: impl FnMut(&str) -> Result<SharedIdentities, String>,
-) -> Result<BodyIrModule, String> {
-    use planning_roster::{computed_static_bodies, decorated_bodies, is_projected};
-
-    let mut module = restore_graph_executable_namespace(value, source, resolve)?;
-    if module.bodies.iter().any(|body| !is_projected(body))
-        || computed_static_bodies(&mut module).any(|body| !is_projected(body))
-        || decorated_bodies(&mut module).any(|body| !is_projected(body))
-    {
-        return Err("namespace declarations contain executable callable statements".into());
-    }
-    Ok(module)
-}
-
 /// Install the exact namespace's independently admitted scope map into each checked owner before lowering. The
 /// resolver's error is the caller's own; a namespace that does not restore converts into it.
 pub fn restore_graph_executable_namespace<E: From<CheckedNamespaceError>>(
@@ -611,7 +565,10 @@ impl GraphExecutableBodyRows {
 
     /// Restore the exact decorated original and its scope through the selected declaration.
     pub fn decorator_original(&self, position: usize, frame: &Body) -> Result<Body, String> {
-        let original = self.rows.decorators()?.item_field(position, DecoratedBindingRow::FRAME)?;
+        let original = self
+            .rows
+            .decorators()?
+            .item_field(position, DecoratedBindingRow::FRAME)?;
         let body = self.frame_original(usize::restore(to_cell(original)?)?)?;
         Self::restore_embedded_scope(body, frame)
     }
@@ -785,18 +742,10 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
     })?;
     assert_eq!(reads.len(), packed.values.len());
     assert_eq!(restored, module);
-    let declarations = encode_graph_namespace_declarations(source, &mut module, &packed.digests, &packed.slots)?;
-    let projected = restore_graph_namespace_declarations(
-        internal_models::decode_executable_namespace_frame(&declarations)?,
-        source,
-        |digest| {
-            packed
-                .values
-                .get(digest)
-                .ok_or_else(|| "missing declaration scope".to_owned())
-                .and_then(|bytes| open_graph_executable_scope(bytes, source, digest).map_err(String::from))
-        },
-    )?;
+    let mut projected = restored.clone();
+    for (frame, _) in projected.executable_roles_mut() {
+        planning_roster::take_body_execution(frame);
+    }
     let planning = encode_namespace_plan_roster(source, &mut module, &packed, &[])?;
     assert!(planning.starts_with(b"CRMB"));
     use crate::checker_records::{NamespaceDeclarationUse, NamespacePlanningError};

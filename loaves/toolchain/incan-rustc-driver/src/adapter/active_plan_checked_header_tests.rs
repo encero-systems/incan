@@ -2,14 +2,13 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use incan_lowering::{
-    CheckedDeclarationAttempt, CheckedExecutableIdentity, NamespaceBodyDemand, NamespaceExecutableSource,
-    NativeFrameStores, OrdinaryDeclarationTables, PreparedOrdinaryFrames, RecordedLayouts, SourceInputs,
-    SpooledExecutables,
+    BodyCustody, CheckedDeclarationAttempt, CheckedExecutableIdentity, NamespaceBodyDemand, NamespaceExecutableSource,
+    NativeFrameStores, OrdinaryDeclarationTables, PreparedOrdinaryFrames, RecordedLayouts, ResidentExecutables,
+    SourceInputs,
 };
 use incan_mir_plan_native::PositionedFunction;
 use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation, LoafCallable, RuntimeCallableBinding};
@@ -17,7 +16,7 @@ use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::semantic_digest::body_semantic_digest;
 use incan_semantics_core::{CanonicalSymbolId, SymbolNamespace};
 
-use super::{CheckedUnitSpool, check_fixture_for, fixture_static_exports};
+use super::{admit_fixture, check_fixture_for, fixture_static_exports};
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -46,22 +45,22 @@ const MAIN: &str = "def main() -> int:\n    print(held_values())\n    return dou
 /// Name each executable that lowering reads, once for each read.
 #[derive(Debug)]
 struct ReadLog {
-    source: Arc<SpooledExecutables<File>>,
+    source: Arc<ResidentExecutables>,
     read: Mutex<Vec<String>>,
 }
 
 impl NamespaceExecutableSource for ReadLog {
-    /// Route the exact checked role through the archive's catalog.
+    /// Route the exact checked role to the unit's own bodies.
     fn includes(&self, frame: &Body, role: CheckedBodyRole) -> Result<bool, String> {
         self.source.includes(frame, role)
     }
 
-    /// Lend the archive's own checked input.
+    /// Lend the same identity as the unit's own bodies.
     fn identity<'a>(&'a self, body: &Body) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
         self.source.identity(body)
     }
 
-    /// Lend the archive's checked input of one role.
+    /// Lend the same identity of one role as the unit's own bodies.
     fn identity_for_role<'a>(
         &'a self,
         body: &Body,
@@ -77,7 +76,7 @@ impl NamespaceExecutableSource for ReadLog {
         self.source.demand(frame, demand)
     }
 
-    /// Release the archive's shared templates where the unit does.
+    /// Release the shared templates where the unit does.
     fn release_templates(&self) -> Result<(), String> {
         self.source.release_templates()
     }
@@ -110,20 +109,13 @@ impl Build {
                 Ok((owner, body_semantic_digest(&mut body.clone())?))
             })
             .collect::<TestResult<Vec<_>>>()?;
-        let admitted = witnesses.iter().map(|(owner, _)| owner).collect();
         let mut layouts = RecordedLayouts::default();
-        layouts.admit_authored_frames(&module);
-        layouts.admit_authored_products(&module, source, &admitted, true)?;
         let private = tempfile::tempdir_in(state)?;
-        let lease = CheckedUnitSpool::issue(private.path(), &mut layouts, std::slice::from_mut(&mut module))?
-            .ok_or("header fixture had no checked spool")?;
-        let mut installed = layouts.clone();
         let log = Arc::new(ReadLog {
-            source: lease.install(private.path(), &mut installed)?,
+            source: admit_fixture(&mut layouts, &mut module, source, BodyCustody::Lowering)?,
             read: Mutex::default(),
         });
-        drop(installed);
-        layouts.select_executable(module.module_id.path().into(), log.clone())?;
+        layouts.supply_authored(log.clone());
         let text = |path: &Path| path.to_str().map(str::to_owned).ok_or("invalid header fixture path");
         let inputs = SourceInputs {
             files: vec![text(&state.join("lease.incn"))?],

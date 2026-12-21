@@ -1,10 +1,12 @@
 //! Demand checked initializer and decorator roles independently.
 
-use super::{check_fixture, eager_fixture_plan, issue_fixture, prepare_frames};
+use super::{admit_fixture, check_fixture, eager_fixture_plan, issue_fixture, prepare_frames};
 use crate::adapter::active_plan::NativeBodySource;
 use incan_frontend::checker_records::NamespaceDeclarationUse;
 use incan_frontend::typechecker::executable_frames::ExecutableScopeRecords;
-use incan_lowering::{NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts, namespace_nominal_frames};
+use incan_lowering::{
+    BodyCustody, NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts, namespace_nominal_frames,
+};
 use incan_semantics_core::body_ir::BodyIrModule;
 
 pub(super) const STATIC_OPERATIONS: &str = concat!(
@@ -102,11 +104,7 @@ fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<
     let planning = encode_namespace_plan_roster(file, &mut module, &scopes, &facts)?;
     let mut layouts = RecordedLayouts::default();
     layouts.record_plan_frames("lease", Vec::new(), facts, "test".into())?;
-    let mut spool = Vec::new();
-    let leased = layouts
-        .spool_selected_modules(&mut spool, [&module])?
-        .ok_or("missing checked static lease")?;
-    let spool = leased.install(&mut layouts, std::io::Cursor::new(spool))?;
+    let bodies = admit_fixture(&mut layouts, &mut module.clone(), source, BodyCustody::Lowering)?;
     let declarations = open_namespace_plan_roster(
         &planning,
         file,
@@ -166,7 +164,7 @@ fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<
         assert_eq!(restored, **executable);
         assert_eq!(
             incan_lowering::NamespaceExecutableSource::demand(
-                &*spool,
+                &*bodies,
                 declaration,
                 NamespaceBodyDemand::StaticInitializer
             )?,
@@ -184,7 +182,7 @@ fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<
 
 /// The two checked consumers can separately restore the original and the generic decorator computation.
 #[test]
-fn checked_graph_and_spool_restore_independent_decorator_roles() -> Result<(), Box<dyn std::error::Error>> {
+fn checked_graph_and_resident_bodies_restore_independent_decorator_roles() -> Result<(), Box<dyn std::error::Error>> {
     use incan_frontend::typechecker::executable_frames::{
         GraphExecutableBodyRows, encode_namespace_plan_roster, open_namespace_plan_roster,
     };
@@ -198,11 +196,7 @@ fn checked_graph_and_spool_restore_independent_decorator_roles() -> Result<(), B
     let planning = encode_namespace_plan_roster(file, &mut module, &scopes, &facts)?;
     let mut layouts = RecordedLayouts::default();
     layouts.record_plan_frames("lease", Vec::new(), facts, "test".into())?;
-    let mut archive = Vec::new();
-    let lease = layouts
-        .spool_selected_modules(&mut archive, [&module])?
-        .ok_or("missing checked decorator lease")?;
-    let spool = lease.install(&mut layouts, std::io::Cursor::new(archive))?;
+    let bodies = admit_fixture(&mut layouts, &mut module.clone(), source, BodyCustody::Lowering)?;
     let declarations = open_namespace_plan_roster(
         &planning,
         file,
@@ -237,15 +231,15 @@ fn checked_graph_and_spool_restore_independent_decorator_roles() -> Result<(), B
     assert_eq!(rows.decorator_initializer(0, initializer)?, *expected_initializer);
     assert_eq!(rows.decorator_original(0, original)?, retained.original_body);
     assert_eq!(
-        spool.demand(initializer, NamespaceBodyDemand::DecoratorInitializer)?,
+        bodies.demand(initializer, NamespaceBodyDemand::DecoratorInitializer)?,
         *expected_initializer
     );
     assert_eq!(
-        spool.demand(original, NamespaceBodyDemand::DecoratorOriginal)?,
+        bodies.demand(original, NamespaceBodyDemand::DecoratorOriginal)?,
         retained.original_body
     );
     assert_eq!(
-        spool.demand(initializer, NamespaceBodyDemand::DecoratorInitializer)?,
+        bodies.demand(initializer, NamespaceBodyDemand::DecoratorInitializer)?,
         *expected_initializer
     );
     Ok(())
@@ -276,7 +270,7 @@ fn module_decorator_declares_distinct_checked_frames_before_demand() -> Result<(
         .rev()
         .collect::<Vec<_>>();
     assert_eq!(selected.len(), 4);
-    let opened = checked.spool.opened()?;
+    let opened = checked.executables.opened()?;
     for position in selected {
         assert!(checked.checked_input(position)?.is_some());
         let header = &headers[position];
@@ -288,7 +282,11 @@ fn module_decorator_declares_distinct_checked_frames_before_demand() -> Result<(
             .find(|frame| frame.name == header.name)
             .ok_or("missing eager decorator frame")?;
         assert_eq!(postcard::to_allocvec(&**function)?, postcard::to_allocvec(&**eager)?);
-        assert_eq!(checked.spool.opened()?, opened, "a claim opened an executable again");
+        assert_eq!(
+            checked.executables.opened()?,
+            opened,
+            "a claim opened an executable again"
+        );
     }
     Ok(())
 }
@@ -316,7 +314,7 @@ fn static_runner_and_initializer_are_independent_checked_recipes() -> Result<(),
             .eq(eager.functions.iter().map(|frame| frame.name.as_str()))
     );
     // Only the callable and the computed initializer have an executable. The other three frames are generated.
-    assert_eq!(checked.spool.opened()?, 2);
+    assert_eq!(checked.executables.opened()?, 2);
     for position in [4, 3, 1, 2, 0] {
         assert!(checked.checked_input(position)?.is_some());
         let function = checked.claim_from(position, &tables)?;
@@ -325,7 +323,7 @@ fn static_runner_and_initializer_are_independent_checked_recipes() -> Result<(),
             postcard::to_allocvec(&**function)?,
             postcard::to_allocvec(&*eager.functions[position])?
         );
-        assert_eq!(checked.spool.opened()?, 2, "a claim opened an executable again");
+        assert_eq!(checked.executables.opened()?, 2, "a claim opened an executable again");
     }
     assert_eq!(
         &*checked.requested.lock().map_err(|why| why.to_string())?,

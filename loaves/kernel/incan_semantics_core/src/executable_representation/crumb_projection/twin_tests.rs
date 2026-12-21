@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use incan_publication_codec::{decode_executable_publication, encode_executable_publication, encode_value, read_value};
 
-use super::super::checked_bodies::write_checked_body_spool;
+use super::super::prepare_surface;
 use super::super::tests::{body, call, identity, module, publish};
 use super::*;
 
@@ -106,8 +106,9 @@ fn executable_records() -> Result<Vec<(Kind, Vec<u8>)>, Failure> {
     let public = BTreeSet::from([identity("caller", 1)]);
     let surface = publish(&source, &public)?;
     let (index, payload) = split(&surface, 1 << 20)?;
-    let mut spool = Vec::new();
-    write_checked_body_spool(&mut spool, source.bodies.iter())?.ok_or("missing checked bodies")?;
+    let mut compiled = source.clone();
+    compiled.bodies.iter_mut().for_each(|body| body.type_parameters.clear());
+    let archive = prepare_surface(&[compiled], "probe", "1.2.3", &public, &BTreeSet::new(), true, None)?.checked_bodies;
     let mut records = vec![
         (Kind::Index, index.to_vec()),
         (Kind::Module, super::super::encode_module(&source)?),
@@ -116,10 +117,10 @@ fn executable_records() -> Result<Vec<(Kind, Vec<u8>)>, Failure> {
             super::super::encode_native_declaration(&source.bodies)?,
         ),
     ];
-    for (kind, mut rest) in [(Kind::Declaration, payload), (Kind::CheckedBody, spool.as_slice())] {
+    for (kind, mut rest) in [(Kind::Declaration, payload), (Kind::CheckedBody, archive.as_slice())] {
         while is_crumb(rest) {
             let (record, following) = split(rest, 1 << 20)?;
-            // The spool ends with the catalog of the bodies before it.
+            // The archive ends with the catalog of the bodies before it.
             let catalog = matches!(kind, Kind::CheckedBody) && !is_crumb(following);
             records.push((if catalog { Kind::BodyCatalog } else { kind }, record.to_vec()));
             rest = following;

@@ -1,13 +1,13 @@
 //! Native runtime layout declarations shared with the checked frame provider.
 
 use incan_lowering::{
-    CheckedDeclarationAttempt, NativeBodies, OrdinaryDeclarationTables, OrdinaryFrameSignature, PreparedOrdinaryFrames,
-    RecordedLayouts, RuntimeInputs, SourceInputs,
+    BodyCustody, CheckedDeclarationAttempt, NativeBodies, OrdinaryDeclarationTables, OrdinaryFrameSignature,
+    PreparedOrdinaryFrames, RecordedLayouts, RuntimeInputs, SourceInputs,
 };
 use incan_mir_plan_native::{Plan, PlanType, TupleElement};
 use incan_semantics_core::body_ir::{BodyIrModule, LoafCallable, RuntimeCallableBinding};
 
-use super::{CheckedNativeInputs, CheckedUnitSpool, NativeBodySource, check_fixture_for, eager_fixture_plan_for};
+use super::{CheckedNativeInputs, NativeBodySource, admit_fixture, check_fixture_for, eager_fixture_plan_for};
 use crate::native_declarations::{CallableDeclarations, DeclarationIndexes, DeclarationInputs};
 
 #[path = "active_plan_checked_collection_source.rs"]
@@ -114,7 +114,7 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
     verify_collection_claims(checked, tables, placed.span)
 }
 
-/// Prepare the checked declaration and spool authorities through the same fixture entry point for both placements.
+/// Prepare the checked declarations and bodies through the same fixture entry point for both placements.
 fn retain_checked_frames(
     directory: &std::path::Path,
     source: &str,
@@ -123,9 +123,7 @@ fn retain_checked_frames(
     use std::sync::Arc;
     let file = directory.join("lease.incn");
     let mut layouts = RecordedLayouts::default();
-    let lease = CheckedUnitSpool::issue(directory, &mut layouts, std::slice::from_mut(&mut module))?
-        .ok_or("missing checked collection caller's spool")?;
-    let _spool = lease.install(directory, &mut layouts)?;
+    admit_fixture(&mut layouts, &mut module, source, BodyCustody::Lowering)?;
     let inputs = SourceInputs {
         sources: vec![source.into()],
         files: vec![file.to_str().ok_or("invalid collection fixture path")?.to_owned()],
@@ -660,9 +658,7 @@ fn compare_runtime_declaration_continuation(directory: &std::path::Path) -> Resu
         .push(("incan_native_runtime".into(), vec![FORMAT.into()]));
     let file = directory.join("lease.incn");
     let mut layouts = RecordedLayouts::default();
-    let lease = CheckedUnitSpool::issue(directory, &mut layouts, std::slice::from_mut(&mut module))?
-        .ok_or("missing continued runtime caller's checked spool")?;
-    let _spool = lease.install(directory, &mut layouts)?;
+    admit_fixture(&mut layouts, &mut module, SOURCE, BodyCustody::Publication)?;
     let inputs = SourceInputs {
         sources: vec![SOURCE.into()],
         files: vec![file.to_str().ok_or("invalid continued runtime source path")?.to_owned()],
@@ -721,9 +717,7 @@ fn compare_compiled_runtime_frame(directory: &std::path::Path) -> Result<(), Box
     let placed = eager_fixture_plan_for(directory, SOURCE, "library", &[], module.clone())?;
     let file = directory.join("lease.incn");
     let mut layouts = RecordedLayouts::default();
-    let lease = CheckedUnitSpool::issue(directory, &mut layouts, std::slice::from_mut(&mut module))?
-        .ok_or("missing runtime caller's checked spool")?;
-    let _spool = lease.install(directory, &mut layouts)?;
+    admit_fixture(&mut layouts, &mut module, SOURCE, BodyCustody::Lowering)?;
     let inputs = SourceInputs {
         sources: vec![SOURCE.into()],
         files: vec![file.to_str().ok_or("invalid runtime caller source path")?.to_owned()],
@@ -746,42 +740,5 @@ fn compare_compiled_runtime_frame(directory: &std::path::Path) -> Result<(), Box
         let (product, _) = bodies.open(position)?;
         assert_eq!(&**product, &**expected);
     }
-    Ok(())
-}
-
-/// Staging transfers only the selected module, and a failed write preserves its original executable.
-#[test]
-fn checked_spool_retains_its_source_on_staging_failure() -> Result<(), Box<dyn std::error::Error>> {
-    use incan_lowering::RecordedLayouts;
-
-    use super::{CheckedUnitSpool, SOURCE, check_fixture};
-
-    let mut module = check_fixture(SOURCE)?;
-    let mut layouts = RecordedLayouts::default();
-    let authored: Vec<_> = module
-        .executable_roles()
-        .map(|(frame, _)| frame.block.stmts.len())
-        .collect();
-    let directory = tempfile::tempdir()?;
-    let absent = directory.path().join("uncreated");
-    assert!(CheckedUnitSpool::issue(&absent, &mut layouts, std::slice::from_mut(&mut module)).is_err());
-    assert!(
-        module
-            .executable_roles()
-            .map(|(frame, _)| frame.block.stmts.len())
-            .eq(authored.iter().copied())
-    );
-    let mut retained = check_fixture(SOURCE)?;
-    let modules = [&mut module, &mut retained];
-    let lease = CheckedUnitSpool::issue(directory.path(), &mut layouts, modules.into_iter().take(1))?
-        .ok_or("checked archive has no selected module")?;
-    let _reader = lease.install(directory.path(), &mut layouts)?;
-    assert!(module.executable_roles().all(|(frame, _)| frame.block.stmts.is_empty()));
-    assert!(
-        retained
-            .executable_roles()
-            .map(|(frame, _)| frame.block.stmts.len())
-            .eq(authored)
-    );
     Ok(())
 }

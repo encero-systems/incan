@@ -1,12 +1,12 @@
 //! Observe rustc query reuse over the authenticated checked inputs of a fresh native process.
 
 use super::{
-    CheckedUnitSpool, NATIVE_STATE, check_fixture_for, checked_fixture_callbacks, compilation_arguments, issue_fixture,
+    NATIVE_STATE, admit_fixture, check_fixture_for, checked_fixture_callbacks, compilation_arguments, issue_fixture,
 };
 use crate::adapter::{Callbacks, active_plan};
 use incan_driver::unit::UnitKind;
 use incan_lowering::{
-    PreparedOrdinaryFrames, RecordedLayouts, SourceInputs, namespace_nominal_frames, namespace_plan_frames,
+    BodyCustody, PreparedOrdinaryFrames, RecordedLayouts, SourceInputs, namespace_nominal_frames, namespace_plan_frames,
 };
 use incan_mir_plan_native::with_native_positions;
 use incan_semantics_core::native_positions::NativePositionMap;
@@ -49,7 +49,7 @@ fn compile_checked_edit(directory: &Path) -> Result<(), Box<dyn std::error::Erro
     let mut callbacks = EditQueries(native);
     rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(&args, &mut callbacks))
         .map_err(|_| "checked edit's native session refused")?;
-    std::fs::write(directory.join(OPENED), checked.spool.opened()?.to_string())?;
+    std::fs::write(directory.join(OPENED), checked.executables.opened()?.to_string())?;
     Ok(())
 }
 
@@ -200,12 +200,11 @@ fn checked_native_inputs_reuse_equal_rustc_mir() -> Result<(), Box<dyn std::erro
 }
 
 /// Where a fixture's frames come from: a checked namespace's graph, or the authored module of a library that its own
-/// invocation checks and spools, with or without a Plan record report that positions its frames.
+/// invocation checks.
 #[derive(Clone, Copy)]
 enum FrameSource {
     Graph,
     Authored,
-    Spooled,
 }
 
 /// Read each frame's checked input with the positioned witnesses and Plan frames that a checked namespace supplies,
@@ -238,15 +237,9 @@ fn frame_inputs(
             namespace_nominal_frames(&module),
             "test".into(),
         )?,
-        FrameSource::Authored | FrameSource::Spooled => {
-            layouts.admit_authored_frames(&module);
-            let positioned = matches!(frames, FrameSource::Authored);
-            layouts.admit_authored_products(&module, source, &admitted, positioned)?;
-        }
+        FrameSource::Authored => {}
     }
-    let lease = CheckedUnitSpool::issue(directory, &mut layouts, std::slice::from_mut(&mut module))?
-        .ok_or("positioned fixture had no checked spool")?;
-    let _spool = lease.install(directory, &mut layouts)?;
+    admit_fixture(&mut layouts, &mut module, source, BodyCustody::Lowering)?;
     let file = directory.join("lease.incn");
     let file = file.to_str().ok_or("invalid positioned fixture path")?.to_owned();
     let positions = Arc::new(BTreeMap::from([(file.clone(), native_positions(source)?)]));
@@ -319,7 +312,7 @@ fn callable_provider(documentation: &str) -> String {
 #[test]
 fn longer_documentation_keeps_every_native_checked_input() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
-    for frames in [FrameSource::Graph, FrameSource::Authored, FrameSource::Spooled] {
+    for frames in [FrameSource::Graph, FrameSource::Authored] {
         let [_, short] = frame_inputs(directory.path(), &callable_provider("Short."), frames)?;
         let longer = callable_provider("A longer docstring on one line.");
         let [_, longer] = frame_inputs(directory.path(), &longer, frames)?;

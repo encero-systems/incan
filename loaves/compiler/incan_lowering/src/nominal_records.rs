@@ -79,18 +79,11 @@ pub struct RecordedLayouts {
     models: HashMap<CanonicalSymbolId, (String, String)>,
     enums: HashMap<CanonicalSymbolId, (String, String)>,
     frames: HashMap<String, Arc<RecordedPlanFrames>>,
-    authored_products: Arc<AuthoredProductInputs>,
+    /// The checked meaning and node placements of the unit's own frames that the graph doesn't know, by module.
+    pub(crate) authored_plan_frames: Arc<BTreeMap<String, Vec<PlanFrameWitness>>>,
     dependency_frames: HashMap<String, Arc<RecordedPlanFrames>>,
     pub(crate) executables: HashMap<String, crate::namespace_executable::NamespaceExecutableSources>,
-    pub(crate) spool_installed: bool,
     dependencies: Option<Arc<dyn PlanDependencySource>>,
-}
-
-/// Product key inputs captured while the native unit still owns its authored checked executable fields.
-#[derive(Clone, Debug, Default)]
-struct AuthoredProductInputs {
-    positions: BTreeMap<String, Vec<PlanFrameWitness>>,
-    scalars: BTreeMap<CompilerNodeId, crate::plan_product_inputs::AuthoredScalarInput>,
 }
 
 /// Authenticated provider generations selected by the current compilation's dependency bindings.
@@ -203,7 +196,7 @@ impl RecordedLayouts {
 
     /// Admit the declaration facts for a fresh authored module that has no graph companion.
     /// When a graph reader already admitted the module, its declaration authority stays selected.
-    pub fn admit_authored_frames(&mut self, module: &BodyIrModule) {
+    pub(crate) fn admit_authored_frames(&mut self, module: &BodyIrModule) {
         let owner = module.module_id.path();
         if !self.has_source_roster(owner) {
             self.frames.insert(
@@ -214,65 +207,6 @@ impl RecordedLayouts {
                     revision: None,
                 }),
             );
-        }
-    }
-
-    /// Keep a spooled body's existing product lookup inputs while its authored statements are still present.
-    /// Graph witnesses keep precedence. Only bodies with a checked lowering witness need an independent input.
-    pub fn admit_authored_products(
-        &mut self,
-        module: &BodyIrModule,
-        source: &str,
-        admitted: &std::collections::BTreeSet<&CompilerNodeId>,
-        positioned: bool,
-    ) -> Result<(), String> {
-        if positioned {
-            let owner = module.module_id.path();
-            let graph_frames = self.selected_plan_frames(owner)?;
-            let needed = admitted
-                .iter()
-                .copied()
-                .filter(|id| plan_frame_witness(graph_frames, id).is_none())
-                .collect();
-            let frames = crate::namespace_plan_frames(module, source, &needed);
-            if !frames.is_empty() {
-                Arc::make_mut(&mut self.authored_products)
-                    .positions
-                    .insert(owner.to_owned(), frames);
-            }
-        } else {
-            let mut lines = None;
-            for body in &module.bodies {
-                if admitted.contains(&body.direct_call_id) {
-                    let starts = lines.get_or_insert_with(|| crate::checked_values::line_starts(source));
-                    if let Some(input) = crate::plan_product_inputs::AuthoredScalarInput::capture(body, starts) {
-                        Arc::make_mut(&mut self.authored_products)
-                            .scalars
-                            .insert(body.direct_call_id.clone(), input);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Lend the original scalar digest's preimage coordinates and exact checked-body hash.
-    pub(crate) fn authored_scalar(
-        &self,
-        id: &CompilerNodeId,
-    ) -> Option<&crate::plan_product_inputs::AuthoredScalarInput> {
-        self.authored_products.scalars.get(id)
-    }
-
-    /// Lend the exact declaration facts already produced for a module that has no selected graph companion.
-    pub fn authored_nominals(&self, module: &str) -> Option<&[NominalFrameFacts]> {
-        match self.frames.get(module)?.as_ref() {
-            RecordedPlanFrames::Produced {
-                nominals,
-                revision: None,
-                ..
-            } => Some(nominals),
-            _ => None,
         }
     }
 
@@ -388,8 +322,7 @@ impl RecordedLayouts {
         Ok(PositionedPlanFrames {
             selected: self.selected_plan_frames(module)?,
             authored: self
-                .authored_products
-                .positions
+                .authored_plan_frames
                 .get(module)
                 .map(Vec::as_slice)
                 .unwrap_or_default(),
@@ -507,7 +440,7 @@ pub(crate) struct PositionedPlanFrames<'a> {
 }
 
 impl<'a> PositionedPlanFrames<'a> {
-    /// Prefer the graph's admitted frame, then use the exact authored inputs captured before spooling.
+    /// Prefer the graph's admitted frame, then the frame that the unit kept when its body left the declaration.
     pub(crate) fn get(&self, id: &CompilerNodeId) -> Option<&'a PlanFrameWitness> {
         plan_frame_witness(self.selected, id).or_else(|| plan_frame_witness(self.authored, id))
     }

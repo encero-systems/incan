@@ -140,6 +140,13 @@ impl Timing {
     }
 }
 
+/// Record how many checked bodies a library encoded into its archive when native phase timing was requested.
+pub(crate) fn record_checked_archive(bodies: usize) {
+    if requested() {
+        write_trace(format!("checked-archive\t{bodies}\n").as_bytes());
+    }
+}
+
 /// Record what a worker keeps between requests when native phase timing was requested: each store, the values it
 /// keeps and the bytes they were read from, beside the worker's physical footprint and live heap.
 pub(crate) fn record_resident_stores(stores: impl FnOnce() -> Vec<(&'static str, usize, u64)>) {

@@ -1,5 +1,5 @@
-//! A frame declares each native call that lowering selects for its storage: every body here is lowered through the
-//! same declaration and claims as an authored frame, so an undeclared call refuses it.
+//! A frame declares each native call that lowering selects for its storage. Every body here is lowered the way an
+//! authored frame is.
 
 use std::sync::Arc;
 
@@ -19,7 +19,7 @@ use super::bodies::empty_body;
 use super::enum_layouts::source_enum;
 use super::model_types::nominal;
 use crate::decorator_caches::DecoratorFrame;
-use crate::function_frames::FrameSelection;
+use crate::function_frames::{FrameSelection, LoweredFrame};
 use crate::list_iteration::is_shared_item;
 use crate::namespace_executable::NamespaceBodyDemand;
 use crate::native_type_identity::constructor_index;
@@ -106,13 +106,13 @@ fn push(body: &mut Body, kind: StatementKind) {
     Arc::make_mut(&mut body.block).stmts.push(Statement { span, kind });
 }
 
-/// Lower `body` in `module` through its own declaration.
-fn lowered(module: &BodyIrModule, body: &Body) -> Result<Function, String> {
+/// Lower `body` in `module`.
+fn lowered(module: &BodyIrModule, body: &Body) -> Result<LoweredFrame, String> {
     lowered_for(module, body, &[])
 }
 
 /// Lower the instance of `body` that `type_arguments` selects.
-fn lowered_for(module: &BodyIrModule, body: &Body, type_arguments: &[IncanType]) -> Result<Function, String> {
+fn lowered_for(module: &BodyIrModule, body: &Body, type_arguments: &[IncanType]) -> Result<LoweredFrame, String> {
     let constructors = Arc::new(constructor_index(&module.nominal_declarations));
     let mut program = synthetic_program_context(module, constructors);
     program.body_indices = crate::body_index::body_index(module);
@@ -125,14 +125,18 @@ fn lowered_for(module: &BodyIrModule, body: &Body, type_arguments: &[IncanType])
         type_arguments,
         role: DecoratorFrame::Normal,
     };
-    let (function, ..) = selection
+    selection
         .prepare(" ", &[])
         .open(NamespaceBodyDemand::OrdinaryFrame {
             page_miss: "declared read fixture",
         })?
         .lower(&mut Vec::new())
-        .map_err(|why| why.to_string())?;
-    Ok(function)
+        .map_err(|why| why.to_string())
+}
+
+/// Name the native functions that `frame` declares.
+fn declared(frame: &LoweredFrame) -> Vec<&str> {
+    frame.1.iter().map(|external| external.path.as_str()).collect()
 }
 
 /// Count the calls of the native function `path`.
@@ -200,7 +204,7 @@ fn a_changing_loop_declares_the_borrow_of_each_item() -> Result<(), String> {
         ("set", generic("Set".to_owned(), vec![integer()])),
     ];
     for (kind, element) in elements {
-        let function = lowered(&module, &changing_loop(element)).map_err(|why| format!("{kind}: {why}"))?;
+        let (function, ..) = lowered(&module, &changing_loop(element)).map_err(|why| format!("{kind}: {why}"))?;
         assert_eq!(
             calls_of(&function, "incan_native_runtime::borrow_list_mut"),
             1,
@@ -325,7 +329,11 @@ fn a_literal_declares_the_copy_of_a_guarded_static_field() -> Result<(), String>
         let stored = local(&mut body, ty);
         let place = Place::from_local(stored);
         push(&mut body, StatementKind::Assign { place, rvalue });
-        lowered(&module, &body).map_err(|why| format!("{kind}: {why}"))?;
+        let frame = lowered(&module, &body).map_err(|why| format!("{kind}: {why}"))?;
+        let copies = declared(&frame)
+            .into_iter()
+            .filter(|path| *path == "incan_native_runtime::clone_list");
+        assert_eq!(copies.count(), 1, "{kind}");
     }
     Ok(())
 }
@@ -376,7 +384,9 @@ fn a_call_declares_the_loan_of_a_static_argument() -> Result<(), String> {
             may_panic: false,
         },
     );
-    lowered(&module, &caller).map(drop)
+    let frame = lowered(&module, &caller)?;
+    assert_eq!(declared(&frame), ["core::convert::AsRef::as_ref"]);
+    Ok(())
 }
 
 /// `item == key` in a generic body compares a tuple or list instance by the operator's own contract.
@@ -398,14 +408,23 @@ fn a_generic_comparison_declares_its_structural_instance() -> Result<(), String>
             may_panic: false,
         },
     );
-    for (kind, argument) in [
-        ("tuple", IncanType::Tuple(vec![integer(), integer()])),
-        ("list", list_of(integer())),
-        ("text", IncanType::Primitive(IncanPrimitiveType::Str)),
+    for (kind, argument, comparison) in [
+        (
+            "tuple",
+            IncanType::Tuple(vec![integer(), integer()]),
+            "core::cmp::PartialEq::eq",
+        ),
+        ("list", list_of(integer()), "incan_native_runtime::equal_list"),
+        (
+            "text",
+            IncanType::Primitive(IncanPrimitiveType::Str),
+            "incan_native_runtime::equal_text",
+        ),
     ] {
         let arguments = [argument];
         let instance = crate::type_parameters::instantiate(&body, &arguments, &[])?;
-        lowered_for(&module, &instance, &arguments).map_err(|why| format!("{kind}: {why}"))?;
+        let frame = lowered_for(&module, &instance, &arguments).map_err(|why| format!("{kind}: {why}"))?;
+        assert_eq!(declared(&frame), [comparison], "{kind}");
     }
     Ok(())
 }

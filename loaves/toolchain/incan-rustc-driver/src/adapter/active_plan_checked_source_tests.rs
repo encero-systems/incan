@@ -1,9 +1,8 @@
-//! Exercise a checked spool through the stock MIR boundary in the driver's native query harness.
+//! Exercise a unit's checked bodies through the stock MIR boundary in the driver's native query harness.
 
 use super::super::{COMPILATION, Callbacks, active_plan, compilation_arguments, external_verification};
 use super::{NativeBodySource, PlanReader, checked_frames::CheckedNativeInputs};
-use crate::frontend::checked_declaration_archive::CheckedDeclarationArchive;
-use crate::frontend::checked_unit_spool::CheckedUnitSpool;
+use crate::frontend::checked_module_archive::CheckedModuleArchive;
 use crate::native_declarations::{
     CallableHeader, DeclarationIndexes, DeclarationInputs, NativeBodyDeclarations, NativeUnitDeclarations,
 };
@@ -13,23 +12,21 @@ use incan_frontend::body_ir::{BodyIrContext, ContextModules, ProviderOperationCa
 use incan_frontend::typechecker::executable_frames::nominal_planning::encode_nominal_frames;
 use incan_frontend::{lexer, parser, typechecker::TypeChecker};
 use incan_lowering::{
-    CheckedDeclarationAttempt, CheckedExecutableIdentity, ClosureConstructor, NamespaceBodyDemand,
-    NamespaceExecutableSource, NativeBodies, NativeFrameStores, PlanAdmissions, PreparedOrdinaryFrames,
-    RecordedLayouts, SourceInputs, SpooledExecutables, UnitPlanning, namespace_nominal_frames, reference_contract,
-    unit_plan,
+    AuthoredModule, BodyCustody, CheckedDeclarationAttempt, CheckedExecutableIdentity, ClosureConstructor,
+    NamespaceBodyDemand, NamespaceExecutableSource, NativeBodies, NativeFrameStores, PlanAdmissions,
+    PreparedOrdinaryFrames, RecordedLayouts, ResidentExecutables, SourceInputs, UnitPlanning, namespace_nominal_frames,
+    reference_contract, unit_plan,
 };
 use incan_mir_plan_native::{ListLeaf, Plan, PlanType, PositionedFunction, list_leaf_type, source_span};
-use incan_semantics_core::body_ir::{Block, Body, BodyIrModule, DefaultComputation, IdentityScope};
+use incan_semantics_core::body_ir::{Block, Body, BodyIrModule, DefaultComputation};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
 use rustc_driver::{Callbacks as RustcCallbacks, Compilation};
 use rustc_hir::def::DefKind;
 use rustc_interface::interface;
 use rustc_middle::ty::TyCtxt;
-use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex, Weak};
@@ -73,40 +70,29 @@ mod role_tests;
 #[path = "active_plan_checked_inherited_tests.rs"]
 mod inherited_tests;
 
-/// Test transport of existing declaration records and the checked archive's independently issued receipt.
-#[derive(Serialize, Deserialize)]
-struct CheckedFixtureReceipt {
-    declarations: CheckedDeclarationArchive,
-    executables: CheckedUnitSpool,
-}
-
-type CheckedScope = Weak<IdentityScope>;
-
 /// One checked role of one owner.
 type CheckedOwner = (CheckedBodyRole, CompilerNodeId);
 
-/// Observe only allocations the real checked reader materializes. Weak references leave ownership with the reader.
-/// A template that several generic instances share is decoded once, so its statements are kept to prove that a
-/// repeated instance demand reads the same decoded template.
+/// Observe the statements that the unit's own bodies lend. Weak references leave ownership with the reader, and prove
+/// that a repeated instance demand reads the same template.
 #[derive(Debug)]
-struct ObservedSpool {
-    source: Arc<SpooledExecutables<File>>,
-    scopes: Mutex<BTreeMap<CheckedOwner, CheckedScope>>,
-    templates: Mutex<BTreeMap<CheckedOwner, Weak<Block>>>,
+struct ObservedBodies {
+    source: Arc<ResidentExecutables>,
+    opened: Mutex<BTreeMap<CheckedOwner, Weak<Block>>>,
 }
 
-impl NamespaceExecutableSource for ObservedSpool {
-    /// Route the exact checked role using the observed archive's admitted catalog.
+impl NamespaceExecutableSource for ObservedBodies {
+    /// Route the exact checked role to the unit's own bodies.
     fn includes(&self, frame: &Body, role: CheckedBodyRole) -> Result<bool, String> {
         self.source.includes(frame, role)
     }
 
-    /// Lend the same authenticated input as the underlying selected archive.
+    /// Lend the same identity as the unit's own bodies.
     fn identity<'a>(&'a self, body: &Body) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
         self.source.identity(body)
     }
 
-    /// Lend the exact checked input of an initializer or callable from the selected spool catalog.
+    /// Lend the same identity of an initializer or callable as the unit's own bodies.
     fn identity_for_role<'a>(
         &'a self,
         body: &Body,
@@ -115,30 +101,25 @@ impl NamespaceExecutableSource for ObservedSpool {
         self.source.identity_for_role(body, role)
     }
 
-    /// Register the actual checked scope of the demanded frame while its executable is still owned. Each owner is
-    /// opened once: a repeated demand is admitted only for an instance of a shared template, and only when the source
-    /// lends the statements it decoded for the first instance.
+    /// Register the statements of the demanded frame while its executable is still owned. Each owner is opened once: a
+    /// repeated demand is admitted only for an instance of a shared template, and only when the source lends the
+    /// statements that it lent for the first instance.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
         let body = self.source.demand(frame, demand)?;
         let owner = (demand.role(), body.direct_call_id.clone());
-        let shared = demand.shares_template(frame);
-        let mut templates = self.templates.lock().map_err(|why| why.to_string())?;
-        let mut scopes = self.scopes.lock().map_err(|why| why.to_string())?;
-        if scopes.contains_key(&owner) {
-            let decoded = templates.get(&owner).and_then(Weak::upgrade);
-            if !shared || !decoded.is_some_and(|block| Arc::ptr_eq(&block, &body.block)) {
+        let mut opened = self.opened.lock().map_err(|why| why.to_string())?;
+        if let Some(first) = opened.get(&owner) {
+            let lent = first.upgrade().is_some_and(|block| Arc::ptr_eq(&block, &body.block));
+            if !demand.shares_template(frame) || !lent {
                 return Err("fixture opened a checked owner twice".into());
             }
             return Ok(body);
         }
-        if shared {
-            templates.insert(owner.clone(), Arc::downgrade(&body.block));
-        }
-        scopes.insert(owner, Arc::downgrade(&body.named_type_identities));
+        opened.insert(owner, Arc::downgrade(&body.block));
         Ok(body)
     }
 
-    /// Release the observed archive's shared templates where the unit does.
+    /// Release the shared templates where the unit does.
     fn release_templates(&self) -> Result<(), String> {
         self.source.release_templates()
     }
@@ -149,14 +130,14 @@ impl NamespaceExecutableSource for ObservedSpool {
     }
 }
 
-impl ObservedSpool {
+impl ObservedBodies {
     /// Count the executables opened so far, each exactly once and none of them still held.
     fn opened(&self) -> Result<usize, String> {
-        let scopes = self.scopes.lock().map_err(|why| why.to_string())?;
-        if scopes.values().any(|scope| scope.upgrade().is_some()) {
+        let opened = self.opened.lock().map_err(|why| why.to_string())?;
+        if opened.values().any(|block| block.upgrade().is_some()) {
             return Err("fixture still holds an executable it lowered".into());
         }
-        Ok(scopes.len())
+        Ok(opened.len())
     }
 }
 
@@ -165,7 +146,7 @@ struct CheckedFrames {
     native: NativeBodies,
     /// How many of the plan's enums the source declares.
     source_enums: i64,
-    spool: Arc<ObservedSpool>,
+    executables: Arc<ObservedBodies>,
     local_types: Vec<Option<Vec<PlanType>>>,
     requested: Mutex<Vec<usize>>,
 }
@@ -288,7 +269,25 @@ fn check_fixture_in(
     Ok(module)
 }
 
-/// Check the fixture once and issue its selected declaration records and checked archive.
+/// Admit the bodies of a fixture's module as its unit does, before `layouts` leave the fixture. The fixture publishes
+/// no Loaf, so its custody is lowering's unless it prepares the same layouts twice.
+fn admit_fixture(
+    layouts: &mut RecordedLayouts,
+    module: &mut BodyIrModule,
+    source: &str,
+    custody: BodyCustody,
+) -> Result<Arc<ResidentExecutables>, String> {
+    let authored = AuthoredModule {
+        module,
+        source,
+        keep_resident: false,
+    };
+    layouts
+        .admit_authored_modules([authored], custody)?
+        .ok_or_else(|| "checked fixture has no body to admit".into())
+}
+
+/// Check the fixture once and issue its selected declaration records and checked bodies.
 fn issue_fixture(directory: &Path, source: &str) -> Result<(), Box<dyn std::error::Error>> {
     issue_fixture_module(directory, source, check_fixture(source)?)
 }
@@ -297,24 +296,10 @@ fn issue_fixture(directory: &Path, source: &str) -> Result<(), Box<dyn std::erro
 fn issue_fixture_module(
     directory: &Path,
     source: &str,
-    mut module: BodyIrModule,
+    module: BodyIrModule,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let frames = namespace_nominal_frames(&module);
-    let nominal = encode_nominal_frames(&frames)?;
-    let mut layouts = RecordedLayouts::default();
-    layouts.record_plan_frames(module.module_id.path(), Vec::new(), frames, "test".into())?;
-    let executables = CheckedUnitSpool::issue(directory, &mut layouts, std::slice::from_mut(&mut module))?
-        .ok_or("checked fixture had no selected spool bodies")?;
-    assert!(
-        module.executable_roles().all(|(frame, _)| {
-            frame.block.stmts.is_empty() && frame.scopes.is_empty() && frame.panic_facts.is_empty()
-        })
-    );
-    let declarations = CheckedDeclarationArchive::stage(directory, "lease", module, &nominal)?;
-    let receipt = CheckedFixtureReceipt {
-        declarations,
-        executables,
-    };
+    let nominal = encode_nominal_frames(&namespace_nominal_frames(&module))?;
+    let receipt = CheckedModuleArchive::stage(directory, "lease", module, &nominal)?;
     std::fs::write(directory.join("lease.incn"), source)?;
     std::fs::write(directory.join("receipt"), postcard::to_allocvec(&receipt)?)?;
     Ok(())
@@ -342,24 +327,21 @@ fn fixture_static_exports(
     )
 }
 
-/// Bind the fixture's checked declarations and a role reader that observes scope ownership.
+/// Bind the fixture's checked declarations and a role reader that observes who holds a body.
 fn fixture_layouts(
     directory: &Path,
-) -> Result<(BodyIrModule, Arc<RecordedLayouts>, Arc<ObservedSpool>), Box<dyn std::error::Error>> {
-    let receipt: CheckedFixtureReceipt = postcard::from_bytes(&std::fs::read(directory.join("receipt"))?)?;
-    let (module, nominal) = receipt.declarations.open(directory)?;
+    source: &str,
+) -> Result<(BodyIrModule, Arc<RecordedLayouts>, Arc<ObservedBodies>), Box<dyn std::error::Error>> {
+    let receipt: CheckedModuleArchive = postcard::from_bytes(&std::fs::read(directory.join("receipt"))?)?;
+    let (mut module, nominal) = receipt.open(directory)?;
     let mut layouts = RecordedLayouts::default();
     layouts.record_plan_frames(module.module_id.path(), Vec::new(), nominal, "test".into())?;
-    let mut admitted = layouts.clone();
-    let source = receipt.executables.install(directory, &mut admitted)?;
-    drop(admitted);
-    let spool = Arc::new(ObservedSpool {
-        source,
-        scopes: Mutex::default(),
-        templates: Mutex::default(),
+    let observed = Arc::new(ObservedBodies {
+        source: admit_fixture(&mut layouts, &mut module, source, BodyCustody::Lowering)?,
+        opened: Mutex::default(),
     });
-    layouts.select_executable(module.module_id.path().into(), spool.clone())?;
-    Ok((module, Arc::new(layouts), spool))
+    layouts.supply_authored(observed.clone());
+    Ok((module, Arc::new(layouts), observed))
 }
 
 /// Prepare the selected native roster before the fixture requests an executable, and count its source enums.
@@ -367,10 +349,10 @@ fn fixture_native_inputs(
     directory: &Path,
     kind: &str,
     tests: &[&str],
-) -> Result<(CheckedNativeInputs, Arc<ObservedSpool>, i64), Box<dyn std::error::Error>> {
-    let (module, layouts, spool) = fixture_layouts(directory)?;
+) -> Result<(CheckedNativeInputs, Arc<ObservedBodies>, i64), Box<dyn std::error::Error>> {
     let file = directory.join("lease.incn");
     let source = std::fs::read_to_string(&file)?;
+    let (module, layouts, executables) = fixture_layouts(directory, &source)?;
     let file = file.to_str().ok_or("invalid checked fixture path")?;
     let state = Some(directory.join(NATIVE_STATE)).filter(|state| state.is_dir());
     let inputs = SourceInputs {
@@ -396,7 +378,7 @@ fn fixture_native_inputs(
     let source_enums = tables.source_enums;
     let inputs = CheckedNativeInputs::prepare(pending, tables, None, source_span(file, 1, 1))?
         .ok_or("checked fixture has no program entry")?;
-    Ok((inputs, spool, source_enums))
+    Ok((inputs, executables, source_enums))
 }
 
 /// Reopen the same checked owners and layouts and observe which executables the native reader claims.
@@ -405,7 +387,7 @@ fn prepare_frames(
     kind: &str,
     tests: &[&str],
 ) -> Result<(Plan, Vec<CallableHeader>, Arc<CheckedFrames>), Box<dyn std::error::Error>> {
-    let (inputs, spool, source_enums) = fixture_native_inputs(directory, kind, tests)?;
+    let (inputs, executables, source_enums) = fixture_native_inputs(directory, kind, tests)?;
     let CheckedNativeInputs {
         declarations: plan,
         callables,
@@ -419,7 +401,7 @@ fn prepare_frames(
         Arc::new(CheckedFrames {
             native,
             source_enums,
-            spool,
+            executables,
             local_types,
             requested: Mutex::new(Vec::new()),
         }),
@@ -476,7 +458,11 @@ impl RustcCallbacks for CheckedQueries {
                 owner
             };
             tcx.mir_built(body);
-            let opened = self.checked.spool.opened().unwrap_or_else(|why| tcx.dcx().fatal(why));
+            let opened = self
+                .checked
+                .executables
+                .opened()
+                .unwrap_or_else(|why| tcx.dcx().fatal(why));
             assert_eq!(opened, self.order.len(), "a claim opened an executable again");
         }
         let boxed = reader
@@ -574,7 +560,7 @@ fn checked_fixture_archive(
 
 /// Prove one checked receipt serves either request order and a fresh rustc process without checking again.
 #[test]
-fn native_checked_spool_frames_can_lower_at_mir_built() -> Result<(), Box<dyn std::error::Error>> {
+fn native_checked_frames_can_lower_at_mir_built() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(directory) = std::env::var_os(FRESH_FIXTURE) {
         let directory = Path::new(&directory);
         checked_fixture_archive(directory, &directory.join("fresh/libchecked_queries.rlib"), [1, 0])?;
@@ -594,7 +580,7 @@ fn native_checked_spool_frames_can_lower_at_mir_built() -> Result<(), Box<dyn st
     let child = Command::new(std::env::current_exe()?)
         .args([
             "--exact",
-            "adapter::active_plan::checked_source_tests::native_checked_spool_frames_can_lower_at_mir_built",
+            "adapter::active_plan::checked_source_tests::native_checked_frames_can_lower_at_mir_built",
             "--nocapture",
         ])
         .env(FRESH_FIXTURE, directory)
@@ -976,7 +962,7 @@ fn checked_foreign_preflight_selects_the_authorized_literal_branch() -> Result<(
     let directory = directory.path();
     issue_fixture_module(directory, source, checked()?)?;
     let (plan, headers, checked_frames) = prepare_frames(directory, "library", &[])?;
-    assert_eq!(checked_frames.spool.opened()?, 1);
+    assert_eq!(checked_frames.executables.opened()?, 1);
     let requirements = NativeRequirements::from_declarations(
         NativeUnitDeclarations::from(&plan),
         |name| headers.iter().find(|header| header.name == name).map(Into::into),
@@ -1105,7 +1091,7 @@ fn checked_preflight_declares_the_selected_field_table() -> Result<(), Box<dyn s
     };
     assert_eq!(plan.models[usize::try_from(*owner)?].source_name, "Entry");
     assert_eq!(plan.models[usize::try_from(*carrier)?].source_name, "FieldInfo");
-    assert_eq!(checked_frames.spool.opened()?, 1);
+    assert_eq!(checked_frames.executables.opened()?, 1);
     let (position, header) = headers
         .iter_mut()
         .enumerate()
@@ -1182,7 +1168,7 @@ fn checked_library_declares_exact_native_templates_and_exports() -> Result<(), B
     assert_eq!(plan.exports, eager.exports);
     assert_eq!(plan.generic_models, eager.generic_models);
     assert_eq!(plan.generic_enums, eager.generic_enums);
-    assert_eq!(checked.spool.opened()?, 1);
+    assert_eq!(checked.executables.opened()?, 1);
     let [header] = headers.as_slice() else {
         return Err("fixture does not have one public native callable".into());
     };
@@ -1232,7 +1218,7 @@ fn checked_library_declares_static_aliases_and_scalar_wrappers() -> Result<(), B
             .ok_or("missing eager static accessor")?;
         assert_eq!(postcard::to_allocvec(&**product)?, postcard::to_allocvec(&**expected)?);
     }
-    assert_eq!(checked.spool.opened()?, 1);
+    assert_eq!(checked.executables.opened()?, 1);
 
     let moved_source = format!("pub static ADDED: int = 0\n{source}");
     let moved = tempfile::tempdir()?;
@@ -1247,6 +1233,6 @@ fn checked_library_declares_static_aliases_and_scalar_wrappers() -> Result<(), B
         assert!(shifted.exports.contains(export));
     }
     assert!(shifted_headers.len() > headers.len());
-    assert_eq!(shifted_bodies.spool.opened()?, 1);
+    assert_eq!(shifted_bodies.executables.opened()?, 1);
     Ok(())
 }

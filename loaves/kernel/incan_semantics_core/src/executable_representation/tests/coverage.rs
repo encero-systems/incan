@@ -261,7 +261,6 @@ fn only_reached_statics_expose_native_accessors() -> Result<(), Box<dyn std::err
 /// An implementation catalog includes private and ordinary compiled callables, sharing equal values within each frame.
 #[test]
 fn publishes_every_owned_body() -> Result<(), Box<dyn std::error::Error>> {
-    use super::super::{CheckedBodySpool, write_checked_body_spool};
     use sha2::{Digest, Sha256};
 
     let mut compiled = body("compiled", 1);
@@ -298,100 +297,34 @@ fn publishes_every_owned_body() -> Result<(), Box<dyn std::error::Error>> {
         let actual: Body = crumb_projection::read(Kind::CheckedBody, &contents[start..end])?;
         assert_eq!(&actual, expected);
     }
-    let mut same = Vec::new();
-    assert!(write_checked_body_spool(&mut same, module.bodies.iter().rev())?.is_some());
-    assert_eq!(
-        &same, contents,
-        "spool and checked implementation archives must encode the same rows"
-    );
+    assert_eq!(prepared.encoded_bodies, module.bodies.len());
 
-    let installed = &module.bodies[0];
-    let selected = &module.bodies[1];
-    let mut spool = Vec::new();
-    let issued = write_checked_body_spool(&mut spool, [selected])?.ok_or("missing checked body spool lease")?;
-    assert_eq!(*issued.digest(), <[u8; 32]>::from(Sha256::digest(&spool)));
-    let index = CheckedBodySpool::open(std::io::Cursor::new(&spool), issued.clone())?;
-    let lease = index.select(selected)?.ok_or("missing selected checked body lease")?;
-    assert!(index.select(installed)?.is_none());
-    let identity = selected.canonical.as_ref().ok_or("test body has no checked identity")?;
-    let (range, _) = catalog.get(identity).ok_or("checked body missing")?;
-    assert_eq!(lease.digest(), &range.digest);
-    assert_eq!(&lease.read()?, selected);
-    let mut mismatched = selected.clone();
-    mismatched.direct_call_id = installed.direct_call_id.clone();
-    assert!(index.select(&mismatched).is_err());
-    drop(index);
-    spool[0] ^= 0x80;
-    assert!(CheckedBodySpool::open(std::io::Cursor::new(&spool), issued).is_err());
-    // Bodies released to a spool are published under the digests it verified, giving the same archive and catalog.
-    let mut released = Vec::new();
-    let lease = write_checked_body_spool(&mut released, &module.bodies)?.ok_or("missing released body lease")?;
-    let released = CheckedBodySpool::open(std::io::Cursor::new(released), lease)?;
-    let from_spool = super::super::prepare_surface_fragments(
-        std::slice::from_ref(&module),
-        "probe",
-        &public,
-        &std::collections::BTreeSet::new(),
-        true,
-    )?
-    .encode(
-        "probe",
-        "1.2.3",
-        &public,
-        None,
-        &std::collections::BTreeMap::new(),
-        Some(super::super::CompiledSurfaceBodies {
-            modules: std::slice::from_ref(&module),
-            archived: &|body| released.select(body)?.map(|frame| frame.encoded()).transpose(),
-        }),
-    )?;
-    assert_eq!(&from_spool.checked_bodies, contents);
-    let mut empty = Vec::new();
-    assert!(write_checked_body_spool(&mut empty, [])?.is_none());
-    assert!(empty.is_empty());
-    Ok(())
-}
-
-/// A visible callable, its original and either initializer have independently leased rows under one owner.
-#[test]
-fn checked_spool_separates_decorator_roles() -> Result<(), Box<dyn std::error::Error>> {
-    use super::super::{CheckedBodyRole, CheckedBodySpool, write_checked_body_roles};
-
-    let wrapper = body("wrapped", 1);
-    let mut original = wrapper.clone();
-    original.return_type = IncanType::Primitive(IncanPrimitiveType::Bool);
-    let mut initializer = wrapper.clone();
-    initializer.return_type = IncanType::Primitive(IncanPrimitiveType::Str);
-    let frames = [
-        (&wrapper, CheckedBodyRole::Callable),
-        (&original, CheckedBodyRole::OriginalCallable),
-        (&initializer, CheckedBodyRole::StaticInitializer),
-    ];
-    let mut bytes = Vec::new();
-    let lease = write_checked_body_roles(&mut bytes, frames)?.ok_or("missing checked role lease")?;
-    let mut reverse = Vec::new();
-    let reverse_lease = write_checked_body_roles(&mut reverse, frames.into_iter().rev())?;
-    assert_eq!(reverse, bytes);
-    assert_eq!(reverse_lease.as_ref(), Some(&lease));
-    let spool = CheckedBodySpool::open(std::io::Cursor::new(bytes), lease)?;
-    let mut digests = BTreeSet::new();
-    for (expected, role) in frames.into_iter().rev() {
-        let declared = expected.declaration_view();
-        let row = spool
-            .select_role(&declared, role)?
-            .ok_or("missing selected checked role")?;
-        assert!(digests.insert(*row.digest()));
-        assert_eq!(&row.read()?, expected);
-    }
-    assert!(
-        spool
-            .select_role(&initializer, CheckedBodyRole::DecoratorInitializer)?
-            .is_none()
-    );
-
-    let mut duplicate = Vec::new();
-    assert!(write_checked_body_roles(&mut duplicate, [frames[0], frames[0]]).is_err());
-    assert!(duplicate.is_empty());
+    // The archive's order comes from its catalog, never from the order the callables were authored in.
+    let archive = |bodies: Vec<Body>| {
+        super::super::prepare_surface(
+            &[crate::body_ir::BodyIrModule {
+                bodies,
+                ..module.clone()
+            }],
+            "probe",
+            "1.2.3",
+            &public,
+            &BTreeSet::new(),
+            true,
+            None,
+        )
+    };
+    let reversed = archive(module.bodies.iter().rev().cloned().collect())?;
+    assert_eq!(&reversed.checked_bodies, contents);
+    let empty = archive(Vec::new())?;
+    assert!(empty.checked_bodies.is_empty());
+    assert_eq!(empty.encoded_bodies, 0);
+    let repeated = archive(vec![
+        module.bodies[1].clone(),
+        module.bodies[0].clone(),
+        module.bodies[1].clone(),
+    ]);
+    assert!(repeated.is_err_and(|error| error.to_string().contains("two checked bodies claim")));
     Ok(())
 }
 
@@ -1018,7 +951,7 @@ fn portable_body_coordinates_round_trip_in_its_selected_range() -> Result<(), Bo
         &public,
         None,
         &sources,
-        Some(super::super::CompiledSurfaceBodies::from_modules(&modules)),
+        Some(&modules),
     )?;
     let reader = SurfaceReader::open(&prepared.bytes)?;
     let ExecutableDeclaration::CheckedCallable(_, range) = reader.fragment(&public_id)? else {

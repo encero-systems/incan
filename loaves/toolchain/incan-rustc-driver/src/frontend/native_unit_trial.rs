@@ -5,16 +5,15 @@ use std::sync::Arc;
 use incan_driver::loaf_publication::{LoafPublicationStage, StagedLoafPublication};
 
 use incan_lowering::{
-    CheckedDeclarationAttempt, LibraryProjection, NativeFrameStores, PreparedOrdinaryFrames, RecordedLayouts,
-    RuntimeInputs, SourceInputs, SpooledExecutables,
+    AuthoredModule, BodyCustody, CheckedDeclarationAttempt, LibraryProjection, NativeFrameStores,
+    PreparedOrdinaryFrames, RecordedLayouts, ResidentExecutables, RuntimeInputs, SourceInputs,
 };
 use incan_mir_plan_native::source_span;
-use incan_semantics_core::executable_representation::{CompiledSurfaceBodies, PreparedSurface};
+use incan_semantics_core::body_ir::BodyIrModule;
+use incan_semantics_core::executable_representation::PreparedSurface;
 
 use super::native_positioned_handoff::{PositionedNativeHandoff, publish_companions, stage_descriptor};
-use super::{
-    AuthoredSpoolInput, CheckedSpoolProducts, CheckedUnit, PlanDependencies, StagedCheckedBodies, library_publication,
-};
+use super::{CheckedUnit, PlanDependencies, library_publication};
 use crate::adapter::{CheckedNativeCompilation, CheckedNativeInputs, CompilationSession, NativePlacement};
 use crate::frontend::{
     LoafNativeClosure, LoafSurfaceFragments, UnitCompiled, UnitKind, apply_runtime_requirements, checked_program,
@@ -38,7 +37,7 @@ pub(super) struct PreparedCheckedNative {
     pub(super) publication: Option<StagedLoafPublication>,
     pub(super) captured_texts: std::collections::BTreeMap<String, String>,
     pub(super) native_documentation: Arc<crate::spans::NativeDocumentation>,
-    pub(super) staging: Option<tempfile::TempDir>,
+    pub(super) staging: tempfile::TempDir,
     tests: Option<serde_json::Value>,
     capabilities: Option<Vec<incan_semantics_core::authority::CapabilityGrantDeclaration>>,
     externs: Vec<(String, PathBuf)>,
@@ -51,12 +50,10 @@ impl PreparedCheckedNative {
     /// Exercise the worker's admission of the declarations and settled bodies against the fixture's sealed extents.
     pub(super) fn reopen_fixture_transfer(
         self,
-        output: &std::path::Path,
     ) -> Result<(CheckedNativeCompilation, tempfile::TempDir), Box<dyn std::error::Error>> {
-        let stage = prepare_handoff_directory(output, self.staging)?;
-        let directory = stage.path();
+        let directory = self.staging.path();
         let native = self.native.stage(directory)?;
-        Ok((native.open(directory, None)?, stage))
+        Ok((native.open(directory, None)?, self.staging))
     }
 }
 
@@ -105,41 +102,41 @@ impl CheckedUnit<'_> {
             .iter_mut()
             .zip(&program.sources[program.own..])
             .enumerate()
-            .map(|(offset, (module, source))| AuthoredSpoolInput {
+            .map(|(offset, (module, source))| AuthoredModule {
                 module,
                 source,
                 keep_resident: retained.next_if_eq(&offset).is_some(),
             });
-        let products = CheckedSpoolProducts::selected(
-            &program.cacheable_bodies,
-            self.native_products.as_deref(),
-            self.dependencies.plan_record_report.is_some(),
-        );
-        let spool = StagedCheckedBodies::issue(self.output, Arc::make_mut(&mut recorded), outgoing, products)?;
-        let mut prepared = self.prepare_leased_native_trial(arguments, recorded, spool.as_ref(), fragments)?;
-        prepared.staging = spool.map(|spool| spool.directory);
-        Ok(prepared)
+        let custody = match fragments {
+            Some(_) => BodyCustody::Publication,
+            None => BodyCustody::Lowering,
+        };
+        let bodies = Arc::make_mut(&mut recorded).admit_authored_modules(outgoing, custody)?;
+        self.prepare_settled_native(arguments, recorded, bodies.as_deref(), fragments)
     }
 
     /// Settle the checked declarations and every native frame, then give up the checked program they came from.
-    fn prepare_leased_native_trial(
+    fn prepare_settled_native(
         &mut self,
         arguments: &[String],
         recorded: Arc<RecordedLayouts>,
-        spool: Option<&StagedCheckedBodies>,
+        bodies: Option<&ResidentExecutables>,
         mut publication_surface: Option<LoafSurfaceFragments>,
     ) -> Result<PreparedCheckedNative, Box<dyn std::error::Error>> {
         // rustc reuses this unit's MIR from its previous build under the same reports, so the frames' headers join it.
+        // A library compiled without records only reports what it did, and keeps nothing for a next build.
+        let keeps_state = self.kind != UnitKind::Library || self.dependencies.plan_record_products.is_some();
         let incremental = self
             .dependencies
             .plan_record_report
             .as_deref()
-            .filter(|_| self.overflow_checks)
+            .filter(|_| self.overflow_checks && keeps_state)
             .map(|report| crate::adapter::native_state_directory(report, &arguments[1], &self.identity.toolchain))
             .transpose()?
             .flatten();
+        let staging = prepare_handoff_directory(self.output)?;
         let stores = NativeFrameStores {
-            staging: spool.map(|spool| spool.directory.path().to_owned()),
+            staging: Some(staging.path().to_owned()),
             incremental,
             // Oven selects plan pages only for a unit compiled with records; a library applies them as a program does.
             pages: self.selection.take(),
@@ -157,7 +154,7 @@ impl CheckedUnit<'_> {
             &self.project_root,
             publication_surface,
             declarations,
-            spool.map(|spool| spool.reader.as_ref()),
+            bodies,
         )?;
         let native_facades = FacadeDeclarations::new(
             declarations.into(),
@@ -225,7 +222,7 @@ impl CheckedUnit<'_> {
             publication,
             captured_texts,
             native_documentation,
-            staging: None,
+            staging,
             tests,
             capabilities,
             externs,
@@ -475,7 +472,6 @@ impl DeferredTrial<'_> {
         let records = products.as_ref().map(|records| records.root.as_path());
         let roots = native.declarations().2.roots().collect();
         let packet = self.output.with_extension("rustc-handoff");
-        let staging = prepare_handoff_directory(self.output, staging)?;
         let linked_archives = crate::foreign::linked_archives(&native.declarations().2.foreign, &rustc_args);
         let macro_receipt = crate::rustc_process::MacroHandoff {
             packet: &packet,
@@ -559,7 +555,7 @@ fn stage_trial_publication(
     project: &std::path::Path,
     publication_surface: Option<LoafSurfaceFragments>,
     declarations: &crate::plan::Plan,
-    spool: Option<&SpooledExecutables<std::fs::File>>,
+    bodies: Option<&ResidentExecutables>,
 ) -> Result<Option<(PreparedSurface, LoafPublicationStage)>, String> {
     publication_surface
         .zip(program.manifest.as_ref())
@@ -567,7 +563,10 @@ fn stage_trial_publication(
             let directory = output.parent().ok_or("library output has no directory")?;
             let mut stage = LoafPublicationStage::new(directory).map_err(|why| why.to_string())?;
             let authored = program.own..;
-            let modules = std::mem::take(&mut program.modules).split_off(program.own);
+            let mut modules = std::mem::take(&mut program.modules).split_off(program.own);
+            if let Some(bodies) = bodies {
+                bodies.restore(modules.iter_mut().flat_map(BodyIrModule::executable_roles_mut))?;
+            }
             let sources = publication_sources(
                 &modules,
                 &program.files[authored.clone()],
@@ -583,36 +582,18 @@ fn stage_trial_publication(
                 |identity: &incan_semantics_core::CanonicalSymbolId| native_exports.get(identity).copied();
             let surface = stage
                 .encode_checked_archive(&manifest.name, |archive| {
-                    fragments.encode(
-                        manifest,
-                        true,
-                        native_export,
-                        &sources,
-                        CompiledSurfaceBodies {
-                            modules: &modules,
-                            archived: &|body| match spool {
-                                Some(spool) => spool.encoded_callable(body),
-                                None => Ok(None),
-                            },
-                        },
-                        archive,
-                    )
+                    fragments.encode(manifest, true, native_export, &sources, &modules, archive)
                 })
                 .map_err(|why| why.to_string())?;
+            crate::native_timing::record_checked_archive(surface.encoded_bodies);
             report_uncovered_declarations(manifest, &surface, &sources);
             Ok::<_, String>((surface, stage))
         })
         .transpose()
 }
 
-/// Keep the unit's staged frame products beside its native declarations.
-fn prepare_handoff_directory(
-    output: &std::path::Path,
-    staging: Option<tempfile::TempDir>,
-) -> Result<tempfile::TempDir, std::io::Error> {
-    if let Some(staging) = staging {
-        return Ok(staging);
-    }
+/// Open the directory beside the unit's output that holds its staged frame products and native declarations.
+fn prepare_handoff_directory(output: &std::path::Path) -> Result<tempfile::TempDir, std::io::Error> {
     let parent = output
         .parent()
         .filter(|path| !path.as_os_str().is_empty())

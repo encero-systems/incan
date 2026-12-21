@@ -125,12 +125,12 @@ fn checked_session(
     assert_eq!(requested, expected);
     assert!(
         checked
-            .spool
-            .scopes
+            .executables
+            .opened
             .lock()
             .map_err(|why| why.to_string())?
             .values()
-            .all(|scope| scope.upgrade().is_none())
+            .all(|block| block.upgrade().is_none())
     );
     Ok(std::fs::read(output)?)
 }
