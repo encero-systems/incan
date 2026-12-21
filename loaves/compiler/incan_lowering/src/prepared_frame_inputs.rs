@@ -170,7 +170,7 @@ impl<'a> FrameScope<'a> {
 }
 
 /// Digest each body that closes a dependency's receiver template for one of this unit's classes, unless an earlier
-/// attempt did. No spool of either unit holds such a body, so its checked meaning is its input.
+/// attempt did. Neither unit's sources hold such a body, so its checked meaning is its input.
 pub(super) fn digest_inherited(context: &BodyIrModule, inherited: &mut BTreeMap<usize, String>) -> Result<(), String> {
     let templates: BTreeSet<_> = context
         .inherited_receiver_bodies

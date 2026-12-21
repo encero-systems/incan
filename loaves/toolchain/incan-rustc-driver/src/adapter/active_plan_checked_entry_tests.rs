@@ -71,7 +71,7 @@ fn checked_test_roster_uses_only_declared_entry_signatures() -> Result<(), Box<d
     assert_eq!(plan.tests, eager.tests);
     assert!(plan.programs.is_empty());
     assert!(headers.iter().any(|frame| frame.name == "__incan_test_alpha"));
-    assert_eq!(checked.spool.opened()?, 3);
+    assert_eq!(checked.executables.opened()?, 3);
 
     let tests = ["invalid", "omitted"];
     let prepared = prepare_frames(directory, "test", &tests)

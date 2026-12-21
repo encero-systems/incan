@@ -2,11 +2,10 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::io::Cursor;
 use std::sync::{Arc, Mutex, Weak};
 
 use incan_semantics_core::body_ir::{
-    Body, BodyIrModule, Constant, DefaultComputation, IdentityScope, Operand, Statement, StatementKind,
+    Block, Body, BodyIrModule, Constant, DefaultComputation, Operand, Statement, StatementKind,
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{
@@ -19,34 +18,32 @@ use crate::decorator_caches::DecoratorFrame;
 use crate::function_frames::FrameSelection;
 use crate::program_context::synthetic_program_context;
 use crate::{
-    NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts, SpooledExecutables, namespace_nominal_frames,
+    AuthoredModule, BodyCustody, NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts, ResidentExecutables,
+    namespace_nominal_frames,
 };
 
-/// Observe the allocation shared with the opened body without retaining it.
-type ScopeWitness = Weak<IdentityScope>;
+/// Observe the opened body's statements without retaining them.
+type BlockWitness = Weak<Block>;
 
 /// Record each demand and observe its restored storage without keeping the body alive.
 #[derive(Debug)]
 struct CheckedReader {
-    checked: Arc<SpooledExecutables<Cursor<Vec<u8>>>>,
-    observed: Mutex<BTreeMap<CompilerNodeId, ScopeWitness>>,
+    checked: Arc<ResidentExecutables>,
+    observed: Mutex<BTreeMap<CompilerNodeId, BlockWitness>>,
 }
 
 impl NamespaceExecutableSource for CheckedReader {
-    /// Route through the authenticated archive that supplies the test's checked reader.
+    /// Route through the source that supplies the test's checked reader.
     fn includes(&self, frame: &Body, role: CheckedBodyRole) -> Result<bool, String> {
         self.checked.includes(frame, role)
     }
 
-    /// Create a freshly restored allocation for the requested declaration and reject a second demand for it.
+    /// Open the requested declaration's body and reject a second demand for it.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
         let executable = self.checked.demand(frame, demand)?;
         let mut reads = self.observed.lock().map_err(|error| error.to_string())?;
         if reads
-            .insert(
-                frame.direct_call_id.clone(),
-                Arc::downgrade(&executable.named_type_identities),
-            )
+            .insert(frame.direct_call_id.clone(), Arc::downgrade(&executable.block))
             .is_some()
         {
             return Err("the checked test frame was opened twice".into());
@@ -84,6 +81,20 @@ fn declaration(name: &str, start: usize, result: i64) -> Body {
     body
 }
 
+/// Admit one module's bodies as a unit does.
+fn admit(
+    recorded: &mut RecordedLayouts,
+    module: &mut BodyIrModule,
+    custody: BodyCustody,
+) -> Result<Option<Arc<ResidentExecutables>>, String> {
+    let authored = AuthoredModule {
+        module,
+        source: "",
+        keep_resident: false,
+    };
+    recorded.admit_authored_modules([authored], custody)
+}
+
 /// Close prepared frames in reverse order and observe each executable only during its own lowering.
 #[test]
 fn prepared_frames_open_and_release_only_the_demanded_body() -> Result<(), String> {
@@ -91,28 +102,14 @@ fn prepared_frames_open_and_release_only_the_demanded_body() -> Result<(), Strin
     module.bodies = vec![declaration("first", 0, 7), declaration("second", 11, 12)];
     let mut recorded = RecordedLayouts::default();
     recorded.record_plan_frames("app", Vec::new(), namespace_nominal_frames(&module), "test".into())?;
-    let mut bytes = Vec::new();
-    let lease = recorded
-        .spool_selected_authored(&mut bytes, &module.bodies)?
-        .ok_or("checked fixture had no frames to spool")?;
-    let encoded = postcard::to_allocvec(&lease).map_err(|why| why.to_string())?;
-    let reopened: crate::UnitBodySpool = postcard::from_bytes(&encoded).map_err(|why| why.to_string())?;
     let mut settled = recorded.clone();
-    let source = reopened.install(&mut settled, Cursor::new(bytes))?;
-    let mut duplicate = Vec::new();
-    assert!(
-        settled
-            .spool_selected_authored(&mut duplicate, &module.bodies)?
-            .is_none()
-    );
-    assert!(duplicate.is_empty());
+    let source = admit(&mut settled, &mut module, BodyCustody::Lowering)?.ok_or("the unit had no bodies to admit")?;
+    assert!(module.bodies.iter().all(|body| body.block.stmts.is_empty()));
+    assert!(admit(&mut settled, &mut module, BodyCustody::Lowering)?.is_none());
     let reader = Arc::new(CheckedReader {
         checked: source,
         observed: Mutex::default(),
     });
-    for body in &mut module.bodies {
-        std::sync::Arc::make_mut(&mut body.block).stmts.clear();
-    }
     recorded.select_executable("app".into(), reader.clone())?;
     let mut program = synthetic_program_context(&module, Arc::default());
     program.recorded = Arc::new(recorded);
@@ -170,7 +167,8 @@ fn prepared_frames_open_and_release_only_the_demanded_body() -> Result<(), Strin
 fn selected_body_roles_share_a_roster_without_sharing_authority() -> Result<(), String> {
     let mut module = BodyIrModule::declarations_only("app".into());
     module.bodies = vec![declaration("first", 0, 7), declaration("second", 11, 12)];
-    let [first, second] = module.bodies.as_slice() else {
+    let checked = module.clone();
+    let [first, second] = checked.bodies.as_slice() else {
         return Err("test requires two checked frames".into());
     };
     let mut recorded = RecordedLayouts::default();
@@ -182,25 +180,20 @@ fn selected_body_roles_share_a_roster_without_sharing_authority() -> Result<(), 
         Some("test")
     );
 
-    let mut published_bytes = Vec::new();
-    let published_lease = recorded
-        .spool_selected_authored(&mut published_bytes, [first])?
-        .ok_or("test requires a prior published checked frame")?;
-    let published = published_lease.install(&mut recorded.clone(), Cursor::new(published_bytes))?;
-    let mut conflicting_bytes = Vec::new();
-    let conflicting_lease = recorded
-        .spool_selected_authored(&mut conflicting_bytes, [first, second])?
-        .ok_or("test requires an overlapping checked lease")?;
+    let implementation = &mut [first.clone()];
+    let published = Arc::new(ResidentExecutables::detach(
+        implementation
+            .iter_mut()
+            .map(|frame| (frame, CheckedBodyRole::Callable)),
+        BodyCustody::Lowering,
+    )?);
+    let mut conflicting = recorded.clone();
+    admit(&mut conflicting, &mut module.clone(), BodyCustody::Lowering)?.ok_or("both frames need a body")?;
+    conflicting.select_executable("app".into(), published.clone())?;
     recorded.select_executable("app".into(), published.clone())?;
     assert!(recorded.is_deferred(first)?);
     assert!(!recorded.is_deferred(second)?);
 
-    let mut authored_bytes = Vec::new();
-    let authored_lease = recorded
-        .spool_selected_authored(&mut authored_bytes, [first, second])?
-        .ok_or("the unpublished frame requires a spool")?;
-    let mut conflicting = recorded.clone();
-    conflicting_lease.install(&mut conflicting, Cursor::new(conflicting_bytes))?;
     let demand = NamespaceBodyDemand::OrdinaryFrame { page_miss: "test" };
     assert!(
         conflicting
@@ -208,7 +201,8 @@ fn selected_body_roles_share_a_roster_without_sharing_authority() -> Result<(), 
             .is_err_and(|error| error.contains("multiple checked executable authorities"))
     );
 
-    let authored = authored_lease.install(&mut recorded, Cursor::new(authored_bytes))?;
+    let authored =
+        admit(&mut recorded, &mut module, BodyCustody::Lowering)?.ok_or("the unpublished frame has a body")?;
     assert!(!authored.includes(first, CheckedBodyRole::Callable)?);
     assert!(!published.includes(second, CheckedBodyRole::Callable)?);
     for selected in [second, first] {
@@ -218,13 +212,92 @@ fn selected_body_roles_share_a_roster_without_sharing_authority() -> Result<(), 
         assert_eq!(body.direct_call_id, selected.direct_call_id);
         assert_eq!(body.block.stmts.len(), selected.block.stmts.len());
     }
+    assert!(admit(&mut recorded, &mut module, BodyCustody::Lowering)?.is_none());
+    Ok(())
+}
 
-    let mut redundant = Vec::new();
+/// A visible callable, its original and its initializers have independent bodies under one owner, and only that owner
+/// may read them.
+#[test]
+fn resident_bodies_separate_the_roles_of_one_owner() -> Result<(), String> {
+    let mut checked = [7, 8, 9].map(|result| declaration("wrapped", 0, result));
+    let expected = checked.clone();
+    let roles = [
+        CheckedBodyRole::Callable,
+        CheckedBodyRole::OriginalCallable,
+        CheckedBodyRole::StaticInitializer,
+    ];
+    let resident = ResidentExecutables::detach(checked.iter_mut().zip(roles), BodyCustody::Lowering)?;
+    let demands = [
+        NamespaceBodyDemand::OrdinaryFrame { page_miss: "test" },
+        NamespaceBodyDemand::DecoratorOriginal,
+        NamespaceBodyDemand::StaticInitializer,
+    ];
+    let declared = &checked[0];
+    assert!(!resident.includes(declared, CheckedBodyRole::DecoratorInitializer)?);
     assert!(
-        recorded
-            .spool_selected_authored(&mut redundant, [first, second])?
-            .is_none()
+        resident
+            .demand(declared, NamespaceBodyDemand::DecoratorInitializer)
+            .is_err()
     );
-    assert!(redundant.is_empty());
+    for (body, demand) in expected.iter().zip(demands).rev() {
+        assert_eq!(&resident.demand(declared, demand)?, body);
+        let again = resident.demand(declared, demand);
+        assert!(again.is_err_and(|error| error.contains("was already taken")));
+    }
+    let mut stranger = declared.clone();
+    stranger.direct_call_id = declaration("other", 11, 0).direct_call_id;
+    assert!(resident.includes(&stranger, CheckedBodyRole::Callable).is_err());
+
+    let mut twice = [declaration("wrapped", 0, 7), declaration("wrapped", 0, 8)];
+    let claims = twice.iter_mut().map(|body| (body, CheckedBodyRole::Callable));
+    let refused = ResidentExecutables::detach(claims, BodyCustody::Lowering);
+    assert!(refused.is_err_and(|error| error.contains("two checked bodies claim")));
+    Ok(())
+}
+
+/// A body goes to the frame that lowers it, and a library gets every body back for its archive.
+#[test]
+fn a_library_keeps_the_bodies_that_a_program_gives_away() -> Result<(), String> {
+    let mut template = declaration("template", 0, 7);
+    template.type_parameters = vec!["T".into()];
+    let mut checked = BodyIrModule::declarations_only("app".into());
+    checked.bodies = vec![template, declaration("ordinary", 11, 12)];
+    let readers = [
+        NamespaceBodyDemand::GenericInstance,
+        NamespaceBodyDemand::OrdinaryFrame { page_miss: "test" },
+    ];
+
+    for custody in [BodyCustody::Lowering, BodyCustody::Publication] {
+        let mut module = checked.clone();
+        let mut recorded = RecordedLayouts::default();
+        let resident = admit(&mut recorded, &mut module, custody)?.ok_or("the unit had no bodies to admit")?;
+        for ((declared, body), demand) in module.bodies.iter().zip(&checked.bodies).zip(readers) {
+            assert_eq!(&*recorded.executable(declared, demand)?, body);
+        }
+        let shared = [0, 1].map(|_| recorded.executable(&module.bodies[0], NamespaceBodyDemand::GenericInstance));
+        let [first, second] = shared;
+        assert!(
+            Arc::ptr_eq(&first?.block, &second?.block),
+            "instances share the template's statements"
+        );
+        recorded.release_templates()?;
+
+        let restored = resident.restore(module.executable_roles_mut());
+        match custody {
+            BodyCustody::Lowering => {
+                assert!(restored.is_err_and(|error| error.contains("was already taken")));
+                assert!(
+                    recorded
+                        .executable(&module.bodies[0], NamespaceBodyDemand::GenericInstance)
+                        .is_err()
+                );
+            }
+            BodyCustody::Publication => {
+                restored?;
+                assert_eq!(module.bodies, checked.bodies);
+            }
+        }
+    }
     Ok(())
 }

@@ -261,14 +261,17 @@ impl SettledFrames {
         while let Some(request) = self.requests.pending.pop_front() {
             self.declare_instance(&mut unit, request)?;
         }
-        prepared.program.recorded.release_templates()?;
-        selected_runtime_requirements(
+        let missing = selected_runtime_requirements(
             &prepared.context,
             &prepared.program,
             self.frames().flat_map(|frame| &frame.externals),
             &[],
-        )
-        .map_err(Into::into)
+        )?;
+        // A runtime provider that the unit doesn't hold yet can still request an instance of an authored template.
+        if missing.is_empty() {
+            prepared.program.recorded.release_templates()?;
+        }
+        Ok(missing)
     }
 
     /// Keep the settled frames' headers for the unit's next build. A page that can't be written costs that build its

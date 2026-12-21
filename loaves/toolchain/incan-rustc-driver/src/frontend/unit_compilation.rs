@@ -11,8 +11,6 @@ use super::{
 };
 use incan_driver::loaf_publication::{LoafPublicationStage, StagedLoafPublication};
 
-use super::checked_unit_spool::{AuthoredSpoolInput, CheckedSpoolProducts, CheckedUnitSpool};
-
 #[path = "native_positioned_handoff.rs"]
 mod native_positioned_handoff;
 pub(crate) use native_positioned_handoff::{
@@ -36,7 +34,7 @@ mod checked_fixture {
         output: &Path,
         bakery: &Path,
         authored: &[&str],
-    ) -> Result<(CheckedNativeCompilation, Option<tempfile::TempDir>), Box<dyn std::error::Error>> {
+    ) -> Result<(CheckedNativeCompilation, tempfile::TempDir), Box<dyn std::error::Error>> {
         let prepared = prepare_fixture_unit(
             source,
             description,
@@ -56,7 +54,7 @@ mod checked_fixture {
         output: &Path,
         bakery: &Path,
         transfer: bool,
-    ) -> Result<(CheckedNativeCompilation, Option<tempfile::TempDir>), Box<dyn std::error::Error>> {
+    ) -> Result<(CheckedNativeCompilation, tempfile::TempDir), Box<dyn std::error::Error>> {
         let prepared = prepare_fixture_unit(
             source,
             description,
@@ -67,8 +65,7 @@ mod checked_fixture {
             |_| Ok(()),
         )?;
         if transfer {
-            let (native, stage) = prepared.reopen_fixture_transfer(output)?;
-            Ok((native, Some(stage)))
+            prepared.reopen_fixture_transfer()
         } else {
             Ok((prepared.native, prepared.staging))
         }
@@ -373,7 +370,7 @@ impl<'a> UnitIntake<'a> {
                 checked: prepared.native,
                 report: prepared.report,
                 products: prepared.products.map(|records| records.root),
-                staging: prepared.staging,
+                staging: Some(prepared.staging),
                 source_texts: prepared.captured_texts,
                 native_documentation: prepared.native_documentation,
                 archive,
@@ -499,37 +496,6 @@ impl<'a> UnitIntake<'a> {
             mixed_name,
             program,
         })
-    }
-}
-
-/// One native unit's checked reader, with custody of the private staging directory through its last consumer.
-struct StagedCheckedBodies {
-    reader: Arc<incan_lowering::SpooledExecutables<std::fs::File>>,
-    directory: tempfile::TempDir,
-}
-
-impl StagedCheckedBodies {
-    /// Issue and open the exact per-owner checked archive and its selected product inputs beside the unit's output.
-    fn issue<'a, 'source>(
-        output: &Path,
-        layouts: &mut incan_lowering::RecordedLayouts,
-        modules: impl Iterator<Item = AuthoredSpoolInput<'a, 'source>>,
-        products: Option<CheckedSpoolProducts<'_>>,
-    ) -> Result<Option<Self>, Box<dyn std::error::Error>> {
-        let mut modules = modules.peekable();
-        if modules.peek().is_none() {
-            return Ok(None);
-        }
-        let staging = output
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let directory = tempfile::Builder::new().prefix("checked-unit-").tempdir_in(staging)?;
-        let Some(lease) = CheckedUnitSpool::issue_selected(directory.path(), layouts, modules, products)? else {
-            return Ok(None);
-        };
-        let reader = lease.claim(directory.path(), layouts)?;
-        Ok(Some(Self { reader, directory }))
     }
 }
 

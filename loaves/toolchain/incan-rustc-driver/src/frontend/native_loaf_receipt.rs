@@ -2,25 +2,17 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use incan_frontend::executable_resolution::{PublishedCallableLease, PublishedCallableRanges};
 use incan_lowering::{
-    BodyExecution, CheckedExecutableIdentity, NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts,
+    BodyCustody, CheckedExecutableIdentity, NamespaceBodyDemand, NamespaceExecutableSource, RecordedLayouts,
+    ResidentExecutables,
 };
-use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault, DefaultComputation};
+use incan_semantics_core::CanonicalSymbolId;
+use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
-use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
 use internal_models_native::namespace_nominal_records::NominalFrameFacts;
-
-/// One published callable's identity and the checked addresses of the roles it contains.
-#[derive(Debug)]
-struct PublishedMember {
-    roles: BTreeMap<CheckedBodyRole, CompilerNodeId>,
-    lease: PublishedCallableLease,
-}
-
-type ResidentBodies = BTreeMap<CanonicalSymbolId, BTreeMap<CheckedBodyRole, BodyExecution>>;
 
 /// Attach the checked Loaf implementations that checking already decoded.
 pub(super) fn install_resident_loaf_receipts(
@@ -36,16 +28,12 @@ pub(super) fn install_resident_loaf_receipts(
     Ok(())
 }
 
-/// A checked dependency's bodies and caches, owned by its native readers for the current invocation.
+/// A checked dependency's bodies, each callable under the publication that supplied it.
 #[derive(Debug)]
 struct PublishedExecutables {
-    members: BTreeMap<CanonicalSymbolId, PublishedMember>,
-    bodies: Mutex<ResidentBodies>,
-    templates: Mutex<PublishedTemplates>,
+    leases: BTreeMap<CanonicalSymbolId, PublishedCallableLease>,
+    bodies: ResidentExecutables,
 }
-
-/// Each reusable implementation is held under both its canonical declaration and its checked role.
-type PublishedTemplates = BTreeMap<CanonicalSymbolId, BTreeMap<CheckedBodyRole, Result<BodyExecution, String>>>;
 
 impl PublishedExecutables {
     /// Move the module's implementations into their native owner, each under the publication that supplied it, and
@@ -54,81 +42,36 @@ impl PublishedExecutables {
         module: &mut BodyIrModule,
         published: &mut PublishedCallableRanges,
     ) -> Result<Option<(Vec<NominalFrameFacts>, Self)>, String> {
-        let mut members = BTreeMap::<_, PublishedMember>::new();
-        for (frame, role) in module.executable_roles() {
-            let member = frame
+        let mut leases = BTreeMap::new();
+        for (frame, _) in module.executable_roles() {
+            let callable = frame
                 .canonical
                 .as_ref()
                 .ok_or("linked checked body has no canonical owner")?;
-            let anchor = frame.direct_call_id.clone();
-            if let Some(selected) = members.get_mut(member) {
-                if selected.roles.insert(role, anchor).is_some() {
-                    return Err("multiple checked Loaf implementations have the same declaration role".into());
-                }
+            if leases.contains_key(callable) {
                 continue;
             }
-            let lease = published.take(member).ok_or_else(|| {
+            let lease = published.take(callable).ok_or_else(|| {
                 format!(
                     "checked Loaf callable has no published implementation range: {}",
-                    member.render_compact()
+                    callable.render_compact()
                 )
             })?;
-            let roles = BTreeMap::from([(role, anchor)]);
-            members.insert(member.clone(), PublishedMember { roles, lease });
+            leases.insert(callable.clone(), lease);
         }
-        if members.is_empty() {
+        if leases.is_empty() {
             return Ok(None);
         }
         let nominals = incan_lowering::namespace_nominal_frames(module);
-        let mut bodies = ResidentBodies::new();
-        for (frame, role) in module.executable_roles_mut() {
-            let member = frame
-                .canonical
-                .clone()
-                .ok_or("linked checked body has no canonical owner")?;
-            bodies
-                .entry(member)
-                .or_default()
-                .insert(role, BodyExecution::detach(frame));
-        }
-        let executables = Self {
-            members,
-            bodies: Mutex::new(bodies),
-            templates: Mutex::default(),
-        };
-        Ok(Some((nominals, executables)))
-    }
-
-    /// Resolve a checked frame only at its matching canonical owner and original direct-call anchor.
-    fn select<'a>(
-        &'a self,
-        frame: &Body,
-        role: CheckedBodyRole,
-    ) -> Option<(&'a CanonicalSymbolId, &'a PublishedMember)> {
-        let (identity, member) = self.members.get_key_value(frame.canonical.as_ref()?)?;
-        (member.roles.get(&role)? == &frame.direct_call_id).then_some((identity, member))
-    }
-
-    /// Move one role out of its resident implementation.
-    fn take(&self, identity: &CanonicalSymbolId, role: CheckedBodyRole) -> Result<BodyExecution, String> {
-        self.bodies
-            .lock()
-            .map_err(|why| why.to_string())?
-            .get_mut(identity)
-            .and_then(|roles| roles.remove(&role))
-            .ok_or_else(|| {
-                format!(
-                    "Loaf implementation role {role:?} was already claimed: {}",
-                    identity.render_compact()
-                )
-            })
+        let bodies = ResidentExecutables::detach(module.executable_roles_mut(), BodyCustody::Lowering)?;
+        Ok(Some((nominals, Self { leases, bodies })))
     }
 }
 
 impl NamespaceExecutableSource for PublishedExecutables {
     /// Authorize the checked role included in the existing selected Loaf range.
     fn includes(&self, frame: &Body, role: CheckedBodyRole) -> Result<bool, String> {
-        Ok(self.select(frame, role).is_some())
+        self.bodies.includes(frame, role)
     }
 
     /// Name the implementation by the manifest and range that published it.
@@ -142,8 +85,12 @@ impl NamespaceExecutableSource for PublishedExecutables {
         frame: &Body,
         role: CheckedBodyRole,
     ) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
-        Ok(self.select(frame, role).map(|(_, member)| {
-            let (manifest, implementation) = member.lease.identity();
+        if !self.bodies.includes(frame, role)? {
+            return Ok(None);
+        }
+        let lease = frame.canonical.as_ref().and_then(|callable| self.leases.get(callable));
+        Ok(lease.map(|lease| {
+            let (manifest, implementation) = lease.identity();
             CheckedExecutableIdentity::Loaf {
                 manifest,
                 implementation,
@@ -153,33 +100,11 @@ impl NamespaceExecutableSource for PublishedExecutables {
 
     /// Use the original Loaf implementation for the demanded frame while preserving prepared signatures.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
-        let role = demand.role();
-        let (identity, _) = self
-            .select(frame, role)
-            .ok_or("selected Loaf frame has no implementation address")?;
-        let executable = if demand.shares_template(frame) {
-            let mut templates = self.templates.lock().map_err(|why| why.to_string())?;
-            if let Some(template) = templates.get(identity).and_then(|roles| roles.get(&role)) {
-                template.clone()?
-            } else {
-                templates
-                    .entry(identity.clone())
-                    .or_default()
-                    .entry(role)
-                    .or_insert_with(|| self.take(identity, role))
-                    .clone()?
-            }
-        } else {
-            self.take(identity, role)?
-        };
-        Ok(executable.rejoin(frame, false))
+        self.bodies.demand(frame, demand)
     }
 
     /// Source defaults already belong to the retained declaration.
     fn source_default<'a>(&'a self, frame: &'a Body, slot: usize) -> Result<Cow<'a, DefaultComputation>, String> {
-        match frame.params.get(slot).map(|param| &param.default) {
-            Some(CallableParamDefault::Source(default)) => Ok(Cow::Borrowed(default)),
-            _ => Err("retained Loaf frame has no source default".into()),
-        }
+        self.bodies.source_default(frame, slot)
     }
 }

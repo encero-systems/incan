@@ -1,12 +1,12 @@
 //! A class that extends a dependency's class lowers the inherited method from the retained receiver template.
 
-use super::{CheckedUnitSpool, check_fixture_for};
-use incan_lowering::{PreparedOrdinaryFrames, RecordedLayouts, SourceInputs};
+use super::{admit_fixture, check_fixture_for};
+use incan_lowering::{BodyCustody, PreparedOrdinaryFrames, RecordedLayouts, SourceInputs};
 use std::sync::Arc;
 
 const SOURCE: &str = "class Parent:\n    pub value: int\n\n    pub def read(self) -> int:\n        return self.hook() + 10\n\n    pub def hook(self) -> int:\n        return self.value\n\nclass Child extends Parent:\n    pub tag: int\n\n    pub def hook(self) -> int:\n        return self.value + self.tag\n";
 
-/// Retain `Parent.read` the way a dependency's receiver template arrives: beside the unit's bodies, never spooled.
+/// Retain `Parent.read` the way a dependency's receiver template arrives: beside the unit's bodies, never among them.
 #[test]
 fn inherited_dependency_templates_have_a_checked_input() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
@@ -20,9 +20,7 @@ fn inherited_dependency_templates_have_a_checked_input() -> Result<(), Box<dyn s
     let template = module.bodies.remove(template);
     module.inherited_receiver_bodies.push(Arc::new(template));
     let mut layouts = RecordedLayouts::default();
-    let lease = CheckedUnitSpool::issue(directory, &mut layouts, std::slice::from_mut(&mut module))?
-        .ok_or("inheritance fixture had no checked spool")?;
-    let _spool = lease.install(directory, &mut layouts)?;
+    admit_fixture(&mut layouts, &mut module, SOURCE, BodyCustody::Lowering)?;
     let file = directory.join("lease.incn");
     let inputs = SourceInputs {
         sources: vec![SOURCE.into()],

@@ -35,9 +35,9 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOr
 
 mod callable_crumb;
 mod callable_products;
-pub(crate) mod checked_declaration_archive;
+#[cfg(test)]
+pub(crate) mod checked_module_archive;
 pub(crate) mod checked_program;
-pub(crate) mod checked_unit_spool;
 mod declaration_validation;
 pub(crate) mod decoded_pages;
 mod graph_body_output;
@@ -691,6 +691,8 @@ mod plan_record_option_tests {
     }
 }
 
+#[cfg(test)]
+mod checked_archive_count_tests;
 #[cfg(test)]
 mod library_record_tests;
 #[cfg(test)]

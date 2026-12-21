@@ -302,7 +302,7 @@ pub struct FrameSource<'a> {
     pub file: &'a str,
     /// Shared line offsets for both replayed positions and freshly lowered frames.
     locations: SourcePositions<'a>,
-    /// Positioned frame facts from the graph and the current authored spool.
+    /// The frames that the graph, or else the unit itself, knows by meaning and node places.
     witnesses: PositionedPlanFrames<'a>,
 }
 

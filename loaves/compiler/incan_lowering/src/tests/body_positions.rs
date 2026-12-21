@@ -100,43 +100,28 @@ fn native_body_positions_keep_nested_order_and_utf8_offsets() -> Result<(), Stri
     assert_eq!(direct.positions, restored.positions);
     assert_eq!(required(&declaration, &recorded, true)?.key, restored.key);
 
-    for positioned in [false, true] {
-        let direct = required(&body, &produced, positioned)?;
-        let mut staged = RecordedLayouts::default();
-        staged.admit_authored_frames(&producer);
-        staged.admit_authored_products(&producer, text, &[&body.direct_call_id].into(), positioned)?;
-        let selected = staged
-            .select_authored_spool(std::iter::once(&producer))?
-            .ok_or("the authored frame has no executable spool input")?;
-        let mut bytes = Vec::new();
-        let lease = selected.write(&mut bytes)?;
-        lease.install(&mut staged, std::io::Cursor::new(bytes))?;
-        let read = ordinary_product_inputs(
-            &module,
-            &declaration,
-            text,
-            "src/main.incn",
-            false,
-            Some("products"),
-            &admitted,
-            positioned,
-            Some("profile"),
-            None,
-            &staged,
-        )?
-        .ok_or("the spooled body has no keyed Plan input")?;
-        assert_eq!(read.key, direct.key);
-        assert_eq!(read.span, direct.span);
-        assert_eq!(read.positions, direct.positions);
-        let owner = crate::classes::body_module_identity(&declaration)?;
-        let frames = staged.positioned_plan_frames(&owner)?;
-        let positioned_input = frames.get(&declaration.direct_call_id);
-        assert!(staged.plan_frame(&owner, &declaration.direct_call_id)?.is_none());
-        assert_eq!(positioned_input.is_some(), positioned);
-        if let Some(frame) = positioned_input {
-            assert_eq!(frame.positions, direct.positions.as_ref());
-            assert_eq!((frame.line, frame.column), (direct.span.line, direct.span.column));
-        }
-    }
+    // A body that left its declaration keeps the key it had there.
+    let direct = required(&body, &produced, true)?;
+    let mut admitted = RecordedLayouts::default();
+    let authored = crate::AuthoredModule {
+        module: &mut producer,
+        source: text,
+        keep_resident: false,
+    };
+    admitted
+        .admit_authored_modules([authored], crate::BodyCustody::Lowering)?
+        .ok_or("the authored frame has no resident body")?;
+    let read = required(&producer.bodies[0], &admitted, true)?;
+    assert_eq!(read.key, direct.key);
+    assert_eq!(read.span, direct.span);
+    assert_eq!(read.positions, direct.positions);
+    let owner = crate::classes::body_module_identity(&declaration)?;
+    assert!(admitted.plan_frame(&owner, &declaration.direct_call_id)?.is_none());
+    let frames = admitted.positioned_plan_frames(&owner)?;
+    let frame = frames
+        .get(&declaration.direct_call_id)
+        .ok_or("the unit forgot its own frame")?;
+    assert_eq!(frame.positions, direct.positions.as_ref());
+    assert_eq!((frame.line, frame.column), (direct.span.line, direct.span.column));
     Ok(())
 }

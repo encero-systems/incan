@@ -53,8 +53,8 @@ use incan_semantics_core::authority::CapabilityGrantDeclaration;
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::body_ir::NativeUnionDeclaration;
 use incan_semantics_core::executable_representation::{
-    CompiledSurfaceBodies, EXECUTABLE_REPRESENTATION_VERSION, ExecutableDeclaration, PreparedSurface,
-    PublicationSource, SurfaceFragments, SurfaceReader, prepare_surface_fragments,
+    EXECUTABLE_REPRESENTATION_VERSION, ExecutableDeclaration, PreparedSurface, PublicationSource, SurfaceFragments,
+    SurfaceReader, prepare_surface_fragments,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind};
 pub use staged::{LoafPublicationStage, StagedLoafPublication};
@@ -610,7 +610,7 @@ pub fn prepare_executable_surface(
         native_storage,
         |_| None,
         &BTreeMap::new(),
-        CompiledSurfaceBodies::from_modules(bodies),
+        bodies,
         &mut archive,
     )?;
     encoded.checked_bodies = archive;
@@ -625,14 +625,15 @@ pub struct LoafSurfaceFragments {
 }
 
 impl LoafSurfaceFragments {
-    /// Encode checked fragments with their emitted items and stream checked bodies to the caller's archive sink.
+    /// Encode checked fragments with their emitted items, and stream the checked bodies that `bodies` holds to the
+    /// caller's archive sink.
     pub fn encode<'native>(
         self,
         manifest: &LibraryManifest,
         native_storage: bool,
         native_export: impl Fn(&CanonicalSymbolId) -> Option<&'native str>,
         sources: &BTreeMap<&str, PublicationSource<'_>>,
-        bodies: CompiledSurfaceBodies<'_>,
+        bodies: &[BodyIrModule],
         checked_archive: &mut dyn std::io::Write,
     ) -> CliResult<PreparedSurface> {
         let linked_layout = |fragment: &mut ExecutableDeclaration| {
