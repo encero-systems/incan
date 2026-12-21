@@ -1,0 +1,52 @@
+"""Retain the committed selection and report independent release maintenance."""
+
+from loaf.store import Snapshot, lease
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, failure, publication_boundary
+from loaf.store.reader_leases import ReaderLease
+from loaf.store.releases import advance_releases, finish_publication, release_steps
+
+
+pub model Publication:
+    """One selected generation, its optional execution pin, and the result of release maintenance."""
+
+    pub snapshot: Snapshot
+    pub pin: Option[ReaderLease] = None
+    pub maintenance_error: Option[StoreError] = None
+    pub reclaimed_steps: int = 0
+
+    pub def maintenance_notice(self) -> Option[str]:
+        """Describe release failure to callers that report diagnostics separately from the commit result."""
+        if let Some(error) = self.maintenance_error:
+            return Some(f"release maintenance for committed generation {self.snapshot.generation}: {error.message()}")
+        return None
+
+    pub def finish_selection(mut self) -> Self:
+        """Apply selected redo after CURRENT is durable, preserving it for recovery on failure."""
+        if let Err(error) = finish_publication(self.snapshot):
+            self.maintenance_error = Some(error)
+        return self
+
+    pub def maintain_selection(mut self, previous: Option[Snapshot] = None) -> Self:
+        """Advance releases only when the committed references are ready to use."""
+        if self.maintenance_error is None and self.snapshot.root.managed_layouts:
+            match advance_releases(self.snapshot, previous):
+                Ok(_) => self.reclaimed_steps = release_steps()
+                Err(error) => self.maintenance_error = Some(error)
+        return self
+
+
+pub def pinned_publication(view: Snapshot, name: str, publishing: bool = false) -> Result[Publication, StoreError]:
+    """Acquire a selected generation's lease before its acknowledgment; an unpinned commit retains its selected view."""
+    mut selected = view.clone()
+    if name == "":
+        if selected.pin is None:
+            selected.pin = Some(lease(selected, publishing=publishing)?)
+        return Ok(Publication(snapshot=selected))
+    if view.view != name:
+        return Err(failure(StoreFailure.Format, name, "execution pin must name the returned view"))
+    if selected.pin is None:
+        selected.pin = Some(lease(selected, publishing=publishing)?)
+    publication_boundary("pin-acquired")
+    pin = selected.pin.clone()
+    return Ok(Publication(snapshot=selected, pin=pin))

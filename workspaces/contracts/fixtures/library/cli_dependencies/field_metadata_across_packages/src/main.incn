@@ -1,4 +1,4 @@
-# behavior: field metadata for an imported model builds by value, by type and through a type parameter while private fields stay hidden (#2519)
+# behavior: imported models expose public field metadata, describe nested carriers without values, and round-trip private state through generated hooks (#2519)
 # expect-stdout:
 #   type_:type, balance:balance, external_id:externalId, title:title
 #   type_:type, balance:balance, external_id:externalId, title:title
@@ -8,8 +8,11 @@
 #   type_:82244417f956:true:email, balance:00d8d3f11739:false:mail,cached_at, title:aaf232064610:true:
 
 from std.primitives import copy_frozen_bytes, hexlify
-from pub::catalog import Account, local_fields, local_record_metadata, metadata
-from std.reflection import FieldInfo, LifecycleInfo
+from pub::catalog import (
+    Account, PreviousVersionedRow, StoredChoice, StoredEnvelope, StoredLabel, StoredRow, VersionedRow, decode, encode,
+    local_fields, local_record_metadata, metadata, write_identified,
+)
+from std.reflection import FieldInfo, LifecycleInfo, ShapeInfo
 
 
 def fields_by_type[T]() -> list[str]:
@@ -28,6 +31,113 @@ def record_metadata_by_type[T]() -> list[str]:
     return result
 
 
+def assert_stored_shape() -> None:
+    """The bare producer package still publishes complete metadata, including private fields."""
+    direct = Account.__shape__()
+    generic = ShapeInfo.of[Account]()
+    assert direct.identity is None
+    assert direct.selector is None
+    assert direct.spelling is not None
+    assert len(direct.fields) == 5
+    assert len(generic.fields) == 5
+    assert direct.fields[0].name == "balance"
+    assert direct.fields[0].position == 1
+    assert direct.fields[0].renamed_from[0] == "mail"
+    assert not direct.fields[0].canonical
+    assert ["hidden"] == [str(field.name) for field in generic.fields if field.position == 4]
+    nested = ShapeInfo.of[Option[Option[int]]]()
+    wrapped_model = ShapeInfo.of[Option[Account]]()
+    assert nested.spelling == Some("option<option<i64>>")
+    assert wrapped_model.spelling is not None
+
+
+def assert_library_codec() -> Result[None, str]:
+    """Use a package's own codec and the generated hooks for containing and nested types."""
+    envelope_shape = StoredEnvelope.__shape__()
+    assert envelope_shape.identity is None
+    assert envelope_shape.selector is None
+    assert envelope_shape.spelling is not None
+    assert len(envelope_shape.fields) == 1
+    for field in envelope_shape.fields:
+        assert field.stored_type is None
+    assert len(envelope_shape.declarations) == 0
+    assert [str(name) for name in envelope_shape.renamed_from] == ["old.Envelope", "InterimEnvelope"]
+    assert envelope_shape.renamed_from_lifecycle == Some(LifecycleInfo(since="0.6"))
+    enum_shape = StoredChoice.__shape__()
+    assert enum_shape.renamed_from[0] == "OldChoice"
+    assert enum_shape.renamed_from_lifecycle == Some(LifecycleInfo(since="0.6"))
+    for variant in enum_shape.variants:
+        if variant.name == "Empty":
+            assert variant.renamed_from[0] == "Missing"
+            assert variant.renamed_from_lifecycle == Some(LifecycleInfo(since="0.6", issue="retention"))
+
+    stored = StoredEnvelope(values=[
+        StoredRow(option=Some(StoredChoice.Selected(StoredLabel("public")))),
+        StoredRow(option=None),
+    ])
+    mut untouched: list[str] = []
+    match write_identified(stored, untouched):
+        Ok(_) => return Err("bare package model acquired a persistent selector")
+        Err(error) => assert error == "unidentified field values"
+    assert len(untouched) == 0
+
+    encoded = encode(stored)?
+    assert "retained" in encoded
+    restored = decode[StoredEnvelope](encoded)?
+    assert encode(restored)? == encoded
+
+    previous_shape = PreviousVersionedRow.__shape__()
+    current_shape = VersionedRow.__shape__()
+    assert [field.identity for field in previous_shape.fields] == [field.identity for field in current_shape.fields]
+    assert [field.position for field in previous_shape.fields] != [field.position for field in current_shape.fields]
+    previous = encode(PreviousVersionedRow(name="original"))?
+    assert "previous" in previous
+    assert "current" in encode(VersionedRow(name="original"))?
+    assert encode(decode[VersionedRow](previous)?)? == previous
+
+    pair = (StoredLabel("first"), StoredChoice.Empty)
+    encoded_pair = encode(pair)?
+    assert encoded_pair == ["tuple", "text", "first", "variant:Empty", "end variant", "end sequence"]
+    decoded_pair = decode[tuple[StoredLabel, StoredChoice]](encoded_pair)?
+    assert encode(decoded_pair)? == encoded_pair
+    match decode[tuple[StoredLabel, StoredChoice]](["tuple", "text", "first", "end sequence"]):
+        Ok(_) => return Err("truncated tuple returned a value")
+        Err(error) => assert error == "stored tuple has fewer values than its checked type"
+    match decode[StoredChoice](["variant:unknown", "end variant"]):
+        Ok(_) => return Err("unknown variant returned a value")
+        Err(error) => assert error == "unknown variant variant:unknown"
+    assert_builtin_values()?
+    return Ok(None)
+
+
+def assert_builtin_values() -> Result[None, str]:
+    """Round-trip result alternatives and nested hashed collection values through this package's codec."""
+    outcome: Result[StoredLabel, str] = Ok(StoredLabel("available"))
+    encoded = encode(outcome)?
+    assert encoded == ["variant:Ok", "text", "available", "end variant"]
+    assert encode(decode[Result[StoredLabel, str]](encoded)?)? == encoded
+    failure: Result[StoredLabel, str] = Err("unavailable")
+    rejected = encode(failure)?
+    assert rejected == ["variant:Err", "text", "unavailable", "end variant"]
+    assert encode(decode[Result[StoredLabel, str]](rejected)?)? == rejected
+
+    labels: dict[str, list[str]] = {"present": ["first", "second"], "empty": []}
+    copied = decode[dict[str, list[str]]](encode(labels)?)?
+    assert copied == labels
+    categories: set[str] = {"set member", "other member"}
+    restored = decode[set[str]](encode(categories)?)?
+    assert restored == categories
+
+    alternative: str | bool = "choice"
+    encoded_union = encode(alternative)?
+    assert encoded_union == ["member:string", "text", "choice"]
+    assert encode(decode[str | bool](encoded_union)?)? == encoded_union
+    match decode[str | bool](["member:i64"]):
+        Ok(_) => return Err("unrelated member was accepted")
+        Err(error) => assert error == "source selected a member outside the checked union"
+    return Ok(None)
+
+
 def main() -> None:
     """Read the provider and consumer views of one imported model."""
     account = Account(type="savings", externalId="external")
@@ -44,3 +154,7 @@ def main() -> None:
     println(", ".join(fields_by_type[Account]()))
     println(", ".join(local_record_metadata()))
     println(", ".join(record_metadata_by_type[Account]()))
+    assert_stored_shape()
+    match assert_library_codec():
+        Ok(_) => pass
+        Err(error) => assert false, error

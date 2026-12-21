@@ -1,0 +1,38 @@
+from std import db
+
+
+model Message:
+    """One message whose text survives reacquisition through the same memory or spooled database descriptor."""
+
+    pub text: str
+
+
+def main() -> Result[None, db.DbError]:
+    """Reacquire a memory store and a spooled store through their original descriptors."""
+    reopen(db.memory(), db.Placement.Memory)?
+    reopen(db.spooled(memory_bytes=0)?, db.Placement.Spooled)?
+    return Ok(None)
+
+
+def reopen(database: db.Database, placement: db.Placement) -> Result[None, db.DbError]:
+    """Open, publish, and reacquire an ephemeral store within the process."""
+    mut store = database.acquire()?
+    assert store.storage() == placement
+    family = store.family[Message]("messages")?
+    mut batch = database.transaction().acquire()?
+    batch.declare(family)?
+    message = batch.insert(family, Message(text="ready"))?
+    _ = batch.commit()?
+    store.close()
+
+    mut reopened = database.acquire()?
+    mut reader = reopened.snapshot()?
+    match reader.get(family, message)?:
+        db.RecordState.Present(row) => assert row.value.text == "ready"
+        _ => assert false
+    match reopened.spool_usage()?:
+        Some(usage) => assert placement == db.Placement.Spooled and usage.spilled
+        None => assert placement == db.Placement.Memory
+    reader.close()
+    reopened.close()
+    return Ok(None)

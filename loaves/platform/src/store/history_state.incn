@@ -1,0 +1,156 @@
+"""The revision policy and exact historical roots encoded in a managed store manifest."""
+
+from std.datetime.runtime import Duration
+from loaf.store.age_clock import age_clock
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, failure, natural
+from loaf.store.manifest import check_view_key
+from loaf.store.history_index import advance_history, history_due
+from loaf.store.index import PageWriter, installed_reference
+pub from loaf.store.history_policy import HistoricalRevision, HistoryPolicy, ViewHistory, available, time_left
+from loaf.store.path import StorePath as Path
+
+const NANOS_PER_SECOND: int = 1000000000
+const MAX_STAMP: int = 9223372036854775807
+
+
+pub def history_clock(root: Path, checkpoint: bool = false) -> Result[int, StoreError]:
+    """Measure retention on the placement's elapsed timeline shared by history and records."""
+    return age_clock(root, checkpoint)
+
+
+pub def default_policy(memory: bool) -> HistoryPolicy:
+    """Select the store default for a disk or memory view."""
+    if memory:
+        return HistoryPolicy(expire_after=Some(Duration.seconds(0)))
+    return HistoryPolicy()
+
+
+pub def check_policy(policy: HistoryPolicy) -> Result[None, StoreError]:
+    """Reject values that cannot be represented in a managed manifest."""
+    if policy.keep_last < 0 or policy.keep_last >= 1000000000000000000:
+        return Err(failure(StoreFailure.Format, "history", "keep_last is outside the supported range"))
+    if let Some(duration) = policy.expire_after:
+        if duration.whole_seconds() >= NANOS_PER_SECOND:
+            return Err(failure(StoreFailure.Format, "history", "expire_after is outside the supported range"))
+    return Ok(None)
+
+
+pub def with_commits(
+    known: Borrowed[dict[str, ViewHistory]], changed: list[str], defaults: dict[str, HistoryPolicy],
+    generation: int, digest: str, root: Path, pages: PageWriter,
+) -> Result[dict[str, ViewHistory], StoreError]:
+    """
+    Replace only changed view heads and release newly unprotected history in the next manifest. New index pages join
+    the commit's own `pages`; `with_installed_roots` names their roots once that pack is installed.
+    """
+    mut histories: dict[str, ViewHistory] = {}
+    if len(known) == 0 and len(defaults) == 0:
+        return Ok(histories)
+    now = history_clock(root, checkpoint=true)?
+    for name in changed:
+        if name not in known and name not in defaults:
+            continue
+        mut state = match known.get(name):
+            Some(found) => found
+            None => ViewHistory(head=generation, policy=defaults[name])
+        mut addition: Option[HistoricalRevision] = None
+        if state.head > 0:
+            mut last = state.last_replaced_at
+            if len(state.previous) > 0:
+                last = state.previous[len(state.previous) - 1].replaced_at
+            age = max([now, last])
+            addition = Some(HistoricalRevision(
+                revision=state.head, generation=generation, digest=digest, replaced_at=age,
+            ))
+            state.last_replaced_at = age
+        state.head = generation + 1
+        state.published_at = now
+        histories[name] = advance_history(root, state, addition, now, Some(pages))?
+    changed_names = set(changed)
+    for name in known.keys():
+        if name not in changed_names:
+            prior = known[name]
+            if history_due(prior, now):
+                histories[name] = advance_history(root, prior, None, now, Some(pages))?
+            else:
+                histories[name] = prior
+    return Ok(histories)
+
+
+pub def with_installed_roots(histories: Borrowed[dict[str, ViewHistory]], pack: str) -> dict[str, ViewHistory]:
+    """Name each history index absolutely after the pack that holds a commit's new pages was installed."""
+    mut installed: dict[str, ViewHistory] = {}
+    for name in histories.keys():
+        mut state = histories[name].clone()
+        state.index_root = installed_reference(state.index_root, pack)
+        installed[name] = state
+    return installed
+
+
+pub def add_history_line(
+    mut known: dict[str, ViewHistory], fields: list[str], manifest: int,
+) -> Result[None, StoreError]:
+    """Decode one managed manifest entry, refusing unordered or incomplete history."""
+    if len(fields) in [5, 7] and fields[0] == "history":
+        name = fields[1]
+        check_view_key(name)?
+        head = history_number(fields[2])?
+        count = history_number(fields[3])?
+        if name in known or head > manifest:
+            return Err(bad_history())
+        age = match fields[4] == "-":
+            true => None
+            false => Some(Duration.nanoseconds(history_number(fields[4])?))
+        published = match len(fields) == 7:
+            true => history_stamp(fields[5], fields[6])?
+            false => 0
+        known[name] = ViewHistory(
+            head=head, policy=HistoryPolicy(expire_after=age, keep_last=count), published_at=published,
+        )
+    elif len(fields) == 7 and fields[0] in ["revision", "revision-age"] and fields[1] in known:
+        name = fields[1]
+        revision = history_number(fields[2])?
+        generation = history_number(fields[3])?
+        mut stamp = history_stamp(fields[5], fields[6])?
+        if fields[0] == "revision":
+            # The legacy adjustable timestamp proves no elapsed age before the store's clock was initialized.
+            stamp = 0
+        mut state = known[name]
+        length = len(state.previous)
+        if revision <= 0 or revision >= state.head or revision > generation or generation >= manifest:
+            return Err(bad_history())
+        if len(fields[4]) != 64:
+            return Err(bad_history())
+        if length > 0:
+            prior = state.previous[length - 1]
+            if prior.revision >= revision or prior.replaced_at > stamp:
+                return Err(bad_history())
+        state.previous.append(HistoricalRevision(
+            revision=revision, generation=generation, digest=fields[4], replaced_at=stamp,
+        ))
+        known[name] = state
+    else:
+        return Err(bad_history())
+    return Ok(None)
+
+
+def history_number(text: str) -> Result[int, StoreError]:
+    """Require a nonnegative manifest coordinate."""
+    match natural(text):
+        Some(number) => return Ok(number)
+        None => return Err(bad_history())
+
+
+def history_stamp(seconds: str, fraction: str) -> Result[int, StoreError]:
+    """Restore nanoseconds without overflowing the signed representation."""
+    whole = history_number(seconds)?
+    nanos = history_number(fraction)?
+    if nanos >= NANOS_PER_SECOND or whole > (MAX_STAMP - nanos) // NANOS_PER_SECOND:
+        return Err(bad_history())
+    return Ok(whole * NANOS_PER_SECOND + nanos)
+
+
+def bad_history() -> StoreError:
+    """Name corrupt persisted history in the common store error channel."""
+    return failure(StoreFailure.Integrity, "history", "invalid managed history manifest")

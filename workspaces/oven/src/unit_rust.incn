@@ -574,7 +574,11 @@ def link_loaf(
     library = loaf.native_library()
     if loaf.standard and not available(library):
         return Ok((described, []))
-    unit = add_extern(described, NativeCrate(name=linked, path=library.0))?
+    # Toolchain facades supply checked declarations. The installed extern roster or a reached Loaf supplies their
+    # native artifact, so an ambient facade does not become an unrelated library's native dependency.
+    unit = match loaf.toolchain_provided:
+        true => described
+        false => add_extern(described, NativeCrate(name=linked, path=library.0))?
     closure = loaf.native_closure()
     if not available(closure):
         return Ok((unit, [loaf.dir]))

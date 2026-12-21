@@ -133,6 +133,9 @@ pub def standard_profiles(generation: StandardGeneration) -> list[StandardProfil
         StandardGeneration.Candidate => return [StandardProfile.Release, StandardProfile.Debug]
 
 
+pub const BOOTSTRAP_OMITTED_STANDARD: FrozenList[str] = ["db", "incan_platform"]
+
+
 pub def build_support_tool(context: NativeContext, builder_home: Path) -> Result[Path, str]:
     """Build and install the isolated Incan native-description helper before source providers exist."""
     plan = support_build_plan(context, builder_home)?
@@ -218,8 +221,9 @@ pub def build_standard_packages(
     helper: Path,
     phase_prefix: str,
     profiles: list[StandardProfile],
+    bootstrap: bool = false,
 ) -> Result[None, str]:
-    """Build each profile in dependency-ready waves while compiling independent standard packages concurrently."""
+    """Admit standard providers in dependency-ready waves. The seed omits packages introduced by the new driver."""
     standards = context.evidence.joinpath(f"{phase_prefix}standards")
     make_directory(standards)?
     for selected in profiles:
@@ -228,7 +232,9 @@ pub def build_standard_packages(
         write(admitted, "")?
         build_standard_package(context, helper, STANDARD_PACKAGES[0], profile, admitted, phase_prefix)?
         for wave in standard_build_waves():
-            build_standard_wave(context, helper, wave, profile, admitted, phase_prefix)?
+            packages = [package for package in wave if not bootstrap or package not in BOOTSTRAP_OMITTED_STANDARD]
+            if len(packages) != 0:
+                build_standard_wave(context, helper, packages, profile, admitted, phase_prefix)?
     return Ok(None)
 
 
@@ -284,12 +290,20 @@ def standard_profile_name(profile: StandardProfile) -> str:
         StandardProfile.Debug => return "debug"
 
 
+pub def standard_package_root(repository: Path, package: str) -> Path:
+    """Locate a release provider in its source Loaf, including the platform support Loaf."""
+    if package == "incan_platform":
+        return repository.joinpath("loaves/platform")
+    return repository.joinpath(f"loaves/stdlib/{package}")
+
+
 pub def standard_build_waves() -> list[list[str]]:
     """Admit only packages whose source-level standard-library providers were published by earlier waves."""
     return [
         ["testing", "async", "system", "web", "observability"],
         ["codecs", "compression", "data"],
-        ["vocab"],
+        ["incan_platform"],
+        ["vocab", "db"],
         ["interop"],
     ]
 
@@ -493,7 +507,7 @@ def prepare_standard_package(
     phase_prefix: str,
 ) -> Result[PreparedStandardPackage, str]:
     """Describe and identify one standard unit in a private directory without publishing partial outputs."""
-    project = context.repo.joinpath(f"loaves/stdlib/{package}")
+    project = standard_package_root(context.repo, package)
     if not project.joinpath("loaf.toml").is_file():
         return Err(f"unknown standard package: {package}")
     name = project_name(project.joinpath("loaf.toml"))?

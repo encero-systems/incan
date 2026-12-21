@@ -1,6 +1,5 @@
 """Expose the platform socket, store and trace items the Rust compiler worker host uses, by stable Rust names."""
 
-from rust::std::rc import Rc
 from rust::std::sync import Arc
 from std.fs import Path
 pub from std.fs.locking import FileLock
@@ -128,5 +127,5 @@ pub def store_error_text(error: StoreError) -> str:
 
 pub def pin_lease(mut view: Snapshot) -> Result[None, StoreError]:
     """Hold the view's placement lease for the descriptor's lifetime."""
-    view.pin = Some(Rc.new(lease(view)?))
+    view.pin = Some(lease(view)?)
     return Ok(None)

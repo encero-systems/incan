@@ -1,0 +1,46 @@
+# behavior: stored-value protocol refusals name the unsupported field or newtype with written ingress at the use site
+# expect-diagnostic: INCAN-T0001
+
+from std.reflection import Reconstruct as Restore, Walker
+from std import db
+from std.db import Record
+
+class LiveSession:
+    pub id: int
+
+model Row[T]:
+    pub session: T
+
+model Envelope:
+    pub rows: Option[list[Row[LiveSession]]]
+
+class NoopWalker with Walker[str]:
+    pub marker: int
+
+def require_restore[T with Restore](value: T) -> None:
+    pass
+
+def attempt(value: Envelope, mut walker: NoopWalker) -> None:
+    _ = value.__walk__(walker)
+    require_restore(value)
+
+type Shifted = newtype int:
+    def from_underlying(value: int) -> Result[Self, ValidationError]:
+        """Change the value at ingress exactly once."""
+        return Ok(Shifted(value + 1))
+
+def attempt_shifted(value: Shifted) -> None:
+    """Refuse automatic restoration at the bound because ingress can change the stored value."""
+    require_restore(value)
+
+@derive(db)
+model StoredEnvelope:
+    pub entries: list[Envelope]
+
+def require_record[T with Record](value: T) -> None:
+    pass
+
+def attempt_crumb(value: StoredEnvelope) -> None:
+    """Name the live session path at derive, conversion and bounded use."""
+    _ = value.crumble()
+    require_record(value)

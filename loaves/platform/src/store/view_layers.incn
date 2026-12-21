@@ -49,13 +49,16 @@ pub def validate_layer_writes(view: Snapshot, writes: list[Rc[Write]]) -> Result
 
 
 pub def drop_views(root: Path, names: set[str]) -> Result[None, StoreError]:
-    """Unregister previously retired views, leaving earlier selections intact for their snapshot leases."""
+    """Unregister transient views, leaving earlier selections intact and refusing any view with history."""
     if len(names) == 0:
         return Ok(None)
     locks = root.joinpath("locks")
     ensure_directory(locks)?
     writer = locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
     latest = snapshot(root)?
+    for name in names:
+        if name in latest.histories.as_ref():
+            return Err(failure(StoreFailure.Conflict, name, "cannot drop a view with history"))
     views = [entry for entry in latest.views.as_ref() if entry.view not in names]
     if len(views) < len(latest.views.as_ref()):
         _ = switch(root, latest, views, "retire-views")?

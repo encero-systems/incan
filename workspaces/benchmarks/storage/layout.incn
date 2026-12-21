@@ -1,0 +1,216 @@
+"""Retain each row in the selected representation and account for work at its boundaries."""
+
+from rust::std::collections import HashMap
+from std.db import Snapshot
+from std.primitives.views import MappedView
+from benchmark_support import WorkCounts, retain
+from checkpoint import Batch, Checkpoint
+from records import Body, Corpus, HEADER_BYTES, Header, Row, WORD_BYTES, verify
+
+
+pub enum Layout(str):
+    """A distinct ownership and encoding arrangement for the same row."""
+
+    Owned = "owned-typed"
+    Shared = "shared-typed"
+    Encoded = "encoded"
+    Hybrid = "hybrid"
+
+
+pub class WorkingSet:
+    """One layout's live rows and bodies plus case-level work and checkpoint accounting."""
+
+    pub layout: Layout
+    pub corpus: Corpus
+    pub counts: WorkCounts = WorkCounts()
+    owned: Dict[int, Row] = {}
+    encoded: Dict[int, MappedView] = {}
+    headers: Dict[int, Header] = {}
+    typed_bodies: Dict[int, Option[Body]] = {}
+    encoded_bodies: Dict[int, Option[MappedView]] = {}
+    body_users: Dict[int, int] = {}
+    frame_sizes: Dict[str, int] = {}
+
+    pub def put(mut self, mut batch: Batch, key: int, value: Row) -> Result[None, str]:
+        """1. Stage the new frames. 2. Replace the live row and retire any unselected body."""
+        # 1. Stage the new frames.
+        match self.layout:
+            Layout.Owned =>
+                data = self.counts.encode[Row](value)?
+                self.write_frame(batch, row_key(key), data)?
+            Layout.Encoded =>
+                data = self.counts.encode[Row](value)?
+                encoded = self.write_retaining(batch, row_key(key), data)?
+                if key in self.encoded:
+                    self.counts.release(self.encoded[key].len())
+                self.encoded[key] = encoded
+            _ =>
+                data = self.counts.encode[Header](value.header)?
+                self.write_frame(batch, row_key(key), data)?
+                self.replace_body(batch, key, value)?
+
+        # 2. Replace the live row and account for the admitted value.
+        if self.layout == Layout.Owned:
+            self.counts.copy(value.body.word_bytes())
+            self.counts.hold(HEADER_BYTES + WORD_BYTES)
+            if key in self.owned:
+                self.counts.release(self.owned[key].logical_bytes())
+            self.owned[key] = value.clone()
+        self.counts.written += 1
+        return Ok(None)
+
+    pub def discard(mut self) -> None:
+        """Release every live representation while keeping counts and committed frame lengths."""
+        self.owned.clear()
+        self.encoded.clear()
+        self.headers.clear()
+        self.typed_bodies.clear()
+        self.encoded_bodies.clear()
+        self.body_users.clear()
+        self.counts.release(self.counts.held_bytes)
+
+    pub def load(mut self, disk: Checkpoint, selected: Snapshot, key: int) -> Result[None, str]:
+        """Load a row from committed frames into an empty slot of this reopened working set."""
+        view = self.read_frame(disk, selected, row_key(key))?
+        match self.layout:
+            Layout.Encoded => self.encoded[key] = view
+            Layout.Owned =>
+                row = self.counts.decode[Row](view)?
+                self.counts.allocate(row.logical_bytes())
+                self.counts.release(view.len())
+                self.owned[key] = row
+            _ =>
+                header = self.counts.decode[Header](view)?
+                self.counts.hold(HEADER_BYTES)
+                self.counts.release(view.len())
+                self.load_body(disk, selected, header.body_id)?
+                self.headers[key] = header
+        return Ok(None)
+
+    pub def check(mut self, key: int, revision: int) -> Result[None, str]:
+        """Verify the exact row while decoding only the portions the current layout keeps encoded."""
+        match self.layout:
+            Layout.Owned =>
+                row = self.owned[key]
+                verify(row.header, row.body, self.corpus, key, revision)?
+            Layout.Encoded =>
+                row = self.counts.decode[Row](self.encoded[key])?
+                self.counts.allocate(row.logical_bytes())
+                verify(row.header, row.body, self.corpus, key, revision)?
+                self.counts.release(row.logical_bytes())
+            Layout.Shared =>
+                header = self.headers[key]
+                match self.typed_bodies[header.body_id]:
+                    Some(body) => verify(header, body, self.corpus, key, revision)?
+                    None => return Err(f"typed body {header.body_id} is missing")
+            Layout.Hybrid =>
+                header = self.headers[key]
+                match self.encoded_bodies[header.body_id]:
+                    Some(view) =>
+                        body = self.counts.decode[Body](view)?
+                        self.counts.allocate(body.logical_bytes())
+                        verify(header, body, self.corpus, key, revision)?
+                        self.counts.release(body.logical_bytes())
+                    None => return Err(f"encoded body {header.body_id} is missing")
+        self.counts.read += 1
+        return Ok(None)
+
+    def replace_body(mut self, mut batch: Batch, key: int, value: Row) -> Result[None, str]:
+        """Give a changed row ownership of its new body before releasing the old one."""
+        body_id = value.header.body_id
+        if key in self.headers:
+            previous = self.headers[key].body_id.clone()
+            if previous != body_id:
+                self.admit_body(batch, body_id, value.body)?
+                self.release_body(batch, previous)?
+        else:
+            self.admit_body(batch, body_id, value.body)?
+            self.counts.hold(HEADER_BYTES)
+        self.headers[key] = value.header.clone()
+        return Ok(None)
+
+    def admit_body(mut self, mut batch: Batch, body_id: int, body: Body) -> Result[None, str]:
+        """Persist a body on its first live use and keep it typed or encoded as selected."""
+        users = self.body_users.get(body_id, 0)
+        if users == 0:
+            data = self.counts.encode[Body](body)?
+            key = body_key(body_id)
+            if self.layout == Layout.Shared:
+                self.write_frame(batch, key, data)?
+                self.counts.copy(body.word_bytes())
+                self.counts.hold(WORD_BYTES)
+                self.typed_bodies[body_id] = Some(body.clone())
+            else:
+                view = self.write_retaining(batch, key, data)?
+                self.encoded_bodies[body_id] = Some(view)
+        self.body_users[body_id] = users + 1
+        return Ok(None)
+
+    def release_body(mut self, mut batch: Batch, body_id: int) -> Result[None, str]:
+        """Drop a body's memory and checkpoint frame when its last live row is replaced."""
+        users = self.body_users[body_id] - 1
+        if users > 0:
+            self.body_users[body_id] = users
+            return Ok(None)
+        key = body_key(body_id)
+        batch.delete(key)?
+        _ = HashMap.remove(self.body_users, body_id)
+        if self.layout == Layout.Shared:
+            if let Some(Some(body)) = HashMap.remove(self.typed_bodies, body_id):
+                self.counts.release(body.logical_bytes())
+        else:
+            if let Some(Some(view)) = HashMap.remove(self.encoded_bodies, body_id):
+                self.counts.release(view.len())
+        if let Some(size) = HashMap.remove(self.frame_sizes, key):
+            self.counts.stored_bytes -= size
+        return Ok(None)
+
+    def load_body(mut self, disk: Checkpoint, selected: Snapshot, body_id: int) -> Result[None, str]:
+        """Read a shared body from disk on the first row that selects it after reopening."""
+        users = self.body_users.get(body_id, 0)
+        if users == 0:
+            view = self.read_frame(disk, selected, body_key(body_id))?
+            if self.layout == Layout.Shared:
+                body = self.counts.decode[Body](view)?
+                self.counts.allocate(body.logical_bytes())
+                self.counts.release(view.len())
+                self.typed_bodies[body_id] = Some(body)
+            else:
+                self.encoded_bodies[body_id] = Some(view)
+        self.body_users[body_id] = users + 1
+        return Ok(None)
+
+    def write_retaining(mut self, mut batch: Batch, key: str, data: bytes) -> Result[MappedView, str]:
+        """Give the checkpoint an independent buffer when an encoded layout keeps the original."""
+        self.counts.copy(len(data))
+        self.write_frame(batch, key, data.clone())?
+        return retain(data)
+
+    def write_frame(mut self, mut batch: Batch, key: str, data: bytes) -> Result[None, str]:
+        """Transfer a buffer to the checkpoint and track live selected lengths and total I/O."""
+        size = len(data)
+        batch.put(key, data)?
+        self.counts.stored_bytes += size - self.frame_sizes.get(key, 0)
+        self.frame_sizes[key] = size
+        self.counts.checkpoint_writes += 1
+        self.counts.checkpoint_bytes_written += size
+        self.counts.release(size)
+        return Ok(None)
+
+    def read_frame(mut self, disk: Checkpoint, selected: Snapshot, key: str) -> Result[MappedView, str]:
+        """Account for the owned copy returned by a binary projection of the committed frame."""
+        data = disk.read(selected, key)?
+        self.counts.copy(len(data))
+        self.counts.checkpoint_reads += 1
+        self.counts.checkpoint_bytes_read += len(data)
+        return retain(data)
+
+
+def row_key(index: int) -> str:
+    """Name a complete row or the header of a split row."""
+    return f"row/{index}"
+
+
+def body_key(index: int) -> str:
+    """Name a separately retained body in the same checkpoint family."""
+    return f"body/{index}"

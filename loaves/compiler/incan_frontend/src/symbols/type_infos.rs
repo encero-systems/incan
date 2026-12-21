@@ -366,7 +366,14 @@ pub fn field_renamed_from(field: &crate::ast::FieldDecl) -> Vec<String> {
 pub fn field_renamed_from_lifecycle(
     field: &crate::ast::FieldDecl,
 ) -> Option<incan_semantics_core::body_ir::LifecycleMetadata> {
-    let lifecycle = field.metadata.renamed_from_lifecycle.as_ref()?;
+    checked_rename_lifecycle(field.metadata.renamed_from_lifecycle.as_ref())
+}
+
+/// Keep lifecycle labels as descriptive data without carrying source offsets into publication.
+pub(crate) fn checked_rename_lifecycle(
+    lifecycle: Option<&crate::ast::LifecycleMetadata>,
+) -> Option<incan_semantics_core::body_ir::LifecycleMetadata> {
+    let lifecycle = lifecycle?;
     Some(incan_semantics_core::body_ir::LifecycleMetadata {
         since: lifecycle.since.as_ref().map(|value| value.node.clone()),
         retire_in: lifecycle.retire_in.as_ref().map(|value| value.node.clone()),

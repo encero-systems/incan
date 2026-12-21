@@ -1,0 +1,73 @@
+"""Validate and provision the typed disk database's store directory."""
+
+from rust::std::env::consts import OS
+from pub::incan_platform.durability import admits_local_durability
+from pub::incan_platform.store import check_format, store_identity
+from pub::incan_platform.store.age_clock import boot_session
+from pub::incan_platform.store.collection import registered_readers
+from pub::incan_platform.store.files import place_synced
+from pub::incan_platform.store.path import StorePath
+from pub::incan_platform.store.releases import manage_layouts
+from std.fs import Path
+from std.primitives.text import copy_frozen_bytes
+from loaf.errors import DbError, DbFailure, failure, store_error
+
+const FORMAT_NAME: str = "DB_FORMAT"
+pub const FORMAT_BYTES: FrozenBytes = b"incan.std.db/1\n"
+
+
+pub def absolute_root(root: StorePath) -> Result[StorePath, DbError]:
+    """Anchor a disk selection at acquisition without resolving its final component through symlinks."""
+    location = match Path(root.value).absolute():
+        Ok(path) => path
+        Err(_) => return Err(failure(DbFailure.Io, "open", root.value))
+    return Ok(root.at(location.0))
+
+
+pub def open_disk(root: StorePath) -> Result[str, DbError]:
+    """Provision a new directory or validate an already marked database."""
+    if OS == "windows":
+        _ = boot_session().map_err((error) => store_error("open", error))?
+    marker = root.joinpath(FORMAT_NAME)
+    if root.is_symlink() or marker.is_symlink():
+        return Err(failure(DbFailure.Format, "open", root.value))
+    exists = root.exists()
+    if exists and not root.is_dir():
+        return Err(failure(DbFailure.Format, "open", root.value))
+    volume = match exists:
+        true => root
+        false => root.parent()
+    supported = match admits_local_durability(volume.value):
+        Ok(found) => found
+        Err(_) => return Err(failure(DbFailure.Io, "open", root.value))
+    if not supported:
+        return Err(failure(DbFailure.Format, "open", root.value))
+    if not exists:
+        if root.store_mkdir(false, false).is_err():
+            return Err(failure(DbFailure.Io, "create", root.value))
+        place_synced(marker, copy_frozen_bytes(FORMAT_BYTES)).map_err((error) => store_error("create", error))?
+    if not marker.is_file():
+        return Err(failure(DbFailure.Format, "open", root.value))
+    check_marker(marker)?
+    check_format(root).map_err((error) => store_error("open", error))?
+    identity = store_identity(root).map_err((error) => store_error("open", error))?
+    manage_layouts(root, registered_readers).map_err((error) => store_error("open", error))?
+    return Ok(identity)
+
+
+def check_marker(marker: StorePath) -> Result[None, DbError]:
+    """Admit only the exact fixed-size format marker before copying any part of it."""
+    length = len(FORMAT_BYTES)
+    listed = match marker.store_stat():
+        Ok(stat) => stat
+        Err(_) => return Err(failure(DbFailure.Io, "open", marker.value))
+    if listed.length != length:
+        return Err(failure(DbFailure.Format, "open", marker.value))
+    contents = match marker.store_map_read():
+        Ok(view) => view
+        Err(_) => return Err(failure(DbFailure.Io, "open", marker.value))
+    if contents.len() == length:
+        if let Some(view) = contents.view(0, length):
+            if view.to_bytes() == copy_frozen_bytes(FORMAT_BYTES):
+                return Ok(None)
+    return Err(failure(DbFailure.Format, "open", marker.value))

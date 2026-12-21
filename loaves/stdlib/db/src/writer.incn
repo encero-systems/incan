@@ -1,0 +1,95 @@
+"""Independent database publications through one acquired writer."""
+
+from std.data import BatchLimits
+from std.datetime.runtime import Duration
+from std.primitives.reflection import Reconstruct, Walk
+from loaf.db import CommitReceipt, Transaction, View
+from loaf.errors import DbError, DbFailure, failure
+from loaf.retention import RecordRetention
+from loaf.rows import Family, RecordId
+
+
+pub model Writer:
+    """A view selector whose successful modifying operations each publish independently."""
+
+    selected: Option[View]
+
+    @staticmethod
+    pub def capture(selected: View) -> Writer:
+        """Retain the module's checked construction inputs."""
+        return Writer(selected=Some(selected))
+
+    pub def declare[T with (Reconstruct, Walk)](self, family: Family[T]) -> Result[CommitReceipt, DbError]:
+        """Commit one family declaration."""
+        mut pending = self.begin()?
+        pending.declare(family)?
+        return pending.commit()
+
+    pub def create_bytes_index[T with (Reconstruct, Walk)](
+        self, family: Family[T], name: str, field: str, limits: BatchLimits, unique: bool = false,
+    ) -> Result[CommitReceipt, DbError]:
+        """Publish a complete index over a required bytes field in this family."""
+        mut pending = self.begin()?
+        pending.create_bytes_index(family, name, field, limits, unique)?
+        return pending.commit()
+
+    pub def create_index[T with (Reconstruct, Walk)](
+        self, family: Family[T], name: str, field: str, limits: BatchLimits, unique: bool = false,
+    ) -> Result[CommitReceipt, DbError]:
+        """Publish the complete index for a declared field in one transaction."""
+        mut pending = self.begin()?
+        pending.create_index(family, name, field, limits, unique)?
+        return pending.commit()
+
+    pub def rebuild_index[T with (Reconstruct, Walk)](
+        self, family: Family[T], name: str, limits: BatchLimits,
+    ) -> Result[CommitReceipt, DbError]:
+        """Publish a complete rebuilt generation without changing the existing definition."""
+        mut pending = self.begin()?
+        pending.rebuild_index(family, name, limits)?
+        return pending.commit()
+
+    pub def set_retention[T with (Reconstruct, Walk)](
+        self, family: Family[T], policy: RecordRetention,
+    ) -> Result[CommitReceipt, DbError]:
+        """Publish the default age assigned to subsequent writes to a family."""
+        mut pending = self.begin()?
+        pending.set_retention(family, policy)?
+        return pending.commit()
+
+    pub def insert[T with (Reconstruct, Walk)](
+        self, family: Family[T], value: T, expire_after: Option[Duration] = None,
+    ) -> Result[RecordId[T], DbError]:
+        """Publish one new record and return its stable identity."""
+        mut pending = self.begin()?
+        record = pending.insert(family, value, expire_after)?
+        _ = pending.commit()?
+        return Ok(record)
+
+    pub def put[T with (Reconstruct, Walk)](
+        self, family: Family[T], record: RecordId[T], value: T, expire_after: Option[Duration] = None,
+    ) -> Result[CommitReceipt, DbError]:
+        """Publish one replacement revision."""
+        mut pending = self.begin()?
+        pending.put(family, record, value, expire_after)?
+        return pending.commit()
+
+    pub def delete[T with (Reconstruct, Walk)](
+        self,
+        family: Family[T],
+        record: RecordId[T],
+    ) -> Result[CommitReceipt, DbError]:
+        """Publish one tombstone."""
+        mut pending = self.begin()?
+        pending.delete(family, record)?
+        return pending.commit()
+
+    pub def close(mut self) -> None:
+        """Release the writer and its database acquisition."""
+        self.selected = None
+
+    def begin(self) -> Result[Transaction, DbError]:
+        """Acquire the current base for one operation."""
+        match self.selected:
+            Some(view) => return view.begin()
+            None => return Err(failure(DbFailure.Closed, "write", ""))

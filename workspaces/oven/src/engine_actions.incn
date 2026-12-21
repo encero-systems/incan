@@ -4,7 +4,7 @@ from bakery_registration import Registration
 from std.fs import Path
 from request_environment import get_or
 from std.primitives.locking import LockGuard
-from rust::std::rc import Rc
+from pub::incan_platform.store import ReaderLease
 from rust::std::mem import drop, take
 from std.encoding.hex import hexlify
 from engine_channel import Channel
@@ -67,7 +67,7 @@ pub model ExecutionLease:
     pub token: str
     pub snapshot: str
     pub handle: str
-    pub held: Rc[LockGuard]
+    pub held: ReaderLease
 
 
 pub model Ready:
@@ -236,6 +236,7 @@ def selected_program(
         Some(found) => found
         None => return Ok(None)
     fault_at(FaultBoundary.Committed)
+    observe_release_maintenance(published)
     drop(warning_claim)
     selected = published.snapshot
     # The commit flushed the baked unit's payloads; only now may the executable be viewed.
@@ -308,7 +309,8 @@ def reconcile_publication(
             attempts.validations += moved.validated
             if len(moved.stale) > 0:
                 if let Some(holding) = holding_evaluations(current, transaction)?:
-                    _ = store_result(order.commit([holding]))?
+                    held = store_result(order.commit([holding]))?
+                    observe_release_maintenance(held)
                 return Ok(None)
             produced.graph_view_moves = attempts.moves
             produced.graph_view_validations = attempts.validations
@@ -318,6 +320,12 @@ def reconcile_publication(
     if proofs and produced.incomplete_provider_proof == "":
         publishing.append(prepare_report(store_result(order.home())?, run, counters, produced)?)
     return store_result(order.commit(publishing, view)).map((selected) => Some(selected))
+
+
+def observe_release_maintenance(publication: Borrowed[Publication]) -> None:
+    """Keep release failures visible without changing the engine's committed selection."""
+    if let Some(notice) = publication.maintenance_notice():
+        trace(notice)
 
 
 def settled_failure(
@@ -597,7 +605,7 @@ def published_check(
         None => return Ok(None)
 
 
-def required_pin(pin: Option[Rc[LockGuard]]) -> Result[Rc[LockGuard], str]:
+def required_pin(pin: Option[ReaderLease]) -> Result[ReaderLease, str]:
     """A completed request must already hold its selected generation's execution pin."""
     match pin:
         Some(held) => return Ok(held)

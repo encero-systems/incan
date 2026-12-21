@@ -283,6 +283,17 @@ pub(super) fn validate_nested_carrier_components(plan: &Plan, ty: &PlanType) -> 
                 validate_model_type(plan, &tuple_element_type(&element))?;
             }
         }
+        PlanType::HashedIterator(elements) => {
+            if !matches!(elements.as_slice(), [_] | [_, _]) {
+                return Err(PlanError::Invalid {
+                    function: "hashed iterator".into(),
+                    reason: "a set lends one element and a dictionary lends a key and value".into(),
+                });
+            }
+            for element in elements {
+                validate_model_type(plan, element)?;
+            }
+        }
         PlanType::ZipIterator(left, right)
         | PlanType::ZipIteratorRef(left, right)
         | PlanType::ZipIteratorMutRef(left, right) => {

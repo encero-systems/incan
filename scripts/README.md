@@ -33,11 +33,13 @@ The release stops the seed home's resident workers after its source-tool builds 
 
 ## Rebuild the installed driver
 
-`relink_driver.incn` rebuilds a home's native driver through an installed Oven and installs it, with everything a release builds from it, so the home holds what a release install holds. The installed support closure is release-only, so release qualification uses `--release`, and a relink that installs its driver needs `--standard`:
+Run the stock relink from the root of the Incan checkout with the installed Incan on `PATH`. It rebuilds and installs the driver, Oven, and standard Loaves together. The installed support closure is release-only, so use `--release` and `--standard` for an installation:
 
 ```sh
-DEV8_LANE=/path/to/workspace SELFBUILD_HOME=/path/to/home SELFBUILD_OVEN=/path/to/home/bin/incan SELFBUILD_STDLIB=/path/to/checkout/loaves/stdlib INCAN_RELINK_LOG=/path/to/relink.log incan run scripts/relink_driver.incn -- --release --standard
+incan run scripts/relink_driver.incn --profile release -- --release --standard
 ```
+
+The entry uses the selected Incan home and its installed platform source Loaf. It builds the relink implementation and the first native support helper together. The checkout's platform is first used when the running relink prepares the candidate providers. Relink work files live under `relink-work/` in the home by default.
 
 Release production runs its entry through the same seed source selection. From the repository root, select the installed seed with `INCAN_HOME` and clear any checkout `INCAN_STDLIB` override. For bundles without Platform sources, set `SELFBUILD_SEED_SOURCE` to the full commit from the host's `build-toolchain.comic` pin. The source release checks that the projected commit agrees with its pin.
 
@@ -50,7 +52,7 @@ Set `INCAN_DRIVER_INSTALL=0` for a build-only measurement, which may leave `--st
 
 A relink builds the home's next generation in a candidate home beside the installation, as a release builds its own from its seed, and commits it last. It leaves the home's Oven and compiler of one generation:
 
-1. The relink selects any seed source it needs, then asks `incan build --source-identity` for this tree's Oven. A version step or a change to the installed support sources the build tools reach selects the source closure. `SELFBUILD_HELPER_HOME` (default `SELFBUILD_HOME`) builds the support helper against the seed's native providers. The helper then publishes the candidate's native providers and release standard Loaves in a private home, where the installed Oven builds the new driver. When the version and support sources match, the relink prepares the compiler home from the existing providers. `SELFBUILD_STDLIB` selects the standard library source tree.
+1. The entry selects the helper's seed sources and builds the bootstrap. The relink asks `incan build --source-identity` for this tree's Oven. If the version or the native support sources changed, it uses the bootstrap helper to publish the candidate native providers and release standard Loaves in a private home. The installed Oven builds the new driver there. When the version and support sources match, the relink prepares the compiler home from the existing providers. `SELFBUILD_STDLIB` selects the standard library source tree.
 2. The relink keeps the home's Oven when the rule and digest agree with its recorded source identity. A different or absent record, an unavailable identity, or an older Oven that cannot answer the question requires a replacement. The installed Oven and compiler build the replacement against the same providers as the driver. If the seed cannot build the replacement, the home keeps its installation.
 3. The relink starts a candidate home in the home's `relink-candidate/`, as a release starts its candidate home from its seed. It shares the seed's artifacts and writes the candidate registry's declared supply before the new Oven reads it. It installs the driver there and records the unit schema the driver reads.
 
@@ -64,7 +66,7 @@ A relink that stops before its commit says so and names its candidate. Nothing t
 A stop inside the commit leaves the home on either the earlier complete generation or the new one, with the Oven that belongs to it. The next install clears an unfinished generation or retires one left behind after the switch. The commit repeats an install the candidate has just passed with the same Oven and archive.
 
 
-When a relink needs the source closure, it searches the checkout's ancestry within the candidate and installed versions for the closest match to the helper home's recorded native source digest. It builds the first support helper from committed `HEAD` with the native crate sources supplied by the matching commit. The candidate providers use the working tree, including same-version changes to a crate such as `incan_lang`. If no ancestor matches, the relink stops before it builds and reports the crate and digest it searched for. Set `SELFBUILD_SEED_SOURCE` to the full commit that built the helper home's toolchain to override the search. The phase logs and timings go to `relink-standard/` beside `INCAN_RELINK_LOG`.
+When a relink needs the source closure, it searches the checkout's ancestry within the candidate and installed versions for the closest match to the helper home's recorded native source digest. It uses the matching commit for the first helper and the installed platform Loaf for the bootstrap program. The candidate providers use the working tree, including same-version changes to a crate such as `incan_lang`. If no ancestor matches, the relink stops before it builds and reports the crate and digest it searched for. Set `SELFBUILD_SEED_SOURCE` to the full commit that built the helper home's toolchain to override the search. The phase logs and timings go to `relink-standard/` beside `INCAN_RELINK_LOG`.
 
 ## Repository checks
 

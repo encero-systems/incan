@@ -1,0 +1,62 @@
+"""Decode portable typed revision claims without opening or authorizing their targets."""
+
+from std.primitives.crumb import Budget, CrumbError
+from std.primitives.crumb.encoding_cursor import EncodingCursor, copied
+from std.primitives.crumb.typed_cells import as_crumb, model_key
+from std.primitives.reflection import Reconstruct, ShapeInfo, Walk
+from std.primitives.text import copy_frozen_bytes
+from std.primitives.views import MappedView
+from loaf.errors import DbError, codec_error
+from loaf.row_reads import view_bytes
+
+pub const CLAIM_PREFIX: FrozenBytes = b"DBRG\x01"
+
+
+pub model ReferenceClaim[T]:
+    """Untrusted coordinates for one typed revision."""
+
+    pub selector: bytes
+    pub store: str
+    pub family: str
+    pub record: str
+    pub revision: str
+
+    pub def identity(self) -> str:
+        """Return the record identity claimed by the input."""
+        return self.record
+
+    pub def revision_identity(self) -> str:
+        """Return the revision identity claimed by the input."""
+        return self.revision
+
+
+pub def read_claim[T with (Reconstruct, Walk)](data: bytes, mut budget: Budget) -> Result[ReferenceClaim[T], DbError]:
+    """Decode one complete canonical claim with the caller's allowance."""
+    budget.charge_bytes(len(data)).map_err((error) => codec_error("read claim", "", error))?
+    view = view_bytes(data, "read claim", "")?
+    return decode_claim[T](view, budget).map_err((error) => codec_error("read claim", "", error))
+
+
+def decode_claim[T with (Reconstruct, Walk)](
+    view: MappedView,
+    mut budget: Budget,
+) -> Result[ReferenceClaim[T], CrumbError]:
+    """Validate the typed model selector and each coordinate without resolving a stored reference."""
+    mut cursor = EncodingCursor.create(view).map_err(as_crumb)?
+    header = cursor.take(len(CLAIM_PREFIX), budget).map_err(as_crumb)?
+    if copied(header, 0, budget).map_err(as_crumb)? != copy_frozen_bytes(CLAIM_PREFIX):
+        return Err(CrumbError.invalid_input("reference claim profile"))
+    target = cursor.frame(budget).map_err(as_crumb)?
+    selector = copied(target, cursor.absolute() - target.len(), budget).map_err(as_crumb)?
+    if selector != model_key(ShapeInfo.of[T](), budget)?:
+        return Err(CrumbError.invalid_input("reference claim model identity"))
+    store = cursor.text(budget).map_err(as_crumb)?
+    family = cursor.text(budget).map_err(as_crumb)?
+    record = cursor.text(budget).map_err(as_crumb)?
+    revision = cursor.text(budget).map_err(as_crumb)?
+    cursor.finished().map_err(as_crumb)?
+    if store == "" or family == "" or record == "" or revision == "":
+        return Err(CrumbError.invalid_input("empty reference claim coordinate"))
+    return Ok(ReferenceClaim[T](
+        selector=selector, store=store, family=family, record=record, revision=revision,
+    ))

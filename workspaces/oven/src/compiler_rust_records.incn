@@ -32,7 +32,7 @@ from rust_macro_files import macro_receipt_name
 from rust_macro_inputs import MacroArtifacts, additional_metadata_reads, declared_macro_inputs, macro_artifacts
 from rust_target import decoded
 from toolchain import Toolchain
-from unit import GRAPH_RUST_RECORDS, SEED_GRAPH_RUST_RECORDS, UnitDescription
+from unit import GRAPH_RUST_RECORDS, SEED_GRAPH_RUST_RECORDS, STANDALONE_SCRIPT, UnitDescription
 from unit_compiler_reads import unit_compiler_reads
 from unit_freshness import collect_program_reach, compiler_fingerprint, fingerprint
 from unit_sources import SourceGraph
@@ -53,7 +53,8 @@ pub def supports_rust_records(toolchain: Borrowed[Toolchain]) -> bool:
 
 pub def supports_rust_witnesses(toolchain: Borrowed[Toolchain]) -> bool:
     """Whether the extractor publishes the lookup witnesses Oven can stage into a graph."""
-    return toolchain.unit_descriptor_schema == GRAPH_RUST_RECORDS
+    schema = toolchain.unit_descriptor_schema
+    return schema == GRAPH_RUST_RECORDS or schema == STANDALONE_SCRIPT
 
 
 pub model SelectedRustRecords:

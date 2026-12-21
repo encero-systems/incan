@@ -1,0 +1,23 @@
+# behavior: A stored list of standard logical coordinates and an observed revision have closed selectors (#2519)
+# cli-commands:
+#   run src/main.incn
+# expect-stdout:
+#   described
+# expect-exit: 0
+
+from std import db
+from std.primitives.crumb import CrumbError, operation_budget
+from std.primitives.crumb.typed_value import describe
+
+
+pub model Consumer:
+    pub links: list[db.LogicalRef]
+    pub observation: db.ObservedRevision
+
+
+def main() -> Result[None, CrumbError]:
+    """Describe the list and the nested observation through their published standard Loaf."""
+    mut budget = operation_budget()?
+    _ = describe[Consumer](budget)?
+    println("described")
+    return Ok(None)

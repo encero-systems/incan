@@ -34,6 +34,13 @@ pub enum ScalarKind(str):
     SecretBytes = "secret_bytes"
     Reference = "reference"
 
+    pub def float_width(self) -> Option[int]:
+        """Return the width of one declared IEEE float cell."""
+        match self:
+            ScalarKind.Fp32 => return Some(32)
+            ScalarKind.Fp64 => return Some(64)
+            _ => return None
+
     pub def integer_facts(self) -> Option[tuple[bool, int]]:
         """Return signedness and bit width for integer scalars only."""
         match self:

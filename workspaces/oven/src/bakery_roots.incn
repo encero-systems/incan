@@ -137,7 +137,9 @@ def remove_expired_records(
             if let Ok(identity) = read_binding(key, value):
                 if identity in expired:
                     transaction = delete(transaction, key)
-    _ = order.commit([transaction]).map_err(store_failure)?
+    published = order.commit([transaction]).map_err(store_failure)?
+    if let Some(notice) = published.maintenance_notice():
+        trace(notice)
     return Ok(None)
 
 

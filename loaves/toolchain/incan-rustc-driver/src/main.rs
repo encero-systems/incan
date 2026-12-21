@@ -84,6 +84,7 @@ mod rust_record_export;
 mod rust_source_reach;
 mod rust_source_scope;
 mod rustc_process;
+mod shape_metadata;
 mod shared_callables;
 mod signature_lifetimes;
 mod spans;

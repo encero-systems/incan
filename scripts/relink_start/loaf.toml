@@ -3,4 +3,4 @@ name = "incan_relink_start"
 version = "0.1.0"
 
 [project.scripts]
-main = "release_main.incn"
+main = "main.incn"

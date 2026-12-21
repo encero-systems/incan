@@ -13,6 +13,7 @@ from clove_units import CloveUnit, clove_unit
 from c_interop import LinkedArchive, linked_archives
 from c_interop_target import CAbiTargetSelection, select_interop_target, selected_abi_clang
 from features import ActiveGraph, FeatureRequest, resolve_features
+from frozen_inputs import observation as frozen_observation
 from home import StandardPackage, dependency_artifact_dir, standard_artifact_dir, standard_packages
 from intake import LocalIntake, LocalProject, ManifestReader, intake, source_root_of
 from rust_manifest import RustFacet
@@ -34,6 +35,7 @@ from pub::incan_platform.error_text import io_result
 pub const UNIT_DESCRIPTION_SCHEMA: str = "incan.unit/1"
 pub const GRAPH_RUST_RECORDS: str = "graph_rust_witnesses"
 pub const SEED_GRAPH_RUST_RECORDS: str = "graph_rust_records"
+pub const STANDALONE_SCRIPT: str = "standalone_script"
 
 
 pub model UnitLoaf:
@@ -97,6 +99,7 @@ pub model UnitDescription:
     # The selected member and authored project are keyed by the same immutable library directory the Loaf links.
     pub provider_call_shapes: Dict[str, tuple[str, FactFile]] = {}
     pub package: str
+    pub standalone_script: bool = false
     pub version: str
     pub profile: str
     pub declared_features: list[str]
@@ -213,7 +216,7 @@ pub model UnitDescription:
         return io_result(path.read_text("utf-8", "strict"))
 
     pub def to_json(self, typed: bool = true) -> JsonValue:
-        """Project the compiler description, using the seed's ABI binding field on the JSON bootstrap wire."""
+        """Project the typed description or the seed compiler's JSON bootstrap fields."""
         mut fields = {"schema": JsonValue.string(UNIT_DESCRIPTION_SCHEMA), "source": JsonValue.string(self.source), "kind": JsonValue.string(
             self.kind,
         ), "program_entries": texts(self.program_entries), "project_root": JsonValue.string(self.project_root), "source_root": JsonValue.string(
@@ -235,6 +238,8 @@ pub model UnitDescription:
         ), "rust_abi": texts(self.rust_abi)}
         if let Some(registry) = self.registry_id:
             fields["registry_id"] = JsonValue.string(registry)
+        if self.standalone_script and typed:
+            fields[STANDALONE_SCRIPT] = JsonValue.bool(true)
         if len(self.cloves) > 0:
             fields["cloves"] = JsonValue.array([clove.to_json() for clove in self.cloves])
         if let Some(target) = self.c_abi_target:
@@ -374,6 +379,7 @@ def standard_loaves(
     profile: str,
     reader: ManifestReader,
     selected: Option[list[StandardPackage]] = None,
+    dependencies: list[UnitLoaf] = [],
 ) -> Result[list[UnitLoaf], str]:
     """
     The standard packages a unit of `package` reaches. They are ambient: every one is available, the unit's own
@@ -388,6 +394,19 @@ def standard_loaves(
         if found.name != package:
             directory = standard_artifact_dir(found.name, profile)?
             loaves.append(UnitLoaf(key=found.name, name=found.name, dir=directory.0, standard=true))
+            if found.name == "incan_stdlib_db" and package != "incan_platform":
+                # The database's checked export resolves types in the platform's public package namespace.
+                interface = directory.joinpath("incan_stdlib_db.incnlib")
+                if (
+                    "incan_platform" not in [dependency.name for dependency in dependencies]
+                    and (frozen_observation(interface).is_some() or interface.is_file())
+                ):
+                    platform = standard_artifact_dir("incan_platform", profile)?
+                    source = Path(found.root).parent().parent().joinpath("platform/src")
+                    loaves.append(UnitLoaf(
+                        key="incan_platform", name="incan_platform", dir=platform.0, standard=false,
+                        toolchain_provided=true, source_root=Some(source.0),
+                    ))
     return Ok(loaves)
 
 
@@ -608,7 +627,7 @@ def project_loaves(
             ),
         )
     # 4. Every standard package is available, except the one the unit is.
-    return Ok(loaves + standard_loaves(own.intent.name, profile, reader, selected_standard)?)
+    return Ok(loaves + standard_loaves(own.intent.name, profile, reader, selected_standard, loaves)?)
 
 
 def reachable_roots(start: str, active: ActiveGraph) -> list[str]:
@@ -631,6 +650,7 @@ def single_file_unit(entry: Path, profile: str, standard: list[UnitLoaf]) -> Uni
         project_root=directory.0,
         source_root=directory.0,
         package=entry.stem(),
+        standalone_script=true,
         version="0.0.0",
         profile=profile,
         declared_features=[],
