@@ -245,10 +245,12 @@ def copy(_context: StoreContextRef, source: str, target: str) -> Result[None, st
 
 
 def capture_payload(
-    _context: StoreContextRef, source: str, target: str, length: Option[int],
+    _context: StoreContextRef, source: str, target: str, length: Option[int], consumed: bool,
 ) -> Result[CapturedPayload, str]:
     """Capture through the disk placement and trace its completed staged write."""
-    captured = disk_root(source).store_capture_payload(disk_root(target), length).map_err((error) => error.detail)?
+    captured = disk_root(source).store_capture_payload(disk_root(target), length, consumed).map_err(
+        (error) => error.detail,
+    )?
     written(target)?
     return Ok(captured)
 

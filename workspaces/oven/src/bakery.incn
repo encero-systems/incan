@@ -452,7 +452,7 @@ pub def prepare_seal(
     """
     Store immutable payloads before preparing their records; only the caller's commit makes the unit visible.
 
-    Copying the staged files into the store is admitted first. A refusal removes the staging directory, so the
+    Moving the staged files into the store is admitted first. A refusal removes the staging directory, so the
     decision-required outcome leaves no private state of the attempt behind. A caller `publishing` the transaction
     in the same request names the name binding it replaces among the request's graph demands.
     """
@@ -463,13 +463,14 @@ pub def prepare_seal(
             _ = staged.remove_tree()
             release(store, staged.name())
             return Err(reason)
+    mut files = [staged_file(staged, relative)? for relative in relatives]
     sources = [staged_payload(staged.joinpath(relative))? for relative in relatives]
+    # The staging directory ends with this seal, so its files move into the store.
     digests = prepare_payloads(store, sources).map_err(store_failure)?
-    mut files: list[FactFile] = []
-    for index in range(len(relatives)):
-        file = stored_file(staged, relatives[index], digests[index].digest)?
-        remember_sealed_payload(store, file)
-        files.append(file)
+    for index in range(len(files)):
+        files[index].digest = digests[index].digest
+        verified[digests[index].digest] = ""
+        remember_sealed_payload(store, files[index])
     fact = Fact(identity=identity, kind=kind, name=name, reaches=reaches, files=files)
     current = snapshot(store).map_err(store_failure)?
     mut transaction = begin(current)
@@ -503,10 +504,10 @@ def staged_payload(path: Path) -> Result[PayloadInput, str]:
                         found.modified_ns // nanos, found.modified_ns % nanos,
                         found.changed_ns // nanos, found.changed_ns % nanos,
                     )
-                    return Ok(PayloadInput(path=source, prior=Some(PayloadGeneration(
+                    return Ok(PayloadInput(path=source, consumed=true, prior=Some(PayloadGeneration(
                         generation=stamp, digest=proof.payload,
                     ))))
-    return Ok(PayloadInput(path=source))
+    return Ok(PayloadInput(path=source, consumed=true))
 
 
 def remember_sealed_payload(store: Path, file: Borrowed[FactFile]) -> None:
@@ -595,13 +596,12 @@ def same_variant_members(first: Fact, second: Fact) -> bool:
     return true
 
 
-def stored_file(staged: Path, relative: str, digest: str) -> Result[FactFile, str]:
-    """Describe one staged file stored under `digest`."""
+def staged_file(staged: Path, relative: str) -> Result[FactFile, str]:
+    """Describe one staged file before it moves into the store, which names its content."""
     path = staged.joinpath(relative)
     info = metadata(path.0).map_err((error) => f"{path.0}: {error}")?
-    verified[digest] = ""
     program = int(info.permissions().mode()) // 64 % 2 == 1
-    return Ok(FactFile(path=relative, digest=digest, size=int(info.len()), program=program))
+    return Ok(FactFile(path=relative, digest="", size=int(info.len()), program=program))
 
 
 def staged_files(directory: Path, prefix: str) -> Result[list[str], str]:

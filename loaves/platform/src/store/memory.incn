@@ -277,9 +277,9 @@ def _copy(context: StoreContextRef, source: str, target: str) -> Result[None, st
 
 
 def _capture_payload(
-    context: StoreContextRef, source: str, target: str, length: Option[int],
+    context: StoreContextRef, source: str, target: str, length: Option[int], _consumed: bool,
 ) -> Result[CapturedPayload, str]:
-    """Hash and retain the same immutable object without materializing another buffer."""
+    """Hash and share the same immutable object. Moving a consumed one would save no byte."""
     file = _file(context.clone(), source)?
     size = file.mapping.len()
     if let Some(expected) = length:
@@ -288,7 +288,7 @@ def _capture_payload(
     digest = hexlify(_mapping_digest(file.mapping)?)
     generation = str(file.generation)
     _share(context, file, target)?
-    return Ok(CapturedPayload(digest=digest, generation=Some(generation)))
+    return Ok(CapturedPayload(digest=digest, generation=Some(generation), read_bytes=size, written_bytes=0))
 
 
 def _share(context: StoreContextRef, file: MemoryFile, target: str) -> Result[None, str]:

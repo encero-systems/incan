@@ -1,6 +1,5 @@
 """Content-named payload files: install each once, protect it from preparation through commit, and check it in place."""
 
-from rust::std::mem import drop
 from rust::std::process import id
 from rust::std::rc import Rc
 from rust::std::thread import current
@@ -26,19 +25,64 @@ pub model PayloadGeneration:
 
 
 pub model PayloadInput:
-    """Select a source, its optional reusable proof, and any required content extent."""
+    """
+    Select a source, its optional reusable proof, and any required content extent. A producer that is done with its file
+    names it once and sets `consumed`: the file moves into the store instead of being copied, and may be gone after.
+    """
 
     pub path: Path
     pub prior: Option[PayloadGeneration] = None
     pub expected: Option[str] = None
     pub length: Option[int] = None
+    pub consumed: bool = false
 
 
-model Capture:
-    """One temporary object and the lease that preserves it until installation or removal."""
+@derive(Clone)
+pub model PayloadWork:
+    """What storing payloads cost this process: bytes read and written, and preparation locks and leases taken."""
 
-    path: Path
-    lease: Option[PreparedPayload]
+    pub read_bytes: int = 0
+    pub written_bytes: int = 0
+    pub registrations: int = 0
+    pub leases: int = 0
+
+
+static PAYLOAD_WORK: PayloadWork = PayloadWork()
+
+
+pub def payload_work() -> PayloadWork:
+    """The payload storage work this process has done."""
+    return PAYLOAD_WORK
+
+
+model CaptureBatch:
+    """The private files of one chunk of sources, all protected by one lease until each is installed or removed."""
+
+    token: str = ""
+    lease: Option[PreparedPayload] = None
+    paths: list[Path] = []
+
+    def reserve(mut self, root: Path, pin: bool) -> Result[Path, StoreError]:
+        """Name the next private file. The first one takes the lease that the payload sweep reads for all of them."""
+        if self.token == "":
+            owner = current().id()
+            now = Instant.now()
+            self.token = hexlify(sha256.digest(f"payload-capture\t{id()}:{owner:?}:{now:?}".encode("utf-8")))
+            if pin:
+                self.lease = Some(pin_payload(root, self.token)?)
+            ensure_directory(payload_path(root, self.token).parent())?
+        base = payload_path(root, self.token)
+        temporary = base.at(f"{base.value}.{len(self.paths)}.tmp")
+        self.paths.append(temporary)
+        return Ok(temporary)
+
+    def retire(mut self) -> None:
+        """Remove the files that no payload name took, then end their lease."""
+        for path in self.paths:
+            if path.exists():
+                _ = path.store_unlink()
+        self.paths = []
+        self.lease = None
 
 
 @derive(Clone)
@@ -96,12 +140,14 @@ def register_payload_batch(
     """Keep earlier pins in caller-owned storage so an error releases the gate before dropping them."""
     gate = payload_registration_gate(directory)
     held = lock_payload_registrations(directory)?
+    PAYLOAD_WORK.registrations += 1
     mut pins: dict[str, PreparedPayload] = {}
     for digest in digests:
         if digest not in pins:
             path = directory.joinpath(digest)
             pin = acquire_reader(path, gate).map_err((error) => io_failure(path, error))?
             pins[digest] = PreparedPayload(digest=digest, pin=Rc.new(pin))
+            PAYLOAD_WORK.leases += 1
         prepared.append(pins[digest])
     return Ok(None)
 
@@ -145,13 +191,9 @@ def store_payloads(
     mut touched: set[str] = set()
     for start in range(0, len(sources), REGISTRATION_BATCH):
         chunk = sources[start:min([start + REGISTRATION_BATCH, len(sources)])]
-        mut captures: list[Capture] = []
+        mut captures = CaptureBatch()
         installed = install_chunk(root, chunk, captures, touched, pin)
-        while len(captures) > 0:
-            capture = captures.pop()
-            if capture.path.exists():
-                _ = capture.path.store_unlink()
-            drop(capture.lease)
+        captures.retire()
         names, pins = installed?
         if pin:
             prepared.extend(pins)
@@ -169,7 +211,7 @@ def store_payloads(
 
 
 def install_chunk(
-    root: Path, sources: list[PayloadInput], mut captures: list[Capture], mut touched: set[str], pin: bool,
+    root: Path, sources: list[PayloadInput], mut captures: CaptureBatch, mut touched: set[str], pin: bool,
 ) -> Result[tuple[list[str], list[PreparedPayload]], StoreError]:
     """Resolve candidate content names, pin them as one batch, then validate or install each in order."""
     mut candidates: list[PayloadCandidate] = []
@@ -241,22 +283,15 @@ def canonical_digest(digest: str) -> bool:
 
 
 def capture_source(
-    root: Path, source: PayloadInput, mut captures: list[Capture], pin: bool,
+    root: Path, source: PayloadInput, mut captures: CaptureBatch, pin: bool,
 ) -> Result[PayloadCandidate, StoreError]:
-    """Claim a temporary name in the existing payload sweep, then capture its bytes once."""
-    owner = current().id()
-    now = Instant.now()
-    token = hexlify(sha256.digest(f"payload-capture\t{id()}:{owner:?}:{now:?}:{len(captures)}".encode("utf-8")))
-    base = payload_path(root, token)
-    temporary = base.at(f"{base.value}.{id()}.tmp")
-    lease = match pin:
-        true => Some(pin_payload(root, token)?)
-        false => None
-    ensure_directory(temporary.parent())?
-    captures.append(Capture(path=temporary, lease=lease))
-    captured = source.path.store_capture_payload(temporary, source.length).map_err(
+    """Take the source's bytes into the chunk's next private file and name the content they hold there."""
+    temporary = captures.reserve(root, pin)?
+    captured = source.path.store_capture_payload(temporary, source.length, source.consumed).map_err(
         (error) => io_failure(source.path, error),
     )?
+    PAYLOAD_WORK.read_bytes += captured.read_bytes
+    PAYLOAD_WORK.written_bytes += captured.written_bytes
     verify_payload_name(source, captured.digest)?
     return Ok(PayloadCandidate(digest=captured.digest, temporary=Some(temporary), generation=captured.generation))
 
@@ -287,6 +322,7 @@ pub def checked_payload(root: Path, digest: str) -> Result[bool, StoreError]:
     if not target.is_file():
         return Ok(false)
     mapped = target.store_map_read().map_err((error) => io_failure(target, error))?
+    PAYLOAD_WORK.read_bytes += mapped.len()
     match mapped.view(0, mapped.len()):
         None => return Ok(false)
         Some(content) => return Ok(hexlify(view_digest(content)) == digest)

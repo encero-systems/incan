@@ -1,9 +1,8 @@
 """Disk placement for the shared segment-store engine."""
 
-from rust::std::fs import File, OpenOptions, metadata, read_dir
-from rust::std::io import Read, Write
+from rust::std::fs import File, metadata, read_dir, symlink_metadata
+from rust::std::os::unix::fs import MetadataExt
 from rust::std::path import Path as RustPath
-from rust::std::vec import Vec
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.locking import LockGuard
@@ -144,39 +143,37 @@ def _copy(_context: StoreContextRef, source: str, target: str) -> Result[None, s
 
 
 def _capture_payload(
-    _context: StoreContextRef, source: str, target: str, length: Option[int],
+    context: StoreContextRef, source: str, target: str, length: Option[int], consumed: bool,
 ) -> Result[CapturedPayload, str]:
-    """Write and hash the same stream from one opened file, within its admitted extent."""
-    mut input = File.open(source).map_err((error) => str(error))?
-    before = input.metadata().map_err((error) => str(error))?
+    """
+    Give a regular file's bytes a private name and hash them there, once. A consumed file with no other name is
+    renamed, so nothing is written. Any other file is copied by the filesystem, as a clone where it can, and must
+    show one generation before and after. Either way no producer keeps a name for the bytes the store installs.
+    """
+    found = symlink_metadata(source).map_err((error) => str(error))?
+    before = metadata(source).map_err((error) => str(error))?
     if not before.is_file():
         return Err("payload source is not a regular file")
-    mut remaining = int(before.len())
+    size = int(before.len())
     if let Some(expected) = length:
-        if remaining != expected:
+        if size != expected:
             return Err("payload source length does not match the admitted extent")
-    mut options = OpenOptions.new()
-    options.write(true).create_new(true)
-    mut output = options.open(target).map_err((error) => str(error))?
-    mut hasher = sha256.new()
-    loop:
-        mut chunk: Vec[u8] = Vec.new()
-        capacity = (min([65536, remaining]) + 1).saturating_resize[usize]()
-        chunk.resize(capacity, 0u8)
-        used = input.read(chunk.as_mut_slice()).map_err((error) => str(error))?
-        if int(used) > remaining:
-            return Err("payload source grew during capture")
-        if used == 0:
-            break
-        chunk.truncate(used)
-        output.write_all(chunk.as_slice()).map_err((error) => str(error))?
-        hasher.update(chunk)
-        remaining -= int(used)
-    after = input.metadata().map_err((error) => str(error))?
-    if remaining != 0 or disk_observation(before) != disk_observation(after):
-        return Err("payload source changed during capture")
-    output.set_permissions(after.permissions()).map_err((error) => str(error))?
-    return Ok(CapturedPayload(digest=hexlify(hasher.finalize_bytes()), generation=disk_generation(after)))
+    mut written = 0
+    # A link shares its bytes with another name, and a move to another filesystem fails: both are copied instead.
+    exclusively = consumed and found.is_file() and found.nlink() == 1
+    if exclusively and _path(source).replace(_path(target)).is_ok():
+        if metadata(target).map_err((error) => str(error))?.nlink() != 1:
+            return Err("payload source gained another name during capture")
+    else:
+        _copy(context, source, target)?
+        written = size
+        after = metadata(source).map_err((error) => str(error))?
+        if disk_observation(before) != disk_observation(after):
+            return Err("payload source changed during capture")
+    digest = hexlify(_digest(context, target, "sha256")?)
+    return Ok(CapturedPayload(
+        digest=digest, generation=disk_generation(before), read_bytes=size, written_bytes=written,
+    ))
 
 
 def _set_readonly(_context: StoreContextRef, path: str, readonly: bool) -> Result[None, str]:

@@ -9,10 +9,12 @@ from std.primitives.views import MappedFile
 
 
 pub model CapturedPayload:
-    """Content and source generation observed on the same captured backing."""
+    """The content of a captured private file, the source generation it came from, and the bytes this read and wrote."""
 
     pub digest: str
     pub generation: Option[str]
+    pub read_bytes: int
+    pub written_bytes: int
 
 
 @derive(Clone)
