@@ -31,6 +31,7 @@ use crate::list_methods::{argument_place, call_destination};
 use crate::list_values::{indexed_read, value_operand};
 use crate::lists::is_exclusive_borrow;
 use crate::model_lists::structural_prefix;
+use crate::mutable_parameters::exclusive_referent;
 use crate::options::{
     CarrierSource, PayloadAccess, carrier_layout, lower_carrier_method_plan, none_operand, propagate_result,
     replace_owned_destination,
@@ -141,10 +142,10 @@ pub fn retained_reference_value(
     {
         return Ok(None);
     }
-    let Some(place) = retained_reference_place(builder, &read.place, span)? else {
+    let Some(mut place) = retained_reference_place(builder, &read.place, span)? else {
         return Ok(None);
     };
-    let actual = place_type(&builder.locals, &place);
+    let mut actual = place_type(&builder.locals, &place);
     if exclusive {
         if read.fact == OwnershipFact::Move && actual == *expected {
             return Ok(Some(read_place(place, true, span)));
@@ -169,6 +170,15 @@ pub fn retained_reference_value(
     }
     if read.fact == OwnershipFact::Unknown || read.fact == OwnershipFact::MutBorrow {
         return Err("unsupported Body IR shared-reference value ownership".into());
+    }
+    // A shared loan of a value that an exclusive input names borrows the value, not the input's reference.
+    if actual != *expected
+        && read.fact == OwnershipFact::Borrow
+        && let Some(referent) = exclusive_referent(&actual)
+        && shared_receiver_type(referent.clone()).is_ok_and(|reference| reference == *expected)
+    {
+        place = dereferenced_place(&place, referent.clone(), span)?;
+        actual = referent;
     }
     if actual != *expected {
         if read.fact != OwnershipFact::Borrow {

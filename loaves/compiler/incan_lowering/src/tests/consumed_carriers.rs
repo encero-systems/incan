@@ -9,8 +9,9 @@ use incan_mir_plan_native::{
     Carrier, EnumDeclaration, EnumVariant, ListLeaf, Local, OperandKind, Place, PlanType, Projection, RvalueKind,
     StatementKind, carrier_index, source_span,
 };
-use incan_semantics_core::body_ir::BodyIrModule;
+use incan_semantics_core::body_ir::{BodyIrModule, Constant, Operand as SourceOperand};
 
+use crate::call_arguments::shared_nominal_argument;
 use crate::frame::Builder;
 use crate::native_type_identity::ConstructorIndex;
 use crate::options::{CarrierSource, PayloadAccess, lower_carrier_method_plan};
@@ -143,5 +144,32 @@ fn a_lent_payload_stays_in_its_carrier() -> Result<(), String> {
     );
     assert_eq!(externals, ["incan_native_runtime::unwrap_none"]);
     assert_eq!(owned, [CARRIER]);
+    Ok(())
+}
+
+/// `slot.unwrap_or(None)` lends its default like a stored one: `None` has no storage, so the frame gives it some.
+#[test]
+fn a_lent_default_without_storage_gets_its_own() -> Result<(), String> {
+    let span = source_span("consumed_carriers.incn", 3, 5);
+    let lent = PlanType::EnumRef(carrier_index(0), "__IncanCarrier0".into());
+    let mut builder = option_builder(lent.clone());
+    let default = SourceOperand::Constant(Constant::None);
+    let loan = shared_nominal_argument(&mut builder, &default, &lent, &span)?;
+    let OperandKind::Copy(loan) = loan.kind else {
+        return Err(format!("a lent default was read as {:?}", loan.kind));
+    };
+    let borrowed = builder
+        .blocks
+        .iter()
+        .flat_map(|block| &block.statements)
+        .find_map(|statement| match &statement.kind {
+            StatementKind::Assign(place, value) if place.local == loan.local => Some(value.kind.clone()),
+            _ => None,
+        });
+    let Some(RvalueKind::Borrow(storage)) = borrowed else {
+        return Err(format!("a lent default was stored as {borrowed:?}"));
+    };
+    assert_ne!(storage.local, CARRIER);
+    assert_eq!(builder.owned, [CARRIER, storage.local]);
     Ok(())
 }

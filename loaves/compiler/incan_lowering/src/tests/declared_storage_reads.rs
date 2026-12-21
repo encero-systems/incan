@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use incan_mir_plan_native::{CalleeKind, Function, ListLeaf, PlanType, TerminatorKind, TupleElement, source_span};
+use incan_mir_plan_native::{
+    CalleeKind, Function, ListLeaf, PlanType, Projection, RvalueKind, TerminatorKind, TupleElement, source_span,
+};
 use incan_semantics_core::body_ir::{
     AggregateKind, ArgumentBinding, ArgumentElement, Block, Body, BodyIrModule, BoundArgument, CallableParam,
     CallableParamDefault, CallableTarget, Callee, DictEntry, GlobalPlace, GlobalWritePolicy, IterProtocol, LocalDecl,
@@ -386,6 +388,44 @@ fn a_call_declares_the_loan_of_a_static_argument() -> Result<(), String> {
     );
     let frame = lowered(&module, &caller)?;
     assert_eq!(declared(&frame), ["core::convert::AsRef::as_ref"]);
+    Ok(())
+}
+
+/// `len(text)` on a `mut text: str` input that the body leaves unchanged borrows the caller's text through the input.
+#[test]
+fn a_shared_loan_reads_through_an_exclusive_text_input() -> Result<(), String> {
+    let text = IncanType::Primitive(IncanPrimitiveType::Str);
+    let mut body = function("width");
+    let input = parameter(&mut body, "text", text.clone(), true);
+    let view = local(&mut body, IncanType::Ref(Box::new(text)));
+    push(
+        &mut body,
+        StatementKind::Assign {
+            place: Place::from_local(view),
+            rvalue: Rvalue::Use(Operand::place(Place::from_local(input), OwnershipFact::Borrow, false)),
+        },
+    );
+    let frame = lowered(&declarations(), &body)?;
+    assert!(
+        declared(&frame).is_empty(),
+        "the text was copied: {:?}",
+        declared(&frame)
+    );
+    let loans: Vec<_> = frame
+        .0
+        .blocks
+        .iter()
+        .flat_map(|block| &block.statements)
+        .filter_map(|statement| match &statement.kind {
+            incan_mir_plan_native::StatementKind::Assign(_, value) => Some(&value.kind),
+            _ => None,
+        })
+        .filter_map(|value| match value {
+            RvalueKind::Borrow(source) => Some(&source.projection),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(loans, [&Projection::Deref(PlanType::String)]);
     Ok(())
 }
 
