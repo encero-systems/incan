@@ -14,10 +14,11 @@
 //!   method whose body hashes its parameter, a requirement inferred into its signature by `hash_key_inference`
 //!   (`INCAN-T0114`, #1758).
 //!
-//! The relation answers [`DeriveSupport::Unknown`] rather than guess: for a type parameter, a Rust-origin type without
-//! an unconditional native Clone proof, a `rusttype`, a runtime type the registry records nothing for, and a derive of
-//! a type declared in another module that its manifest does not list, since a manifest may not list every derive. The
-//! refusals never refuse on an unknown answer.
+//! An active type parameter supplies comparison through its declared or inferred body bounds. An empty or fully
+//! visible bound set that supplies no comparison is a known miss. Otherwise the relation answers
+//! [`DeriveSupport::Unknown`] rather than guess: for an opaque type parameter, a Rust-origin type without an
+//! unconditional native Clone proof, a `rusttype`, or a runtime or imported type whose derive inventory is incomplete.
+//! The refusals never refuse on an unknown answer.
 
 use std::collections::HashMap;
 

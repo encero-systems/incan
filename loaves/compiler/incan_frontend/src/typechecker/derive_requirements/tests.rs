@@ -210,6 +210,21 @@ pub(in crate::typechecker) fn assert_comparison(errors: &[CompileError], expecte
 /// whether that module names the type or only calls a function that returns it.
 #[test]
 fn imported_types_keep_the_derives_of_their_declaration() -> Result<(), Box<dyn std::error::Error>> {
+    for (bound, accepted) in [("", false), (" with Eq", true), (" with PartialEq", true)] {
+        let source = format!(
+            "model Owner[T{bound}]:\n    value: T\n\n    def same(self, other: T) -> bool:\n        return self.value == other\n"
+        );
+        let checker = checked(&source)?;
+        assert_eq!(checker.errors.is_empty(), accepted, "{source}: {:?}", checker.errors);
+        if !accepted {
+            assert!(
+                checker
+                    .errors
+                    .iter()
+                    .any(|error| error.message.contains("does not support '=='"))
+            );
+        }
+    }
     for (comparison, expected) in comparisons() {
         let caller = format!("def main() -> bool:\n    return {comparison}\n");
         let declaring = checked(&format!("{PROVIDER}\n{caller}"))?;
