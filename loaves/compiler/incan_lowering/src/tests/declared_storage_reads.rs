@@ -217,6 +217,31 @@ fn a_changing_loop_declares_the_borrow_of_each_item() -> Result<(), String> {
     Ok(())
 }
 
+/// The body of `def read(table: Borrowed[Dict[str, str]]) -> None`, which binds a shared alias of its table.
+fn aliasing_a_table() -> Body {
+    let text = || IncanType::Primitive(IncanPrimitiveType::Str);
+    let shared = IncanType::Ref(Box::new(generic("Dict".to_owned(), vec![text(), text()])));
+    let mut body = function("read");
+    let table = parameter(&mut body, "table", shared.clone(), false);
+    let alias = local(&mut body, shared);
+    push(
+        &mut body,
+        StatementKind::Assign {
+            place: Place::from_local(alias),
+            rvalue: Rvalue::Use(Operand::place(Place::from_local(table), OwnershipFact::Borrow, false)),
+        },
+    );
+    body
+}
+
+/// A shared alias of a dictionary is no loop's iterator, so binding it starts no native walk.
+#[test]
+fn an_alias_of_a_dictionary_starts_no_walk() -> Result<(), String> {
+    let frame = lowered(&declarations(), &aliasing_a_table())?;
+    assert_eq!(declared(&frame), Vec::<&str>::new());
+    Ok(())
+}
+
 /// A loop item is lent in the form the list accessor returns, in a closed frame and in a generic callable's open
 /// template alike, and an item of the element's own type is a copy.
 #[test]
