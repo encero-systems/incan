@@ -13,7 +13,6 @@ use std::sync::Arc;
 use crate::assignments::lower_assignment;
 use crate::explicit_arguments::{argument_access, explicit_input_operation};
 use crate::frame::read_place;
-use crate::frame_runtime::FrameRuntimeCall;
 use crate::program_context::synthetic_program_context;
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 
@@ -47,13 +46,6 @@ fn dictionary_alias_write_targets_the_saved_reference() -> Result<(), String> {
             owned: Vec::new(),
         },
     );
-    // The entry's key text is copied for its lookup; the loan of the stored value is the dictionary's own operation.
-    let mut calls = crate::tests::dictionary_calls(&PlanType::Dict(ListLeaf::Str, ListLeaf::Int), &span)?;
-    calls.extend([
-        FrameRuntimeCall::CloneTextSlice.declare(&span),
-        FrameRuntimeCall::CloneText.declare(&span),
-    ]);
-    crate::tests::issue_calls(&mut builder, &crate::tests::with_key_formatters("write_value", calls)?);
     let _ = builder.new_block(&span);
     let mut entry = SourcePlace::from_local(LocalId(0));
     entry

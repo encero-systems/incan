@@ -21,7 +21,6 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::body_ir::{Constant as SourceConstant, Pattern, ResultVariantKind};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, OPTIONAL_CALLABLE_INPUT, SymbolOrigin, generic};
-use internal_models_native::namespace_operation_sites::OperationInput;
 
 use crate::body_index::BodyIndex;
 use crate::callable_optionals::optional_input;
@@ -51,7 +50,7 @@ use crate::unions::lower_union_declaration;
 mod payloads;
 pub(crate) use payloads::carrier_payload_clone_declaration;
 use payloads::emit_borrowed_native_value;
-pub use payloads::{borrowed_native_value, carrier_payload_value, clone_tuple_operand};
+pub use payloads::{carrier_payload_value, clone_tuple_operand};
 
 #[cfg(test)]
 #[path = "tests/carrier_signatures.rs"]
@@ -1121,11 +1120,6 @@ fn lower_carrier_unwrap(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let payload_type = declaration.variants[table_position(present)].fields[0].clone();
-    let failure = if builder.operation_cursor.is_some() {
-        Some(builder.require_operation(OperationInput::Result)?)
-    } else {
-        None
-    };
     let selected = builder.new_block(span);
     let missing = builder.new_block(span);
     let incoming = builder.owned.clone();
@@ -1141,16 +1135,12 @@ fn lower_carrier_unwrap(
         let error_place = carrier_payload_place(&source.place, 1 - present, error_type.clone(), span)?;
         arguments.push(carrier_payload_value(builder, error_place, span)?);
     }
-    if let Some(claim) = failure {
-        claim.call(span)?.emit_result(builder, arguments, unit, span)?;
+    let name = if error_type.is_some() {
+        "unwrap_err"
     } else {
-        let name = if error_type.is_some() {
-            "unwrap_err"
-        } else {
-            "unwrap_none"
-        };
-        unwrap_failure(builder, name, error_type.into_iter().collect(), arguments, unit, span)?;
-    }
+        "unwrap_none"
+    };
+    unwrap_failure(builder, name, error_type.into_iter().collect(), arguments, unit, span)?;
     builder.finish(TerminatorKind::Unreachable, span);
     builder.select(selected);
     builder.owned = incoming;
@@ -1166,8 +1156,7 @@ fn lower_carrier_unwrap(
     Ok(())
 }
 
-/// Call the runtime failure for an absent carrier payload in a frame lowered without an issued table; its type
-/// argument is the `Err` payload's carrier.
+/// Call the runtime failure for an absent carrier payload; its type argument is the `Err` payload's carrier.
 fn unwrap_failure(
     builder: &mut Builder,
     name: &str,

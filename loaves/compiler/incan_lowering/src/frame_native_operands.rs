@@ -500,10 +500,8 @@ fn declare_direct_operand(
     }
     let payload = boundary_payload_type(&source, expected, intrinsics);
     let expected = payload.as_ref().unwrap_or(expected);
-    if let PlanType::Model(owner, _) = &source
-        && let PlanType::Closure(signature) | PlanType::ExclusiveClosure(signature) = expected
+    if matches!(source, PlanType::Model(..)) && matches!(expected, PlanType::Closure(_) | PlanType::ExclusiveClosure(_))
     {
-        crate::callable_methods::retain_boxed_adopter(frame.program, *owner, signature)?;
         externals.push(crate::model_construction::box_value_declaration(source, span));
         return Ok(());
     }

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use incan_mir_plan_native::EnumDeclaration;
+use incan_mir_plan_native::{EnumDeclaration, PlanType};
 use incan_semantics_core::body_ir::{BodyIrModule, StaticInitializer};
 use incan_semantics_core::{CompilerNodeId, IncanType};
 
@@ -230,17 +230,27 @@ impl SettledFrames {
             self.declare_instance(&mut unit, request)?;
         }
         prepared.program.recorded.release_templates()?;
-        let frames = self
-            .checked
-            .values()
-            .chain(self.instances.iter().flat_map(SettledInstance::frames));
         selected_runtime_requirements(
             &prepared.context,
             &prepared.program,
-            frames.flat_map(|frame| &frame.externals),
+            self.frames().flat_map(|frame| &frame.externals),
             &[],
         )
         .map_err(Into::into)
+    }
+
+    /// Lend the declaration of every settled frame.
+    fn frames(&self) -> impl Iterator<Item = &DeclaredFrame> {
+        let instances = self.instances.iter().flat_map(SettledInstance::frames);
+        self.checked.values().chain(instances)
+    }
+
+    /// List each nominal the unit's products box into a callable view, with that view's signature.
+    pub(super) fn boxed_adopters(&self) -> Vec<(i64, Vec<PlanType>)> {
+        self.frames()
+            .flat_map(|frame| std::iter::once(&frame.function).chain(&frame.helpers))
+            .flat_map(|function| function.header.adopters.iter().cloned())
+            .collect()
     }
 
     /// Lend one source's line starts, counted when its first frame settles.
@@ -280,12 +290,9 @@ impl SettledFrames {
         {
             enqueue_instances(&mut self.requests, &mut requests);
             return Ok(DeclaredFrame {
-                function: DeclaredFunction::unstaged(function.declaration()),
+                function: DeclaredFunction::unstaged(&function),
                 externals,
-                helpers: helpers
-                    .iter()
-                    .map(|helper| DeclaredFunction::unstaged(helper.declaration()))
-                    .collect(),
+                helpers: helpers.iter().map(DeclaredFunction::unstaged).collect(),
             });
         }
         let demand = NamespaceBodyDemand::OrdinaryFrame {

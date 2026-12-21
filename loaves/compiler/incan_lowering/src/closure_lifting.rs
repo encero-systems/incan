@@ -238,10 +238,6 @@ pub fn synthesize(builder: &mut Builder, function: Function) {
     builder.synthesized.push(function);
 }
 
-#[path = "declared_closure.rs"]
-mod declared_closure;
-use declared_closure::{bind_closure_item, lower_declared_closure, selects_scalar_captures};
-
 /// The checked parts of one closure expression.
 pub struct ClosureExpression<'a> {
     pub parameters: &'a [CallableParam],
@@ -273,27 +269,6 @@ pub fn lower_closure(
     }
     if closure.captures.len() != closure.capture_locals.len() {
         return Err("invalid Body IR closure capture layout".into());
-    }
-    use internal_models_native::namespace_operation_sites::OperationInput;
-    if let Some(cursor) = &builder.operation_cursor {
-        let operation = cursor.claim(OperationInput::Primary);
-        if let Some(operation) = operation {
-            return lower_declared_closure(module, builder, target, closure, &operation, span);
-        }
-        if selects_scalar_captures(builder, closure)
-            && builder.generator_handle < 0
-            && builder.at_direct_checked_statement()
-            && closure
-                .parameters
-                .iter()
-                .all(|parameter| matches!(parameter.default, CallableParamDefault::Required))
-            && closure
-                .native_storage
-                .as_ref()
-                .is_none_or(|storage| storage.move_capture)
-        {
-            builder.require_operation(OperationInput::Primary)?;
-        }
     }
     let flags = default_flags(closure.parameters);
     let target_type = place_type(&builder.locals, &target);
@@ -362,6 +337,31 @@ pub fn lower_closure(
         flags,
         span,
     )
+}
+
+/// Bind the already emitted evaluator as a named function item or a concrete function pointer.
+fn bind_closure_item(
+    builder: &mut Builder,
+    target: Place,
+    name: String,
+    signature: Vec<PlanType>,
+    pointer: bool,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let item = RvalueKind::FunctionItem(Callee {
+        kind: CalleeKind::Planned(name.clone()),
+        span: span.clone(),
+    });
+    let item_type = PlanType::FunctionItem(name, signature);
+    if pointer {
+        let held = temporary(builder, item_type, span);
+        builder.emit(plan_assign(held.clone(), item, span));
+        return assign_callable(builder, target, read_place(held, false, span), true, span);
+    }
+    builder.locals[table_position(target.local)].ty = item_type;
+    record_partial(builder, target.local, Vec::new());
+    builder.emit(plan_assign(target, item, span));
+    Ok(())
 }
 
 /// A bound method over a temporary moves its single capture in, then lends that capture as the method receiver.
@@ -535,7 +535,6 @@ fn lift_closure(
     capture_count: usize,
     closure: &ClosureExpression<'_>,
 ) -> Result<(Vec<Local>, Vec<BasicBlock>), String> {
-    let scope = evaluator.operation_cursor()?;
     let abi = evaluator.signature();
     let arguments = abi.parameters;
     let count = plan_index(arguments.len());
@@ -547,10 +546,6 @@ fn lift_closure(
         abi.return_type.clone(),
         span,
     );
-    if scope.is_some() {
-        lifted.operation_helpers = builder.operation_helpers.clone();
-    }
-    lifted.operation_cursor = scope;
     if let Some(owner) = &builder.callable_identity
         && let Some(index) = builder.program.body_indices.unique(owner)
         && module.bodies[index].has_checked_nested_callables()
@@ -756,9 +751,6 @@ pub fn lifted_frame<'a>(
         name: name.to_owned(),
         synthesized: Vec::new(),
         helper_sites: Vec::new(),
-        operation_cursor: None,
-        native_claims: builder.lend_claims(),
-        operation_helpers: None,
         guarded_methods: Default::default(),
         materialized_closures: Vec::new(),
         step_element: None,
@@ -775,7 +767,6 @@ pub fn lifted_frame<'a>(
         moved_tuple_fields: Vec::new(),
         body_identity: builder.body_identity.clone(),
         checked_local_types: Vec::new(),
-        declared_scalar_lists: Vec::new(),
         initializing_decorator: builder.initializing_decorator.clone(),
         cached_decorator: builder.cached_decorator,
         callable_name_dynamic_profile: builder.callable_name_dynamic_profile,

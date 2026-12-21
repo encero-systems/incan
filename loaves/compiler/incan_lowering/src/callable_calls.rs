@@ -35,7 +35,7 @@ use crate::method_calls::nominal_owner;
 use crate::model_values::{is_json_deserialize_method, lower_model_from_json};
 use crate::models::model_type;
 use crate::owner_implementations::owner_implementation;
-use crate::plan_indices::{plan_index, table_position};
+use crate::plan_indices::table_position;
 use crate::program_context::ProgramContext;
 use crate::reflection::lower_static_field_metadata;
 use crate::statements::is_nominal_type;
@@ -232,31 +232,6 @@ fn lower_type_parameter_call(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    if let Some(cursor) = &builder.operation_cursor
-        && builder.type_parameters.is_empty()
-        && body.params.len() == arguments.len()
-        && body.type_parameters.len() == target.type_args.len()
-        && crate::nominal_frames::positioned_generic_arguments(target, arguments)
-    {
-        use internal_models_native::namespace_operation_sites::OperationInput;
-
-        if let Some(claim) = cursor.claim(OperationInput::Callee) {
-            validate_local_call_target(builder, target, body)?;
-            return crate::calls::declared_call::lower_source(
-                module,
-                builder,
-                &claim,
-                body.into(),
-                target,
-                arguments,
-                destination,
-                span,
-            );
-        }
-        if crate::frame_generic_arguments::supports_fixed_invocation(module, &builder.program, body)? {
-            builder.require_operation(OperationInput::Callee)?;
-        }
-    }
     static_receiver_owner(builder, module, target)?;
     let mut closed = indexed_associated_type_arguments(builder.constructors(), target.receiver_type.as_ref(), &[])?;
     closed.extend(close_type_arguments(builder, &target.type_args)?);
@@ -450,28 +425,6 @@ fn lower_local_call(
 ) -> Result<(), String> {
     let body = frame.signature;
     validate_local_call_target(builder, target, body)?;
-    if let Some(cursor) = &builder.operation_cursor
-        && !body.is_async
-        && crate::nominal_frames::positioned_source_arguments(target, arguments)
-    {
-        use internal_models_native::namespace_operation_sites::OperationInput;
-
-        if let Some(claim) = cursor.claim(OperationInput::Callee) {
-            return crate::calls::declared_call::lower_source(
-                module,
-                builder,
-                &claim,
-                frame,
-                target,
-                arguments,
-                destination,
-                span,
-            );
-        }
-        if !frame.is_generator(&builder.program.recorded)? {
-            builder.require_operation(OperationInput::Callee)?;
-        }
-    }
     let operands = ordered_arguments(module, builder, &target.binding, arguments, frame, span)?;
     if body.is_async {
         let Some(place) = destination else {

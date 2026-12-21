@@ -8,6 +8,7 @@ use incan_semantics_core::body_ir::{BodyIrModule, NominalDeclaration};
 
 use crate::frame::read_place;
 use crate::layout_types::{native_alias_boundary, shared_receiver_type};
+use crate::native_calls::ClaimedCall;
 use crate::plan_indices::plan_index;
 
 /// A checked forwarding frame, including every conversion its runtime facade has authorized.
@@ -258,9 +259,7 @@ impl<'a> AdapterBody<'a> {
         let unwind = Unwind::Cleanup(cleanup);
         let call = match target {
             ForwardedFrame::Native(declaration) => {
-                let issued = crate::operation_cursor::OperationCursor::from_header(std::slice::from_ref(&declaration))?;
-                let call = issued.claim_header(&declaration, span)?;
-                call.terminator(self.operands, output, normal, unwind, span)?
+                ClaimedCall::of(&declaration).terminator(self.operands, output, normal, unwind, span)?
             }
             ForwardedFrame::Instance(name) => {
                 let callee = Callee {

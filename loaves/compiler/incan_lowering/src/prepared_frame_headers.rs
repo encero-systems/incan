@@ -7,6 +7,8 @@ use std::path::Path;
 use incan_mir_plan_native::{Callee, ExternalFunction, Function, FunctionSlot, NativeBodyUse, PlanType};
 use incan_semantics_core::wire_digest::WireDigest;
 
+use crate::callable_methods::boxed_adopters;
+
 /// The file that carries a unit's staged products beside its checked receipt.
 const PRODUCTS: &str = "native-products";
 
@@ -15,12 +17,14 @@ pub(super) struct FrameHeader {
     declaration: FunctionSlot,
     effects: Vec<Callee>,
     rust_items: Vec<String>,
+    /// Each nominal the product boxes into a callable view, with that view's signature.
+    pub(super) adopters: Vec<(i64, Vec<PlanType>)>,
 }
 
-impl From<Function> for FrameHeader {
-    /// Index the uses the declaration selects, in the order its product makes them.
-    fn from(declaration: Function) -> Self {
-        let declaration = FunctionSlot::from(declaration);
+impl From<&Function> for FrameHeader {
+    /// Index the uses the product's declaration selects, in the order the product makes them.
+    fn from(product: &Function) -> Self {
+        let declaration = FunctionSlot::from(product.declaration());
         let (mut effects, mut rust_items) = (Vec::new(), Vec::new());
         for used in declaration.native_uses() {
             match used {
@@ -32,6 +36,9 @@ impl From<Function> for FrameHeader {
             declaration,
             effects,
             rust_items,
+            adopters: boxed_adopters(product)
+                .map(|(owner, signature)| (owner, signature.to_vec()))
+                .collect(),
         }
     }
 }
@@ -86,9 +93,9 @@ pub(super) struct DeclaredFunction {
 
 impl DeclaredFunction {
     /// Declare a function whose product stays where an earlier build or publication left it.
-    pub(super) fn unstaged(declaration: Function) -> Self {
+    pub(super) fn unstaged(product: &Function) -> Self {
         Self {
-            header: FrameHeader::from(declaration),
+            header: FrameHeader::from(product),
             product: None,
         }
     }
@@ -222,7 +229,7 @@ impl StagedProducts {
         }
         self.end += u64::try_from(encoded.len()).map_err(|why| why.to_string())?;
         Ok(DeclaredFunction {
-            header: FrameHeader::from(function.declaration()),
+            header: FrameHeader::from(function),
             product: Some(extent),
         })
     }

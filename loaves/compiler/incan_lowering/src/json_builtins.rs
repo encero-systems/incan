@@ -7,8 +7,6 @@ use incan_semantics_core::body_ir::{
     Place as SourcePlace,
 };
 
-use internal_models_native::namespace_operation_sites::OperationInput;
-
 use crate::checked_values::scalar_place;
 use crate::element_places::is_element_place;
 use crate::enum_values::serialize_enum_operand;
@@ -20,25 +18,6 @@ use crate::model_values::serialize_model_operand;
 use crate::operand_borrows::borrow_text_operand;
 use crate::plan_indices::table_position;
 use crate::text_plan::owned_literal;
-
-/// Serialize the one checked operand of `json_stringify`. A frame with operation recipes writes it through the writer
-/// its call's recipe closed; a frame without recipes selects the writer here, as the JSON protocol default does.
-pub fn lower_json_stringify(
-    builder: &mut Builder,
-    arguments: &[ArgumentElement],
-    destination: &Option<SourcePlace>,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    if builder.operation_cursor.is_some()
-        && let [argument] = arguments
-        && let Some(value) = argument.as_one()
-        && JsonOperand::for_operand(value).is_some()
-    {
-        let result = call_destination(builder, destination, PlanType::String, span)?;
-        return write_claimed_json(builder, value, result, span);
-    }
-    lower_model_json_builtin(builder, arguments, destination, span)
-}
 
 /// Serialize exactly one checked operand through the same implementation as the JSON protocol default.
 pub fn lower_model_json_builtin(
@@ -61,27 +40,6 @@ pub fn lower_model_json_builtin(
         return Ok(());
     }
     serialize_scalar_json(builder, value, result, span)
-}
-
-/// Write the operand through the JSON writer its call's recipe closed, lending or copying it as the writer's one
-/// parameter requires. The writer and its instantiation come from the recipe alone.
-fn write_claimed_json(
-    builder: &mut Builder,
-    value: &SourceOperand,
-    result: Place,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    let call = builder.require_operation(OperationInput::Primary)?.call(span)?;
-    let [parameter] = call.parameters() else {
-        return Err("checked JSON writer does not take one operand".into());
-    };
-    let argument = match parameter {
-        PlanType::ModelRef(..) | PlanType::EnumRef(..) => crate::model_values::lend_nominal(builder, value, span)?,
-        PlanType::ListRef(..) => checked_list_argument(builder, value, false, span)?,
-        PlanType::StringRef => borrow_text_operand(builder, value, span)?,
-        _ => value_operand(builder, value, span)?,
-    };
-    call.emit_result(builder, vec![argument], result, span)
 }
 
 /// Whether a JSON writer lends its one operand, rather than taking a scalar by value.

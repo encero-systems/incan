@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use incan_mir_plan_native::{CalleeKind, Function, Local, PlanType, SourceSpan, TerminatorKind, source_span};
+use incan_mir_plan_native::{
+    CalleeKind, Function, Local, OperandKind, PlanType, SourceSpan, TerminatorKind, source_span,
+};
 use incan_semantics_core::body_ir::{
     BodyIrModule, Constant, Operand, Statement, StatementKind, StaticDeclaration, StaticInitializer,
 };
@@ -160,13 +162,11 @@ fn computed_static_storage_omits_initializer_execution() -> Result<(), String> {
     Ok(())
 }
 
-/// Exercise both copied scalar loads from the joined declarations before executing their binary instruction.
+/// Each operand of a binary operation copies its own scalar cell of the providing module.
 fn checked_binary_storage_operands() -> Result<(), String> {
-    use incan_mir_plan_native::operation_recipe::{CallOperation, OperationEffect, OperationRoute};
     use incan_semantics_core::body_ir::{
         BinOp, GlobalPlace, GlobalWritePolicy, LocalDecl, LocalId, LocalOrigin, OwnershipFact, Place, Rvalue, ScopeId,
     };
-    use internal_models_native::namespace_operation_sites::{LexicalComponent, LexicalSite, OperationInput};
 
     use crate::decorator_caches::DecoratorFrame;
     use crate::function_frames::FrameSelection;
@@ -244,43 +244,6 @@ fn checked_binary_storage_operands() -> Result<(), String> {
     let demand = NamespaceBodyDemand::OrdinaryFrame {
         page_miss: "binary scalar fixture",
     };
-    let frame = selection();
-    let mut declared = frame.declare(vec![0].into(), &[]).map_err(|why| why.to_string())?;
-    let _ = frame.declare_selected_inputs(&[], frame.role.checked_role(), &mut declared)?;
-    let table = declared
-        .operation_table
-        .as_mut()
-        .ok_or("binary fixture has no operation table")?;
-    assert_eq!(table.operations.len(), 3);
-    assert_eq!(table.operations[0].address.input, OperationInput::WrittenArgument(0));
-    assert_eq!(table.operations[1].address.input, OperationInput::WrittenArgument(1));
-    // The frame's declaration issues its runtime call once at the frame entry site, where lowering claims it.
-    let issued = &table.operations[2];
-    assert_eq!(issued.address.input, OperationInput::Element(0));
-    assert_eq!(
-        table.sites.get(issued.address.site.0),
-        Some(&LexicalSite {
-            parent: None,
-            component: LexicalComponent::Entry,
-        })
-    );
-    let OperationRoute::Call(CallOperation::Declared(effect)) = issued.route else {
-        return Err("the frame's runtime call is not a declared call".into());
-    };
-    assert!(matches!(
-        table.effects.get(effect),
-        Some(OperationEffect::Target { callee, .. })
-            if callee.kind == CalleeKind::External("incan_native_runtime::read_static_int_in_unit".into())
-    ));
-    table.operations.remove(1);
-    let refusal = frame.with_declaration(&[], Ok(declared)).open(demand)?.lower();
-    let reason = refusal
-        .err()
-        .ok_or("checked binary executed without its second scalar recipe")?;
-    assert!(
-        reason.to_string().contains("[Statement(0)] input WrittenArgument(1)"),
-        "{reason}"
-    );
     let (function, ..) = selection()
         .prepare(" ", &[])
         .open(demand)?
@@ -305,7 +268,6 @@ fn checked_call_storage_operands(
         LocalId, NamedCallableTarget, Place,
     };
     use incan_semantics_core::{IncanCallableParamKind, IncanInputAccess};
-    use internal_models_native::namespace_operation_sites::OperationInput;
 
     use crate::decorator_caches::DecoratorFrame;
     use crate::function_frames::FrameSelection;
@@ -382,46 +344,35 @@ fn checked_call_storage_operands(
     let demand = NamespaceBodyDemand::OrdinaryFrame {
         page_miss: "bound scalar call fixture",
     };
-    let frame = selection();
-    let mut declared = frame.declare(vec![0].into(), &[]).map_err(|why| why.to_string())?;
-    let _ = frame.declare_selected_inputs(&[], frame.role.checked_role(), &mut declared)?;
-    let table = declared
-        .operation_table
-        .as_mut()
-        .ok_or("source call has no operation table")?;
-    let mut reads = table.operations.iter().filter(|op| {
-        matches!(
-            op.route,
-            incan_mir_plan_native::operation_recipe::OperationRoute::ScalarRead(_)
-        )
-    });
-    assert_eq!(
-        reads.next().map(|op| op.address.input),
-        Some(OperationInput::BoundParameter(1))
-    );
-    assert_eq!(
-        reads.next().map(|op| op.address.input),
-        Some(OperationInput::BoundParameter(0))
-    );
-    assert!(reads.next().is_none());
-    table
-        .operations
-        .retain(|op| op.address.input != OperationInput::BoundParameter(0));
-    let refuse = frame
-        .with_declaration(&[], Ok(declared))
-        .open(demand)?
-        .lower()
-        .err()
-        .ok_or("checked source call executed without the second scalar argument's recipe")?;
-    assert!(
-        refuse.to_string().contains("[Statement(0)] input BoundParameter(0)"),
-        "{refuse}"
-    );
     let (function, ..) = selection()
         .prepare(" ", &[])
         .open(demand)?
         .lower()
         .map_err(|why| why.to_string())?;
     assert_eq!(planned_calls(&function), ["take_static_inputs"]);
+    // `LEFT` is written first and binds the second parameter: it is read first and passed second.
+    let mut read = Vec::new();
+    let mut passed = Vec::new();
+    for block in &function.blocks {
+        let TerminatorKind::Call(callee, arguments, destination, ..) = &block.terminator.kind else {
+            continue;
+        };
+        match &callee.kind {
+            CalleeKind::External(path) if path == "incan_native_runtime::read_static_int_in_unit" => {
+                read.push(destination.local);
+            }
+            CalleeKind::Planned(_) => {
+                for argument in arguments {
+                    let (OperandKind::Copy(place) | OperandKind::Move(place)) = &argument.kind else {
+                        return Err("a static argument is passed from its own read".into());
+                    };
+                    passed.push(place.local);
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(read.len(), 2);
+    assert_eq!(passed, [read[1], read[0]]);
     Ok(())
 }

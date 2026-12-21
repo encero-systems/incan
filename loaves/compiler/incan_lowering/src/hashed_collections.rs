@@ -232,9 +232,6 @@ pub fn collection_contains(
     if arguments.len() != 2 {
         return Err("unsupported Body IR collection membership arity".into());
     }
-    if crate::declared_membership::lower(builder, negated, arguments, destination, span)? {
-        return Ok(());
-    }
     if let PlanType::FrozenCollection(name, _) | PlanType::FrozenCollectionRef(name, _) =
         argument_type(builder, arguments, 0, span)?
     {
@@ -407,9 +404,6 @@ pub fn dictionary_entry_assignment(
     insert_collection(builder, &receiver, vec![key, argument], span)
 }
 
-#[path = "declared_hash_method.rs"]
-mod declared_method;
-
 /// Lower one checker-selected set operation without interpreting canonical text.
 pub fn set_method(
     builder: &mut Builder,
@@ -418,9 +412,6 @@ pub fn set_method(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    if declared_method::lower(builder, arguments, destination, span)? {
-        return Ok(());
-    }
     match method {
         SetMethodId::Clear => clear_collection(builder, arguments, destination, span),
         SetMethodId::Contains => collection_contains(builder, false, arguments, destination, span),
@@ -436,9 +427,6 @@ pub fn dictionary_method(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    if declared_method::lower(builder, arguments, destination, span)? {
-        return Ok(());
-    }
     if method == DictMethodId::Clear {
         return clear_collection(builder, arguments, destination, span);
     }

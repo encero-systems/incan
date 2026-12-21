@@ -75,14 +75,6 @@ fn option_builder() -> Builder {
 fn unwrapped(consumed: bool) -> Result<(OperandKind, Vec<String>), String> {
     let span = source_span("consumed_carriers.incn", 2, 5);
     let mut builder = option_builder();
-    // An Option unwrap without a fallback declares its failure and its payload copy, as its frame's header does.
-    let mut calls = vec![crate::frame_carrier_methods::unwrap_failure_declaration(
-        "unwrap_none",
-        Vec::new(),
-        &span,
-    )];
-    crate::frame_carrier_methods::declare_payload_copy(&bytes(), &span, &mut calls)?;
-    crate::tests::issue_calls(&mut builder, &calls);
     let place = |local| Place {
         local,
         projection: Projection::Whole,

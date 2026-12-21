@@ -38,7 +38,7 @@ use crate::layout_types::native_source_type;
 #[path = "method_iterator_defaults.rs"]
 mod iterator_defaults;
 use crate::library_methods::{lower_library_method, lower_standard_slot};
-use crate::list_methods::{call_destination, materialized_receiver};
+use crate::list_methods::materialized_receiver;
 use crate::method_refusals::missing_loaf_callable;
 use crate::model_values::is_json_serialize_method;
 use crate::models::model_place;
@@ -66,15 +66,6 @@ pub fn lower_method_call(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    use internal_models_native::namespace_operation_sites::OperationInput;
-
-    if let Some(claim) = builder
-        .operation_cursor
-        .as_ref()
-        .and_then(|cursor| cursor.claim(OperationInput::Callee))
-    {
-        return lower_declared_receiver_call(builder, &claim, target, arguments, destination, span);
-    }
     let mut selected = target.clone();
     if let Some(trait_arguments) = &target.trait_arguments {
         selected.trait_arguments = Some(checked_type_arguments(builder, trait_arguments)?);
@@ -85,56 +76,6 @@ pub fn lower_method_call(
         drop_owned(builder, receiver, span);
     }
     Ok(())
-}
-
-/// Emit the declared receiver and written operand ABI without reselecting an implementation.
-fn lower_declared_receiver_call(
-    builder: &mut Builder,
-    claim: &crate::operation_cursor::OperationClaim,
-    target: &MethodTarget,
-    arguments: &[ArgumentElement],
-    destination: &Option<SourcePlace>,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    use incan_mir_plan_native::operation_recipe::{OperandAccess, OperandSource};
-
-    let (callee, result) = crate::calls::declared_call::closed_signature(claim)?;
-    let Some((instruction, slots)) = claim.recipe().operands.split_first() else {
-        return Err("checked source receiver call lost its receiver instruction".into());
-    };
-    let Some((receiver, written)) = arguments.split_first() else {
-        return Err("checked source receiver call lost its input".into());
-    };
-    let (Some(SourceOperand::Place(read)), Some(expected)) = (receiver.as_one(), instruction.ty.as_ref()) else {
-        return Err("checked source receiver call lost its loan".into());
-    };
-    let access_matches = matches!(
-        (&instruction.access, expected),
-        (OperandAccess::Shared, PlanType::ModelRef(..) | PlanType::EnumRef(..))
-            | (
-                OperandAccess::Exclusive,
-                PlanType::ModelMutRef(..) | PlanType::EnumMutRef(..)
-            )
-    );
-    if !matches!(callee, CalleeKind::Planned(_))
-        || !crate::nominal_frames::positioned_receiver_method(target, arguments)
-        || !read
-            .place
-            .local_id()
-            .is_some_and(|local| instruction.source == OperandSource::Local(local.index()))
-        || !access_matches
-    {
-        return Err("checked source receiver call has an incompatible binding".into());
-    }
-    let inputs = crate::calls::declared_call::DeclaredInputs::method(&target.binding, written, slots)?;
-    let receiver = borrow_method_receiver(builder, expected, read, target, span)?;
-    let reference = temporary(builder, expected.clone(), span);
-    builder.emit(plan_assign(reference.clone(), receiver, span));
-    let mut operands = Vec::with_capacity(arguments.len());
-    operands.push(read_place(reference, true, span));
-    operands.extend(inputs.materialize(builder, span, None)?);
-    let output = call_destination(builder, destination, result.clone(), span)?;
-    crate::callable_calls::lower_callable_result(builder, callee.clone(), operands, output, result.clone(), span)
 }
 
 /// Borrow the proven receiver and call its canonical method body with bound ordinary arguments.
@@ -631,14 +572,6 @@ fn lower_retained_method_call(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let index = method_index(module, target, builder, &arguments[0], span)?;
-    let body = &module.bodies[index];
-    if builder.operation_cursor.is_some()
-        && body.canonical == target.canonical
-        && crate::nominal_frames::positioned_receiver_method(target, arguments)
-        && crate::frame_method_arguments::supports_positioned_method(module, &builder.program, body, arguments.len())?
-    {
-        builder.require_operation(internal_models_native::namespace_operation_sites::OperationInput::Callee)?;
-    }
     let (receiver_type, borrow) = method_receiver(module, builder, index, &arguments[0], target, span)?;
     let reference = temporary(builder, receiver_type, span);
     builder.emit(plan_assign(reference.clone(), borrow, span));

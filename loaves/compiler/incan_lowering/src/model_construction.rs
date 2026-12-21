@@ -400,9 +400,8 @@ pub fn lower_string_field_assignment(
             display_operand(builder, operand, span)?
         }
         Rvalue::Format(parts) => {
-            let format = crate::formatting::PreparedFormat::at_statement(builder, parts)?;
             let slot = temporary(builder, PlanType::String, span);
-            lower_format(builder, slot.clone(), format, span)?;
+            lower_format(builder, slot.clone(), parts, span)?;
             slot
         }
         _ => return Err("unsupported Body IR string field Rvalue outside formatting".into()),

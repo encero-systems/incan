@@ -10,7 +10,7 @@ use incan_mir_plan_native::{
 use incan_semantics_core::body_ir::{BodyIrModule, NamedCallableTarget, NominalDeclaration, StringConversionContract};
 use incan_semantics_core::{IncanPrimitiveType, IncanType, generic};
 use internal_models_native::namespace_nominal_records::NativeCallFacts;
-use internal_models_native::namespace_operation_sites::{OperationAddress, OperationInput};
+use internal_models_native::namespace_operation_sites::OperationAddress;
 
 use crate::frame::{Builder, drop_all_owned, forget_owned, read_place, temporary, terminate_call, track_rvalue_moves};
 use crate::function_frames::FrameSelection;
@@ -173,7 +173,6 @@ impl StringConversionRoot {
         } = self;
         let span = &span;
         let mut builder = owned_string_frame(constructors.clone(), module, &name, result.clone(), intrinsics, span);
-        builder.native_claims = Some(crate::operation_cursor::OperationCursor::from_header(&runtime)?);
         let payload = temporary(&mut builder, underlying, span);
         if let Some(callee) = callee {
             let parsed = temporary(&mut builder, underlying_result, span);
@@ -346,8 +345,7 @@ fn conversion_result(receiver: IncanType) -> IncanType {
     )
 }
 
-/// Dispatch only the actual selected Package trait slot at its checked closed receiver, never a method spelling. The
-/// target is the one declaration preparation closed at this call; only a frame without an issued table selects it.
+/// Dispatch only the actual selected Package trait slot at its checked closed receiver, never a method spelling.
 pub fn string_conversion_callee(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -369,15 +367,6 @@ pub fn string_conversion_callee(
     let Some(receiver) = &target.receiver_type else {
         return Err("unsupported Body IR string conversion without checked receiver".into());
     };
-    if builder.operation_cursor.is_some() {
-        let claim = builder.require_operation(OperationInput::Callee)?;
-        let (callee, result) = crate::calls::declared_call::closed_signature(&claim)?;
-        let (callee, result) = (callee.clone(), result.clone());
-        if matches!(callee, CalleeKind::Planned(_)) {
-            return Ok(Some((callee, result)));
-        }
-        return Ok(Some((claim.call(span)?.callee(builder), result)));
-    }
     let closed = substitute(receiver, &builder.type_parameters, &builder.type_arguments)?;
     let output = conversion_result(closed.clone());
     let result = native_source_type(

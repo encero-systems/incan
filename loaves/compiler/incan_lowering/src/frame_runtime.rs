@@ -82,7 +82,7 @@ impl ScalarFormatter {
 
     /// Materialize this scalar as owned display text through the formatter its statement declared.
     pub(crate) fn emit(&self, builder: &mut Builder, value: Operand, span: &SourceSpan) -> Result<Place, String> {
-        let call = builder.claim_native(self.1, span)?;
+        let call = builder.claim_declared(self.declare(span), span)?;
         let output = temporary(builder, PlanType::String, span);
         call.emit(builder, vec![value], output.clone(), span)?;
         Ok(output)
@@ -286,7 +286,7 @@ impl FrameRuntimeCall {
         span: &SourceSpan,
     ) -> Result<(), String> {
         builder
-            .claim_native(self.path(), span)?
+            .claim_declared(self.declare(span), span)?
             .emit(builder, arguments, destination, span)
     }
 }

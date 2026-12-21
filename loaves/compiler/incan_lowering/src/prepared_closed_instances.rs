@@ -322,7 +322,7 @@ impl ClosedInstanceFrame {
             type_arguments: self.storage_arguments.as_deref().unwrap_or(&self.application.arguments),
             role,
         }
-        .prepare_eager(lines, scope.intrinsics, defaults)
+        .prepare_at(lines, scope.intrinsics)
         .with_instance_abi(self.abi.clone())
         .open(NamespaceBodyDemand::GenericInstance)?
         .lower_with_defaults(defaults)

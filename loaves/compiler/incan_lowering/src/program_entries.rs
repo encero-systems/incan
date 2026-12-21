@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use incan_mir_plan_native::{
     AdmittedFunction, AdmittedPlacement, EnumDeclaration, EventPosition, EventReference, ExternalFunction, Function,
-    FunctionSlot, GenericEnumDeclaration, GenericModelDeclaration, ModelDeclaration, NominalReference, PlanExport,
-    SourceSpan, UnitNominals, open_lowering_event, resolve_nominals, source_span, unresolved_nominal,
+    FunctionSlot, ModelDeclaration, NominalReference, SourceSpan, UnitNominals, open_lowering_event, resolve_nominals,
+    source_span, unresolved_nominal,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::{
@@ -23,7 +23,7 @@ use crate::entry_frames::AsyncRunner;
 use crate::frame_instances::{
     FunctionNames, append_synthesized, frame_name_collision, function_names, named_functions,
 };
-use crate::function_frames::{FrameSelection, LoweredFrame};
+use crate::function_frames::FrameSelection;
 use crate::generators::append_generator_constructor;
 use crate::instance_products::{encode_requests, restore_requests};
 use crate::lowering::Inventories;

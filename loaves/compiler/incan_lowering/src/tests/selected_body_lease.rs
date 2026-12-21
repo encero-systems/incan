@@ -125,12 +125,6 @@ fn prepared_frames_open_and_release_only_the_demanded_body() -> Result<(), Strin
         type_arguments: &[],
         role: DecoratorFrame::Normal,
     };
-    let raw = select(&module.bodies[0]);
-    let declaration = raw.declare(Arc::from([0]), &[])?;
-    let unopened = raw
-        .with_declaration(&[], Ok(declaration))
-        .open(NamespaceBodyDemand::OrdinaryFrame { page_miss: "test" });
-    assert!(matches!(unopened, Err(reason) if reason == "checked frame first has no native operation table"));
     let source = "def first(): pass\ndef second(): pass\n";
     let first = select(&module.bodies[0]).prepare(source, &[]);
     let second = select(&module.bodies[1]).prepare(source, &[]);

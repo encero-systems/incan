@@ -12,7 +12,6 @@ use incan_semantics_core::body_ir::{
     OwnershipFact, Place as SourcePlace, Rvalue, UnOp,
 };
 use internal_models_native::namespace_nominal_records::CheckedComparison;
-use internal_models_native::namespace_operation_sites::OperationInput;
 
 use crate::assignments::lower_assignment;
 use crate::bytes_plan::bytes_literal;
@@ -178,7 +177,7 @@ pub fn scalar_operator_operand(
     Ok(operand)
 }
 
-/// Materialize binary inputs in order, lending the checked written position only in their original statement.
+/// Materialize binary inputs in their written order.
 pub(crate) fn binary_operands(
     builder: &mut Builder,
     left: &SourceOperand,
@@ -186,17 +185,7 @@ pub(crate) fn binary_operands(
     span: &SourceSpan,
     read: impl Fn(&mut Builder, &SourceOperand, &SourceSpan) -> Result<Operand, String>,
 ) -> Result<[Operand; 2], String> {
-    if builder.has_binary_scalar_inputs() {
-        let left = builder.at_scalar_input(OperationInput::WrittenArgument(0), left, |builder| {
-            read(builder, left, span)
-        })?;
-        let right = builder.at_scalar_input(OperationInput::WrittenArgument(1), right, |builder| {
-            read(builder, right, span)
-        })?;
-        Ok([left, right])
-    } else {
-        Ok([read(builder, left, span)?, read(builder, right, span)?])
-    }
+    Ok([read(builder, left, span)?, read(builder, right, span)?])
 }
 
 /// Borrow an owner's place for a destination declared as a reference to it, rather than reading a copy.
@@ -374,79 +363,78 @@ pub(crate) fn compare_static_place(
     right: &SourceOperand,
     span: &SourceSpan,
 ) -> Result<Option<Operand>, String> {
-    use incan_mir_plan_native::operation_recipe::{
-        ComparisonInstruction, GuardedArgument, OperationEffect, OperationRoute,
+    let Some(candidate) = GuardedComparison::candidate(operator, left, right) else {
+        return Ok(None);
     };
-    use internal_models_native::namespace_operation_sites::OperationInput;
+    let Some(observation) = StaticObservation::for_place(builder, candidate.place, span)? else {
+        return Ok(None);
+    };
+    let Some((reference, lent)) = observed_comparison_argument(builder, &observation.selected, candidate.other, span)?
+    else {
+        return Ok(None);
+    };
+    let (referent, _) = crate::explicit_arguments::reference_contract(&reference)?;
+    let other_is_slice = matches!(referent, PlanType::NativeSlice(_));
+    let selected = observation.selected.clone();
+    let output = observation.emit(
+        builder,
+        PlanType::Bool,
+        vec![(reference, lent)],
+        span,
+        |frame, source| {
+            let argument = observed_argument(span);
+            let other = if other_is_slice {
+                argument
+            } else {
+                dereferenced_place(&argument, referent, span)?
+            };
+            let places = if candidate.reversed {
+                [other, source]
+            } else {
+                [source, other]
+            };
+            crate::guarded_comparison_body::emit(frame, operator.operator(), &selected, places, span)
+        },
+    )?;
+    Ok(Some(read_place(output, false, span)))
+}
 
-    if GuardedComparison::candidate(operator, left, right).is_none() {
+/// Prepare the matching text, collection, tuple or enum operand before the static's guard is acquired.
+fn observed_comparison_argument(
+    builder: &mut Builder,
+    selected: &PlanType,
+    other: &SourceOperand,
+    span: &SourceSpan,
+) -> Result<Option<(PlanType, Operand)>, String> {
+    use incan_mir_plan_native::operation_recipe::GuardedArgument;
+
+    if selected == &PlanType::String {
+        return Ok(match text_comparison_operand(builder, other, span)? {
+            true => Some((PlanType::StringRef, borrow_text_operand(builder, other, span)?)),
+            false => None,
+        });
+    }
+    if !observes_structure(selected) {
         return Ok(None);
     }
-    let claim = builder.require_operation(OperationInput::Primary)?;
-    let OperationRoute::Compare(comparison) = &claim.recipe().route else {
-        return Err("native comparison recipe has the wrong route".into());
+    let other_type = comparison_operand_type(builder, other, span)?;
+    let Some((reference, argument)) = structural_observation_parameter(selected, &other_type)? else {
+        return Ok(None);
     };
-    if comparison.operator != operator {
-        return Err("native comparison recipe has the wrong operator".into());
-    }
-    let recipe = match &comparison.instruction {
-        ComparisonInstruction::Inline => return Ok(None),
-        ComparisonInstruction::Guarded(recipe) => recipe,
-        ComparisonInstruction::Native(_) => return Err("static comparison recipe has no guard".into()),
-    };
-    let Some(OperationEffect::Target { callee, .. }) = claim.effects().get(recipe.effect) else {
-        return Err("missing native comparison guard".into());
-    };
-    let helper = builder.recipe_helper(claim.effects(), recipe.helper)?;
-    let crate::closure_evaluator::LiftedDeclaration::StaticCollectionRead(signature) = helper.as_ref() else {
-        return Err("native comparison recipe names the wrong helper".into());
-    };
-    let [receiver, parameter] = signature.parameters.as_slice() else {
-        return Err("native comparison helper has the wrong ABI".into());
-    };
-    let reference = &parameter.ty;
-    let (referent, _) = crate::explicit_arguments::reference_contract(reference)?;
-    let observation = StaticObservation::from_projection(recipe.slot, &receiver.ty, &recipe.projection, span)?;
-    let other = if recipe.reversed { left } else { right };
-    let lent = match recipe.argument {
-        GuardedArgument::Text => borrow_text_operand(builder, other, span)?,
+    let lent = match argument {
         GuardedArgument::Slice => read_place(comparison_collection_place(builder, other, span)?, false, span),
         GuardedArgument::Collection => {
             let place = comparison_collection_place(builder, other, span)?;
             list_borrow(builder, place, false, span)?
         }
-        GuardedArgument::Nominal => shared_nominal_argument(builder, other, reference, span)?,
-        GuardedArgument::Omitted => return Err("guarded comparison lost its written operand".into()),
+        _ => shared_nominal_argument(builder, other, &reference, span)?,
     };
-    let output = observation.emit_declared(
-        builder,
-        signature,
-        callee.kind.clone(),
-        vec![lent],
-        span,
-        |frame, source| {
-            let argument = observed_argument(span);
-            let other = if matches!(referent, PlanType::NativeSlice(_)) {
-                argument
-            } else {
-                dereferenced_place(&argument, referent, span)?
-            };
-            let (left, right) = if recipe.reversed {
-                (other, source)
-            } else {
-                (source, other)
-            };
-            crate::guarded_comparison_body::emit(
-                frame,
-                comparison.operator.operator(),
-                &recipe.body,
-                claim.effects(),
-                [left, right],
-                span,
-            )
-        },
-    )?;
-    Ok(Some(read_place(output, false, span)))
+    Ok(Some((reference, lent)))
+}
+
+/// Whether a guarded comparison lends its other operand to the observer in this static's own shape.
+fn observes_structure(selected: &PlanType) -> bool {
+    matches!(selected, PlanType::Enum(..) | PlanType::Tuple(_)) || equality_shape(selected).as_ref() == Some(selected)
 }
 
 /// Select the common guarded comparison ABI from both closed carriers before either operand is evaluated.
@@ -456,9 +444,7 @@ pub(crate) fn structural_observation_parameter(
 ) -> Result<Option<(PlanType, incan_mir_plan_native::operation_recipe::GuardedArgument)>, String> {
     use incan_mir_plan_native::operation_recipe::GuardedArgument;
 
-    if !matches!(selected, PlanType::Enum(..) | PlanType::Tuple(_))
-        && equality_shape(selected).as_ref() != Some(selected)
-    {
+    if !observes_structure(selected) {
         return Ok(None);
     }
     let same_collection = equality_shape(other).as_ref() == Some(selected);
@@ -846,18 +832,6 @@ fn optional_none_comparison(
     let equal = operator == BinOp::Eq || operator == BinOp::Is;
     if none_constant(other) {
         return Ok(Some(RvalueKind::Use(literal(Constant::Bool(equal), span))));
-    }
-    let comparison = if equal {
-        CheckedComparison::Equal
-    } else {
-        CheckedComparison::Unequal
-    };
-    if builder.operation_cursor.is_some() && GuardedComparison::candidate(comparison, left, right).is_some() {
-        if let Some(output) = crate::guarded_comparison_body::observe_none(builder, comparison, span)? {
-            return Ok(Some(RvalueKind::Use(output)));
-        }
-        let source = enum_comparison_place(builder, other, span)?;
-        return Ok(Some(compare_none_at(builder, &source, equal, span)?));
     }
     if let SourceOperand::Place(read) = other
         && let Some(observation) = StaticObservation::for_place(builder, &read.place, span)?

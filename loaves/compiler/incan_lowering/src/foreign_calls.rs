@@ -24,11 +24,7 @@ pub fn lower_foreign_call(
     span: &SourceSpan,
 ) -> Result<(), String> {
     // 1. Physical names and carriers come only from the accepting frontend.
-    let declared = if builder.operation_cursor.is_some() {
-        issued_foreign(builder, target)?
-    } else {
-        checked_foreign_declaration(target, |ty| builder_native_type(builder, ty))?
-    };
+    let declared = checked_foreign_declaration(target, |ty| builder_native_type(builder, ty))?;
     // 2. Source evaluation order was retained in Body IR; no foreign argument is reclassified here.
     let operands = foreign_arguments(builder, arguments, &declared.parameters, span)?;
     let output = declared.return_type.clone();
@@ -38,32 +34,6 @@ pub fn lower_foreign_call(
     }
     // 3. Return replacement and cleanup use the same rule as other native calls.
     lower_callable_result(builder, CalleeKind::Foreign(declared), operands, result, output, span)
-}
-
-/// Require the original declaration's target before evaluating any checked foreign argument.
-fn issued_foreign(builder: &Builder, target: &CheckedForeignCall) -> Result<ForeignFunction, String> {
-    use incan_mir_plan_native::operation_recipe::{CallOperation, OperationEffect, OperationRoute};
-    use internal_models_native::namespace_operation_sites::OperationInput;
-
-    let claim = builder.require_operation(OperationInput::Primary)?;
-    let OperationRoute::Call(CallOperation::Declared(effect)) = claim.recipe().route else {
-        return Err("checked foreign call has an incompatible native recipe".into());
-    };
-    let Some(OperationEffect::Target { callee, .. }) = claim.effects().get(effect) else {
-        return Err("checked foreign recipe has no declared target".into());
-    };
-    match &callee.kind {
-        CalleeKind::Foreign(declared)
-            if declared.symbol == target.symbol
-                && declared.library == target.library
-                && declared.clove == target.clove
-                && declared.configuration == target.configuration
-                && declared.framework == target.framework =>
-        {
-            Ok(declared.clone())
-        }
-        _ => Err("checked foreign recipe disagrees with its verified linkage".into()),
-    }
 }
 
 /// Project the verified symbol and its ABI using checked types and declaration tables alone.

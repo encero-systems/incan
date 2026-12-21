@@ -1,161 +1,129 @@
-//! Emit an observation using the comparison issued beside its static guard.
+//! Compare a static place with a lent operand while the static's guard is held.
 
-use incan_mir_plan_native::operation_recipe::{
-    ComparisonInstruction, GuardedArgument, GuardedComparisonBody, OperationEffect, OperationRoute,
-};
 use incan_mir_plan_native::{
-    CalleeKind, ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
+    ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
 };
 use incan_semantics_core::body_ir::BinOp;
-use internal_models_native::namespace_nominal_records::CheckedComparison;
-use internal_models_native::namespace_operation_sites::OperationInput;
 
-use crate::closure_evaluator::LiftedDeclaration;
-use crate::frame::{Builder, read_place, temporary};
-use crate::static_observations::StaticObservation;
+use crate::equality::collection_equality_declaration;
+use crate::frame::{Builder, place_type, read_place, temporary};
+use crate::lists::{list_element, require_list_shape};
+use crate::operators::{
+    binary_operator, enum_comparison_declaration, enum_comparison_tag, negated_result, tuple_comparison_declaration,
+    tuple_comparison_layout,
+};
+use crate::slice_inputs::slice_comparison_declaration;
+use crate::strings::CheckedTextHelper;
 
-/// Read the guarded Option tag with the exact issued receiver, projection and no-input helper.
-pub(crate) fn observe_none(
-    builder: &mut Builder,
-    comparison: CheckedComparison,
-    span: &SourceSpan,
-) -> Result<Option<Operand>, String> {
-    let claim = builder.require_operation(OperationInput::Primary)?;
-    let OperationRoute::Compare(selected) = &claim.recipe().route else {
-        return Err("guarded None comparison has another native recipe".into());
-    };
-    if selected.operator != comparison {
-        return Err("guarded None comparison has another checked operator".into());
-    }
-    let recipe = match &selected.instruction {
-        ComparisonInstruction::Inline => return Ok(None),
-        ComparisonInstruction::Guarded(recipe)
-            if recipe.argument == GuardedArgument::Omitted && matches!(recipe.body, GuardedComparisonBody::NoneTag) =>
-        {
-            recipe
-        }
-        _ => return Err("guarded None comparison has another checked operand instruction".into()),
-    };
-    let Some(OperationEffect::Target { callee, .. }) = claim.effects().get(recipe.effect) else {
-        return Err("guarded None comparison has no declared guard".into());
-    };
-    let helper = builder.recipe_helper(claim.effects(), recipe.helper)?;
-    let LiftedDeclaration::StaticCollectionRead(signature) = helper.as_ref() else {
-        return Err("guarded None comparison has another declared helper".into());
-    };
-    let [receiver] = signature.parameters.as_slice() else {
-        return Err("guarded None comparison has an invalid native receiver ABI".into());
-    };
-    let observation = StaticObservation::from_projection(recipe.slot, &receiver.ty, &recipe.projection, span)?;
-    let output = observation.emit_declared(
-        builder,
-        signature,
-        callee.kind.clone(),
-        Vec::new(),
-        span,
-        |frame, source| {
-            let result = temporary(frame, PlanType::Bool, span);
-            let comparison =
-                crate::operators::compare_none_at(frame, &source, comparison == CheckedComparison::Equal, span)?;
-            frame.emit(plan_assign(result.clone(), comparison, span));
-            Ok(read_place(result, false, span))
-        },
-    )?;
-    Ok(Some(read_place(output, false, span)))
-}
-
-/// Execute only the comparison selected while the static receiver and argument shared their declaration scope.
+/// Compare two places, one of them the observed static's `selected` value, without moving or cloning either one.
 pub(crate) fn emit(
     builder: &mut Builder,
     operator: BinOp,
-    body: &GuardedComparisonBody,
-    effects: &[OperationEffect],
+    selected: &PlanType,
+    places: [Place; 2],
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    if *selected == PlanType::String {
+        let helper = CheckedTextHelper::for_comparison(operator)
+            .ok_or("checked static text comparison has no runtime operation")?;
+        return compare_borrowed(builder, helper.declare(span), false, places, span);
+    }
+    if matches!(selected, PlanType::Enum(..)) {
+        let declared = enum_comparison_declaration(&builder.program, &builder.intrinsics, selected, operator, span)?;
+        return match declared {
+            Some((declaration, negate)) => compare_borrowed(builder, declaration, negate, places, span),
+            None => compare_tags(builder, operator, places, span),
+        };
+    }
+    if let Some((owned, reference)) = tuple_comparison_layout(selected) {
+        let declaration = tuple_comparison_declaration(owned, reference, operator, span);
+        return compare_borrowed(builder, declaration, operator == BinOp::Ne, places, span);
+    }
+    let sliced = places
+        .iter()
+        .any(|place| matches!(place_type(&builder.locals, place), PlanType::SliceRef(_)));
+    if matches!(operator, BinOp::Eq | BinOp::Ne) && !sliced {
+        let declaration = collection_equality_declaration(selected, operator == BinOp::Ne, span)?;
+        return compare_borrowed(builder, declaration, false, places, span);
+    }
+    compare_slices(builder, operator, selected, places, span)
+}
+
+/// Compare the discriminants of two fieldless enum values.
+fn compare_tags(
+    builder: &mut Builder,
+    operator: BinOp,
     [left, right]: [Place; 2],
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    match body {
-        GuardedComparisonBody::NoneTag => Err("None tag comparison requires only its declared receiver".into()),
-        GuardedComparisonBody::Tags => {
-            let left = crate::operators::enum_comparison_tag(builder, &left, span);
-            let right = crate::operators::enum_comparison_tag(builder, &right, span);
-            let result = temporary(builder, PlanType::Bool, span);
-            let comparison = RvalueKind::Binary(
-                crate::operators::binary_operator(operator)?,
-                read_place(left, false, span),
-                read_place(right, false, span),
-            );
-            builder.emit(plan_assign(result.clone(), comparison, span));
-            Ok(read_place(result, false, span))
-        }
-        GuardedComparisonBody::Borrowed {
-            target,
-            reference,
-            negate,
-        } => {
-            let declaration = external(effects, *target, reference)?;
-            let operands = vec![
-                borrow(builder, left, reference, span),
-                borrow(builder, right, reference, span),
-            ];
-            let result = temporary(builder, PlanType::Bool, span);
-            builder
-                .claim_declared(declaration, span)?
-                .emit_result(builder, operands, result.clone(), span)?;
-            if *negate {
-                Ok(crate::operators::negated_result(builder, result, span))
-            } else {
-                Ok(read_place(result, false, span))
-            }
-        }
-        GuardedComparisonBody::Sliced {
-            target,
-            element,
-            vectors,
-        } => {
-            let reference = PlanType::SliceRef(vec![element.clone()]);
-            let declaration = external(effects, *target, &reference)?;
-            let operands = [left, right]
-                .into_iter()
-                .zip(vectors)
-                .map(|(place, vector)| {
-                    let Some(vector) = vector else {
-                        return Ok(read_place(place, false, span));
-                    };
-                    let loan = borrow(builder, place, vector, span);
-                    crate::operand_borrows::list_slice_view(builder, loan, std::slice::from_ref(element), false, span)
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            let result = temporary(builder, PlanType::Bool, span);
-            builder
-                .claim_declared(declaration, span)?
-                .emit_result(builder, operands, result.clone(), span)?;
-            Ok(read_place(result, false, span))
-        }
+    let left = enum_comparison_tag(builder, &left, span);
+    let right = enum_comparison_tag(builder, &right, span);
+    let result = temporary(builder, PlanType::Bool, span);
+    let comparison = RvalueKind::Binary(
+        binary_operator(operator)?,
+        read_place(left, false, span),
+        read_place(right, false, span),
+    );
+    builder.emit(plan_assign(result.clone(), comparison, span));
+    Ok(read_place(result, false, span))
+}
+
+/// Call the comparison on a loan of each place in the reference type it declares.
+fn compare_borrowed(
+    builder: &mut Builder,
+    declaration: ExternalFunction,
+    negate: bool,
+    places: [Place; 2],
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    let operands = places
+        .into_iter()
+        .zip(&declaration.parameters)
+        .map(|(place, reference)| borrow(builder, place, reference, span))
+        .collect();
+    let result = temporary(builder, PlanType::Bool, span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, operands, result.clone(), span)?;
+    if negate {
+        Ok(negated_result(builder, result, span))
+    } else {
+        Ok(read_place(result, false, span))
     }
 }
 
-/// Materialize a loan of a place whose exact reference carrier was supplied by declaration preparation.
+/// Compare two sequences through slices; a place that already holds a slice is passed as it is.
+fn compare_slices(
+    builder: &mut Builder,
+    operator: BinOp,
+    selected: &PlanType,
+    places: [Place; 2],
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    let (leaf, depth) = require_list_shape(selected, "guarded order needs a sequence carrier")?;
+    let element = list_element(&leaf, depth);
+    let vector = PlanType::ListRef(leaf, depth);
+    let declaration = slice_comparison_declaration(operator, element.clone(), span);
+    let operands = places
+        .into_iter()
+        .map(|place| {
+            if matches!(place_type(&builder.locals, &place), PlanType::SliceRef(_)) {
+                return Ok(read_place(place, false, span));
+            }
+            let loan = borrow(builder, place, &vector, span);
+            crate::operand_borrows::list_slice_view(builder, loan, std::slice::from_ref(&element), false, span)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let result = temporary(builder, PlanType::Bool, span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, operands, result.clone(), span)?;
+    Ok(read_place(result, false, span))
+}
+
+/// Borrow a place in the reference type the comparison declares.
 fn borrow(builder: &mut Builder, source: Place, reference: &PlanType, span: &SourceSpan) -> Operand {
     let loan = temporary(builder, reference.clone(), span);
     builder.emit(plan_assign(loan.clone(), RvalueKind::Borrow(source), span));
     read_place(loan, false, span)
-}
-
-/// Attach the comparison's fixed result ABI to its exact closed native call.
-fn external(effects: &[OperationEffect], position: usize, reference: &PlanType) -> Result<ExternalFunction, String> {
-    let Some(OperationEffect::Target { callee, .. }) = effects.get(position) else {
-        return Err("guarded comparison lost its declared native target".into());
-    };
-    let (path, type_arguments) = match &callee.kind {
-        CalleeKind::External(path) => (path, Vec::new()),
-        CalleeKind::Instantiated(path, types) => (path, types.clone()),
-        _ => return Err("guarded comparison target does not accept a borrowed ABI".into()),
-    };
-    Ok(ExternalFunction {
-        path: path.clone(),
-        type_arguments,
-        parameters: vec![reference.clone(), reference.clone()],
-        return_type: PlanType::Bool,
-        span: callee.span.clone(),
-    })
 }

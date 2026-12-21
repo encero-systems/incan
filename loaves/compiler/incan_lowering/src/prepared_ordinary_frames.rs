@@ -729,6 +729,7 @@ impl PreparedOrdinaryFrames {
             products: None,
             open_scope: None,
         };
+        let adopters = frames.boxed_adopters();
         let DeclaredFrames {
             positions,
             statics,
@@ -748,6 +749,7 @@ impl PreparedOrdinaryFrames {
             &prepared.context,
             &prepared.intrinsics,
             &prepared.unions,
+            &adopters,
             &mut inventories.models,
         )?;
         let mut library = if kind == "library" {

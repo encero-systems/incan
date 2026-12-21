@@ -385,9 +385,6 @@ impl CachedBinding {
         let result = self.result(role);
         let span = &self.span;
         let mut frame = cache_frame(program, role.name(&self.base), result.clone(), &self.module, span);
-        frame.native_claims = Some(crate::operation_cursor::OperationCursor::from_header(
-            &self.header(role),
-        )?);
         match role {
             BindingFrame::Seed => {
                 let seeded = reified_pointer(&mut frame, &self.original, &self.signature, span);

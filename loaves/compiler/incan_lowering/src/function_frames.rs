@@ -152,9 +152,6 @@ struct FrameStart<'a> {
     selected_name: String,
     cached_decorator: i64,
     initializing_decorator: Option<CanonicalSymbolId>,
-    locals: Option<CheckedFrameLocals>,
-    authored_storage: Option<FrameStorageFacts>,
-    text_loops: Option<Arc<[internal_models_native::namespace_nominal_records::TextLoopFacts]>>,
 }
 
 /// The former variable of the trace category that counts lowered bodies.
@@ -187,7 +184,7 @@ pub fn lower_function(
         type_arguments,
         role,
     }
-    .prepare_eager(line_starts(source).into(), intrinsics, callable_defaults)
+    .prepare(source, intrinsics)
     .open(NamespaceBodyDemand::GenericInstance)?
     .lower_with_defaults(callable_defaults)
 }
@@ -214,14 +211,8 @@ pub(crate) struct PreparedFrame<'a> {
 pub(crate) struct OpenFrame<'a> {
     frame: FrameSelection<'a>,
     intrinsics: &'a [EnumDeclaration],
-    declaration: Result<ExecutableFrameDeclaration, crate::method_refusals::FrameRefusal>,
+    declaration: Result<FrameDeclaration, crate::method_refusals::FrameRefusal>,
     executable: Cow<'a, Body>,
-}
-
-/// ABI and the operation authority required to enter a checked executable builder.
-struct ExecutableFrameDeclaration {
-    abi: FrameDeclaration,
-    operations: incan_mir_plan_native::operation_recipe::FrameOperationTable,
 }
 
 impl<'a> FrameSelection<'a> {
@@ -232,25 +223,7 @@ impl<'a> FrameSelection<'a> {
 
     /// Prepare a checked frame using the position index shared by its source owner.
     pub(crate) fn prepare_at(self, starts: Arc<[i64]>, intrinsics: &'a [EnumDeclaration]) -> PreparedFrame<'a> {
-        self.prepare_eager(starts, intrinsics, &[])
-    }
-
-    /// Close eager declarations through the same inputs as prepared frames before opening the executable.
-    pub(crate) fn prepare_eager(
-        self,
-        starts: Arc<[i64]>,
-        intrinsics: &'a [EnumDeclaration],
-        defaults: &[crate::generic_callable_defaults::GenericCallableDefault],
-    ) -> PreparedFrame<'a> {
-        let declaration = self.declare(starts, intrinsics).and_then(|mut declaration| {
-            self.declare_selected_inputs_with_defaults(
-                intrinsics,
-                self.role.checked_role(),
-                &mut declaration,
-                defaults,
-            )?;
-            Ok(declaration)
-        });
+        let declaration = self.declare(starts, intrinsics);
         self.with_declaration(intrinsics, declaration)
     }
 
@@ -318,22 +291,12 @@ impl<'a> PreparedFrame<'a> {
 
     /// Open exactly the selected checked frame. Admission keeps its existing priority over an ABI refusal.
     pub(crate) fn open(self, demand: NamespaceBodyDemand) -> Result<OpenFrame<'a>, String> {
-        let declaration = match self.declaration {
-            Ok(mut abi) => {
-                let operations = abi
-                    .operation_table
-                    .take()
-                    .ok_or_else(|| format!("checked frame {} has no native operation table", abi.native_owner()))?;
-                Ok(ExecutableFrameDeclaration { abi, operations })
-            }
-            Err(refusal) => Err(refusal),
-        };
         let demand = self.frame.role.executable_demand(demand);
         let executable = self.frame.program.recorded.executable(self.frame.body, demand)?;
         Ok(OpenFrame {
             frame: self.frame,
             intrinsics: self.intrinsics,
-            declaration,
+            declaration: self.declaration,
             executable,
         })
     }
@@ -652,7 +615,7 @@ fn lower_frame_body(
     intrinsics: &[EnumDeclaration],
     type_arguments: &[IncanType],
     callable_defaults: &[crate::generic_callable_defaults::GenericCallableDefault],
-    ExecutableFrameDeclaration { abi, operations }: ExecutableFrameDeclaration,
+    abi: FrameDeclaration,
 ) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
     let prologue = abi.prologue(module, file);
     let FrameDeclaration {
@@ -672,15 +635,7 @@ fn lower_frame_body(
         attributes,
         retained_result_source,
         signature_loans,
-        locals,
-        authored_storage,
-        text_loops,
-        native_effects: _,
-        rust_items: _,
-        required_callables,
-        helpers,
-        operation_table: _,
-        mut operation_helpers,
+        ..
     } = abi;
     // ---- Executable locals and blocks ----
     record_lowering(program.observe_work, body, &selected_name, type_arguments, file);
@@ -699,35 +654,8 @@ fn lower_frame_body(
         selected_name,
         cached_decorator,
         initializing_decorator,
-        locals,
-        authored_storage,
-        text_loops,
     };
     let mut builder = body_builder(module, program, body, unions, file, intrinsics, type_arguments, start)?;
-    for application in required_callables
-        .into_iter()
-        .filter(|request| request.invocation_issued)
-    {
-        let callee = module
-            .bodies
-            .get(application.position)
-            .ok_or("prepared instance lost its checked callable")?;
-        crate::type_parameters::request_instance_with_defaults(
-            &mut builder.instances,
-            callee,
-            application.arguments,
-            application.owned_callable_slots,
-            false,
-            application.callable_defaults,
-        );
-    }
-    if !helpers.is_empty() {
-        crate::operation_recipes::lend_eager_helpers(&operations, helpers, &mut operation_helpers)?;
-    }
-    builder.operation_cursor = Some(
-        crate::operation_cursor::OperationCursor::new(operations).map_err(|why| format!("{}: {why}", builder.name))?,
-    );
-    builder.operation_helpers = (!operation_helpers.is_empty()).then(|| Arc::new(operation_helpers));
     builder.forwarded_callable_defaults = callable_defaults
         .iter()
         .map(|authority| (body.params[authority.slot].local, authority.source.clone()))
@@ -946,37 +874,18 @@ fn body_builder(
         ty,
         span: indexed_location(&start.line_starts, span, file),
     };
-    let mut text_loops = start.text_loops;
-    let (locals, iteration_locals) = if let Some(CheckedFrameLocals { types, iteration, .. }) = start.locals {
-        let spans = std::iter::once(&body.span).chain(body.locals.iter().map(|local| &local.span));
-        (
-            types
-                .into_iter()
-                .zip(spans)
-                .map(|(ty, span)| place_local(ty, span))
-                .collect(),
-            iteration,
-        )
-    } else {
-        let storage = start
-            .authored_storage
-            .unwrap_or_else(|| FrameStorageProjection::for_body(body));
-        let locals = frame_local_storage(
-            &program.constructors,
-            module,
-            body,
-            start.return_type,
-            file,
-            intrinsics,
-            start.generator,
-            &storage,
-            place_local,
-        )?;
-        if text_loops.is_none() {
-            text_loops = storage.text_loops;
-        }
-        (locals, storage.polls)
-    };
+    let storage = FrameStorageProjection::for_body(body);
+    let locals = frame_local_storage(
+        &program.constructors,
+        module,
+        body,
+        start.return_type,
+        file,
+        intrinsics,
+        start.generator,
+        &storage,
+        place_local,
+    )?;
     let module_identity = start.module_identity?;
     let reference_values = reference_value_storage(body, &names, &bindings)?;
     let callable_name_dynamic_profile = callable_name_profile(module, &module_identity)?;
@@ -994,7 +903,7 @@ fn body_builder(
         loops: Vec::new(),
         loop_owners: Vec::new(),
         text_positions: Vec::new(),
-        checked_text_loops: text_loops,
+        checked_text_loops: storage.text_loops,
         in_unsafe_region: false,
         externals: Vec::new(),
         owned: Vec::new(),
@@ -1024,14 +933,11 @@ fn body_builder(
         name: start.selected_name,
         synthesized: Vec::new(),
         helper_sites: Vec::new(),
-        operation_cursor: None,
-        native_claims: None,
-        operation_helpers: None,
         guarded_methods: Default::default(),
         materialized_closures: Vec::new(),
         step_element: None,
         anchor: None,
-        iteration_locals,
+        iteration_locals: storage.polls,
         step_bindings: Vec::new(),
         step_clauses: Vec::new(),
         scoped_locals,
@@ -1043,7 +949,6 @@ fn body_builder(
         moved_tuple_fields: Vec::new(),
         body_identity: body.canonical.clone(),
         checked_local_types: body.locals.iter().map(|local| local.ty.clone()).collect(),
-        declared_scalar_lists: crate::frame_sequence_reads::declared_scalar_lists(module, program, body),
         initializing_decorator: start.initializing_decorator,
         cached_decorator: start.cached_decorator,
         callable_name_dynamic_profile,

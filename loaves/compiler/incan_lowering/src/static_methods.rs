@@ -1,16 +1,13 @@
 //! Lower static methods, including SDK static methods and their receivers and forwarders.
 
-use incan_mir_plan_native::{
-    Callee, CalleeKind, ExternalFunction, Function, Local, Operand, Parameter, Place, PlanType, Projection, RvalueKind,
-    SourceSpan, TerminatorKind, Unwind, assign as plan_assign, block as plan_block, place as plan_place,
-};
+use incan_mir_plan_native::{CalleeKind, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
     ArgumentBinding, ArgumentElement, BodyIrModule, GlobalPlace, LoafCallable, MethodTarget, OwnershipFact,
     Place as SourcePlace, PlaceOperand,
 };
 use incan_semantics_core::{IncanInputAccess, IncanType};
 
-use crate::call_arguments::{SlotPolicy, call_parameter_type, has_defaulted_slots, ordered_slot_operands};
+use crate::call_arguments::{SlotPolicy, has_defaulted_slots, ordered_slot_operands};
 use crate::callable_calls::{emit_selected_body_call, lower_callable_result};
 use crate::classes::{frame_type, function_name};
 use crate::closure_lifting::synthesize;
@@ -19,18 +16,15 @@ use crate::computed_statics::{guarded_static_call, initialize_module_statics, is
 use crate::decls::static_slot;
 use crate::defaults::library_default_arguments;
 use crate::explicit_arguments::explicit_place_argument;
-use crate::frame::{Builder, read_place, terminate_call, value_type};
+use crate::frame::{Builder, terminate_call, value_type};
 use crate::layout_types::{native_source_type, shared_receiver_type};
 use crate::list_methods::call_destination;
 use crate::method_calls::{instantiated_method_declaration, method_ordinary_operands, owner_method_index};
 use crate::models::field_path;
-use crate::nominal_instances::instance_arguments;
-use crate::plan_indices::{plan_index, table_position};
 use crate::static_projection_forwarder::StaticProjectionForwarder;
 use crate::static_projections::prepare_projected_method;
-use crate::static_sdk_forwarder::static_sdk_delegation;
+use crate::static_sdk_forwarder::{SdkTables, StaticSdkCall, StaticSdkForwarder, static_sdk_delegation};
 use crate::static_storage::computed_static_type;
-use crate::type_parameters::substitute;
 use crate::types::static_method_result_type;
 
 /// The checked call one static method lowers: its target, receiver read, storage and written arguments.
@@ -73,8 +67,7 @@ pub fn static_sdk_call<'m>(
     static_sdk_delegation(module, &owner, canonical)
 }
 
-/// Call a checked SDK method under the actual static guard after evaluating its bound ordinary arguments. The
-/// forwarder is the one the frame's declaration closed; lowering claims it from the call's operation recipe.
+/// Call a checked SDK method under the actual static guard after evaluating its bound ordinary arguments.
 pub fn lower_static_sdk_method(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -94,10 +87,24 @@ pub fn lower_static_sdk_method(
     if !is_computed_static(&builder.program.statics[slot]) {
         return Err("this standard library static method requires a computed static receiver".into());
     }
-    let forwarder = claimed_forwarder(builder)?;
-    let crate::closure_evaluator::LiftedDeclaration::StaticSdk(forwarder) = forwarder.as_ref() else {
-        return Err("checked static method recipe names another helper than its forwarder".into());
-    };
+    let owner = frame_carrier(builder, &global.ty)?;
+    let forwarder = StaticSdkForwarder::declare(
+        SdkTables {
+            program: &builder.program,
+            unions: &builder.unions,
+            intrinsics: &builder.intrinsics,
+            file: &builder.file,
+        },
+        delegation,
+        &StaticSdkCall {
+            frame: &builder.name,
+            storage: &builder.program.statics[slot],
+            decorated: &builder.program.decorated_bindings,
+            owner: &owner,
+            member: &target.name,
+        },
+        span,
+    )?;
     match forwarder.receiver() {
         PlanType::ModelRef(..) if read.fact == OwnershipFact::Borrow => {}
         PlanType::ModelMutRef(..) if read.fact == OwnershipFact::MutBorrow => {}
@@ -132,17 +139,6 @@ pub fn lower_static_sdk_method(
     let output = call_destination(builder, destination, result.clone(), span)?;
     let callee = guarded_static_call(builder, slot, name, read.fact == OwnershipFact::MutBorrow)?;
     lower_callable_result(builder, callee, operands, output, result, span)
-}
-
-/// Read the forwarder the frame's declaration closed for this call, before any operand is evaluated.
-fn claimed_forwarder(builder: &Builder) -> Result<std::sync::Arc<crate::closure_evaluator::LiftedDeclaration>, String> {
-    use incan_mir_plan_native::operation_recipe::{CallOperation, OperationRoute};
-    let claim =
-        builder.require_operation(internal_models_native::namespace_operation_sites::OperationInput::Primary)?;
-    let OperationRoute::Call(CallOperation::Declared(effect)) = &claim.recipe().route else {
-        return Err("checked static method has another native operation recipe".into());
-    };
-    builder.recipe_helper(claim.effects(), *effect)
 }
 
 /// A computed static's SDK method call passes only inferred inputs to an unprojected receiver, with no explicit trait

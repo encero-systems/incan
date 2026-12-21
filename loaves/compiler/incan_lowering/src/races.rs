@@ -1,20 +1,24 @@
 //! The native Race statement: two owned futures raced through the SDK's source-order race with planned winner
 //! callbacks. These are the Race steps of the Incan `statements` module.
 
-use incan_mir_plan_native::{CalleeKind, PlanType, SourceSpan};
+use incan_mir_plan_native::{CalleeKind, Operand, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
     Block, BodyIrModule, Place as SourcePlace, RaceArm, Rvalue, StatementKind as SourceStatementKind,
 };
 
+use crate::async_::{BoxedFutureDeclaration, await_future, construct_planned_future, future_constructor_name};
+use crate::checked_values::scalar_place;
 use crate::closure_evaluator::ClosureEvaluator;
-use crate::frame::Builder;
+use crate::closure_lifting::{adopt_lifted, bind_closure_input, lifted_frame, synthesize};
+use crate::frame::{Builder, place_type, read_place, temporary};
+use crate::frame_races::RaceSelection;
+use crate::generator_expressions::step_pointer;
 use crate::helper_sites::HelperSite;
-use crate::statements::lower_statement;
+use crate::numerics::numeric_carrier;
+use crate::plan_indices::table_position;
+use crate::statements::{finish_return, lower_statement, return_operand, source_future_place};
 
-#[path = "declared_race.rs"]
-mod declared;
-
-/// Run the futures and callbacks selected before this race's executable body opened.
+/// Run two owned native futures through the SDK's source-order race with planned winner callbacks.
 pub fn lower_native_race(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -22,7 +26,91 @@ pub fn lower_native_race(
     arms: &[RaceArm],
     span: &SourceSpan,
 ) -> Result<(), String> {
-    declared::lower(module, builder, destination.as_ref(), arms, span)
+    let RaceSelection { arms, .. } = RaceSelection::checked(destination.as_ref(), arms)?;
+    let target = match destination {
+        Some(place) => scalar_place(builder, place, span)?,
+        None => return Err("unsupported Body IR Race without destination".into()),
+    };
+    let output = place_type(&builder.locals, &target);
+    if !numeric_carrier(&output) && output != PlanType::Bool && output != PlanType::Unit {
+        return Err("unsupported Body IR Race owned result".into());
+    }
+    let suffix = builder.helper_site_suffix();
+    let mut operands = Vec::with_capacity(4);
+    let mut inputs = Vec::with_capacity(2);
+    let mut futures = Vec::with_capacity(2);
+    for (index, selected) in arms.into_iter().enumerate() {
+        let arm = selected.arm;
+        let future = source_future_place(builder, &arm.awaitable, span)?;
+        let binding = builder.plan_local(arm.binding);
+        let input = builder.locals[table_position(binding)].ty.clone();
+        let evaluator = race_evaluator(
+            &builder.name,
+            &format!("{suffix}{}", HelperSite::RaceArm(index).suffix()),
+            &input,
+            &output,
+            span,
+        )?;
+        let callback = builder.at_helper_site(HelperSite::RaceArm(index), |builder| {
+            race_callback(module, builder, arm, evaluator, span)
+        })?;
+        inputs.push(input);
+        futures.push(place_type(&builder.locals, &future));
+        operands.push(read_place(future, true, span));
+        operands.push(callback);
+    }
+    let (Ok(inputs), Ok(futures)) = (<[_; 2]>::try_from(inputs), <[_; 2]>::try_from(futures)) else {
+        return Err("unsupported Body IR native Race arm count".into());
+    };
+    let (callee, parameters) = race_constructor_parts(&inputs, futures, &output);
+    let future = temporary(builder, PlanType::Future(vec![output.clone()]), span);
+    let constructor = BoxedFutureDeclaration::new(
+        future_constructor_name(&builder.name, &suffix),
+        callee,
+        parameters,
+        output,
+        span.clone(),
+    );
+    construct_planned_future(builder, constructor.lower(), operands, future.clone(), span);
+    await_future(builder, future, target, span)
+}
+
+/// Lift an arm's explicit Body IR block; enclosing lexical values stay refused until captures are retained.
+fn race_callback(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    arm: &RaceArm,
+    evaluator: ClosureEvaluator,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    let signature = evaluator.signature();
+    let [parameter] = signature.parameters else {
+        return Err("a race callback takes its future's one output".into());
+    };
+    let input = &parameter.ty;
+    let output = signature.return_type;
+    let name = signature.name;
+    let mut lifted = lifted_frame(builder, name, std::iter::once(input), output.clone(), span);
+    let binding = i64::from(arm.binding.0) + 2;
+    let root = i64::from(arm.body.scope.0);
+    let mut forbidden = Vec::new();
+    for (local, scope) in &lifted.scoped_locals {
+        if *local != binding && !lifted.scope_within(*scope, root) {
+            forbidden.push(*local);
+        }
+    }
+    lifted.forbidden_reads.extend(forbidden);
+    bind_closure_input(&mut lifted, binding, 1, input, input, span)?;
+    lower_race_callback(module, &mut lifted, &arm.body)?;
+    let value = return_operand(&mut lifted, &arm.result, span)?;
+    finish_return(&mut lifted, value, span)?;
+    for nested in std::mem::take(&mut lifted.synthesized) {
+        synthesize(builder, nested);
+    }
+    adopt_lifted(builder, &mut lifted);
+    let pointer = step_pointer(builder, name, vec![input.clone(), output.clone()], span);
+    synthesize(builder, evaluator.finish(lifted.locals, lifted.blocks));
+    Ok(pointer)
 }
 
 /// Select the race shim's exact ABI from the checked futures, callback arguments and result.
@@ -93,27 +181,21 @@ fn lower_race_callback(module: &BodyIrModule, builder: &mut Builder, body: &Bloc
 mod tests {
     use std::sync::Arc;
 
-    use incan_mir_plan_native::operation_recipe::OperationRoute;
     use incan_mir_plan_native::{Local, PlanType, TupleElement, source_span};
     use incan_semantics_core::body_ir::{
         Block, BodyIrModule, Constant, LocalId, Operand, OwnershipFact, Place, PlaceElem, PlaceOperand, RaceArm,
         ScopeId,
     };
-    use internal_models_native::namespace_nominal_records::CollectionCallKind;
 
-    use super::{HelperSite, lower_native_race, race_constructor_parts, race_evaluator};
-    use crate::async_::BoxedFutureDeclaration;
-    use crate::closure_evaluator::LiftedDeclaration;
-    use crate::frame_races::RaceSelection;
+    use super::{HelperSite, lower_native_race};
     use crate::native_type_identity::constructor_index;
-    use crate::operation_cursor::OperationCursor;
-    use crate::operation_recipes::OperationClosure;
     use crate::program_context::synthetic_program_context;
     use crate::string_input::{SyntheticFrame, synthetic_builder};
 
-    /// Require the declared race position, arm owners, and whole result before lowering either future input.
+    /// A race needs a whole result local before it lowers either future, and then emits one callback per arm and the
+    /// boxed constructor.
     #[test]
-    fn projected_race_result_cannot_emit_an_undeclared_constructor() -> Result<(), String> {
+    fn a_race_refuses_a_projected_result_before_it_emits_its_helpers() -> Result<(), String> {
         let module = BodyIrModule::declarations_only("race".into());
         let span = source_span("race.incn", 1, 1);
         let locals = [
@@ -159,57 +241,12 @@ mod tests {
             result: Operand::Constant(Constant::Int(1)),
         });
         let whole = Some(Place::from_local(LocalId(5)));
-        let selected = RaceSelection::checked(whole.as_ref(), &arms)?.into_facts(0, 0, &[]);
-        let CollectionCallKind::Race(race) = selected.kind else {
-            return Err("fixture lost its checked race".into());
-        };
-        let mut closure = OperationClosure::default();
-        closure.race(None, &race, selected.local, 0)?;
-        builder.operation_cursor = Some(OperationCursor::new(closure.finish(0))?);
-
-        let mut helpers = std::collections::BTreeMap::new();
-        for arm in 0..2 {
-            let callback = race_evaluator("probe", &format!("_s0_r{arm}"), &PlanType::Int, &PlanType::Int, &span)?;
-            helpers.insert(arm, Arc::new(LiftedDeclaration::Evaluator(callback)));
-        }
-        let future_types = [
-            PlanType::Future(vec![PlanType::Int]),
-            PlanType::Future(vec![PlanType::Int]),
-        ];
-        let (callee, parameters) =
-            race_constructor_parts(&[PlanType::Int, PlanType::Int], future_types, &PlanType::Int);
-        helpers.insert(
-            2,
-            Arc::new(LiftedDeclaration::BoxFuture(BoxedFutureDeclaration::new(
-                "__incan_future_ctor_probe_s0".into(),
-                callee,
-                parameters,
-                PlanType::Int,
-                span.clone(),
-            ))),
-        );
-        builder.operation_helpers = Some(Arc::new(helpers));
-
         let before = (
             builder.locals.len(),
             builder.blocks.len(),
             builder.synthesized.len(),
             builder.externals.len(),
         );
-        let wrong_site = builder.at_helper_site(HelperSite::Statement(1), |builder| {
-            lower_native_race(&module, builder, &whole, &arms, &span)
-        });
-        assert!(matches!(wrong_site, Err(reason) if reason.contains("Statement(1)] input Primary")));
-        assert_eq!(
-            before,
-            (
-                builder.locals.len(),
-                builder.blocks.len(),
-                builder.synthesized.len(),
-                builder.externals.len()
-            )
-        );
-
         let projected = builder.at_helper_site(HelperSite::Statement(0), |builder| {
             lower_native_race(&module, builder, &Some(destination), &arms, &span)
         });
@@ -224,34 +261,18 @@ mod tests {
             )
         );
 
-        let valid = builder.operation_cursor.take();
-        let mut closure = OperationClosure::default();
-        closure.race(None, &race, selected.local, 0)?;
-        let mut swapped = closure.finish(0);
-        let OperationRoute::Race(row) = &mut swapped.operations[0].route else {
-            return Err("fixture lost its declared race".into());
-        };
-        row.callbacks.swap(0, 1);
-        builder.operation_cursor = Some(OperationCursor::new(swapped)?);
-        let wrong_arm = builder.at_helper_site(HelperSite::Statement(0), |builder| {
-            lower_native_race(&module, builder, &whole, &arms, &span)
-        });
-        assert!(matches!(wrong_arm, Err(reason) if reason.contains("wrong checked position for RaceArm(0)")));
-        assert_eq!(
-            before,
-            (
-                builder.locals.len(),
-                builder.blocks.len(),
-                builder.synthesized.len(),
-                builder.externals.len()
-            )
-        );
-
-        builder.operation_cursor = valid;
         builder.at_helper_site(HelperSite::Statement(0), |builder| {
             lower_native_race(&module, builder, &whole, &arms, &span)
         })?;
-        assert_eq!(builder.synthesized.len(), 3);
+        let helpers: Vec<_> = builder.synthesized.iter().map(|helper| helper.name.as_str()).collect();
+        assert_eq!(
+            helpers,
+            [
+                "__incan_race_callback_probe_s0_r0",
+                "__incan_race_callback_probe_s0_r1",
+                "__incan_future_ctor_probe_s0",
+            ]
+        );
         Ok(())
     }
 }

@@ -5,6 +5,7 @@ use incan_mir_plan_native::{
 };
 
 use crate::frame::read_place;
+use crate::native_calls::ClaimedCall;
 
 /// A checked integer evaluator's process entry wrapper. Its result is program metadata, so the wrapper returns unit.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -126,8 +127,7 @@ impl AsyncRunner {
             constructor,
             external,
         } = self;
-        let issued = crate::operation_cursor::OperationCursor::from_header(std::slice::from_ref(&external))?;
-        let run = issued.claim_header(&external, &external.span)?.terminator(
+        let run = ClaimedCall::of(&external).terminator(
             vec![read_place(place(1, &external.span), true, &external.span)],
             place(0, &external.span),
             2,

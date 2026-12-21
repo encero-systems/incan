@@ -627,7 +627,6 @@ fn predicate_function(
         owned: Vec::new(),
     };
     let mut frame = synthetic_builder(builder.program.clone(), context);
-    frame.native_claims = builder.lend_claims();
     frame.new_block(span);
     let mismatch = frame.new_block(span);
     let stored = dereferenced_place(&plan_place(1, span), storage.clone(), span)?;

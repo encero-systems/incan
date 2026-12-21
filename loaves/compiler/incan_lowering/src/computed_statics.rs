@@ -16,6 +16,7 @@ use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin, canonical_mod
 
 use crate::decorator_caches::DecoratorDeclaration;
 use crate::frame::{Builder, literal, temporary, terminate_call};
+use crate::native_calls::ClaimedCall;
 use crate::plan_indices::plan_index;
 
 const BEGIN_MODULE_INITIALIZATION: &str = "incan_native_runtime::begin_unit_module_initialization";
@@ -407,17 +408,10 @@ impl ModuleInitializer {
             protocol,
         } = self;
         let span = &span;
-        let issued = crate::operation_cursor::OperationCursor::from_header(&protocol)?;
         let [begin, end, fail] = &protocol;
         let runtime = |declaration, destination, target, unwind| {
             let operands = vec![unit_operand(span), literal(Constant::Int(key), span)];
-            issued.claim_header(declaration, span)?.terminator(
-                operands,
-                plan_place(destination, span),
-                target,
-                unwind,
-                span,
-            )
+            ClaimedCall::of(declaration).terminator(operands, plan_place(destination, span), target, unwind, span)
         };
         // 1. Completed modules return after a single native atomic load.
         let done = 4 + plan_index(forced.len()) + 2;

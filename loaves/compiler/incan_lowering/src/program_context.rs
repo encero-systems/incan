@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use incan_mir_plan_native::{PlanType, SharedShape};
+use incan_mir_plan_native::SharedShape;
 use incan_semantics_core::body_ir::{
     BodyIrModule, EnumDeclaration, NominalDeclaration, StaticDeclaration, StaticInitializer, ValueEnumDeclaration,
 };
@@ -42,9 +42,6 @@ pub struct ProgramContext {
     /// Demand-selected constants shared by functions lowering the same closed type in this request.
     #[serde(with = "crate::receipt_fields")]
     pub(crate) stored_shapes: Arc<Mutex<BTreeMap<IncanType, SharedShape>>>,
-    /// Checked owning callable conversions selected before the native model table is published.
-    #[serde(skip)]
-    pub(crate) boxed_callable_adopters: Arc<Mutex<BTreeMap<i64, Vec<PlanType>>>>,
     /// Runtime facade declarations for the same checked scope as the body index.
     #[serde(with = "crate::receipt_fields")]
     pub(crate) runtime: Arc<RuntimeDeclarations>,
@@ -126,7 +123,6 @@ pub fn synthetic_program_context(module: &BodyIrModule, constructors: Arc<Constr
     ProgramContext {
         body_indices: empty_body_index(),
         stored_shapes: Arc::default(),
-        boxed_callable_adopters: Arc::default(),
         runtime: Arc::new(RuntimeDeclarations::new(module)),
         nominal_signatures: Arc::default(),
         member_owners: Arc::default(),

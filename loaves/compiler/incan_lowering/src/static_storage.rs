@@ -58,9 +58,6 @@ use crate::type_parameters::merge_instance_requests;
 mod literal_initializer;
 pub(crate) use literal_initializer::LiteralStatic;
 
-#[path = "static_scalar_result.rs"]
-mod scalar_result;
-
 /// Plan computed statics and effect-free literal lists or dictionaries as guarded adapter cells (RFC 052).
 ///
 /// A computed initializer body returns the first value, and its module gets a declaration-order initializer. Literal
@@ -198,8 +195,7 @@ fn computed_static_cell(
         type_arguments: &[],
         role: DecoratorFrame::StaticInitializer,
     };
-    let mut frame = selection.declare(line_starts(source).into(), intrinsics)?;
-    selection.declare_selected_inputs(intrinsics, selection.role.checked_role(), &mut frame)?;
+    let frame = selection.declare(line_starts(source).into(), intrinsics)?;
     let forced = program.initializers.computed_cells(&owner);
     let key = *forced
         .first()
@@ -286,9 +282,6 @@ pub fn read_static(
     fact: OwnershipFact,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    if let Some(input) = builder.scalar_input() {
-        return scalar_result::read_result(builder, global, input, span);
-    }
     if let Some(pointer) = read_generic_decorator(builder, value, global, span)? {
         return Ok(pointer);
     }
@@ -454,7 +447,13 @@ fn guarded_field(
             _ => None,
         }),
     );
-    let copy = declared_field_copy(builder, &name, &result, span)?.claim(builder, span)?;
+    let copy = crate::frame_static_field_copies::declare_field_copy(
+        &result,
+        crate::frame_static_field_copies::enum_field_clone_supported(builder.enums(), &result),
+        span,
+    )?
+    .ok_or_else(|| format!("invalid checked static field copy for {result:?}"))?
+    .claim(builder, span)?;
     let owned = matches!(copy, FieldCopy::Clone { .. });
     synthesize(
         builder,
@@ -469,34 +468,6 @@ fn guarded_field(
         builder.owned.push(output.local);
     }
     Ok(Some((output, owned)))
-}
-
-/// The copy a field copier's declared header selected. A frame lowered from a declaration reads it from the copier the
-/// declaration lent to it; a builder without a declaration selects it through the same declaration function.
-fn declared_field_copy(
-    builder: &Builder,
-    name: &str,
-    result: &PlanType,
-    span: &SourceSpan,
-) -> Result<crate::static_guards::DeclaredFieldCopy, String> {
-    if builder.operation_cursor.is_none() {
-        let allowed = crate::frame_static_field_copies::enum_field_clone_supported(builder.enums(), result);
-        return crate::frame_static_field_copies::declare_field_copy(result, allowed, span)?
-            .ok_or_else(|| format!("invalid checked static field copy for {result:?}"));
-    }
-    let Some(crate::closure_evaluator::LiftedDeclaration::StaticCollectionRead(header)) = builder.declared_helper(name)
-    else {
-        return Err(format!(
-            "checked static field copier {name} was not declared for {}",
-            builder.name
-        ));
-    };
-    let Some(copy) = header.field_copy.as_ref().filter(|_| header.result == *result) else {
-        return Err(format!(
-            "checked static field copier {name} has a different declared copy"
-        ));
-    };
-    Ok(copy.clone())
 }
 
 /// The guarded lookup helper's name, borrowed receiver, result and selected runtime callee.
@@ -920,9 +891,6 @@ pub fn write_static(
     {
         return Err("unsupported Body IR static write policy".into());
     }
-    if builder.operation_cursor.is_some() && crate::frame_static_access::checked_scalar_store(destination).is_some() {
-        return scalar_result::write_result(module, builder, global, value, span);
-    }
     let slot = static_slot(&builder.program.statics, global)?;
     let ty = if has_native_static_cell(&builder.program.statics[slot]) {
         static_carrier(builder, global)?
@@ -1059,7 +1027,6 @@ fn synthesize_guarded_list_writer(
         owned: if owns_value { vec![element_local] } else { Vec::new() },
     };
     let mut writer = synthetic_builder(builder.program.clone(), frame);
-    writer.native_claims = builder.lend_claims();
     writer.new_block(span);
     let mut receiver = plan_place(1, span);
     for index in 2..element_local - 1 {

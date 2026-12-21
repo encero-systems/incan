@@ -15,6 +15,7 @@ use crate::frame::{Builder, drop_owned, exhaust_loop, read_place, temporary, ter
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::function_frames::frame_parameters;
 use crate::layout_types::native_source_type;
+use crate::native_calls::ClaimedCall;
 use crate::native_type_identity::ConstructorIndex;
 use crate::plan_indices::{plan_index, table_position};
 use crate::tuples::{generic_tuple_type, tuple_type, type_name};
@@ -333,7 +334,6 @@ impl GeneratorConstructor {
             validation,
         } = self;
         let span = &spawn.span;
-        let issued = crate::operation_cursor::OperationCursor::from_header(&validation)?;
         let output = plan_place(0, span);
         let mut locals = vec![Local {
             ty: result.clone(),
@@ -353,7 +353,7 @@ impl GeneratorConstructor {
                 && let Some(validation) = &validation
             {
                 let next = plan_index(blocks.len()) + 1;
-                let validate = issued.claim_header(validation, span)?.terminator(
+                let validate = ClaimedCall::of(validation).terminator(
                     vec![read_place(parameter.clone(), false, span)],
                     parameter,
                     next,

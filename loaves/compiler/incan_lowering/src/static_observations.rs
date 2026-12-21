@@ -253,7 +253,6 @@ impl StaticObservation {
             owned: Vec::new(),
         };
         let mut observer = synthetic_builder(builder.program.clone(), frame);
-        observer.native_claims = builder.lend_claims();
         observer.new_block(span);
         let emitted = observe(&mut observer, self.place).and_then(|value| {
             track_rvalue_moves(&mut observer, &RvalueKind::Use(value.clone()));

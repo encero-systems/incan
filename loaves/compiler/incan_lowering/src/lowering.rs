@@ -280,7 +280,6 @@ pub fn program_context(
     Ok(ProgramContext {
         body_indices,
         stored_shapes: Arc::default(),
-        boxed_callable_adopters: Arc::default(),
         runtime: Arc::new(RuntimeDeclarations::new(module)),
         nominal_signatures: Arc::default(),
         member_owners: Arc::default(),

@@ -276,7 +276,6 @@ fn forward_callable(
         owned,
     };
     let mut forwarder = synthetic_builder(builder.program.clone(), frame);
-    forwarder.native_claims = builder.lend_claims();
     forwarder.new_block(span);
     let mut arguments = Vec::with_capacity(inputs.len());
     for (index, (((provided, required), access), source_access)) in

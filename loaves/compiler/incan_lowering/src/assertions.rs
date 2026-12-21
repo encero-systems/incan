@@ -4,11 +4,10 @@ use incan_lang::errors::ErrorKind;
 use incan_lang::lang::errors::as_str as runtime_error_name;
 use incan_mir_plan_native::{Carrier, ExternalFunction, PlanType, SourceSpan, TerminatorKind, assign as plan_assign};
 use incan_semantics_core::body_ir::{AssertionKind, Constant as SourceConstant, Operand as SourceOperand, Pattern};
-use internal_models_native::namespace_operation_sites::OperationInput;
 
 use crate::checked_values::{scalar_operand, scalar_place};
 use crate::closures::function_assignment;
-use crate::formatting::display_at_input_with;
+use crate::formatting::display_operand;
 use crate::frame::{Builder, place_type, read_place, temporary, value_type};
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::matches::bind_enum_payload;
@@ -111,11 +110,7 @@ pub fn lower_assertion(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let operand = match kind {
-        AssertionKind::Condition { cond } => {
-            builder.at_scalar_input(OperationInput::WrittenArgument(0), cond, |builder| {
-                scalar_operand(builder, cond, span)
-            })?
-        }
+        AssertionKind::Condition { cond } => scalar_operand(builder, cond, span)?,
         AssertionKind::Pattern { scrutinee, pattern } => {
             return lower_pattern_assertion(builder, scrutinee, pattern, message, span);
         }
@@ -146,15 +141,10 @@ pub fn lower_assertion(
 
 /// Transfer the failure payload to the unwinding runtime and close the unreachable normal continuation.
 fn lower_failure(builder: &mut Builder, message: Option<&SourceOperand>, span: &SourceSpan) -> Result<(), String> {
-    let reserve = |builder: &mut Builder| {
-        temporary(builder, PlanType::String, span);
-    };
+    temporary(builder, PlanType::String, span);
     let text = match message {
-        Some(value) => display_at_input_with(builder, value, OperationInput::WrittenArgument(1), span, reserve)?,
-        None => {
-            reserve(builder);
-            owned_literal(builder, "", span)?
-        }
+        Some(value) => display_operand(builder, value, span)?,
+        None => owned_literal(builder, "", span)?,
     };
     let destination = temporary(builder, PlanType::Unit, span);
     FrameRuntimeCall::AssertFailure.emit(builder, vec![read_place(text, true, span)], destination, span)?;
@@ -256,17 +246,15 @@ fn lower_raises_assertion(
     let destination = temporary(builder, PlanType::Unit, span);
     let failure =
         assertion_runtime_declaration(ASSERT_RAISES_DEFERRED, span).ok_or("missing Body IR deferred assertion ABI")?;
-    builder
-        .claim_declared(failure, span)?
-        .emit(
-            builder,
-            vec![
-                read_place(pointer, false, span),
-                read_place(error_name, true, span),
-                read_place(failure_message, true, span),
-            ],
-            destination,
-            span,
-        )?;
+    builder.claim_declared(failure, span)?.emit(
+        builder,
+        vec![
+            read_place(pointer, false, span),
+            read_place(error_name, true, span),
+            read_place(failure_message, true, span),
+        ],
+        destination,
+        span,
+    )?;
     Ok(())
 }

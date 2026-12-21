@@ -2,18 +2,15 @@
 
 use crate::decls::has_derive;
 use incan_lang::lang::derives::DeriveId;
-use incan_mir_plan_native::operation_recipe::{
-    FormatOperation, OperandAccess, OperandSource, OperationEffect, OperationResult, OperationRoute,
-};
+use incan_mir_plan_native::operation_recipe::OperandAccess;
 use incan_mir_plan_native::{
     CalleeKind, Carrier, Constant, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan,
     assign as plan_assign, carrier_position, is_carrier_index,
 };
 use incan_semantics_core::body_ir::{
     Constant as SourceConstant, FormatPart, FormatStyle, Operand as SourceOperand, OwnershipFact, Place as SourcePlace,
-    PlaceElem, Rvalue,
+    Rvalue,
 };
-use internal_models_native::namespace_operation_sites::OperationInput;
 
 use crate::checked_values::{clone_nominal_operand, scalar_place};
 use crate::collections::{is_collection, is_owned_collection};
@@ -23,7 +20,7 @@ use crate::enum_display::{borrowed_enum_debug, display_enum_place, native_enum_o
 use crate::explicit_arguments::reference_contract;
 use crate::frame::{
     Builder, dereferenced_place, drop_owned, forget_owned, place_type, read_place, temporary, terminate_call,
-    text_literal, value_type,
+    value_type,
 };
 use crate::frame_runtime::ScalarFormatter;
 use crate::list_methods::materialized_receiver;
@@ -44,38 +41,18 @@ use crate::tuples::{display_tuple, flat_tuple_display};
 use crate::validation_errors::{display_validation_error, validation_error_reference};
 use crate::value_enum_methods::{select_value_enum_raw, value_enum_raw_type};
 
-/// A checked interpolation admitted at the current statement before allocating text storage.
-pub(crate) struct PreparedFormat<'a>(&'a [FormatPart]);
-
-impl<'a> PreparedFormat<'a> {
-    /// Check the inline text rows before any part can materialize a value.
-    pub(crate) fn at_statement(builder: &Builder, retained: &'a [FormatPart]) -> Result<Self, String> {
-        if builder.operation_cursor.is_some() {
-            for (position, part) in retained.iter().enumerate() {
-                if matches!(part, FormatPart::Literal(_)) {
-                    let claim = builder.require_operation(OperationInput::FormatPart(position))?;
-                    if !matches!(claim.recipe().route, OperationRoute::Format(FormatOperation::Text)) {
-                        return Err("interpolation text has an incompatible native recipe".into());
-                    }
-                }
-            }
-        }
-        Ok(Self(retained))
-    }
-}
-
-/// Lower an admitted interpolation, keeping the checked display order and literal boundaries.
+/// Lower an interpolation, keeping the checked display order and literal boundaries.
 pub(crate) fn lower_format(
     builder: &mut Builder,
     destination: Place,
-    PreparedFormat(retained): PreparedFormat<'_>,
+    retained: &[FormatPart],
     span: &SourceSpan,
 ) -> Result<(), String> {
     let mut parts = vec![String::new()];
     let mut values: Vec<Place> = Vec::new();
     for (position, part) in retained.iter().enumerate() {
         builder.at_helper_site(crate::helper_sites::HelperSite::FormatPart(position), |builder| {
-            append_format_part(builder, part, position, &mut parts, &mut values, span)
+            append_format_part(builder, part, &mut parts, &mut values, span)
         })?;
     }
     format_parts(builder, destination, &parts, &values, span)?;
@@ -88,7 +65,6 @@ pub(crate) fn lower_format(
 fn append_format_part(
     builder: &mut Builder,
     part: &FormatPart,
-    position: usize,
     parts: &mut Vec<String>,
     values: &mut Vec<Place>,
     span: &SourceSpan,
@@ -101,154 +77,15 @@ fn append_format_part(
         }
         FormatPart::Expr { operand, style } => {
             let value = match style {
-                FormatStyle::Display => display_at_input(builder, operand, OperationInput::FormatPart(position), span)?,
-                style => match direct_trait_format(builder, operand, *style, position, span)? {
-                    Some(text) => text,
-                    None if *style == FormatStyle::Debug => debug_operand(builder, operand, span)?,
-                    None => display_value_operand(builder, operand, span, true)?,
-                },
+                FormatStyle::Display => display_operand(builder, operand, span)?,
+                FormatStyle::Debug => debug_operand(builder, operand, span)?,
+                FormatStyle::TypeParameterDisplay => display_value_operand(builder, operand, span, true)?,
             };
             values.push(value);
             parts.push(String::new());
         }
     }
     Ok(())
-}
-
-/// Display one checked input through its issued runtime route when it has a positioned formatter.
-pub(crate) fn display_at_input(
-    builder: &mut Builder,
-    value: &SourceOperand,
-    input: OperationInput,
-    span: &SourceSpan,
-) -> Result<Place, String> {
-    display_at_input_with(builder, value, input, span, |_| {})
-}
-
-/// Admit the formatter before an assertion reserves storage or materializes its failure message.
-pub(crate) fn display_at_input_with(
-    builder: &mut Builder,
-    value: &SourceOperand,
-    input: OperationInput,
-    span: &SourceSpan,
-    before: impl FnOnce(&mut Builder),
-) -> Result<Place, String> {
-    if let Some(cursor) = &builder.operation_cursor {
-        if let Some(claim) = cursor.claim(input) {
-            if let OperationRoute::Format(FormatOperation::Native(effect)) = claim.recipe().route {
-                let Some(OperationEffect::Target { callee, .. }) = claim.effects().get(effect) else {
-                    return Err("checked display has no selected formatter effect".into());
-                };
-                if matches!(callee.kind, CalleeKind::External(_)) {
-                    return emit_runtime_display(builder, value, claim.recipe(), callee, span, before);
-                }
-            }
-            if direct_runtime_display(builder, value) {
-                return Err("checked display has an incompatible native route".into());
-            }
-        } else if direct_runtime_display(builder, value) {
-            builder.require_operation(input)?;
-        }
-    }
-    before(builder);
-    display_operand(builder, value, span)
-}
-
-/// Materialize the admitted literal, loan or scalar, then invoke its existing runtime signature.
-fn emit_runtime_display(
-    builder: &mut Builder,
-    value: &SourceOperand,
-    recipe: &incan_mir_plan_native::operation_recipe::OperationRecipe,
-    callee: &incan_mir_plan_native::Callee,
-    span: &SourceSpan,
-    before: impl FnOnce(&mut Builder),
-) -> Result<Place, String> {
-    let (CalleeKind::External(path), [instruction], OperationResult::Temporary(PlanType::String)) =
-        (&callee.kind, recipe.operands.as_slice(), &recipe.result)
-    else {
-        return Err("checked display has an incompatible native signature".into());
-    };
-    let carrier = instruction
-        .ty
-        .as_ref()
-        .filter(|_| instruction.source == OperandSource::Written(0))
-        .ok_or("checked display has no written input carrier")?;
-    if !matches!(
-        (&instruction.access, carrier),
-        (OperandAccess::Copy, PlanType::StrRef)
-            | (OperandAccess::Shared, PlanType::StringRef)
-            | (OperandAccess::Materialize, _)
-    ) {
-        return Err("checked display changed its native operand access".into());
-    }
-    before(builder);
-    let operand = match instruction.access {
-        OperandAccess::Copy => {
-            let SourceOperand::Constant(constant) = value else {
-                return Err("checked display lost its text literal".into());
-            };
-            text_literal(
-                literal_text(constant).ok_or("checked display has a non-text literal")?,
-                span,
-            )
-        }
-        OperandAccess::Shared => crate::operand_borrows::borrow_text_operand(builder, value, span)?,
-        _ => match value {
-            SourceOperand::Place(read) if matches!(read.fact, OwnershipFact::Clone | OwnershipFact::Borrow) => {
-                read_place(scalar_place(builder, &read.place, span)?, false, span)
-            }
-            _ => value_operand(builder, value, span)?,
-        },
-    };
-    if value_type(builder, &operand)? != *carrier {
-        return Err("checked display disagrees with its admitted input carrier".into());
-    }
-    let output = temporary(builder, PlanType::String, span);
-    let declaration = incan_mir_plan_native::ExternalFunction {
-        path: path.clone(),
-        type_arguments: Vec::new(),
-        parameters: vec![carrier.clone()],
-        return_type: PlanType::String,
-        span: callee.span.clone(),
-    };
-    builder
-        .claim_declared(declaration, span)?
-        .emit(builder, vec![operand], output.clone(), span)?;
-    Ok(output)
-}
-
-/// Identify a direct display input solely to diagnose a missing or incompatible issued row.
-fn direct_runtime_display(builder: &Builder, source: &SourceOperand) -> bool {
-    match source {
-        SourceOperand::Constant(
-            SourceConstant::Int(..)
-            | SourceConstant::Float(..)
-            | SourceConstant::Bool(..)
-            | SourceConstant::Str(..)
-            | SourceConstant::FrozenStr(..)
-            | SourceConstant::TypedNumeric(..),
-        ) => true,
-        SourceOperand::Constant(SourceConstant::RustItem(_, incan_semantics_core::IncanType::Primitive(ty))) => {
-            crate::types::primitive_type(ty).is_ok_and(|carrier| ScalarFormatter::for_type(&carrier).is_some())
-        }
-        SourceOperand::Place(read) if read.place.projection.is_empty() => read
-            .place
-            .local_id()
-            .and_then(|local| builder.locals.get(table_position(builder.plan_local(local))))
-            .is_some_and(|local| {
-                numeric_carrier(&local.ty)
-                    || matches!(
-                        local.ty,
-                        PlanType::Decimal | PlanType::Bool | PlanType::FrozenStr | PlanType::StringRef
-                    )
-                    || local.ty == PlanType::String
-                        && matches!(
-                            read.fact,
-                            OwnershipFact::Copy | OwnershipFact::Clone | OwnershipFact::Borrow
-                        )
-            }),
-        _ => false,
-    }
 }
 
 /// Borrow structural nominal places through their retained Debug implementation before materializing other values.
@@ -374,95 +211,6 @@ pub(crate) fn direct_trait_format_access(ty: &PlanType, style: FormatStyle, whol
         }
         _ => None,
     }
-}
-
-/// Claim the exact trait and direct operand instruction before creating any native formatter inputs.
-fn direct_trait_format(
-    builder: &mut Builder,
-    value: &SourceOperand,
-    style: FormatStyle,
-    position: usize,
-    span: &SourceSpan,
-) -> Result<Option<Place>, String> {
-    let Some(cursor) = &builder.operation_cursor else {
-        return Ok(None);
-    };
-    let SourceOperand::Place(read) = value else {
-        return Ok(None);
-    };
-    let Some(local) = read.place.local_id().map(|local| local.index()) else {
-        return Ok(None);
-    };
-    let input = OperationInput::FormatPart(position);
-    let Some(claim) = cursor.claim(input) else {
-        if requires_direct_trait_format(builder, &read.place, style, span) {
-            builder.require_operation(input)?;
-        }
-        return Ok(None);
-    };
-    let recipe = claim.recipe();
-    let [instruction] = recipe.operands.as_slice() else {
-        return Ok(None);
-    };
-    let OperationRoute::Format(FormatOperation::Native(effect)) = recipe.route else {
-        return Err("direct native format has an incompatible recipe".into());
-    };
-    let Some(OperationEffect::Target { callee, .. }) = claim.effects().get(effect) else {
-        return Err("direct native format has no selected target".into());
-    };
-    let CalleeKind::FormatValue(expected, debug) = &callee.kind else {
-        return Err("direct native format has an incompatible target".into());
-    };
-    if instruction.source != OperandSource::Local(local) || *debug != (style == FormatStyle::Debug) {
-        return Err("direct native format changed its checked input or style".into());
-    }
-    let argument = match instruction.access {
-        OperandAccess::Materialize => value_operand(builder, value, span)?,
-        OperandAccess::Copy => read_place(scalar_place(builder, &read.place, span)?, false, span),
-        OperandAccess::Shared => {
-            let place = scalar_place(builder, &read.place, span)?;
-            borrow_observed_place(builder, place, span)?
-        }
-        _ => return Err("direct native format has an incompatible operand instruction".into()),
-    };
-    if value_type(builder, &argument)? != *expected {
-        return Err("direct native format disagrees with its declared operand".into());
-    }
-    Ok(Some(emit_native_format(builder, callee.kind.clone(), argument, span)))
-}
-
-/// Diagnose a missing canonical-field formatter without allocating its native borrow or invoking projection helpers.
-fn requires_direct_trait_format(
-    builder: &Builder,
-    source: &SourcePlace,
-    style: FormatStyle,
-    span: &SourceSpan,
-) -> bool {
-    let Some(local) = source.local_id() else { return false };
-    if source.projection.is_empty() {
-        return builder
-            .locals
-            .get(table_position(builder.plan_local(local)))
-            .is_some_and(|local| direct_trait_format_access(&local.ty, style, true).is_some());
-    }
-    if !source.projection.iter().all(|step| {
-        matches!(
-            step,
-            PlaceElem::Field {
-                canonical: Some(_),
-                structural: false,
-                ..
-            }
-        )
-    }) {
-        return false;
-    }
-    crate::models::model_place(builder.tables(), &builder.locals, source, span, builder.local_offset).is_ok_and(
-        |mut place| {
-            place.local += builder.local_offset;
-            direct_trait_format_access(&place_type(&builder.locals, &place), style, false).is_some()
-        },
-    )
 }
 
 /// Declare the same shared carrier used when a structural formatter borrows its input.
@@ -839,23 +587,12 @@ pub fn native_format_text(
     span: &SourceSpan,
 ) -> Result<Place, String> {
     let ty = value_type(builder, &operand)?;
-    let target = if let Some(claim) = builder.checked_format_part()
-        && let OperationRoute::Format(FormatOperation::Native(effect)) = claim.recipe().route
-    {
-        let Some(OperationEffect::Target {
-            callee, external: None, ..
-        }) = claim.effects().get(effect)
-        else {
-            return Err("interpolation formatter has an incompatible native effect".into());
-        };
-        if !matches!(&callee.kind, CalleeKind::FormatValue(expected, style) if expected == &ty && *style == debug) {
-            return Err("interpolation formatter disagrees with its declared operand".into());
-        }
-        callee.kind.clone()
-    } else {
-        CalleeKind::FormatValue(ty, debug)
-    };
-    Ok(emit_native_format(builder, target, operand, span))
+    Ok(emit_native_format(
+        builder,
+        CalleeKind::FormatValue(ty, debug),
+        operand,
+        span,
+    ))
 }
 
 /// Invoke the chosen trait formatter and retain ownership of its text result.
@@ -923,9 +660,8 @@ pub fn lower_string_assignment(
     }
     let text = match value {
         Rvalue::Format(parts) => {
-            let format = PreparedFormat::at_statement(builder, parts)?;
             let text = temporary(builder, PlanType::String, span);
-            lower_format(builder, text.clone(), format, span)?;
+            lower_format(builder, text.clone(), parts, span)?;
             text
         }
         Rvalue::Use(operand) => display_operand(builder, operand, span)?,

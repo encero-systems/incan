@@ -8,7 +8,7 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::body_ir::{
     ArgumentElement, Body, BuiltinFnId, Callee, Constant as SourceConstant, HelperOp, Operand as SourceOperand,
-    Place as SourcePlace, PlaceElem,
+    Place as SourcePlace,
 };
 use incan_semantics_core::{IncanInputAccess, IncanPrimitiveType, IncanType};
 

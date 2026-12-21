@@ -6,10 +6,9 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
-    Block, BodyIrModule, Operand as SourceOperand, OwnershipFact, Rvalue, Statement as SourceStatement,
+    Block, BodyIrModule, Operand as SourceOperand, OwnershipFact, Statement as SourceStatement,
     StatementKind as SourceStatementKind,
 };
-use internal_models_native::namespace_operation_sites::OperationInput;
 
 use crate::assertions::lower_assertion;
 use crate::assignments::lower_assignment;
@@ -182,24 +181,7 @@ fn emit_statement(module: &BodyIrModule, builder: &mut Builder, statement: &Sour
             if later_clause_index(builder, whole_local(place)) >= 0 {
                 return Ok(());
             }
-            let assignment = |builder: &mut Builder| lower_assignment(module, builder, place, rvalue, &span);
-            match rvalue {
-                Rvalue::Use(operand) if crate::nominal_frames::whole_slot(place).is_some() => {
-                    builder.at_value_input(OperationInput::WrittenArgument(0), operand, assignment)
-                }
-                Rvalue::Use(operand) | Rvalue::UnaryOp(_, operand) => {
-                    builder.at_scalar_input(OperationInput::WrittenArgument(0), operand, assignment)
-                }
-                Rvalue::BinaryOp(_, left, right)
-                    if builder.operation_cursor.is_some()
-                        && [left, right]
-                            .into_iter()
-                            .any(|operand| crate::frame_static_access::checked_scalar_read(operand).is_some()) =>
-                {
-                    builder.at_helper_site(HelperSite::BinaryScalarInputs, assignment)
-                }
-                _ => assignment(builder),
-            }
+            lower_assignment(module, builder, place, rvalue, &span)
         }
         SourceStatementKind::UnsafeRegion { acknowledgment, body } => {
             if !acknowledgment.matches_region(&builder.module_identity, &statement.span, body.scope) {
@@ -272,14 +254,7 @@ fn emit_statement(module: &BodyIrModule, builder: &mut Builder, statement: &Sour
 /// Store the result in the return slot, drop every live owner, and return.
 fn lower_return(builder: &mut Builder, value: Option<&SourceOperand>, span: &SourceSpan) -> Result<(), String> {
     let result = match value {
-        Some(operand) => {
-            let emit = |builder: &mut Builder| return_operand(builder, operand, span);
-            if builder.returned_view == IncanInputAccess::Inferred {
-                builder.at_value_input(OperationInput::Result, operand, emit)?
-            } else {
-                builder.at_scalar_input(OperationInput::Result, operand, emit)?
-            }
-        }
+        Some(operand) => return_operand(builder, operand, span)?,
         None => literal(Constant::Unit, span),
     };
     finish_return(builder, result, span)
@@ -379,9 +354,7 @@ fn lower_if(
     span: &SourceSpan,
 ) -> Result<(), String> {
     // `SwitchBool` takes its false target first, then its true target.
-    let condition_value = builder.at_scalar_input(OperationInput::WrittenArgument(0), condition, |builder| {
-        value_operand(builder, condition, span)
-    })?;
+    let condition_value = value_operand(builder, condition, span)?;
     if let Some(selected) = constant_boolean(builder, &condition_value) {
         if selected {
             return builder.at_helper_site(HelperSite::Then, |builder| lower_block(module, builder, then_body));

@@ -1,7 +1,7 @@
 //! Native callable forwarding selected from complete checked standard adoptions.
 
 use incan_lang::lang::callables;
-use incan_mir_plan_native::{EnumDeclaration, ModelDeclaration, PlanType};
+use incan_mir_plan_native::{EnumDeclaration, Function, ModelDeclaration, PlanType, RvalueKind, StatementKind};
 use incan_semantics_core::body_ir::{BodyIrModule, callable_slot_owner};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 
@@ -10,7 +10,6 @@ use crate::decls::library_item;
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::plan_indices::{plan_index, table_position};
-use crate::trait_links::contains;
 
 /// Require a canonical callable adoption and the checked ABI and mutable access of its selected source method.
 pub fn callable_methods(
@@ -99,38 +98,40 @@ pub fn callable_methods(
     Err("unsupported Body IR unavailable native callable source body".into())
 }
 
-/// Retain the checked caller's exact owning view once per concrete nominal.
-pub(crate) fn retain_boxed_adopter(
-    program: &crate::program_context::ProgramContext,
-    owner: i64,
-    signature: &[PlanType],
-) -> Result<(), String> {
-    use std::collections::btree_map::Entry;
-
-    let mut adopters = program.boxed_callable_adopters.lock().map_err(|why| why.to_string())?;
-    match adopters.entry(owner) {
-        Entry::Vacant(slot) => {
-            slot.insert(signature.to_vec());
+/// List each nominal that a lowered function boxes into a callable view, with the signature the view calls it by.
+pub(crate) fn boxed_adopters(function: &Function) -> impl Iterator<Item = (i64, &[PlanType])> {
+    let statements = function.blocks.iter().flat_map(|block| &block.statements);
+    statements.filter_map(|statement| {
+        let StatementKind::Assign(_, value) = &statement.kind else {
+            return None;
+        };
+        let RvalueKind::UnsizeTraitObject(
+            _,
+            PlanType::Boxed(referent),
+            PlanType::Closure(signature) | PlanType::ExclusiveClosure(signature),
+        ) = &value.kind
+        else {
+            return None;
+        };
+        match referent.as_slice() {
+            [PlanType::Model(owner, _)] => Some((*owner, signature.as_slice())),
+            _ => None,
         }
-        Entry::Occupied(slot) if slot.get() != signature => {
-            return Err("unsupported native stored adopter with conflicting callable ABIs".into());
-        }
-        Entry::Occupied(_) => {}
-    }
-    Ok(())
+    })
 }
 
-/// Publish source ABI bridges only for nominal owners that a checked owning view erases.
-pub(crate) fn declare_boxed_adopter_bridges(
+/// Give a nominal its native callable implementation when a lowered frame boxes it into a callable view. Other calls
+/// through the same adopter keep using their source methods.
+pub(crate) fn declare_boxed_adopter_bridges<'a>(
     program: &crate::program_context::ProgramContext,
     module: &BodyIrModule,
     intrinsics: &[EnumDeclaration],
     unions: &[IncanType],
+    adopters: impl IntoIterator<Item = &'a (i64, Vec<PlanType>)>,
     models: &mut [ModelDeclaration],
 ) -> Result<(), String> {
-    let selected = std::mem::take(&mut *program.boxed_callable_adopters.lock().map_err(|why| why.to_string())?);
-    for (owner, required) in selected {
-        let index = table_position(owner);
+    for (owner, required) in adopters {
+        let index = table_position(*owner);
         let model = models
             .get_mut(index)
             .ok_or("invalid native stored callable adopter index")?;
@@ -139,7 +140,7 @@ pub(crate) fn declare_boxed_adopter_bridges(
             model.callable_method = method;
             model.callable_signature = signature;
         }
-        if model.callable_signature != required {
+        if model.callable_signature != *required {
             return Err("unsupported native stored adopter without its exact callable ABI".into());
         }
     }

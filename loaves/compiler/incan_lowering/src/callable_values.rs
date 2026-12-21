@@ -28,8 +28,6 @@ use crate::method_calls::{is_std_primitives_method, nominal_owner};
 use crate::partial_callables::partial_call_operands;
 use crate::plan_indices::table_position;
 
-#[path = "declared_callable.rs"]
-mod declared_callable;
 use crate::text_plan::owned_literal;
 use sha2::{Digest, Sha256};
 
@@ -88,15 +86,6 @@ pub fn lower_callable_value(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    use internal_models_native::namespace_operation_sites::OperationInput;
-    if let Some(cursor) = &builder.operation_cursor {
-        if let Some(claim) = cursor.claim(OperationInput::Callee) {
-            return declared_callable::lower(builder, target, arguments, destination, &claim, span);
-        }
-        if declared_callable::expects_recipe(recipe_source(builder, &target.operand), &target.binding, arguments) {
-            builder.require_operation(OperationInput::Callee)?;
-        }
-    }
     if target.operand.place.projection.is_empty()
         && let Some(local) = target.operand.place.local_id()
         && let PlanType::Model(owner, _) = builder.locals[table_position(builder.plan_local(local))].ty
@@ -113,21 +102,6 @@ pub fn lower_callable_value(
         destination,
         span,
     )
-}
-
-/// Lend stable callable storage for diagnosing a missing declared value recipe.
-fn recipe_source<'a>(builder: &'a Builder, source: &PlaceOperand) -> Option<&'a PlanType> {
-    let local = source.place.local_id().filter(|_| source.place.projection.is_empty())?;
-    let slot = builder.plan_local(local);
-    if !builder.function_pointer_locals.contains(&slot)
-        && !builder
-            .checked_local_types
-            .get(local.index())
-            .is_some_and(crate::closures::checked_callable_object)
-    {
-        return None;
-    }
-    builder.locals.get(table_position(slot)).map(|local| &local.ty)
 }
 
 /// Invoke a statically retained adopter through the exact method selected by its checked adoption.
@@ -667,41 +641,15 @@ fn pointer_callable_owner(
     exclusive: bool,
     span: &SourceSpan,
 ) -> Result<Place, String> {
-    let environment = if let Some(input) = builder.checked_call_input() {
-        use crate::closure_evaluator::LiftedDeclaration;
-        use incan_mir_plan_native::operation_recipe::{CallOperation, OperationRoute};
-
-        let choice = builder.require_operation(input)?;
-        let OperationRoute::Call(CallOperation::ForwardPointer { evaluator, constructor }) = choice.recipe().route
-        else {
-            return Err("checked call argument has no pointer forwarding route".into());
-        };
-        let evaluator = builder.recipe_helper(choice.effects(), evaluator)?;
-        let constructor = builder.recipe_helper(choice.effects(), constructor)?;
-        let (LiftedDeclaration::PointerForwarder(evaluator), LiftedDeclaration::Constructor(constructor)) =
-            (evaluator.as_ref(), constructor.as_ref())
-        else {
-            return Err("checked call argument names the wrong forwarding helpers".into());
-        };
-        let frame = constructor.signature();
-        if frame.return_type != &callable_storage(signature, exclusive)
-            || !matches!(frame.parameters, [parameter] if parameter.ty == PlanType::FunctionPointer(signature.to_vec()))
-        {
-            return Err("checked call argument's pointer ABI differs from its closed recipe".into());
-        }
-        synthesize(builder, evaluator.lower_borrowed());
-        constructor.lower_borrowed()
-    } else {
-        let frame = PointerCallableFrame::declare(
-            &builder.name,
-            &builder.pointer_helper_site_suffix(),
-            signature,
-            exclusive,
-            span,
-        )?;
-        synthesize(builder, frame.evaluator.lower());
-        frame.constructor.lower()
-    };
+    let frame = PointerCallableFrame::declare(
+        &builder.name,
+        &builder.pointer_helper_site_suffix(),
+        signature,
+        exclusive,
+        span,
+    )?;
+    synthesize(builder, frame.evaluator.lower());
+    let environment = frame.constructor.lower();
     let constructor = environment.name.clone();
     let boxed = temporary(builder, environment.return_type.clone(), span);
     synthesize(builder, environment);

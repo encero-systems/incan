@@ -7,7 +7,6 @@ use incan_mir_plan_native::{
 use incan_semantics_core::body_ir::{
     ArgumentElement, BuiltinFnId, Constant as SourceConstant, HelperOp, Place as SourcePlace,
 };
-use internal_models_native::namespace_operation_sites::OperationInput;
 
 use crate::arithmetic_abi::ArithmeticCall;
 use crate::builtins::{ScalarBuiltin, emit_boolean_operator};
@@ -17,7 +16,7 @@ use crate::checked_values::scalar_operand;
 use crate::checked_values::scalar_place;
 use crate::closures::callable_signature;
 use crate::decls::library_enum_item;
-use crate::formatting::{display_at_input, display_operand};
+use crate::formatting::display_operand;
 use crate::frame::{
     Builder, drop_owned, forget_owned, literal, place_type, read_place, temporary, terminate_call, value_type,
 };
@@ -25,7 +24,7 @@ use crate::frame_runtime::FrameRuntimeCall;
 use crate::generator_adapters::zip_generators;
 use crate::generators::generator_shape;
 use crate::hashed_collections::collection_contains;
-use crate::json_builtins::lower_json_stringify;
+use crate::json_builtins::lower_model_json_builtin;
 use crate::list_methods::{
     argument_value, borrowed_list_argument, call_destination, lower_list_builtin, lower_list_helper,
 };
@@ -42,7 +41,7 @@ use crate::plan_indices::table_position;
 use crate::ranges::builtin_range_bounds;
 use crate::sequence_builtins::{
     argument_type, lower_join_helper, lower_list_concat, lower_list_repeat, lower_sequence_builtin, lower_split_helper,
-    lower_truth_builtin, source_operand_type, text_argument,
+    lower_truth_builtin, source_operand_type,
 };
 use crate::slice_inputs::require_viewed_list_shape;
 use crate::strings::CheckedTextHelper;
@@ -174,7 +173,7 @@ pub fn lower_builtin(
         BuiltinFnId::Zip => lower_zip_builtin(builder, arguments, destination, span),
         BuiltinFnId::Enumerate => crate::enumeration::lower_enumerate_builtin(builder, arguments, destination, span),
         BuiltinFnId::Len => lower_list_builtin(builder, arguments, destination, span),
-        BuiltinFnId::JsonStringify => lower_json_stringify(builder, arguments, destination, span),
+        BuiltinFnId::JsonStringify => lower_model_json_builtin(builder, arguments, destination, span),
         BuiltinFnId::Range => lower_range_builtin(builder, arguments, destination, span),
         _ => Err(format!("unsupported Body IR builtin {builtin:?}")),
     }
@@ -190,14 +189,9 @@ fn lower_print(
     // `parts` holds the literal text around each value: "" before the first, " " between values, "" after the last.
     let mut parts = vec![String::new()];
     let mut values: Vec<Place> = Vec::new();
-    for (position, argument) in arguments.iter().enumerate() {
+    for argument in arguments {
         match argument.as_one() {
-            Some(value) => values.push(display_at_input(
-                builder,
-                value,
-                OperationInput::WrittenArgument(position),
-                span,
-            )?),
+            Some(value) => values.push(display_operand(builder, value, span)?),
             None => return Err("unsupported Body IR spread print argument".into()),
         }
         parts.push(" ".to_string());
@@ -327,7 +321,7 @@ fn lower_str_builtin(
     let text = match arguments {
         [] => owned_literal(builder, "", span)?,
         [argument] => match argument.as_one() {
-            Some(value) => display_at_input(builder, value, OperationInput::WrittenArgument(0), span)?,
+            Some(value) => display_operand(builder, value, span)?,
             None => return Err("unsupported Body IR spread str argument".into()),
         },
         _ => return Err("unsupported Body IR str arity".into()),

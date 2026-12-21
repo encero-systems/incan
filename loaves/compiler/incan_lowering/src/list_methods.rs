@@ -3,8 +3,8 @@
 use incan_lang::lang::surface::iterator_methods::IteratorMethodId;
 use incan_lang::lang::surface::list_methods::{ListMethodId, as_str as list_method_name};
 use incan_mir_plan_native::{
-    CalleeKind, Constant, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan,
-    UnaryOp, assign as plan_assign,
+    Constant, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan, UnaryOp,
+    assign as plan_assign,
 };
 use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
@@ -12,14 +12,12 @@ use incan_semantics_core::body_ir::{
     Place as SourcePlace, PlaceElem, PlaceOperand, Rvalue,
 };
 
-use internal_models_native::namespace_operation_sites::OperationInput;
-
 use crate::builtin_methods::lower_generator_member;
 use crate::builtins::{list_call, list_declaration};
 use crate::call_arguments::call_argument_operand;
 use crate::carrier_operands::{boundary_operand, element_plan_operand};
 use crate::checked_values::{scalar_operand, scalar_place};
-use crate::collections::{borrow_collection, is_collection};
+use crate::collections::borrow_collection;
 use crate::element_borrows::{borrow_element_mut, shared_element_place};
 use crate::element_places::is_element_place;
 use crate::frame::{Builder, drop_owned, literal, place_type, read_place, temporary, value_type};
@@ -466,55 +464,22 @@ pub fn lower_list_method(
     if method == ListMethodId::Contains {
         return lower_list_helper(builder, false, arguments, destination, span);
     }
-    let local = matches!(arguments.first().and_then(ArgumentElement::as_one),
-        Some(SourceOperand::Place(read)) if read.place.local_id().is_some());
-    let closed = if local {
-        Some(checked_list_call(
-            builder,
-            OperationInput::Primary,
-            arguments.len(),
-            span,
-        )?)
-    } else {
-        None
-    };
     if matches!(method, ListMethodId::Reserve | ListMethodId::ReserveExact) {
-        let declaration = if let Some((_, declaration)) = closed {
-            declaration
-        } else {
-            let ty = argument_type(builder, arguments, 0, span)?;
-            let (leaf, depth) = require_list_shape(&ty, "invalid Body IR list reservation receiver")?;
-            declare_list_method(method, &leaf, depth, arguments.len(), span)?
-        };
+        let ty = argument_type(builder, arguments, 0, span)?;
+        let (leaf, depth) = require_list_shape(&ty, "invalid Body IR list reservation receiver")?;
+        let declaration = declare_list_method(method, &leaf, depth, arguments.len(), span)?;
         return lower_list_reservation(builder, declaration, arguments, destination, span);
     }
-    let declaration = if let Some((lent, declaration)) = closed {
-        if lent {
-            let receiver = slice_argument(builder, arguments, 0, span)?
-                .ok_or("checked list recipe expects a lent slice receiver")?;
-            return crate::slice_inputs::lower_declared_slice_method(
-                builder,
-                method,
-                receiver,
-                arguments,
-                destination,
-                span,
-                declaration,
-            );
-        }
-        declaration
-    } else {
-        if let Some(receiver) = slice_argument(builder, arguments, 0, span)? {
-            return lower_slice_method(builder, method, receiver, arguments, destination, span);
-        }
-        let receiver_type = argument_type(builder, arguments, 0, span)?;
-        let description = format!(
-            "unsupported Body IR list Method {method:?} on non-list in {} at {}:{}:{}",
-            builder.name, span.file, span.line, span.column,
-        );
-        let (leaf, depth) = require_list_shape(&receiver_type, &description)?;
-        declare_list_method(method, &leaf, depth, arguments.len(), span)?
-    };
+    if let Some(receiver) = slice_argument(builder, arguments, 0, span)? {
+        return lower_slice_method(builder, method, receiver, arguments, destination, span);
+    }
+    let receiver_type = argument_type(builder, arguments, 0, span)?;
+    let description = format!(
+        "unsupported Body IR list Method {method:?} on non-list in {} at {}:{}:{}",
+        builder.name, span.file, span.line, span.column,
+    );
+    let (leaf, depth) = require_list_shape(&receiver_type, &description)?;
+    let declaration = declare_list_method(method, &leaf, depth, arguments.len(), span)?;
     let [receiver, parameters @ ..] = declaration.parameters.as_slice() else {
         return Err("unsupported Body IR list method receiver".into());
     };
@@ -566,75 +531,6 @@ pub fn lower_list_method(
         persist_static_value(builder, &global, receiver, span)?;
     }
     Ok(())
-}
-
-/// Lend the chosen vector ABI before opening its receiver or evaluating any written operand.
-fn checked_list_call(
-    builder: &Builder,
-    input: OperationInput,
-    arity: usize,
-    span: &SourceSpan,
-) -> Result<(bool, ExternalFunction), String> {
-    let claim = builder.require_operation(input)?;
-    collection_signature(builder, &claim, arity, span)
-}
-
-/// Recover a checked collection ABI from the exact selected effect and ordered instructions.
-pub(crate) fn collection_signature(
-    builder: &Builder,
-    claim: &crate::operation_cursor::OperationClaim,
-    arity: usize,
-    span: &SourceSpan,
-) -> Result<(bool, ExternalFunction), String> {
-    use incan_mir_plan_native::operation_recipe::{OperationEffect, OperationResult, OperationRoute};
-
-    let recipe = claim.recipe();
-    let (receiver, effect) = match &recipe.route {
-        OperationRoute::Collection(selection) => (&selection.receiver, selection.effect),
-        OperationRoute::Membership(selection) => (&selection.receiver, Some(selection.predicate)),
-        _ => {
-            return Err(format!(
-                "invalid Body IR checked vector method receiver in {} at {}:{}:{}",
-                builder.name, span.file, span.line, span.column
-            ));
-        }
-    };
-    let OperationResult::Temporary(result) = &recipe.result else {
-        return Err("checked vector recipe has no result carrier".into());
-    };
-    let Some(OperationEffect::Target { callee, .. }) = effect.and_then(|effect| claim.effects().get(effect)) else {
-        return Err("checked vector recipe has no native target".into());
-    };
-    if recipe.operands.len() != arity {
-        return Err("checked vector recipe changed the method arity".into());
-    }
-    let parameters = recipe
-        .operands
-        .iter()
-        .map(|operand| {
-            operand
-                .ty
-                .as_ref()
-                .cloned()
-                .ok_or("checked vector recipe has no operand carrier".to_owned())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let (path, type_arguments) = match &callee.kind {
-        CalleeKind::External(path) => (path.clone(), Vec::new()),
-        CalleeKind::Instantiated(path, types) => (path.clone(), types.clone()),
-        _ => return Err("checked vector method lost its native signature".into()),
-    };
-    let lent = matches!(receiver, PlanType::SliceRef(_));
-    Ok((
-        lent,
-        ExternalFunction {
-            path,
-            type_arguments,
-            parameters,
-            return_type: result.clone(),
-            span: callee.span.clone(),
-        },
-    ))
 }
 
 /// Reserve additional capacity on the actual checked list receiver, preserving the existing int-to-usize contract.
@@ -794,30 +690,11 @@ pub fn lower_list_builtin(
     }
     // A lent slice is measured in place.
     if let Some(place) = slice_argument(builder, arguments, 0, span)? {
-        let length = if builder.operation_cursor.is_some() {
-            let (lent, declaration) = checked_list_call(builder, OperationInput::Receiver, 1, span)?;
-            if !lent
-                || declaration.parameters.as_slice() != [place_type(&builder.locals, &place)]
-                || declaration.return_type != PlanType::USize
-            {
-                return Err("checked slice length recipe disagrees with its carrier".into());
-            }
-            declaration
-        } else {
-            let element = crate::slice_inputs::slice_element(&place_type(&builder.locals, &place))
-                .ok_or("synthetic slice length lost its carrier")?;
-            crate::slice_inputs::slice_length_declaration(&element, span)
-        };
+        let element = crate::slice_inputs::slice_element(&place_type(&builder.locals, &place))
+            .ok_or("a lent slice has no element carrier")?;
+        let length = crate::slice_inputs::slice_length_declaration(&element, span);
         let output = call_destination(builder, destination, PlanType::Int, span)?;
         return crate::slice_inputs::emit_slice_length(builder, read_place(place, false, span), length, output, span);
-    }
-    if let Some(claim) = builder
-        .operation_cursor
-        .as_ref()
-        .and_then(|cursor| cursor.claim(OperationInput::Receiver))
-    {
-        let (_, declaration) = collection_signature(builder, &claim, 1, span)?;
-        return lower_declared_collection_length(builder, arguments, destination, declaration, span);
     }
     // An indexed nested list, such as `len(rows[1])`, is measured through the copy a shared list argument reads.
     if indexes_nested_list(builder, arguments) {
@@ -825,10 +702,6 @@ pub fn lower_list_builtin(
         return list_length(builder, element, destination, span);
     }
     let ty = argument_type(builder, arguments, 0, span)?;
-    if builder.operation_cursor.is_some() && is_positioned_collection_length(&arguments[0], &ty) {
-        builder.require_operation(OperationInput::Receiver)?;
-        return Err("checked collection length has no usable declaration".into());
-    }
     match &ty {
         PlanType::NativeArray(_, count) => {
             let output = call_destination(builder, destination, PlanType::Int, span)?;
@@ -1079,9 +952,6 @@ pub fn lower_list_helper(
 ) -> Result<(), String> {
     if arguments.len() != 2 {
         return Err("unsupported Body IR list membership arity".into());
-    }
-    if crate::declared_membership::lower(builder, negated, arguments, destination, span)? {
-        return Ok(());
     }
     if frozen_sequence_contains(builder, negated, arguments, destination, span)? {
         return Ok(());

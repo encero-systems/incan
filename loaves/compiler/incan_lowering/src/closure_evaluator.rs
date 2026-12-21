@@ -334,15 +334,6 @@ impl ClosureEvaluator {
         Ok(())
     }
 
-    /// Borrow the already placed evaluator scope before allocating any lifted executable storage.
-    pub(crate) fn operation_cursor(&self) -> Result<Option<crate::operation_cursor::OperationCursor>, String> {
-        match &self.operations {
-            Some(table) => crate::operation_cursor::OperationCursor::for_evaluator(table).map(Some),
-            None if self.scope_issued => Err("checked evaluator has no admitted operation scope".into()),
-            None => Ok(None),
-        }
-    }
-
     /// Lend the evaluator's native declaration independently of its checked executable.
     pub(crate) fn signature(&self) -> OrdinaryFrameSignature<'_> {
         OrdinaryFrameSignature {
@@ -369,17 +360,5 @@ impl ClosureEvaluator {
     /// Publish the selected and lowered evaluator as one native product.
     pub(crate) fn finish(self, locals: Vec<Local>, blocks: Vec<BasicBlock>) -> Function {
         Function::new(self.name, self.parameters, self.result, locals, blocks, self.span)
-    }
-
-    /// Move the newly emitted executable into a product with the already issued evaluator ABI.
-    pub(crate) fn finish_borrowed(&self, locals: Vec<Local>, blocks: Vec<BasicBlock>) -> Function {
-        Function::new(
-            self.name.clone(),
-            self.parameters.clone(),
-            self.result.clone(),
-            locals,
-            blocks,
-            self.span.clone(),
-        )
     }
 }

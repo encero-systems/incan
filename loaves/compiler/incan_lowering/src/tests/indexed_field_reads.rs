@@ -16,21 +16,8 @@ use crate::native_type_identity::constructor_index;
 use crate::program_context::synthetic_program_context;
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 
-/// An isolated checked input frame; slot zero is the result and slot one is caller-owned storage. Its element read
-/// lends the list as a slice, reads the element through it and copies an owned field out of it, as declared.
-fn indexed_frame(ty: PlanType, span: &SourceSpan) -> Result<Builder, String> {
-    let PlanType::ListRef(ListLeaf::Tuple(fields), _) = &ty else {
-        return Err("indexed field fixture reads a list of tuples".into());
-    };
-    let element = PlanType::Tuple(fields.clone());
-    let mut calls = vec![
-        crate::operand_borrows::list_slice_declaration(ty.clone(), std::slice::from_ref(&element), false, span)?,
-        crate::slice_inputs::slice_element_declaration(&element, span)?,
-    ];
-    calls.extend(crate::frame_collection_uses::declare_collection_copy(
-        &PlanType::List(ListLeaf::Str, 1),
-        span,
-    )?);
+/// An isolated checked input frame; slot zero is the result and slot one is caller-owned storage.
+fn indexed_frame(ty: PlanType, span: &SourceSpan) -> Builder {
     let module = BodyIrModule::declarations_only("indexed_field_reads".into());
     let constructors = Arc::new(constructor_index(&module.nominal_declarations));
     let mut builder = synthetic_builder(
@@ -52,9 +39,8 @@ fn indexed_frame(ty: PlanType, span: &SourceSpan) -> Result<Builder, String> {
             owned: Vec::new(),
         },
     );
-    crate::tests::issue_calls(&mut builder, &calls);
     let _ = builder.new_block(span);
-    Ok(builder)
+    builder
 }
 
 /// The checked read `local0[0].<field>`.
@@ -87,7 +73,7 @@ fn indexed_scalar_field_never_materializes_the_element() -> Result<(), String> {
     for (field_type, expected) in cases {
         let span = source_span("indexed_field_reads.incn", 1, 1);
         let fields = vec![TupleElement::List(ListLeaf::Str, 1), field_type];
-        let mut builder = indexed_frame(PlanType::ListRef(ListLeaf::Tuple(fields.clone()), 1), &span)?;
+        let mut builder = indexed_frame(PlanType::ListRef(ListLeaf::Tuple(fields.clone()), 1), &span);
         let result = place_read(&mut builder, &indexed_field("1"), OwnershipFact::Copy, &span)?;
         let OperandKind::Copy(selected) = &result.kind else {
             return Err("scalar field read did not copy only its selected handle".into());
@@ -118,7 +104,7 @@ fn indexed_scalar_field_never_materializes_the_element() -> Result<(), String> {
 fn indexed_owned_field_clones_only_the_selected_field() -> Result<(), String> {
     let span = source_span("indexed_field_reads.incn", 2, 1);
     let fields = vec![TupleElement::List(ListLeaf::Str, 1), TupleElement::Int];
-    let mut builder = indexed_frame(PlanType::ListRef(ListLeaf::Tuple(fields.clone()), 1), &span)?;
+    let mut builder = indexed_frame(PlanType::ListRef(ListLeaf::Tuple(fields.clone()), 1), &span);
     let result = place_read(&mut builder, &indexed_field("0"), OwnershipFact::Clone, &span)?;
     let OperandKind::Move(selected) = &result.kind else {
         return Err("owned field read did not return its independent list".into());
