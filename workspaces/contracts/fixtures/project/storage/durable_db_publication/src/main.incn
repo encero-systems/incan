@@ -138,7 +138,7 @@ def refuse_staging_write() -> Result[None, str]:
     ticket = db_result(transaction.ticket())?
     db_result(transaction.put(family, first, DurableRow(value=11)))?
     db_result(transaction.put(family, second, DurableRow(value=22)))?
-    obstruction = root.joinpath("staging").joinpath(ticket.transaction)
+    obstruction = root.joinpath("publication-staging").joinpath(ticket.transaction)
     obstruction.write_bytes(b"occupied").map_err((error) => error.message())?
     match transaction.commit():
         Err(error) =>
