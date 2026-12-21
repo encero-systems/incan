@@ -25,10 +25,11 @@ from rust_freshness import relocate_dependencies
 from rust_bakery import claim_rust, rust_claim, rust_store, rust_unit_name, view_prior_evidence
 from bakery import fact_member, find, seal, staging, view
 from bakery_records import Fact
-from bakery_roots import register_root
+from bakery_registration import Registration, lease_build_unit
+from rust_activation import DependencyDomain
 from rust_manifest import RustBinary, RustFacet, package_environment
 from sysroot_access import declared_libraries
-from target_selection import cross_target
+from target_selection import baked_selection, cross_target
 from target_link import target_compiler_sysroot
 from toolchain import Toolchain, load_toolchain, rust_compiler
 from toolchain_types import InstalledRuntime
@@ -99,6 +100,9 @@ pub def compile_binary(
     link = select_executable_link(request, environment, libraries)?
     store = rust_store()?
     unit_name = rust_unit_name("binary", output_name, "")
+    context = artifact_context(facet, declared, request.profile)?
+    variant = baked_selection(context, declared.version, facet.domain == DependencyDomain.Host)
+    registration = Registration.start(store, facet.project, rust_unit_name("binary", output_name, variant))?
     mut discovery_scratch: Option[TemporaryDirectory] = None
     mut proposed = dependencies.clone()
     if link.refusal == "" and not dependencies.is_file():
@@ -111,7 +115,7 @@ pub def compile_binary(
     toolchain = selected_toolchain(request)?
     trace_boundary(f"rust-binary.{output_name}.lookup")
     if let Some(selected) = view_baked_binary(
-        store, inputs, name, output_name, directory, facet.project, execute, toolchain.sysroot,
+        store, inputs, name, output_name, directory, registration, execute, toolchain.sysroot,
     )?:
         trace_boundary(f"rust-binary.{output_name}.reuse")
         return Ok(selected)
@@ -132,7 +136,7 @@ pub def compile_binary(
     trace_boundary(f"rust-binary.{output_name}.claimed")
     link.require_current(name)?
     if let Some(selected) = view_baked_binary(
-        store, inputs, name, output_name, directory, facet.project, execute, toolchain.sysroot,
+        store, inputs, name, output_name, directory, registration, execute, toolchain.sysroot,
     )?:
         trace_boundary(f"rust-binary.{output_name}.reuse")
         return Ok(selected)
@@ -184,9 +188,10 @@ pub def compile_binary(
     if has_macro_grant(current) and not receipt.is_file():
         return Err(f"{name}: governed Rust binary has no procedural macro compiler receipt")
     relocate_dependencies(staged_dependencies, Path(facet.project))?
+    lease = lease_build_unit(store, current.digest)?
     fact = seal(store, current.digest, staged, "rust binary", unit_name, [], "rust binary")?
-    register_root(store, facet.project, unit_name, [current.digest])?
     selected = view_binary(store, fact, output_name, directory, current.provenance, execute, toolchain.sysroot)?
+    registration.commit([current.digest])?
     println(f"compiled {name}")
     return Ok(selected)
 
@@ -208,20 +213,21 @@ def view_baked_binary(
     name: str,
     output_name: str,
     directory: Path,
-    project: str,
+    registration: Borrowed[Registration],
     execute: bool,
     sysroot: str,
 ) -> Result[Option[BuiltBinary], str]:
-    """View and report a baked binary with its dep-info; no selection on a miss or refused identity."""
+    """View a leased binary and register it only after successful placement."""
     if key.refusal != "":
         return Ok(None)
+    lease = lease_build_unit(store, key.digest)?
     match find(store, key.digest)?:
         None => return Ok(None)
         Some(fact) =>
             if has_macro_grant(key) and fact_member(fact, f"{output_name}.{macro_receipt_name()}") is None:
                 return Err(f"{name}: governed Rust binary has no procedural macro compiler receipt")
             result = view_binary(store, fact, output_name, directory, key.provenance, execute, sysroot)?
-            register_root(store, project, rust_unit_name("binary", output_name, ""), [key.digest])?
+            registration.commit([key.digest])?
             trace(f"unit {name} rust binary: reused")
             println(f"reused {name}")
             return Ok(Some(result))

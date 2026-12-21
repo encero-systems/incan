@@ -42,21 +42,33 @@ pub def put_payloads(root: Path, sources: list[Path]) -> Result[list[PreparedPay
     once after all of them, before the caller's commit names them. Returned descriptors retain independent live
     preparation leases; attach them to the transaction until its committed records own every referenced digest.
     """
-    return store_payloads(root, sources, true)
+    _, prepared = store_payloads(root, sources, true, true)?
+    return Ok(prepared)
 
 
 pub def prepare_payloads(root: Path, sources: list[Path]) -> Result[list[PreparedPayload], StoreError]:
     """Stage ordered immutable payloads for a transaction that flushes their complete graph before publication."""
-    return store_payloads(root, sources, false)
+    _, prepared = store_payloads(root, sources, false, true)?
+    return Ok(prepared)
 
 
-def store_payloads(root: Path, sources: list[Path], durable: bool) -> Result[list[PreparedPayload], StoreError]:
+pub def store_ordered_payloads(root: Path, sources: list[Path]) -> Result[list[str], StoreError]:
+    """Install under the caller's publication lock, which protects the whole batch against collection."""
+    digests, _ = store_payloads(root, sources, true, false)?
+    return Ok(digests)
+
+
+def store_payloads(
+    root: Path, sources: list[Path], durable: bool, pin: bool,
+) -> Result[tuple[list[str], list[PreparedPayload]], StoreError]:
     """Install each immutable payload once; optionally finish an independent durable insertion."""
-    mut digests: list[PreparedPayload] = []
+    mut digests: list[str] = []
+    mut prepared: list[PreparedPayload] = []
     mut touched: set[str] = set()
     for source in sources:
         digest = hexlify(file_digest(source, "sha256").map_err((error) => io_failure(source, error))?)
-        prepared = pin_payload(root, digest)?
+        if pin:
+            prepared.append(pin_payload(root, digest)?)
         target = payload_path(root, digest)
         if target.is_file():
             if not checked_payload(root, digest)?:
@@ -65,7 +77,8 @@ def store_payloads(root: Path, sources: list[Path], durable: bool) -> Result[lis
             install_payload(source, target)?
         # An intact existing name may belong to a writer that died before ordering its directory entry.
         touched.add(target.parent().value)
-        digests.append(prepared)
+        if not pin:
+            digests.append(digest)
     for directory in sorted([name for name in touched]):
         sync_directory(root.at(directory))?
     if len(touched) > 0:
@@ -74,7 +87,7 @@ def store_payloads(root: Path, sources: list[Path], durable: bool) -> Result[lis
         sync_directory(root.parent())?
         if durable:
             sync_durable(root)?
-    return Ok(digests)
+    return Ok((digests, prepared))
 
 
 def install_payload(source: Path, target: Path) -> Result[None, StoreError]:

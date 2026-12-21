@@ -184,6 +184,7 @@ pub def test_limits_come_from_the_host_and_its_operator() -> Result[None, str]:
     large = ResourceLimits.select(host(32, 256 * GIB, DeploymentMemory.Limited(64 * GIB)), BudgetSettings())?
     assert small.cpu_tokens == 4 and small.memory_bytes == 12 * GIB, small.describe()
     assert large.cpu_tokens == 32 and large.memory_bytes == 48 * GIB, large.describe()
+    assert small.settlements() == 4 and large.settlements() == 32
     assert large.memory_source == "deployment limit", large.describe()
     # 2. The operator lowers the budget.
     lowered = ResourceLimits.select(
@@ -205,6 +206,33 @@ pub def test_limits_come_from_the_host_and_its_operator() -> Result[None, str]:
     match refusing.reserve("one", Purpose.Activation, Demand(cpu_tokens=1, memory_bytes=GIB), 0):
         Ok(_) => return Err("a coordinator without a budget admitted an activation")
         Err(reason) => assert "has no resource budget" in reason, reason
+    return prove_measured_activations()
+
+
+def prove_measured_activations() -> Result[None, str]:
+    """Two measured native activations fit on a 7 GiB host, while an unmeasured one first runs alone."""
+    mut resources = CoordinatorResources.start(
+        host(4, 7 * GIB, DeploymentMemory.Unrestricted), Ok(BudgetSettings()), 0,
+    )
+    a = ("view-a", "build", "")
+    b = ("view-b", "build", "")
+    assert resources.limits.settlements() == 4
+    unknown = resources.activation(a)
+    check = resources.activation(("view-a", "check", ""))
+    assert unknown.exclusive and unknown.memory_bytes == 2 * GIB
+    assert not check.exclusive and check.memory_bytes == GIB // 4
+    assert granted(resources.reserve("first", Purpose.Activation, unknown, 0)?)
+    assert waiting(resources.reserve("second", Purpose.Activation, resources.activation(b), 1)?) == "memory"
+    resources.active[0].peak_bytes = GIB // 8
+    _ = resources.settle("first", ReservationEnd.Completed, 2)
+    assert granted(resources.reserve("second", Purpose.Activation, resources.activation(b), 3)?)
+    resources.active[0].peak_bytes = GIB // 4
+    _ = resources.settle("second", ReservationEnd.Completed, 4)
+    assert granted(resources.reserve("third", Purpose.Activation, resources.activation(a), 5)?)
+    assert granted(resources.reserve("fourth", Purpose.Activation, resources.activation(b), 5)?)
+    assert resources.held().memory_bytes == 3 * GIB // 8 and resources.held().cpu_tokens == 2
+    resources.active[0].peak_bytes = 5 * GIB
+    assert waiting(resources.reserve("check", Purpose.Activation, check, 6)?) == "memory"
     return Ok(None)
 
 

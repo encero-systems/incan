@@ -17,9 +17,8 @@ from pub::incan_platform.probes import (
 from decimal_text import digits_only
 from observation import trace
 
-const GIB: int = 1073741824
-# One activation drives one compiler worker, whose footprint ceiling the worker pool already sizes itself by.
-pub const ACTIVATION_BYTES: int = 4 * GIB
+const RECORD_BYTES: int = 268435456
+const UNMEASURED_NATIVE_BYTES: int = 2147483648
 # How often the host's memory pressure is read again, and how often an active reservation's processes are read, in
 # milliseconds.
 pub const PRESSURE_REFRESH_MS: int = 250
@@ -65,6 +64,9 @@ pub model Demand:
 
     pub cpu_tokens: int
     pub memory_bytes: int
+    pub exclusive: bool = false
+    # The view, command, and unit selection whose retained measurements apply to this activation.
+    pub workload: Option[tuple[str, str, str]] = None
 
 
 pub enum ReservationEnd:
@@ -212,12 +214,9 @@ pub model ResourceLimits:
             ),
         )
 
-    pub def activation(self) -> Demand:
-        """
-        What one activation reserves: one CPU token, and the compiler worker's footprint ceiling or the whole working
-        budget when that is smaller, so an activation always fits on its own.
-        """
-        return Demand(cpu_tokens=1, memory_bytes=min([ACTIVATION_BYTES, self.memory_bytes]))
+    pub def settlements(self) -> int:
+        """Bound the process pool by CPU tokens and the memory available to record work."""
+        return min([self.cpu_tokens, max([1, self.memory_bytes // RECORD_BYTES])])
 
     pub def describe(self) -> str:
         """The limits and their sources as one report line."""
@@ -413,6 +412,8 @@ pub class CoordinatorResources:
             return Err(f"{purpose.value()} {holder} already holds a reservation")
         if len(self.active) > 0:
             held = self.held()
+            if demand.exclusive or held.exclusive:
+                return Ok(Admission.Waiting(WaitReason.Memory))
             # 2. Tokens are counted before memory, so the reason names the first resource that is short.
             if held.cpu_tokens + demand.cpu_tokens > self.limits.cpu_tokens:
                 return Ok(Admission.Waiting(WaitReason.CpuTokens))
@@ -426,6 +427,30 @@ pub class CoordinatorResources:
             Reservation(holder=holder, purpose=purpose, demand=demand, granted=now, waits=waits, waited_ms=waited_ms),
         )
         return Ok(Admission.Granted)
+
+    pub def activation(self, workload: tuple[str, str, str]) -> Demand:
+        """
+        Charge the last successful measurement of this view, command, and unit selection. Unmeasured native work
+        runs alone. Record work can share the budget immediately, and observed overage is counted while work runs.
+        """
+        native = workload[1] != "check"
+        selection = Some(workload)
+        for offset in range(len(self.settled)):
+            let report: Borrowed[UsageReport] = self.settled[len(self.settled) - offset - 1]
+            if report.reserved.workload == selection and report.peak_bytes > 0:
+                match report.end:
+                    ReservationEnd.Completed =>
+                        return Demand(
+                            cpu_tokens=1, memory_bytes=min([report.peak_bytes, self.limits.memory_bytes]),
+                            workload=selection,
+                        )
+                    _ => pass
+        bytes = match native:
+            true => UNMEASURED_NATIVE_BYTES
+            false => RECORD_BYTES
+        return Demand(
+            cpu_tokens=1, memory_bytes=min([bytes, self.limits.memory_bytes]), exclusive=native, workload=selection,
+        )
 
     pub def watch(mut self, holder: str, process: int, now: int) -> None:
         """Read `process` and its descendants for `holder`'s use from now on, counting none of their earlier use."""
@@ -496,7 +521,8 @@ pub class CoordinatorResources:
         mut held = Demand(cpu_tokens=0, memory_bytes=0)
         for reservation in self.active:
             held.cpu_tokens += reservation.demand.cpu_tokens
-            held.memory_bytes += reservation.demand.memory_bytes
+            held.memory_bytes += max([reservation.demand.memory_bytes, reservation.peak_bytes])
+            held.exclusive = held.exclusive or reservation.demand.exclusive
         return held
 
     pub def pressure_due(self, now: int) -> bool:

@@ -1,0 +1,44 @@
+"""Identify which published result a new Incan unit can replace."""
+
+from target_selection import cross_target
+from unit import UnitDescription
+from unit_freshness import fingerprint
+
+# The version of a project slot's label: kind, package and variant follow it.
+const LABEL: str = "unit-v2"
+# The prefix of the slot that holds the Rust records selected for a project slot's unit.
+pub const RUST_RECORDS_LABEL: str = "selected-rust-records"
+# The suffix of a Rust records slot whose records were selected for one session only.
+pub const TRANSIENT_RECORDS: str = "transient"
+
+
+pub def registration_label(unit: Borrowed[UnitDescription], shared: bool = false) -> Result[str, str]:
+    """
+    Key a project slot by target, variant and exact ordered test sources.
+
+    Source contents, compiler identities and output digests change between generations of the same slot. A different
+    source entry, feature selection, profile, target or linkage kind has its own current result.
+    """
+    linkage = match shared:
+        true => "shared"
+        false => "static"
+    mut inputs = [unit.kind, unit.package, unit.source, unit.profile, cross_target(), linkage]
+    if let Some(target) = unit.c_abi_target:
+        inputs.append(target.target)
+    variant = fingerprint(inputs + [fingerprint(sorted(unit.active_features))?, fingerprint(unit.test_batch)?])?
+    return Ok(f"{LABEL}\t{unit.kind}\t{unit.package}\t{variant}")
+
+
+pub def registered_kind(label: str) -> str:
+    """
+    The unit kind a project slot's label names, also for the slot of the Rust records selected for its unit, transient
+    or not, or nothing for any other registration.
+    """
+    mut parts = label.split("\t")
+    if len(parts) > 0 and parts[0] == RUST_RECORDS_LABEL:
+        parts = parts[1:]
+        if len(parts) == 5 and parts[4] == TRANSIENT_RECORDS:
+            parts = parts[:4]
+    if len(parts) != 4 or parts[0] != LABEL:
+        return ""
+    return parts[1]
