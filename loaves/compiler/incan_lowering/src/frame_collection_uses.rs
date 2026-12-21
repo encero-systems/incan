@@ -286,10 +286,12 @@ fn checked_collection_poll(
                 None,
             ));
         }
-        let kind = if let Some(fields) = checked_collection_loan_fields(body, source) {
-            CollectionCallKind::BorrowedCursor { fields, item }
-        } else {
-            crate::frame_cursor_access::checked_projected_cursor(read, item)?
+        let kind = match checked_collection_loan_fields(body, source) {
+            Some(fields) if read.fact == OwnershipFact::MutBorrow => {
+                crate::frame_cursor_access::checked_writable_cursor(source.local_id()?.index(), fields, item)
+            }
+            Some(fields) => CollectionCallKind::BorrowedCursor { fields, item },
+            None => crate::frame_cursor_access::checked_projected_cursor(read, item)?,
         };
         (source.local_id()?.index(), kind, None)
     };

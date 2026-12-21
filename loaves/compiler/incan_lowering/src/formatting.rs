@@ -27,8 +27,8 @@ use crate::frame::{
 };
 use crate::frame_runtime::ScalarFormatter;
 use crate::list_methods::materialized_receiver;
-use crate::list_values::{element_read, value_operand};
-use crate::lists::{is_list, is_owned_list};
+use crate::list_values::{element_read, list_borrow, value_operand};
+use crate::lists::{is_list, is_mutable_list_reference, is_owned_list};
 use crate::model_construction::lower_string_field_assignment;
 use crate::model_values::{debug_model_operand, display_model_place};
 use crate::numerics::{has_sized_numeric, numeric_carrier};
@@ -657,7 +657,9 @@ fn display_structured_place(
             let Some(borrow) = borrowed_collection_display(ty) else {
                 return Ok(None);
             };
-            let argument = if borrow {
+            let argument = if is_mutable_list_reference(ty) {
+                list_borrow(builder, source.clone(), false, span)?
+            } else if borrow {
                 borrow_observed_place(builder, source.clone(), span)?
             } else {
                 read_place(source.clone(), false, span)
@@ -669,10 +671,11 @@ fn display_structured_place(
 }
 
 /// A list, slice, set or dictionary displays through native Debug on a loan of its storage, whole or projected:
-/// display only reads, so no value is copied or moved. `Some(true)` marks owned storage that needs a new shared loan.
+/// display only reads, so no value is copied or moved. `Some(true)` marks owned or exclusively lent storage, which
+/// needs a new shared loan.
 pub(crate) fn borrowed_collection_display(ty: &PlanType) -> Option<bool> {
     (is_list(ty) || is_collection(ty) || slice_element(ty).is_some())
-        .then(|| is_owned_list(ty) || is_owned_collection(ty))
+        .then(|| is_owned_list(ty) || is_owned_collection(ty) || is_mutable_list_reference(ty))
 }
 
 /// Retain the enum's selected derived, native, declared-value or intrinsic-carrier display contract.

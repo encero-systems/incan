@@ -3,7 +3,7 @@
 use incan_mir_plan_native::{Callee, EnumDeclaration, ExternalFunction, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{OwnershipFact, PlaceElem, PlaceOperand};
 use internal_models_native::namespace_nominal_records::{
-    CheckedOperandAccess, CheckedTextInput, CollectionCallKind, NativeOperandFacts,
+    CheckedOperandAccess, CheckedTextInput, CollectionCallKind, FrameFieldRead, NativeOperandFacts,
 };
 
 use crate::frame_collection_uses::{checked_collection_fields_in, selected_field_type};
@@ -44,6 +44,22 @@ pub(crate) fn checked_projected_cursor(read: &PlaceOperand, item: usize) -> Opti
     })
 }
 
+/// Retain a cursor that lends a whole collection, or its field, exclusively because the loop changes its items.
+pub(crate) fn checked_writable_cursor(slot: usize, fields: Vec<FrameFieldRead>, item: usize) -> CollectionCallKind {
+    CollectionCallKind::ProjectedCursor {
+        source: NativeOperandFacts {
+            parameter: 0,
+            value: CheckedTextInput::Local { slot, clone: false },
+            fields,
+            access: CheckedOperandAccess::Direct,
+            indexed_field: Vec::new(),
+            payload_steps: Vec::new(),
+        },
+        item,
+        writable: true,
+    }
+}
+
 /// Declare how a cursor prepares its selected storage, handing its concrete type to the ordinary poll.
 #[allow(clippy::too_many_arguments)] // The retained selection supplies both the public ABI and injected requirements.
 pub(crate) fn declare_projected_cursor(
@@ -56,6 +72,9 @@ pub(crate) fn declare_projected_cursor(
     externals: &mut Vec<ExternalFunction>,
     effects: &mut Vec<Callee>,
 ) -> Result<Option<PlanType>, String> {
+    if source.access == CheckedOperandAccess::Direct {
+        return selected_field_type(frame, slot, &source.fields, intrinsics).map(Some);
+    }
     if source.access == CheckedOperandAccess::Slice && !source.indexed_field.is_empty() {
         // The source operand's own read declares the indexed path and the copied slice the cursor polls.
         return crate::frame_indexed_fields::sliced_path_type(frame, slot, source, intrinsics);

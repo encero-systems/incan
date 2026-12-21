@@ -10,6 +10,7 @@ use crate::frame::{Builder, dereferenced_place, place_type, read_place, temporar
 use crate::helper_sites::HelperSite;
 use crate::list_methods::collection_signature;
 use crate::list_values::{list_borrow, owned_slice_element};
+use crate::lists::list_shape;
 
 /// Copy the scalar returned directly from a vector or through a shared slice loan.
 pub(crate) fn copy(builder: &mut Builder, source: &SourcePlace, span: &SourceSpan) -> Result<Option<Operand>, String> {
@@ -56,7 +57,10 @@ fn selected_index(
     let OperationRoute::Collection(selection) = &claim.recipe().route else {
         return Err("checked indexed value has an incompatible native recipe".into());
     };
-    if selection.receiver != storage || selection.hash_action.is_some() {
+    // A loop item or alias that changes in place holds the declared vector through a loan of it.
+    let vector = list_shape(&storage);
+    let holds_receiver = selection.receiver == storage || vector.is_some() && list_shape(&selection.receiver) == vector;
+    if !holds_receiver || selection.hash_action.is_some() {
         return Err("checked indexed value changed its receiver storage".into());
     }
     let [receiver, input] = claim.recipe().operands.as_slice() else {

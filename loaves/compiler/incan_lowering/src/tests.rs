@@ -9,6 +9,7 @@ mod cleanup_chains;
 mod compiler_record_adapters;
 mod consumed_carriers;
 mod corpus_recording;
+mod declared_storage_reads;
 mod entry_errors;
 mod enum_layouts;
 mod explicit_arguments;
