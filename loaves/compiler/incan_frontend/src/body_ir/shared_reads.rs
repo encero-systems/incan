@@ -505,7 +505,7 @@ fn copy_nominal_identities(modules: &[bir::BodyIrModule]) -> HashSet<CanonicalSy
 /// Whether `ty` names one of `copy_nominals` through the body's retained identity, never its spelling. Such a value is
 /// copied in as a scalar is, so lending it would only turn each owned use into a clone of the referent.
 fn is_copy_nominal(body: &bir::Body, ty: &IncanType, copy_nominals: &HashSet<CanonicalSymbolId>) -> bool {
-    matches!(ty, IncanType::Named(name) if body
+    matches!(ty, IncanType::Named(name) | IncanType::Generic { base: name, .. } if body
         .named_type_identities
         .get(name)
         .is_some_and(|identity| copy_nominals.contains(identity)))
