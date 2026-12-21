@@ -62,13 +62,15 @@ def test_candidate_support_reads_candidate_sources_and_native_home() -> Result[N
 # A builder that names the support helper's executable after its declaration (`declaration`) or, like a builder that
 # predates per-declaration names, after the package (`package`). It answers `describe-unit --executable` only when it
 # names apart, records each build's start with its project, home and Bakery, and its end. A declaration-naming build
-# waits until the other has started, so the two builds must run side by side.
+# waits until the other has started, so the two builds must run side by side. Like an installed home, it is `incan`
+# with an `oven` beside it, and only `oven` knows `describe-unit`.
 const PROJECT_BUILDER: str = """#!/bin/sh
 set -e
-log="$(dirname "$0")/requests"
+log="$(dirname "$0")/../requests"
 naming=NAMING
 entry=$2
 if [ "$1" = describe-unit ]; then
+  [ "$(basename "$0")" = oven ] || { echo 'unknown command `describe-unit`' >&2; exit 2; }
   [ "$naming" = declaration ] && [ "$3" = --executable ] || exit 2
 else
   [ "$1" = build ] && [ "$3" = --profile ] && [ "$4" = release ] || { echo "unexpected build: $*" >&2; exit 1; }
@@ -141,9 +143,11 @@ def build_both(root: Path, naming: str) -> Result[list[str], str]:
     make_directory(oven.joinpath("src"))?
     scripts = "[project.scripts]\nmain = \"src/main.incn\"\ntoolchain-native = \"src/toolchain_native.incn\"\n"
     write(oven.joinpath("loaf.toml"), "[project]\nname = \"oven\"\n" + scripts)?
-    builder = root.joinpath("builder")
+    builder = root.joinpath("bin/incan")
+    make_directory(builder.parent())?
     write(builder, PROJECT_BUILDER.replace("naming=NAMING", f"naming={naming}"))?
     _ = command_text("chmod", ["755", builder.0])?
+    io_result(root.joinpath("bin/oven").symlink_to(Path("incan")))?
     lane = root.joinpath("lane")
     context = NativeContext(
         repo=repo, home=root.joinpath("bootstrap-home"), builder=builder.0, stdlib=repo.joinpath("loaves/stdlib").0,

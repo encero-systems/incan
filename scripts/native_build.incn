@@ -202,12 +202,16 @@ pub def build_tools_beside(context: NativeContext, plans: list[NativeBuildPlan])
 def described_executable(plan: NativeBuildPlan) -> Option[Path]:
     """
     The executable a program build plan's builder says it writes, asked with `describe-unit --executable` in the
-    plan's own environment; None when the plan is no program build or the builder cannot say.
+    plan's own environment; None when the plan is no program build or the builder cannot say. Only `oven` answers that
+    command, so a builder installed as `incan` is asked through the `oven` beside it.
     """
     arguments = plan.child.arguments
     if len(arguments) < 2 or arguments[0] != "build":
         return None
+    oven = Path(plan.child.executable).parent().joinpath("oven")
     mut command = Command.new(plan.child.executable)
+    if oven.is_file():
+        command = Command.new(oven.0)
     command.arg("describe-unit")
     command.arg(arguments[1])
     command.arg("--executable")
