@@ -42,6 +42,36 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
     restore(read_value(bytes)?)
 }
 
+/// Remove source locations in place while preserving all fields needed for semantics.
+pub fn strip_source_positions(value: &mut Metadata) -> bool {
+    match value {
+        Metadata::Map(fields) => {
+            let original = fields.len();
+            fields.retain(|field| !source_position_field(&field.key, &field.value));
+            let mut changed = original != fields.len();
+            for field in fields {
+                changed |= strip_source_positions(&mut field.value);
+            }
+            changed
+        }
+        Metadata::List(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= strip_source_positions(item);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+/// The metadata fields the checked API uses for source coordinates.
+pub fn source_position_field(key: &str, value: &Metadata) -> bool {
+    matches!(key, "span" | "declaration_span")
+        || matches!(value, Metadata::Map(fields) if fields.len() == 3
+            && ["start", "end", "expansion"].iter().all(|key| fields.iter().any(|field| field.key == *key)))
+}
+
 /// Move already admitted metadata into its typed compiler fields.
 pub fn restore<T: DeserializeOwned>(value: Metadata) -> Result<T, String> {
     T::deserialize(Facts(value)).map_err(|error| error.to_string())
@@ -102,6 +132,24 @@ pub fn encode_value(value: &Metadata) -> Result<Vec<u8>, String> {
 
 /// Read the Crumb fields for callers that need to normalize the value before computing its hash.
 pub fn read_value(bytes: &[u8]) -> Result<Metadata, String> {
+    if !bytes.starts_with(b"CRMB\x01") {
+        if let Some(value) = crate::library_executable_facts::decode(bytes)? {
+            return Ok(value);
+        }
+        if let Some(value) = crate::library_runtime_facts::decode(bytes)? {
+            return Ok(value);
+        }
+        if let Some(value) = crate::library_namespace_facts::decode(bytes)? {
+            return Ok(value);
+        }
+        if let Some(value) = crate::library_type_scope::decode(bytes)? {
+            return Ok(value);
+        }
+        if let Some(value) = crate::library_vocabulary_facts::decode(bytes)? {
+            return Ok(value);
+        }
+        return crate::library_name_facts::decode(bytes);
+    }
     decode_executable_publication(&SELECTOR.to_vec(), &MODEL.to_owned(), &bytes.to_vec())
 }
 

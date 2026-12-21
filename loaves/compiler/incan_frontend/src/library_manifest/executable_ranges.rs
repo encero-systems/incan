@@ -1,38 +1,19 @@
 //! A producer certifies each addressed executable declaration with its authorization, requirements and exact bytes.
 use std::collections::BTreeSet;
 
+use super::LibraryManifest;
 use super::compiler_records::{CompilerRecord, RecordFamily};
 use super::executable_surface::own_public_identities;
-use super::{ExecutableRepresentationExport, LibraryManifest};
 use incan_semantics_core::executable_representation::{DeclarationCoverage, SurfaceReader, representation_version};
-use incan_semantics_core::{CanonicalSymbolId, encode_checked_declaration_identity};
-use serde::{Deserialize, Serialize};
+use internal_models_native::library_executable_facts;
+use internal_models_native::library_runtime_facts;
 use sha2::{Digest, Sha256};
 
 pub(crate) use internal_models_native::library_fact_families::{
     EXECUTABLE_RANGE as RANGE, EXECUTABLE_RANGE_SET as HEAD,
 };
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct RangeHead {
-    pub package: String,
-    pub version: String,
-    pub manifest_digest: String,
-    pub descriptor: ExecutableRepresentationExport,
-    #[serde(default)]
-    pub header_digest: String,
-    pub file_bytes: u64,
-    pub payload_offset: u64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct RangeRecord {
-    pub surface_digest: String,
-    pub identity: CanonicalSymbolId,
-    pub public: bool,
-    pub coverage: DeclarationCoverage,
-    pub fragment_digest: Option<String>,
-}
+pub(crate) use library_executable_facts::RangeHead;
+pub(crate) use library_runtime_facts::RangeRecord;
 
 /// These families always use ordinal zero: the stable, unique selector is the qualified identity itself.
 pub(crate) fn record_key(family: &str, member: &str) -> String {
@@ -85,7 +66,7 @@ pub(crate) fn prepare_ranges(
         family: RecordFamily::ExecutableRangeSet,
         index: 0,
         name: manifest.name.clone(),
-        value: crate::library_manifest::fact_value::encode(&head)?,
+        value: library_executable_facts::encode_range_head(&head)?,
     }];
     for (public, declarations) in [(true, &index.declarations), (false, &index.implementation)] {
         for (identity, coverage) in declarations {
@@ -113,7 +94,7 @@ pub(crate) fn prepare_ranges(
                 family: RecordFamily::ExecutableRange,
                 index: 0,
                 name: encode_checked_declaration_identity(identity),
-                value: crate::library_manifest::fact_value::encode(&record)?,
+                value: library_runtime_facts::encode_executable_range(&record)?,
             });
         }
     }

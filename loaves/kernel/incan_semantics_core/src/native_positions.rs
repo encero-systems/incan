@@ -166,6 +166,11 @@ impl NativePositionMap {
         })
     }
 
+    /// Byte ranges of the authored elisions, in the same order as their coordinate anchors.
+    pub fn elided_ranges(&self) -> impl Iterator<Item = &Range<usize>> {
+        self.elisions.iter().map(|range| &range.bytes)
+    }
+
     /// Recover the position in the authored source from the current Loaf's position record.
     pub fn authored(&self, point: SourceCoordinate) -> SourceCoordinate {
         let index = self.elisions.partition_point(|range| range.native_start <= point);

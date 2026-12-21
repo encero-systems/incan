@@ -178,39 +178,68 @@ pub fn encode_library_declaration(key: &LibraryDeclarationKey, row: LibraryDecla
     Ok(encoded)
 }
 
-/// Locate identity texts in one writer-produced row after its shared model prefix has been removed.
-/// Only the declaration key and reference keys are visited. The signature, storage and body stay opaque.
-fn emitted_declaration_identities(mut payload: &[u8]) -> Result<Vec<Range<usize>>, String> {
-    let length = payload.len();
-    if read_length(&mut payload)? != 1 || read_length(&mut payload)? != 0 {
-        return Err("invalid emitted library declaration envelope".into());
-    }
-    let row = read_frame(&mut payload)?;
-    if !payload.is_empty() {
-        return Err("trailing emitted library declaration bytes".into());
-    }
-    let row_origin = length - row.len();
-    // The declaration schema has nine required fields in identity order.
-    let fields = EmittedCells::new(row, 9)?;
-    let (own, own_start) = fields.cell(1)?;
-    let (mut references, refs_start) = fields.cell(5)?;
-    let refs_len = references.len();
-    let count = read_length(&mut references)?;
-    let refs_origin = row_origin + refs_start + refs_len - references.len();
-    let references = EmittedCells::new(references, count)?;
-    let mut identities = Vec::with_capacity(count + 1);
-    identities.push(text_range(own, row_origin + own_start)?);
-    for index in 0..count {
-        let (mut pair, start) = references.cell(index)?;
-        let pair_len = pair.len();
-        if read_length(&mut pair)? != 2 {
-            return Err("invalid emitted library declaration reference".into());
+/// An admitted producer row with borrowed Crumb framing and its selected cells.
+pub(crate) struct EmittedDeclaration<'a> {
+    payload: &'a [u8],
+    row: EmittedCells<'a>,
+    origin: usize,
+}
+
+impl<'a> EmittedDeclaration<'a> {
+    /// Open the exact single-row envelope emitted by the declaration producer.
+    pub(crate) fn new(payload: &'a [u8]) -> Result<Self, String> {
+        let mut frame = payload;
+        if read_length(&mut frame)? != 1 || read_length(&mut frame)? != 0 {
+            return Err("invalid emitted library declaration envelope".into());
         }
-        let pair_origin = refs_origin + start + pair_len - pair.len();
-        let (identity, start) = EmittedCells::new(pair, 2)?.cell(1)?;
-        identities.push(text_range(identity, pair_origin + start)?);
+        let row = read_frame(&mut frame)?;
+        if !frame.is_empty() {
+            return Err("trailing emitted library declaration bytes".into());
+        }
+        Ok(Self {
+            payload,
+            row: EmittedCells::new(row, 9)?,
+            origin: payload.len() - row.len(),
+        })
     }
-    Ok(identities)
+
+    /// Borrow the exact original payload used to reconstruct the publication.
+    pub(crate) fn payload(&self) -> &'a [u8] {
+        self.payload
+    }
+
+    /// Select the signature cell and retain its range in the original payload.
+    pub(crate) fn signature_cell(&self) -> Result<Range<usize>, String> {
+        let (cell, offset) = self.row.cell(6)?;
+        let start = self.origin + offset;
+        Ok(start..start + cell.len())
+    }
+
+    /// Select the declaration and reference identity texts without opening storage, signature or body values.
+    fn identities(&self) -> Result<Vec<Range<usize>>, String> {
+        let row = &self.row;
+        let row_origin = self.origin;
+        // The declaration schema has nine required fields in identity order.
+        let (own, own_start) = row.cell(1)?;
+        let (mut references, refs_start) = row.cell(5)?;
+        let refs_len = references.len();
+        let count = read_length(&mut references)?;
+        let refs_origin = row_origin + refs_start + refs_len - references.len();
+        let references = EmittedCells::new(references, count)?;
+        let mut identities = Vec::with_capacity(count + 1);
+        identities.push(text_range(own, row_origin + own_start)?);
+        for index in 0..count {
+            let (mut pair, start) = references.cell(index)?;
+            let pair_len = pair.len();
+            if read_length(&mut pair)? != 2 {
+                return Err("invalid emitted library declaration reference".into());
+            }
+            let pair_origin = refs_origin + start + pair_len - pair.len();
+            let (identity, start) = EmittedCells::new(pair, 2)?.cell(1)?;
+            identities.push(text_range(identity, pair_origin + start)?);
+        }
+        Ok(identities)
+    }
 }
 
 /// Select a text's bytes while leaving its original Crumb length in the row.
@@ -304,7 +333,21 @@ pub fn library_declaration_hash(
     encoded: &[u8],
     canonical: bool,
 ) -> Result<(&'static [u8], Vec<u8>), String> {
-    let fields = declaration_fields(kind, name, encoded)?;
+    library_declaration_hash_with_projection(kind, name, encoded, canonical, None)
+}
+
+/// Use the frontend's checked semantic projection for typed Incan signatures without changing the enclosing model.
+pub fn library_declaration_hash_with_projection(
+    kind: LibraryDeclarationKind,
+    name: &str,
+    encoded: &[u8],
+    canonical: bool,
+    project: Option<fn(LibraryDeclarationKind, &str, &[u8]) -> Result<Vec<u8>, String>>,
+) -> Result<(&'static [u8], Vec<u8>), String> {
+    let mut fields = declaration_fields(kind, name, encoded)?;
+    if canonical {
+        canonicalize_signature(kind, name, &mut fields, project)?;
+    }
     let projection = if canonical {
         Projection::Canonical
     } else {
@@ -313,6 +356,64 @@ pub fn library_declaration_hash(
     let hash = value_hash(Value::Record(fields), &projection, &mut operation_budget(0)?, false)
         .map_err(|error| internal_models_bindings::crumb_message(&error))?;
     Ok((library_declaration_schema_hash(kind)?, hash.digest))
+}
+
+/// Normalize only the selected declaration's canonical value, independent of how its signature was stored.
+fn canonicalize_signature(
+    kind: LibraryDeclarationKind,
+    address: &str,
+    fields: &mut [ValueField],
+    project: Option<fn(LibraryDeclarationKind, &str, &[u8]) -> Result<Vec<u8>, String>>,
+) -> Result<(), String> {
+    let rust = fields
+        .iter()
+        .any(|field| field.identity == LANGUAGE && matches!(&field.value, Value::Text(language) if language == "rust"));
+    let spelling = kind == LibraryDeclarationKind::Alias
+        && fields.iter().any(|field| {
+            field.identity == IDENTITY
+                && matches!(&field.value, Value::Text(identity)
+                if identity.contains(crate::library_trait_implementation::TYPED_SPELLING_SUFFIX))
+        });
+    let Some(field) = fields.iter_mut().find(|field| field.identity == SIGNATURE) else {
+        return Err("missing library declaration signature field".into());
+    };
+    let Value::Binary(bytes) = &mut field.value else {
+        return Err("invalid library declaration signature field".into());
+    };
+    if bytes.is_empty() || spelling {
+        return Ok(());
+    }
+    if !rust {
+        if crate::library_signature_wire::is_incan_typed(bytes) {
+            if let Some(project) = project {
+                *bytes = project(kind, address, bytes)?;
+            }
+        } else {
+            let mut value = crate::library_fact_values::read_embedded(std::mem::take(bytes))?;
+            crate::library_fact_values::strip_source_positions(&mut value);
+            *bytes = crate::library_fact_values::encode_embedded(&value)?;
+        }
+        return Ok(());
+    }
+    if !bytes.starts_with(b"CRMB\x01") && !crate::library_native_macro_signature::matches(bytes) {
+        return Ok(());
+    }
+    let typed = std::mem::take(bytes);
+    let value = match kind {
+        LibraryDeclarationKind::Function => crate::library_native_function::read_metadata(typed)?,
+        LibraryDeclarationKind::Const | LibraryDeclarationKind::Static => {
+            crate::library_native_constant::read_metadata(typed)?
+        }
+        LibraryDeclarationKind::TraitImplementation => crate::library_trait_implementation::read_metadata(typed)?,
+        LibraryDeclarationKind::Trait => crate::library_native_trait::read_metadata(typed)?,
+        LibraryDeclarationKind::Alias => crate::library_native_binding::read_metadata(typed)?,
+        LibraryDeclarationKind::Class | LibraryDeclarationKind::Enum | LibraryDeclarationKind::TypeAlias => {
+            crate::library_native_type::read_metadata(typed, kind)?
+        }
+        _ => return Err("unregistered typed library declaration signature".into()),
+    };
+    *bytes = crate::library_fact_values::encode_embedded(&value)?;
+    Ok(())
 }
 
 /// Return the exact admitted declaration fields and model to the COMIC view.

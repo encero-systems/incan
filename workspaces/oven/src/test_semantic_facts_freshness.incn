@@ -103,7 +103,7 @@ def publish(manifest: Path, text: str, producer: str, facts: str) -> Result[None
     digest = file_digest(manifest)?
     receipt = FactSetReceipt(
         manifest_digest=digest, semantic_facts=fingerprint([facts])?,
-        record_content=digest, record_directory=digest, record_set_payload=digest,
+        record_content=digest, record_directory=digest, record_set_payload=digest, signature_atlas="",
     )
     publish_binary(facts_path(manifest), receipt.encode()?)?
     return record_payload(manifest, fingerprint([producer])?)

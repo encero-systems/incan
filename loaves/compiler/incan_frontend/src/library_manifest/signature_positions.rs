@@ -1,8 +1,9 @@
 //! Source locations beside a declaration's canonical checked signature.
 
 use incan_semantics_core::HirSourceSpan;
+pub(super) use internal_models_native::library_fact_values::strip_source_positions as strip;
 use internal_models_native::library_fact_values::{
-    Metadata, MetadataEntry, encode_embedded, project, read_embedded, restore,
+    Metadata, MetadataEntry, encode_embedded, project, read_embedded, restore, source_position_field,
 };
 use internal_models_native::library_signature_positions::{
     self, AuthoredSource, MemberPosition, MemberStep, SignaturePositions,
@@ -92,6 +93,9 @@ pub(super) fn decode<T: DeserializeOwned>(
     positions: Option<Vec<u8>>,
     declaration: &str,
 ) -> Result<T, String> {
+    if internal_models_native::library_checked_signature::is_typed(&signature) {
+        return super::checked_signature::restore(&signature, positions.as_deref(), declaration);
+    }
     let mut fields = read_embedded(signature)?;
     if let Some(positions) = positions {
         for member in library_signature_positions::decode(&positions, declaration)? {
@@ -99,29 +103,6 @@ pub(super) fn decode<T: DeserializeOwned>(
         }
     }
     restore(fields)
-}
-
-/// Remove source locations in place while preserving all fields needed for semantics.
-pub(super) fn strip(value: &mut Metadata) -> bool {
-    match value {
-        Metadata::Map(fields) => {
-            let original = fields.len();
-            fields.retain(|field| !position(&field.key, &field.value));
-            let mut changed = original != fields.len();
-            for field in fields {
-                changed |= strip(&mut field.value);
-            }
-            changed
-        }
-        Metadata::List(items) => {
-            let mut changed = false;
-            for item in items {
-                changed |= strip(item);
-            }
-            changed
-        }
-        _ => false,
-    }
 }
 
 /// Move source locations out of the selected value while recording only field identities and list ordinals.
@@ -132,7 +113,7 @@ fn take_positions(
 ) -> Result<(), String> {
     match value {
         Metadata::Map(fields) => {
-            for field in fields.extract_if(.., |field| position(&field.key, &field.value)) {
+            for field in fields.extract_if(.., |field| source_position_field(&field.key, &field.value)) {
                 let key = span_field(&field.key)?;
                 path.push(MemberStep::Field(key));
                 positions.push(MemberPosition {
@@ -215,11 +196,4 @@ fn field_identity(name: &str) -> u64 {
     let mut prefix = [0; 8];
     prefix.copy_from_slice(&bytes[..8]);
     u64::from_be_bytes(prefix)
-}
-
-/// The metadata fields the checked API uses for source coordinates.
-fn position(key: &str, value: &Metadata) -> bool {
-    matches!(key, "span" | "declaration_span")
-        || matches!(value, Metadata::Map(fields) if fields.len() == 3
-            && ["start", "end", "expansion"].iter().all(|key| fields.iter().any(|field| field.key == *key)))
 }

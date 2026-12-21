@@ -582,11 +582,15 @@ fn a_program_s_incremental_session_is_named_by_the_crates_it_links() -> Result<(
     Ok(())
 }
 
-/// Debug-profile units retain debug metadata; release units, libraries included, emit none.
+/// Debug tests keep line tables. Other debug units retain full metadata, and release units emit none.
 #[test]
-fn debug_metadata_follows_unit_profile() {
-    assert_eq!(debuginfo(true), "2");
-    assert_eq!(debuginfo(false), "0");
+fn debug_metadata_follows_unit_kind_and_profile() {
+    assert_eq!(debuginfo(UnitKind::Program, true), "2");
+    assert_eq!(debuginfo(UnitKind::Library, true), "2");
+    assert_eq!(debuginfo(UnitKind::Test, true), "line-tables-only");
+    for kind in [UnitKind::Program, UnitKind::Library, UnitKind::Test] {
+        assert_eq!(debuginfo(kind, false), "0");
+    }
 }
 
 /// Only Apple targets split a development executable's debug information: elsewhere the split names would make a
@@ -598,14 +602,17 @@ fn split_debug_information_follows_the_target() {
         Some("unpacked")
     );
     assert_eq!(
-        split_debuginfo(UnitKind::Test, "2", "x86_64-apple-darwin"),
+        split_debuginfo(UnitKind::Test, "line-tables-only", "x86_64-apple-darwin"),
         Some("unpacked")
     );
     assert_eq!(
         split_debuginfo(UnitKind::Program, "2", "x86_64-unknown-linux-gnu"),
         None
     );
-    assert_eq!(split_debuginfo(UnitKind::Test, "2", "aarch64-unknown-linux-gnu"), None);
+    assert_eq!(
+        split_debuginfo(UnitKind::Test, "line-tables-only", "aarch64-unknown-linux-gnu"),
+        None
+    );
     assert_eq!(split_debuginfo(UnitKind::Program, "0", "aarch64-apple-darwin"), None);
     assert_eq!(split_debuginfo(UnitKind::Library, "2", "aarch64-apple-darwin"), None);
 }
