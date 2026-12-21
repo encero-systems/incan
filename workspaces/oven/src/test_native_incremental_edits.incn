@@ -1,9 +1,10 @@
-"""Count what rustc compiles again after an edit, across engines, changed macros, and damaged state."""
+"""Count what rustc compiles again after an edit, across engines, changed macros, damaged state and worker limits."""
 
 from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
+from engine_client_fixtures import traced
 from files import make_directory, read, write
 from lowering_record_fixtures import stop_example_engine
 from pub::incan_platform.error_text import io_result
@@ -223,3 +224,29 @@ def replace_macro(edits: Edits) -> Result[None, str]:
 def write_macro(root: Path, answer: int) -> Result[None, str]:
     """Write the macro crate with the number its macro expands to."""
     return write(root.joinpath("answers/src/lib.rs"), MACRO_SOURCE.replace("41", str(answer)))
+
+
+pub def test_a_compiler_over_its_ceiling_is_replaced_before_it_goes_idle() -> Result[None, str]:
+    """
+    A ceiling of one byte is below what any compiler holds, so each edit's compiler ends with its compile. The next
+    one still compiles only the edited body.
+    """
+    scratch = scratch_directory()?
+    edits = started(io_result(scratch.path().resolve())?)?
+    outcome = replace_large_compilers(edits)
+    edits.stop()?
+    return outcome
+
+
+def replace_large_compilers(edits: Edits) -> Result[None, str]:
+    """Edit one body twice, and count the compilers the three compiles started."""
+    settings = {"INCAN_WORKER_FOOTPRINT_BOUND": "1"}
+    _ = edits.run(program("hello"), "9\nhello\n", settings)?
+    for word in ["hullo", "hallo"]:
+        edited = edits.run(program(word), f"9\n{word}\n", settings)?
+        assert edited == {"steady": "green", "greeting": "red", "main": "green"}, f"{word}: {edited}"
+    trace = edits.root.joinpath("trace")
+    assert len(traced(trace, "native macro compiler started:")?) == 3
+    assert len(traced(trace, "native macro compiler retired:")?) == 3
+    assert len(traced(trace, "native macro compiler reused:")?) == 0
+    return Ok(None)

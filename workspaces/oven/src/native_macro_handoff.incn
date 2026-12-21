@@ -35,7 +35,9 @@ from observation import file_digest, query_status, trace
 from pub::incan_platform.children import ChildTerminal, CompilerPipe
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.ipc import session_id
+from pub::incan_platform.probes import process_tree_usage
 from pub::incan_platform.trace import Operation
+from pub::incan_worker_host import FOOTPRINT_SETTING, footprint_ceiling
 from publication import place, publish, publish_binary
 from request_directory import working_directory
 from request_environment import environment_value
@@ -364,19 +366,32 @@ model WorkerSlot:
             if worker.key == key:
                 trace(f"native macro compiler reused: pid={worker.pid} packet={handoff.digest}")
                 outcome = worker.run(handoff, toolchain, plan, receipt_path)
-                if outcome.is_ok():
-                    self.worker = Some(worker)
-                else:
-                    retire_worker(worker)
+                self.keep(worker, outcome.is_ok())
                 return outcome
             retire_worker(worker)
         mut fresh = start_worker(handoff, toolchain, root, key, plan, session)?
         outcome = fresh.run(handoff, toolchain, plan, receipt_path)
-        if outcome.is_ok():
-            self.worker = Some(fresh)
-        else:
-            retire_worker(fresh)
+        self.keep(fresh, outcome.is_ok())
         return outcome
+
+    def keep(mut self, worker: Worker, answered: bool) -> None:
+        """
+        Keep a child that answered for the next compile under its grant. rustc leaves much of its largest compile's heap
+        behind, so a child that still holds more than its ceiling is reaped instead of going idle: a fresh one
+        continues from the unit's session.
+        """
+        if not answered:
+            retire_worker(worker)
+            return
+        ceiling = int(footprint_ceiling(get_or(FOOTPRINT_SETTING, "")))
+        match process_tree_usage(worker.pid):
+            Ok(usage) =>
+                if usage.footprint <= ceiling:
+                    self.worker = Some(worker)
+                    return
+                trace(f"native macro compiler retired: pid={worker.pid} footprint={usage.footprint} ceiling={ceiling}")
+            Err(reason) => trace(f"native macro compiler retired: pid={worker.pid} footprint unavailable: {reason}")
+        retire_worker(worker)
 
     def retire(mut self) -> None:
         """Withdraw this settlement's retained child and scratch before it exits."""

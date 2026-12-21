@@ -40,7 +40,7 @@ The store substrate is the one RFC 165 specifies. `std.db` is its public typed s
 | `incan` / `oven` CLI | Arguments, terminal streams, request interest, the launched program | Nothing beyond its command | Its command or child finishes |
 | Engine service | Capture, the ranked work graph, scheduling and tokens, claims, publication, leases and pins, interests, traces | A store descriptor, bounded buffers, worker descriptors and observer control state; no decoded program, Loaf or ABI closure | Explicit stop, or 600 s without client, worker, effect or pinned reader; an engine that a test run started ends as soon as it has none |
 | Record worker | One compiler activation at a time | Executable code and small protocol state | Unsafe cleanup, crash, incompatible generation, excess idle footprint, or 10 s idle |
-| rustc native worker | One native unit through a record-backed `PlanReader` | Nothing semantic | The native invocation ends |
+| rustc native worker | One native unit through a record-backed `PlanReader` | Nothing semantic | The native invocation ends. A contained worker stays for the next compile under the same grant, until another grant, a footprint above 1 GiB or the end of its settlement |
 | Program / test process | Its runtime and effects | Its own state | Exit or explicit cancellation |
 | LSP / MCP / graph / contract runner | Document versions, snapshot and cursor handles | Handles only, never a decoded compiler world | The session ends |
 
