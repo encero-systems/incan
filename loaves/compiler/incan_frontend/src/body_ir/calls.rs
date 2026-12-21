@@ -3,11 +3,11 @@
 use super::args::{DeclaredSlot, DirectCallDeclaration, expand_shaped_spread, fixed_elements, plan_declared_args};
 use super::primitives::{result_type_parts, result_variant_kind};
 use super::{
-    AbiV0RuntimeRequirement, BodyBuilder, CanonicalSymbolId, CollectionTypeId, CompilerNodeId, ConstructorId, HashSet,
+    AbiV0RuntimeRequirement, BodyBuilder, CanonicalSymbolId, CollectionTypeId, CompilerNodeId, ConstructorId,
     HirSourceSpan, IdentKind, IncanCallableParamKind, IncanPrimitiveType, IncanType, ResolvedOperatorKind,
     ResolvedType, SemanticSourceTargetKind, TypeCheckInfo, ValidatedNewtypeCoercionInfo, ast, bir, carrier_projection,
-    collect, collections, constructors, defaults, fixed_spreads, hir_span, is_loaf_identity, parameter_types,
-    returned_views, runtime_nominals, rust_calls, semantic_type_from_resolved,
+    collect, collections, constructors, fixed_spreads, hir_span, is_loaf_identity, parameter_types, returned_views,
+    runtime_nominals, rust_calls, semantic_type_from_resolved,
 };
 use incan_lang::lang::builtins::{BuiltinFnId, BuiltinMethodId};
 use incan_lang::lang::surface::collection_helpers::{self, BuiltinCollectionHelperId};

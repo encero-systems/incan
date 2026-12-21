@@ -21,7 +21,7 @@ use incan_lang::strings::{self, StringAccessError};
 use incan_lang::{NumericTy, result_numeric_type};
 use std::{collections::BTreeMap, sync::Arc};
 
-use super::{PartialProjectionTargetKind, TypeChecker, numeric_type_id_for_compat, type_info};
+use super::{PartialProjectionTargetKind, TypeChecker, numeric_type_id_for_compat};
 use crate::typechecker::helpers::{
     freeze_const_type, frozen_bytes_ty, frozen_str_ty, is_frozen_str, is_intlike_for_index,
     is_mutable_collection_const_annotation, is_str_like,

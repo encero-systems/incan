@@ -2,8 +2,8 @@
 
 use super::{
     CallArg, CallableParam, ConstructorFieldBinding, Expr, ParamKind, ResolvedCallSite, ResolvedType, Span, Spanned,
-    SurfaceTypeId, SymbolKind, TYPE_CONSTRUCTOR_HOOK, Type, TypeArgumentOrigin, TypeChecker, TypeInfo, ValueEnumInfo,
-    errors, option_ty, substitute_resolved_type, surface_types, type_param_subst_map_call_site,
+    SurfaceTypeId, SymbolKind, TYPE_CONSTRUCTOR_HOOK, Type, TypeChecker, TypeInfo, ValueEnumInfo, errors, option_ty,
+    substitute_resolved_type, surface_types, type_param_subst_map_call_site,
 };
 use std::collections::HashMap;
 

@@ -185,7 +185,7 @@ use crate::ast::{
     Visibility,
 };
 use crate::diagnostics::{CompileError, ErrorKind, errors};
-use crate::loaf_index::{LoafIdentity, LoafIndex};
+use crate::loaf_index::LoafIndex;
 use crate::module::{
     ExportedSymbol, canonicalize_library_declaration_module_path, canonicalize_source_module_segments,
     exported_symbols, logical_source_import_candidates,

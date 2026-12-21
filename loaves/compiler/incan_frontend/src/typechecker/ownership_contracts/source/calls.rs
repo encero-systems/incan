@@ -26,7 +26,7 @@ mod two_phase;
 mod views;
 
 use evaluation::{CallResultShape, CallSite, empty_invocation};
-use two_phase::{Reservation, ReservedSlot};
+use two_phase::Reservation;
 
 /// A checked argument's written position, expression, and declaration slot.
 type WrittenInput<'a> = (usize, (&'a Spanned<Expr>, Option<usize>));

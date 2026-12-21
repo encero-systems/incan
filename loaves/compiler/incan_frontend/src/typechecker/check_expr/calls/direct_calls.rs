@@ -1,8 +1,8 @@
 //! Call checking entry points and direct calls to compiler-known, field-constructor, module, class and builtin callees.
 
 use super::{
-    CallArg, CallableParam, CanonicalSymbolId, DirectCallSite, Expr, IdentKind, KeywordId, ResolvedType,
-    SemanticSourceTargetKind, Span, Spanned, SymbolKind, Type, TypeChecker, TypeInfo, errors, keywords,
+    CallArg, CallableParam, DirectCallSite, Expr, IdentKind, KeywordId, ResolvedType, SemanticSourceTargetKind, Span,
+    Spanned, SymbolKind, Type, TypeChecker, TypeInfo, errors, keywords,
 };
 
 impl TypeChecker {

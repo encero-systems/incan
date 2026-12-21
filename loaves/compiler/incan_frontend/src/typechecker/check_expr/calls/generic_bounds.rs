@@ -11,7 +11,6 @@ use crate::symbols::{CallableParam, FunctionInfo, MethodInfo, ResolvedType, Type
 use crate::typechecker::helpers::{collection_type_id, is_none_literal};
 use crate::typechecker::type_info::BodyIrDecoratorApplication;
 use incan_lang::interop::is_rust_capability_bound;
-use incan_lang::lang::callables;
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_lang::lang::surface::constructors::ConstructorId;
 use incan_lang::lang::traits::{self as builtin_traits, TraitId};
