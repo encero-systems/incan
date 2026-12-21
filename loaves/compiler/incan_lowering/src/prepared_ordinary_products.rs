@@ -137,7 +137,10 @@ impl PreparedOrdinaryFrames {
 
     /// Record the product this build lowered at declaration, once its owner is claimed.
     pub(super) fn publish_staged(&mut self, position: usize, product: &FrameProduct) -> Result<(), String> {
-        let (Some(requests), Some(mut products)) = (&product.requests, self.products.take()) else {
+        let Some(requests) = &product.requests else {
+            return Ok(());
+        };
+        let Some(mut products) = self.products.take() else {
             return Ok(());
         };
         let helpers = self.pending[position]
