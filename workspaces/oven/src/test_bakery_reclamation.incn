@@ -1,13 +1,18 @@
-"""Collection reclaims the Bakery's dead frames and the native link inputs no retained unit reads."""
+"""Collection reclaims the Bakery's dead frames, unread native link inputs and the selectors used longest ago."""
 
 from rust::std::fs import Permissions, set_permissions
 from rust::std::os::unix::fs import PermissionsExt
 from rust::std::mem import drop
+from rust::std::thread import sleep
+from rust::std::time import Duration
 from std.fs import Path
 from std.json import JsonValue
 from bakery import claim, find, seal, staging
 from bakery_roots import collect, register_root
-from bakery_registration import Registration
+from bakery_registration import Registration, unit_uses
+from bakery_selection_roots import stale_standalone_selectors
+from engine_program_records import NativeUnit, STANDALONE_CACHE_LIMIT, STANDALONE_PROGRAM_PREFIX
+from engine_programs import index_program
 from pub::incan_platform.store import begin, commit, delete, get, put
 from store_path_conversion import snapshot
 from files import json_text, make_directory, write as write_file
@@ -81,6 +86,48 @@ pub def test_collection_keeps_only_the_link_inputs_retained_units_read() -> Resu
     assert reused.is_file() and not loose_object.exists() and not loose_archive.exists()
     assert find(store, program)?.is_some(), "the registered executable expired"
     return Ok(None)
+
+
+pub def test_a_full_selector_cache_drops_the_selector_used_longest_ago() -> Result[None, str]:
+    """
+    A Bakery at its limit of standalone selectors gives up the one whose unit was registered first, both when a request
+    adds another selector and when collection finds one too many. The order of the keys decides nothing.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    identities = [digest_of(f"{position + 100}") for position in range(STANDALONE_CACHE_LIMIT)]
+    mut writing = begin(store_result(snapshot(store))?)
+    for position in range(STANDALONE_CACHE_LIMIT):
+        identity = identities[position]
+        writing = put(writing, STANDALONE_PROGRAM_PREFIX + identity, selector_row(identity)?)
+        register_root(store, f"project-{position}", "unit-v2\tprogram\tapp\tvariant", [identity])?
+        if position == 0:
+            # Every later registration has a later time, however coarse the clock of the filesystem is.
+            sleep(Duration.from_millis(20))
+    _ = store_result(commit(writing))?
+    first = STANDALONE_PROGRAM_PREFIX + identities[0]
+    added = digest_of("e5")
+    unit = NativeUnit(identity=added, payload="", binary="")
+    match index_program(store, Some(STANDALONE_PROGRAM_PREFIX + added), unit, None, false)?:
+        Some(transaction) => _ = store_result(commit(transaction))?
+        None => return Err("a standalone index staged nothing")
+    displaced = store_result(snapshot(store))?
+    assert store_result(get(displaced, first))? is None, "the selector used longest ago was kept"
+    for identity in identities[1:] + [added]:
+        assert store_result(get(displaced, STANDALONE_PROGRAM_PREFIX + identity))?.is_some(), f"{identity} was dropped"
+
+    register_root(store, "project-added", "unit-v2\tprogram\tapp\tvariant", [added])?
+    _ = store_result(commit(put(begin(displaced), first, selector_row(identities[0])?)))?
+    live = set(identities + [added])
+    stale = stale_standalone_selectors(store_result(snapshot(store))?, live, {}, unit_uses(store)?)?
+    assert stale == [first], f"collection would drop {stale}"
+    return Ok(None)
+
+
+def selector_row(identity: str) -> Result[bytes, str]:
+    """Encode a standalone selector whose key and unit share one digest."""
+    unit = NativeUnit(identity=identity, payload="", binary="")
+    return unit.encoded(STANDALONE_PROGRAM_PREFIX + identity)
 
 
 def link_input(store: Path, digest: str, suffix: str) -> Result[Path, str]:

@@ -39,7 +39,8 @@ from pub::incan_platform.store.work_budget import COLLECTION_WORK_BYTES
 from store_path_conversion import claim as claim_key, snapshot, store_path
 from storage_admission import Collectable, read_reservations, release, tree_bytes
 from bakery_registration import (
-    canonical_digest, registration_entry, registration_lock, registered, registered_lines,
+    canonical_digest, registration_entry, registration_lock, registration_marker, registered, registered_lines,
+    remember_use,
 )
 from unit_registration import registered_kind
 pub from bakery_registration import lease_unit, register_root, leased_units
@@ -159,6 +160,8 @@ model Registrations:
     orphaned: list[Path]
     leased: list[str]
     projects: list[ProjectSlots] = []
+    # When each registered unit was last a request's result.
+    uses: dict[str, int] = {}
 
 
 model LibraryReaders:
@@ -231,7 +234,7 @@ def expire_unregistered(store: Path, installed: list[Path]) -> Result[tuple[Expi
     expired, superseded = expiring(store, current, facts, registrations, installed, publishing=true)?
     retire_graph_bindings(store, facts, expired)?
     live = set([identity for identity in facts.keys() if identity not in expired])
-    stale = stale_standalone_selectors(current, live, expired)?
+    stale = stale_standalone_selectors(current, live, expired, registrations.uses)?
     remove_expired_records(order, current, expired, stale)?
     remove_expired_layouts(store, facts, expired)?
     # Link inputs leave while the lock keeps new producers out.
@@ -474,6 +477,7 @@ def read_registrations(store: Path, reap: bool = true) -> Result[Registrations, 
             if not registration_marker(marker):
                 continue
             label, identities = registration_entry(marker)?
+            remember_use(marker, identities, registrations.uses)?
             kind = registered_kind(label)
             if kind == "test":
                 slots.tests.append(identities)
@@ -522,12 +526,6 @@ pub def project_roots(store: Path) -> Result[list[ProjectRoots], str]:
         if len(registrations) > 0:
             projects.append(ProjectRoots(project=project, orphaned=orphaned, registrations=registrations))
     return Ok(projects)
-
-
-def registration_marker(path: Path) -> bool:
-    """Distinguish a published registration from the owner file and unpublished staging."""
-    name = path.name()
-    return name != "project" and not name.startswith(".") and not name.endswith(".tmp")
 
 
 pub def unit_facts(store: Path) -> Result[dict[str, list[Fact]], str]:
