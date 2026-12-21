@@ -179,6 +179,7 @@ fn fixture_placement() -> NativePlacement<'static> {
         carriers: None,
         objects: None,
         issued_output: None,
+        session: None,
     }
 }
 

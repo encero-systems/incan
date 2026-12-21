@@ -1,0 +1,44 @@
+"""Take a governed compiler's products out of its scratch, so that it can no longer reach them."""
+
+from rust::std::fs import metadata
+from rust::std::os::unix::fs import MetadataExt
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from publication import place
+
+
+pub def verify_native_product(path: Path) -> Result[None, str]:
+    """Only regular files and directories can leave the untrusted compiler's scratch directory."""
+    if path.is_symlink():
+        return Err(f"native compiler output is a symbolic link: {path.0}")
+    if path.is_dir():
+        for item in io_result(path.iterdir())?:
+            verify_native_product(item)?
+    elif not path.is_file():
+        return Err(f"native compiler output is not a regular file: {path.0}")
+    return Ok(None)
+
+
+pub def publish_native_product(product: Path, destination: Path) -> Result[None, str]:
+    """
+    Move a verified product to its destination. A macro can keep a second name for a file in the scratch that stays
+    between compiles, and could change the file by that name after its digest is recorded. Such a file is replaced
+    at its destination, which the macro cannot reach, by a copy that has one name.
+    """
+    verify_native_product(product)?
+    place(product, destination)?
+    return separate(destination)
+
+
+def separate(published: Path) -> Result[None, str]:
+    """Replace every published file that still has another name with a copy of its own."""
+    if published.is_dir():
+        for item in io_result(published.iterdir())?:
+            separate(item)?
+        return Ok(None)
+    names = metadata(published.0).map((found) => found.nlink()).map_err((error) => f"{published.0}: {error}")?
+    if names == 1:
+        return Ok(None)
+    alone = published.parent().joinpath(f"{published.name()}.alone")
+    _ = io_result(published.copy(alone, follow_symlinks=false, preserve_metadata=true))?
+    return place(alone, published)

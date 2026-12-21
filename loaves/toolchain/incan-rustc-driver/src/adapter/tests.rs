@@ -512,8 +512,8 @@ fn a_program_with_native_reuse_compiles_to_one_private_output() -> Result<(), Bo
             "lib.incn".to_owned(),
         ]
     };
-    let report = units.path().join("native-report");
-    let prepare = |args: &mut Vec<String>| native_incremental(args, "oven", "pinned-rustc", "target", &report, &[]);
+    let prepare =
+        |args: &mut Vec<String>| native_incremental(args, "oven", "pinned-rustc", "target", Some(units.path()), &[]);
     let (mut first, mut contender, mut second) = (
         arguments("/staging/one/oven"),
         arguments("/staging/contender/oven"),
@@ -543,13 +543,13 @@ fn a_program_with_native_reuse_compiles_to_one_private_output() -> Result<(), Bo
         args
     };
     let (mut before, mut after) = (library("before-edit"), library("after-edit"));
-    let libraries = units.path().join("library").join("native-report");
+    let libraries = units.path().join("library");
     drop(native_incremental(
         &mut before,
         "oven_project_library",
         "pinned-rustc",
         "target",
-        &libraries,
+        Some(&libraries),
         &[],
     )?);
     drop(native_incremental(
@@ -557,7 +557,7 @@ fn a_program_with_native_reuse_compiles_to_one_private_output() -> Result<(), Bo
         "oven_project_library",
         "pinned-rustc",
         "target",
-        &libraries,
+        Some(&libraries),
         &[],
     )?);
     assert_eq!(before, after, "an edited library changed its crate identity or session");
@@ -569,6 +569,105 @@ fn a_program_with_native_reuse_compiles_to_one_private_output() -> Result<(), Bo
             .count(),
         1
     );
+    Ok(())
+}
+
+/// A contained compile keeps its state in the directory it was granted, wherever its exchange is: the session, the
+/// private output and the prefix that a debug map leaves out. One that was granted none compiles to its own exchange
+/// under the same crate identity, with no session.
+#[test]
+fn a_contained_program_keeps_its_native_state_only_in_its_granted_directory() -> Result<(), Box<dyn std::error::Error>>
+{
+    let granted = tempfile::tempdir()?;
+    let compile = |exchange: &str, state: Option<&Path>| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let mut args = vec![
+            "-o".to_owned(),
+            format!("{exchange}/out/products/hello"),
+            format!("-Clink-arg=-Wl,-oso_prefix,{exchange}/out/"),
+        ];
+        native_incremental(&mut args, "hello", "pinned-rustc", "target", state, &[])?;
+        Ok(args)
+    };
+    let kept = compile("/exchange/one", Some(granted.path()))?;
+    assert_eq!(
+        kept,
+        compile("/exchange/two", Some(granted.path()))?,
+        "a new exchange changed what rustc hashes"
+    );
+    let own = format!("{}/", granted.path().display());
+    assert!(kept[1].starts_with(&own));
+    assert_eq!(kept[2], format!("-Clink-arg=-Wl,-oso_prefix,{own}"));
+    assert_eq!(
+        kept.iter()
+            .filter(|argument| argument.starts_with(&format!("incremental={own}")))
+            .count(),
+        1
+    );
+    let without = compile("/exchange/one", None)?;
+    assert_eq!(without[1], "/exchange/one/out/products/hello");
+    assert_eq!(without[2], "-Clink-arg=-Wl,-oso_prefix,/exchange/one/out/");
+    assert!(!without.iter().any(|argument| argument.starts_with("incremental=")));
+    let identity = |args: &[String]| args.iter().find(|argument| argument.starts_with("metadata=")).cloned();
+    assert!(identity(&kept).is_some());
+    assert_eq!(identity(&kept), identity(&without));
+    Ok(())
+}
+
+/// Rustc links an edited object of an unchanged unit without a word. A session is therefore kept only while its
+/// finished files are the ones its last compile left; what a stopped compile left beside them does not count.
+#[test]
+fn a_damaged_incremental_session_starts_fresh() -> Result<(), Box<dyn std::error::Error>> {
+    let units = tempfile::tempdir()?;
+    let compile = |finish: Option<&str>| -> Result<bool, Box<dyn std::error::Error>> {
+        let mut held = PrivateOutput::acquire(units.path(), "oven", "abc")?.ok_or("the private output is free")?;
+        let session = held.incremental_session(units.path(), "oven", "abc", &[])?;
+        let finished = session.join("oven-crate/s-one-svh");
+        let kept = finished.join("unit.o").is_file();
+        held.session = Some(session);
+        std::fs::create_dir_all(&finished)?;
+        if let Some(object) = finish {
+            std::fs::write(finished.join("unit.o"), object)?;
+            held.record_session();
+        }
+        Ok(kept)
+    };
+    assert!(!compile(Some("object code"))?);
+    let session = std::fs::read_dir(units.path())?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .find(|name| name.ends_with(".rustc-incremental"))
+        .ok_or("the first compile left no session")?;
+    let object = units.path().join(&session).join("oven-crate/s-one-svh/unit.o");
+    let working = units.path().join(&session).join("oven-crate/s-two-working");
+    std::fs::create_dir(&working)?;
+    std::fs::write(working.join("unit.o"), b"half an object")?;
+    assert!(
+        compile(Some("object code"))?,
+        "a stopped compile took the finished session with it"
+    );
+
+    std::fs::write(&object, b"OBJECT CODE")?;
+    std::fs::File::options()
+        .write(true)
+        .open(&object)?
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+    assert!(!compile(Some("object code"))?, "an edited object was kept");
+    std::fs::File::options().write(true).open(&object)?.set_len(3)?;
+    assert!(!compile(Some("object code"))?, "a truncated object was kept");
+    std::fs::create_dir(units.path().join(&session).join("oven-crate/s-three-svh"))?;
+    std::fs::write(
+        units.path().join(&session).join("oven-crate/s-three-svh/unit.o"),
+        b"object",
+    )?;
+    assert!(!compile(Some("object code"))?, "a session no compile recorded was kept");
+
+    let private = units.path().join(".oven.abc.rustc-output");
+    std::fs::write(private.join(".sessions-v1"), b"\xff not a session")?;
+    assert!(
+        compile(Some("object code"))?,
+        "a damaged index took the finished session with it"
+    );
+    std::fs::remove_file(private.join(".session-files-v1"))?;
+    assert!(!compile(None)?, "a session without a record was kept");
     Ok(())
 }
 

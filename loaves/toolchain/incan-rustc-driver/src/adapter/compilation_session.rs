@@ -66,7 +66,57 @@ pub(crate) enum NativePlacement<'a> {
         carriers: Option<Vec<(String, PathBuf)>>,
         objects: Option<&'a Path>,
         issued_output: Option<&'a Path>,
+        /// The unit's scratch that stays between compiles: only a compile with the same macros and compiler is granted
+        /// it, and it is never an output. Without one, the compile keeps no native state.
+        session: Option<&'a Path>,
     },
+}
+
+/// What a placement decides for one compile.
+struct Placed<'a> {
+    contained: bool,
+    select_macros: bool,
+    retire: bool,
+    carriers: Option<Vec<(String, PathBuf)>>,
+    objects: Option<&'a Path>,
+    issued_output: &'a Path,
+    /// The directory that keeps the unit's native state between builds.
+    state: Option<&'a Path>,
+}
+
+impl<'a> NativePlacement<'a> {
+    /// Settle the placement of a unit that writes `output`. The native state of a compile outside containment stays
+    /// beside the unit's plan record `report`. A contained one keeps it only in the session it was granted.
+    fn settle(self, output: &'a Path, report: Option<&'a Path>) -> Placed<'a> {
+        let uncontained = |select_macros, retire| Placed {
+            contained: false,
+            select_macros,
+            retire,
+            carriers: None,
+            objects: None,
+            issued_output: output,
+            state: report.and_then(Path::parent),
+        };
+        match self {
+            Self::Local => uncontained(true, false),
+            Self::Retiring => uncontained(true, true),
+            Self::Detached => uncontained(false, false),
+            Self::Governed {
+                carriers,
+                objects,
+                issued_output,
+                session,
+            } => Placed {
+                contained: true,
+                select_macros: false,
+                retire: false,
+                carriers,
+                objects,
+                issued_output: issued_output.unwrap_or(output),
+                state: session,
+            },
+        }
+    }
 }
 
 impl CompilationSession<'_> {
@@ -167,24 +217,8 @@ impl CompilationSession<'_> {
                 "shared native linking requires a development executable".into(),
             ));
         }
-        let (contained, select_macros, retire, admitted_carriers, admitted_objects, issued_output) = match placement {
-            NativePlacement::Local => (false, true, false, None, None, self.output),
-            NativePlacement::Retiring => (false, true, true, None, None, self.output),
-            NativePlacement::Detached => (false, false, false, None, None, self.output),
-            NativePlacement::Governed {
-                carriers,
-                objects,
-                issued_output,
-            } => (
-                true,
-                false,
-                false,
-                carriers,
-                objects,
-                issued_output.unwrap_or(self.output),
-            ),
-        };
-        let shared = self.shared_carriers(&requirements, retire, contained, select_macros, admitted_carriers)?;
+        let mut placed = placement.settle(self.output, self.plan_record_report);
+        let shared = self.shared_carriers(&requirements, &mut placed)?;
         timing.mark("shared_dependencies");
 
         // ---- Fresh rustc session and planned MIR ----
@@ -202,7 +236,7 @@ impl CompilationSession<'_> {
         // A program, or a library compiled with records whose whole archive could not be reused, keeps one
         // incremental session. A test unit never does.
         let private = match self.plan_record_report {
-            Some(report)
+            Some(_)
                 if NATIVE_INCREMENTAL_QUALIFIED && recorded && self.overflow_checks && reader.has_record_inputs() =>
             {
                 native_incremental(
@@ -210,19 +244,19 @@ impl CompilationSession<'_> {
                     self.crate_name,
                     &self.identity.toolchain,
                     &self.identity.target,
-                    report,
+                    placed.state,
                     &all,
                 )?
             }
             _ => None,
         };
         let stores_objects = self.shared_store.is_some()
-            && (self.identity.target.ends_with("-apple-darwin") || admitted_objects.is_some());
+            && (self.identity.target.ends_with("-apple-darwin") || placed.objects.is_some());
         let mut completed = native_object_products::LinkCapture::issue(
             private.as_ref().zip(self.shared_store).filter(|_| stores_objects),
             &mut args,
             self.previous_link_locator,
-            admitted_objects,
+            placed.objects,
         );
         timing.mark("native_arguments");
         let mut callbacks = Callbacks {
@@ -241,8 +275,8 @@ impl CompilationSession<'_> {
             requirements,
             plan_report: None,
             external_verification: std::mem::take(&mut *compilation),
-            macro_selection: select_macros.then(|| MacroSelection {
-                retire,
+            macro_selection: placed.select_macros.then(|| MacroSelection {
+                retire: placed.retire,
                 toolchain: self.toolchain_root.map(Path::to_path_buf),
                 externs: all,
                 search: self.dependency_search_paths.to_vec(),
@@ -252,13 +286,16 @@ impl CompilationSession<'_> {
             deferred: None,
             native_trace: tracing::enabled!(target: "incan::invocation", tracing::Level::TRACE).then(|| {
                 super::NativeTrace {
-                    output: issued_output.to_path_buf(),
+                    output: placed.issued_output.to_path_buf(),
                     span: tracing::Span::current(),
                 }
             }),
         };
         let compiled = run_plan_compiler(&args, &mut callbacks);
         *compilation = std::mem::take(&mut callbacks.external_verification);
+        if let Some(held) = &private {
+            held.record_session();
+        }
         compiled?;
         if let Some(reach) = callbacks.deferred {
             return Ok(Some(reach));
@@ -285,15 +322,12 @@ impl CompilationSession<'_> {
     fn shared_carriers(
         &self,
         requirements: &NativeRequirements,
-        retire: bool,
-        contained: bool,
-        select_macros: bool,
-        admitted_carriers: Option<Vec<(String, PathBuf)>>,
+        placed: &mut Placed<'_>,
     ) -> Result<Vec<(String, PathBuf)>, DriverError> {
         let shared = match self.shared_store {
             // The retiring process stops before expansion. The session that runs codegen owns the carrier products.
-            Some(_) if retire => Vec::new(),
-            Some(_) if contained => admitted_carriers.ok_or_else(|| {
+            Some(_) if placed.retire => Vec::new(),
+            Some(_) if placed.contained => placed.carriers.take().ok_or_else(|| {
                 DriverError::Invocation("governed development compile has no selected carriers".into())
             })?,
             Some(store) => {
@@ -301,7 +335,7 @@ impl CompilationSession<'_> {
                 if self.kind == UnitKind::Test {
                     roots.insert("test");
                 }
-                let governed = select_macros
+                let governed = placed.select_macros
                     && !NativeMacroReach::select(
                         self.externs
                             .iter()

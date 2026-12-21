@@ -1,13 +1,16 @@
-//! The linked-crate generations associated with a program's private native output.
+//! The linked-crate generations associated with a program's private native output, and the files of its session.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use super::{DriverError, PrivateOutput};
 
 const INDEX: &str = ".sessions-v1";
+/// The files the last compile left in its session. The next compile replaces it, and it goes with the private output.
+const FILES: &str = ".session-files-v1";
 
 impl PrivateOutput {
     /// Select rustc's existing session path for these linked crate generations, then retire older indexed paths.
@@ -49,11 +52,24 @@ impl PrivateOutput {
             }
         }
         if imported || retained != previous {
-            write_sessions(&index, &retained).map_err(failed)?;
+            write_lines(&index, &retained).map_err(failed)?;
         }
         let session = parent.join(name);
+        discard_damaged(&session, &directory.join(FILES)).map_err(failed)?;
         fs::create_dir_all(&session).map_err(failed)?;
         Ok(session)
+    }
+
+    /// Record the files this compile left in its session, whether or not it succeeded. A compile that is stopped
+    /// before this leaves the earlier record, which still describes the session rustc had finished before it. A
+    /// record that cannot be written never fails the compile: the next one finds no match and starts fresh.
+    pub(super) fn record_session(&self) {
+        if let Some((session, directory)) = self.session.as_deref().zip(self.path.parent())
+            && let Err(error) = finished_files(session).and_then(|files| write_lines(&directory.join(FILES), &files))
+        {
+            tracing::warn!(target: "incan::invocation", %error, session = %session.display(),
+                "incremental session not recorded");
+        }
     }
 }
 
@@ -64,25 +80,90 @@ fn read_sessions(parent: &Path, index: &Path, prefix: &str) -> io::Result<(BTree
             let mut sessions = BTreeSet::new();
             for name in contents.lines() {
                 if !session_name(name, prefix) || !sessions.insert(name.to_owned()) {
-                    return Err(io::Error::other("invalid private incremental session index"));
+                    return Ok((discover_sessions(parent, prefix)?, true));
                 }
             }
             Ok((sessions, false))
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let mut sessions = BTreeSet::new();
-            for entry in fs::read_dir(parent)? {
-                let name = entry?.file_name();
-                if let Some(name) = name.to_str()
-                    && session_name(name, prefix)
-                {
-                    sessions.insert(name.to_owned());
-                }
-            }
-            Ok((sessions, true))
+        Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData) => {
+            Ok((discover_sessions(parent, prefix)?, true))
         }
         Err(error) => Err(error),
     }
+}
+
+/// Find the sessions of one crate and compiler by name.
+fn discover_sessions(parent: &Path, prefix: &str) -> io::Result<BTreeSet<String>> {
+    let mut sessions = BTreeSet::new();
+    for entry in fs::read_dir(parent)? {
+        let name = entry?.file_name();
+        if let Some(name) = name.to_str()
+            && session_name(name, prefix)
+        {
+            sessions.insert(name.to_owned());
+        }
+    }
+    Ok(sessions)
+}
+
+/// Remove a session whose finished files are not the ones its last compile recorded, so rustc starts fresh. Rustc
+/// ignores a truncated graph or cache by itself, but it links an edited object without a word and stops on an edited
+/// query cache. The status change time is left out, because rustc links these files into its next session.
+fn discard_damaged(session: &Path, record: &Path) -> io::Result<()> {
+    let recorded = fs::read_to_string(record).unwrap_or_default();
+    match finished_files(session) {
+        Ok(files) if recorded.lines().eq(files.iter().map(String::as_str)) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Ok(_) | Err(_) => {}
+    }
+    tracing::debug!(target: "incan::invocation", session = %session.display(), "incremental session discarded");
+    remove_session(session)
+}
+
+/// Remove a session, or whatever took its place, without following a symbolic link.
+fn remove_session(session: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(session)?.is_dir() {
+        return fs::remove_dir_all(session);
+    }
+    fs::remove_file(session)
+}
+
+/// Every file of a session's finished directories with its inode, size and modification time. A `-working` directory
+/// belongs to a compile that did not finish: rustc never starts from one, and removes it by itself.
+fn finished_files(session: &Path) -> io::Result<BTreeSet<String>> {
+    let mut files = BTreeSet::new();
+    for owner in subdirectories(session)? {
+        for finished in subdirectories(&owner)? {
+            if finished.to_string_lossy().ends_with("-working") {
+                continue;
+            }
+            for file in fs::read_dir(&finished)? {
+                let file = file?;
+                let metadata = file.metadata()?;
+                files.insert(format!(
+                    "{}\t{}\t{}\t{}.{}",
+                    file.path().strip_prefix(session).map_err(io::Error::other)?.display(),
+                    metadata.ino(),
+                    metadata.size(),
+                    metadata.mtime(),
+                    metadata.mtime_nsec(),
+                ));
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// The directories in `directory`, without following a symbolic link.
+fn subdirectories(directory: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
 }
 
 /// A session path contains only the generated program prefix and short hexadecimal linked-crate digest.
@@ -94,24 +175,26 @@ fn session_name(name: &str, prefix: &str) -> bool {
         })
 }
 
-/// Publish a whole private index while the output lock excludes another owner.
-fn write_sessions(index: &Path, sessions: &BTreeSet<String>) -> io::Result<()> {
-    let directory = index
+/// Publish a whole private file while the output lock excludes another owner.
+fn write_lines(file: &Path, lines: &BTreeSet<String>) -> io::Result<()> {
+    let directory = file
         .parent()
-        .ok_or_else(|| io::Error::other("session index has no directory"))?;
-    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
-    for name in sessions {
-        writeln!(staged, "{name}")?;
+        .ok_or_else(|| io::Error::other("private session file has no directory"))?;
+    let mut staged = io::BufWriter::new(tempfile::NamedTempFile::new_in(directory)?);
+    for line in lines {
+        writeln!(staged, "{line}")?;
     }
-    staged.persist(index).map_err(|error| error.error)?;
+    let staged = staged.into_inner().map_err(|error| error.into_error())?;
+    staged.persist(file).map_err(|error| error.error)?;
     Ok(())
 }
 
-/// Keep a rustc session with a live working directory. Retire a finished session and report inspection faults.
+/// Keep a rustc session with a live working directory. Retire a finished session, or whatever took its place, and
+/// report inspection faults.
 fn keep_working(session: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(session) {
         Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => return Err(io::Error::other("indexed incremental session is not a directory")),
+        Ok(_) => return remove_session(session).map(|()| false),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     }
@@ -126,6 +209,6 @@ fn keep_working(session: &Path) -> io::Result<bool> {
             }
         }
     }
-    fs::remove_dir_all(session)?;
+    remove_session(session)?;
     Ok(false)
 }

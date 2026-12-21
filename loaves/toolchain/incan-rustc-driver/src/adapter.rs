@@ -307,26 +307,31 @@ fn append_native_linkage(
     Ok(())
 }
 
+/// The linker option by which Oven names the directory that Darwin's linker leaves out of a debug map.
+const OBJECT_PREFIX_ARGUMENT: &str = "-Clink-arg=-Wl,-oso_prefix,";
+
 /// Use a stable crate identity for a program or library whose every function has a record input: the content
 /// metadata a unit otherwise carries (`incan-unit-`, or a library's whole-plan `incan-library-plan-` digest that the
 /// archive-reuse receipt keeps) would make rustc start a new incremental crate directory on every edit. Only the
 /// holder of its private output uses the associated incremental session. A contender still compiles to its requested
 /// output. The session is named by the crates the unit links (`linked`) as well, see [`incremental_session`].
+/// `state` is the directory that keeps the unit's native state between builds. A compile that was given none, such as
+/// a contained one without a session of its own, takes the stable identity and keeps nothing.
 fn native_incremental(
     args: &mut Vec<String>,
     crate_name: &str,
     toolchain: &str,
     target: &str,
-    report: &Path,
+    state: Option<&Path>,
     linked: &[(String, PathBuf)],
 ) -> Result<Option<PrivateOutput>, DriverError> {
     args.retain(|argument| !argument.starts_with("-Cmetadata=incan-"));
-    let parent = report
-        .parent()
-        .ok_or_else(|| DriverError::Invocation("native plan report has no private unit directory".into()))?;
     let compiler = native_objects_generation(toolchain)?;
     let compiler = compiler.trim_start_matches("sha256:");
-    let mut private = PrivateOutput::acquire(parent, crate_name, compiler)?;
+    let mut private = match state {
+        Some(state) => PrivateOutput::acquire(state, crate_name, compiler)?,
+        None => None,
+    };
     let metadata = incan_semantics_core::semantic_digest::semantic_digest(&vec![
         crate_name.to_owned(),
         toolchain.to_owned(),
@@ -335,8 +340,8 @@ fn native_incremental(
     .map_err(|error| DriverError::Invocation(format!("cannot fingerprint crate identity: {error}")))?;
     args.push("-C".into());
     args.push(format!("metadata={}", metadata.trim_start_matches("sha256:")));
-    if let Some(held) = &mut private {
-        let incremental = held.incremental_session(parent, crate_name, compiler, linked)?;
+    if let Some((held, state)) = private.as_mut().zip(state) {
+        let incremental = held.incremental_session(state, crate_name, compiler, linked)?;
         args.push("-C".into());
         args.push(format!("incremental={}", incremental.display()));
         held.session = Some(incremental);
@@ -405,12 +410,21 @@ impl PrivateOutput {
         }
     }
 
-    /// Point rustc's output argument at the private output.
+    /// Point rustc's output argument at the private output. A debug map leaves out the directory its objects were
+    /// written in, so the prefix that Darwin's linker removes from their names follows the output.
     fn redirect(&self, args: &mut [String]) {
         if let Some(position) = args.iter().position(|argument| argument == "-o")
             && let Some(slot) = args.get_mut(position + 1)
         {
             *slot = self.path.to_string_lossy().into_owned();
+        }
+        if let Some(state) = self.path.parent().and_then(Path::parent) {
+            for prefix in args
+                .iter_mut()
+                .filter(|argument| argument.starts_with(OBJECT_PREFIX_ARGUMENT))
+            {
+                *prefix = format!("{OBJECT_PREFIX_ARGUMENT}{}/", state.display());
+            }
         }
     }
 
