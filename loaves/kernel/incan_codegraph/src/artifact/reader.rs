@@ -14,7 +14,7 @@ use super::super::GraphArtifactError;
 use super::column_access::{ColumnView, PointRead};
 use super::hash::Value;
 use super::model::{self, Form, KINDS, Presence, TABLES, Table};
-use super::{Budget, PAYLOAD_BUDGET_BYTES, nested, registry, writer};
+use super::{Budget, PAYLOAD_BUDGET_BYTES, nested, registry, rows::Stored, writer};
 
 /// An opened graph envelope and the group holding each record kind and table.
 pub(in crate::artifact) struct GraphColumns {
@@ -283,20 +283,9 @@ impl<'a> Cells<'a> {
             .position(|field| field.name == "registry_identity")
             .ok_or_else(|| malformed("missing graph registry identity model"))?;
         let identity = text(&self.get(from, self.graph.parts[kind][identity_field][0], row)?)?;
-        let owner = u32::try_from(ordinal >> 32).map_err(|_| malformed("invalid graph registry group"))?;
-        let group = *self
-            .graph
-            .registry_groups
-            .get(&owner)
-            .ok_or_else(|| malformed("missing graph registry owner"))?;
+        let (group, row) = self.graph.registry_location(&identity, ordinal)?;
         let slot = self.graph.view.groups()[group].slot();
-        let entry = &self.graph.view.dictionary()[slot];
-        if registry::group_identity(entry).is_none_or(|(_, bound)| bound != identity) {
-            return Err(malformed("graph registry row names a different owner"));
-        }
         let column = usize::from(field == "key");
-        let row =
-            usize::try_from(ordinal & u64::from(u32::MAX)).map_err(|_| malformed("invalid graph registry row"))?;
         let value = self.get(group, column, row)?;
         let dictionary = self.graph.view.dictionary();
         registry::decode(value, &dictionary[slot].fields[column].storage, dictionary)

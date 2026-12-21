@@ -5,6 +5,9 @@
 
 mod crumb;
 mod paths;
+mod store_rows;
+
+pub use store_rows::{project_legacy_store_rows, project_store_rows};
 
 use crate::CodegraphRecord;
 use crumb::{
@@ -335,16 +338,8 @@ impl GraphArtifact {
                     .any(|group| kind == group || (group == "nodes" && matches!(kind, "module" | "declaration")))
         };
         let mut records = Vec::new();
-        self.visit_portable(&selected, fields, |mut record| {
-            if let Some(object) = record.as_object_mut()
-                && let Some(kind) = object.get("record").and_then(Value::as_str)
-                && kind != "header"
-                && let Some(kept) = fields.get(kind)
-            {
-                object.retain(|field, _| kept.contains(field));
-            }
-            paths::restore(&mut record, root);
-            records.push(record);
+        self.visit_portable(&selected, fields, |record| {
+            records.push(project_value(record, root, fields));
             Ok(())
         })?;
         Ok(records)
@@ -378,6 +373,19 @@ impl GraphArtifact {
         }
         Ok(records)
     }
+}
+
+/// Apply the same consumer projection to the two graph layouts and to independently admitted store rows.
+fn project_value(mut value: Value, root: &Path, fields: &BTreeMap<String, Vec<String>>) -> Value {
+    if let Some(object) = value.as_object_mut()
+        && let Some(kind) = object.get("record").and_then(Value::as_str)
+        && kind != "header"
+        && let Some(kept) = fields.get(kind)
+    {
+        object.retain(|field, _| kept.contains(field));
+    }
+    paths::restore(&mut value, root);
+    value
 }
 
 #[cfg(test)]

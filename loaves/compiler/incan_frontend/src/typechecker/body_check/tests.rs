@@ -48,6 +48,7 @@ fn rust_record_reads_stay_with_each_checked_owner() -> Result<(), Box<dyn std::e
                 defining_library: "native".into(),
                 exporting_library: None,
                 alias: None,
+                signature_digest: None,
                 body_digest: None,
                 references: Vec::new(),
                 fields: Vec::new(),

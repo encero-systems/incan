@@ -119,12 +119,14 @@ pub model ManifestProof:
     generation: int
     digest: str
     views: Rc[list[ViewRoot]]
+    layout_protocol: int
 
     @staticmethod
     pub def for_selected(snapshot: Snapshot) -> ManifestProof:
         """Share the checked inventory without inheriting any individual root lease."""
         return ManifestProof(
             root=snapshot.root, generation=snapshot.generation, digest=snapshot.digest, views=snapshot.views,
+            layout_protocol=snapshot.layout_protocol,
         )
 
     pub def names(self, snapshot: Snapshot) -> bool:
@@ -135,6 +137,7 @@ pub model ManifestProof:
             or self.root.managed_layouts != snapshot.root.managed_layouts
             or self.generation != snapshot.generation
             or self.digest != snapshot.digest
+            or self.layout_protocol != snapshot.layout_protocol
         ):
             return false
         for entry in self.views.as_ref():

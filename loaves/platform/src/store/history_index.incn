@@ -1,0 +1,289 @@
+"""A view's independently addressable ordered history and its elapsed prefix."""
+
+from rust::std::process import id
+from rust::std::rc import Rc
+from std.primitives.crumb.values import IntegerValue, Value
+from loaf.store import Lookup, install_segment, read_frame, sync_pages
+from loaf.store.codec import EXPECT_ANY, KIND_VALUE, Write, encoded_frames, leaf_entries
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, ensure_directory, failure, index_failure, publication_staging, remove_tree
+from loaf.store.history_policy import HistoricalRevision, HistoryPolicy, ViewHistory, available, time_left
+from loaf.store.index import Entry, IndexCursor, Location, find, insert
+from loaf.store.index_packs import PageWriter, install_pack
+from loaf.store.index import installed_reference, page_directory
+from loaf.store.path import StorePath
+from loaf.store.record_rows import StoreRow
+
+const REVISION_PREFIX: str = "history\t"
+const GENERATION_BASE: int = 1000000000000000000
+
+
+pub class HistoryCursor:
+    """Read retained revisions in order without materializing another view's history."""
+
+    pub root: StorePath
+    pub index: Option[IndexCursor] = None
+    pub legacy: list[HistoricalRevision] = []
+    position: int = 0
+
+    @staticmethod
+    pub def open(root: StorePath, index_root: str, legacy: list[HistoricalRevision]) -> HistoryCursor:
+        """Use the view's index, or the inline inventory of a legacy manifest."""
+        if index_root == "":
+            return HistoryCursor(root=root, legacy=legacy)
+        cursor = IndexCursor.open(root, index_root, REVISION_PREFIX)
+        return HistoryCursor(root=root, index=Some(cursor))
+
+    pub def next(mut self) -> Result[Option[HistoricalRevision], StoreError]:
+        """Authenticate and decode just the next retained revision."""
+        if let Some(cursor) = self.index.as_mut():
+            if let Some(entry) = cursor.next().map_err(index_failure)?:
+                if let Some(location) = entry.location:
+                    return Ok(Some(read_revision(self.root, entry.key, location)?))
+                return Err(invalid_revision(entry.key))
+        elif self.position < len(self.legacy):
+            revision = self.legacy[self.position]
+            self.position += 1
+            return Ok(Some(revision))
+        return Ok(None)
+
+
+pub model RetainedGeneration:
+    """One retained generation and every view whose history selects it."""
+
+    pub generation: int
+    pub digest: str
+    pub views: list[str]
+
+
+pub class RetainedGenerations:
+    """
+    Merge the ordered histories of all views by generation, holding one revision of each view. A commit of several views
+    retains one generation for all of them, so its manifest is decoded once for the whole group.
+    """
+
+    names: list[str] = []
+    histories: list[HistoryCursor] = []
+    waiting: list[Option[HistoricalRevision]] = []
+
+    @staticmethod
+    pub def open(
+        root: StorePath, histories: Borrowed[dict[str, ViewHistory]],
+    ) -> Result[RetainedGenerations, StoreError]:
+        """Read the oldest retained revision of every view."""
+        mut merged = RetainedGenerations()
+        for name in sorted([name for name in histories.keys()]):
+            state = histories[name].clone()
+            mut cursor = HistoryCursor.open(root, state.index_root, state.previous)
+            merged.waiting.append(cursor.next()?)
+            merged.histories.append(cursor)
+            merged.names.append(name)
+        return Ok(merged)
+
+    pub def next(mut self) -> Result[Option[RetainedGeneration], StoreError]:
+        """Return the oldest waiting generation, and advance only the views that select it."""
+        mut oldest: Option[HistoricalRevision] = None
+        for position in range(len(self.waiting)):
+            if let Some(revision) = self.waiting[position].clone():
+                earlier = match oldest:
+                    None => true
+                    Some(found) => revision.generation < found.generation
+                if earlier:
+                    oldest = Some(revision)
+        if let Some(selected) = oldest:
+            mut views: list[str] = []
+            for position in range(len(self.names)):
+                if let Some(revision) = self.waiting[position].clone():
+                    if revision.generation == selected.generation and revision.digest == selected.digest:
+                        views.append(self.names[position])
+                        self.waiting[position] = self.histories[position].next()?
+            return Ok(Some(RetainedGeneration(generation=selected.generation, digest=selected.digest, views=views)))
+        return Ok(None)
+
+
+pub def historical_revision(
+    root: StorePath, index_root: str, legacy: list[HistoricalRevision], revision: int,
+) -> Result[Option[HistoricalRevision], StoreError]:
+    """Look up one available revision by its logical address."""
+    if index_root == "":
+        for item in legacy:
+            if item.revision == revision:
+                return Ok(Some(item))
+        return Ok(None)
+    key = revision_key(revision)
+    match find(root, index_root, key).map_err(index_failure)?:
+        Some(location) => return Ok(Some(read_revision(root, key, location)?))
+        None => return Ok(None)
+
+
+pub def all_revisions(root: StorePath, state: ViewHistory) -> Result[list[HistoricalRevision], StoreError]:
+    """Materialize one explicitly requested view's history report."""
+    mut cursor = HistoryCursor.open(root, state.index_root, state.previous)
+    mut revisions: list[HistoricalRevision] = []
+    while let Some(revision) = cursor.next()?:
+        revisions.append(revision)
+    return Ok(revisions)
+
+
+pub def history_due(state: Borrowed[ViewHistory], now: int) -> bool:
+    """Check the oldest revision and retained count without opening the view's expiry index."""
+    if len(state.previous) > 0:
+        return not keeps(state.policy, state.previous[0], len(state.previous), now)
+    if let Some(first) = state.oldest:
+        return not keeps(state.policy, first, state.retained_count, now)
+    return false
+
+
+pub def persist_legacy_history(root: StorePath, state: ViewHistory) -> Result[ViewHistory, StoreError]:
+    """Move a legacy manifest's exact inventory to its typed index once."""
+    if len(state.previous) == 0:
+        return Ok(state)
+    return install_history(root, state, [], state.previous, None, 0)
+
+
+pub def advance_history(
+    root: StorePath, state: ViewHistory, addition: Option[HistoricalRevision], now: int,
+    pages: Option[PageWriter] = None,
+) -> Result[ViewHistory, StoreError]:
+    """
+    Append the replaced head and remove only the expired prefix of this view's index. A commit passes the `pages` of its
+    own pack, and names the returned index root absolutely once that pack is installed.
+    """
+    if state.index_root == "":
+        mut legacy = state.clone()
+        if let Some(revision) = addition:
+            legacy.previous.append(revision)
+        retained = available(legacy, now)
+        return install_history(root, state, [], retained, None, 0, pages)
+
+    mut added: list[HistoricalRevision] = []
+    if let Some(revision) = addition:
+        if keeps(state.policy, revision, 1, now):
+            added.append(revision)
+    mut remaining = state.retained_count + 0
+    mut oldest = state.oldest.clone()
+    mut removed: list[Entry] = []
+    if let Some(first) = oldest:
+        if not keeps(state.policy, first, remaining + len(added), now):
+            mut cursor = HistoryCursor.open(root, state.index_root, state.previous)
+            oldest = None
+            while let Some(revision) = cursor.next()?:
+                if keeps(state.policy, revision, remaining + len(added), now):
+                    oldest = Some(revision)
+                    break
+                removed.append(Entry(key=revision_key(revision.revision), location=None, child=""))
+                remaining -= 1
+    return install_history(root, state, removed, added, oldest, remaining, pages)
+
+
+def keeps(policy: HistoryPolicy, revision: HistoricalRevision, remaining: int, now: int) -> bool:
+    """Keep the revision when either the ordered count or the elapsed-time policy protects it."""
+    if remaining <= policy.keep_last:
+        return true
+    match time_left(revision, policy, now):
+        Some(left) => return left.total_nanoseconds() > 0
+        None => return true
+
+
+def install_history(
+    root: StorePath, state: ViewHistory, dropped: list[Entry], added: list[HistoricalRevision],
+    oldest: Option[HistoricalRevision], remaining: int, pages: Option[PageWriter] = None,
+) -> Result[ViewHistory, StoreError]:
+    """Install a delta to the view's index and update its expiry boundary."""
+    mut first = oldest.clone()
+    mut last_at = state.last_replaced_at + 0
+    if len(added) > 0:
+        if first is None:
+            first = Some(added[0])
+        last_at = max([last_at, added[len(added) - 1].replaced_at])
+    mut index = state.index_root.clone()
+    if len(dropped) > 0 or len(added) > 0:
+        staged = publication_staging(root).joinpath(f"history-{id()}")
+        written = write_history_index(root, index, dropped, added, staged, pages)
+        remove_tree(staged)
+        index = written?
+    return Ok(ViewHistory(
+        head=state.head, policy=state.policy, published_at=state.published_at, explicit_policy=state.explicit_policy,
+        index_root=index, retained_count=remaining + len(added), oldest=first, last_replaced_at=last_at,
+    ))
+
+
+def write_history_index(
+    root: StorePath, index: str, dropped: list[Entry], added: list[HistoricalRevision], staged: StorePath,
+    pages: Option[PageWriter],
+) -> Result[str, StoreError]:
+    """
+    Write only the new revision records and touched index pages. The pages join the caller's pack, or are installed as
+    a pack of their own.
+    """
+    mut changes: list[Entry] = []
+    changes.extend(dropped)
+    if len(added) > 0:
+        shape = revision_shape()
+        writes = [revision_write(shape, revision)? for revision in added]
+        data, frames = encoded_frames(writes)?
+        segment = install_segment(root, staged.joinpath("revisions.seg"), data)?
+        changes.extend(leaf_entries(frames, segment))
+    if let Some(shared) = pages:
+        return insert(root, index, shared, changes).map_err(index_failure)
+    writer = PageWriter()
+    revised = insert(root, index, writer, changes).map_err(index_failure)?
+    ensure_directory(page_directory(root))?
+    pack = install_pack(root, writer, staged.joinpath("pages")).map_err(index_failure)?
+    sync_pages(root)?
+    return Ok(installed_reference(revised, pack))
+
+
+def revision_write(shape: Borrowed[StoreRow], item: HistoricalRevision) -> Result[Rc[Write], StoreError]:
+    """Encode the exact selection and its age under the ordered revision key."""
+    key = revision_key(item.revision)
+    value = shape.encode(key, [
+        history_integer(item.revision), history_integer(item.generation),
+        Value.Text(item.digest), history_integer(item.replaced_at),
+    ])?
+    return Ok(Rc.new(Write.create(key=key, kind=KIND_VALUE, value=value, expect=EXPECT_ANY)))
+
+
+def read_revision(root: StorePath, key: str, location: Location) -> Result[HistoricalRevision, StoreError]:
+    """Restore one history record from its exact checked index binding."""
+    if let Lookup.Found(value) = read_frame(root, key, location)?:
+        cells = revision_shape().decode_view(key, value.view)?
+        revision = history_int(key, cells[0])?
+        if let Value.Text(digest) = cells[2]:
+            if len(digest) == 64 and revision_key(revision) == key:
+                return Ok(HistoricalRevision(
+                    revision=revision, generation=history_int(key, cells[1])?,
+                    digest=digest, replaced_at=history_int(key, cells[3])?,
+                ))
+    return Err(invalid_revision(key))
+
+
+def revision_key(revision: int) -> str:
+    """Order sparse logical revisions without rewriting neighboring records."""
+    return f"{REVISION_PREFIX}{GENERATION_BASE + revision}"
+
+
+pub def history_integer(value: int) -> Value:
+    """Encode a fixed signed 64-bit history coordinate."""
+    return Value.Integer(IntegerValue.Signed(value.saturating_resize[i128]()))
+
+
+pub def history_int(key: str, cell: Value) -> Result[int, StoreError]:
+    """Admit one nonnegative history coordinate."""
+    if let Value.Integer(IntegerValue.Signed(value)) = cell:
+        if let Some(number) = value.try_resize[int]():
+            if number >= 0:
+                return Ok(number)
+    return Err(invalid_revision(key))
+
+
+def revision_shape() -> StoreRow:
+    """Describe the exact old generation and publication age selected by an ordered revision key."""
+    return StoreRow.define(b"\x7f\x10\x3f\x0f\xc5\x00\x00", "incan.store.history-revision/1", [
+        ("revision", "i64"), ("generation", "i64"), ("digest", "string"), ("replaced_at", "i64"),
+    ])
+
+
+def invalid_revision(key: str) -> StoreError:
+    """Reject inconsistent revision coordinates before opening their old selection."""
+    return failure(StoreFailure.Integrity, key, "invalid stored view revision")

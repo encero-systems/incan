@@ -1,6 +1,6 @@
 """Queries over the compiler's exported facts. No source parsing or inferred call edges live here."""
 
-from std.json import JsonValue
+from std.json import JsonValue, parse
 
 
 pub model QueryHit:
@@ -253,13 +253,34 @@ pub def portable_source_anchor(anchor: str) -> bool:
     return len(anchor) <= 2 or anchor[1:3] not in [":/", ":\\"]
 
 
+pub def query_arguments(arguments: list[str], index: int) -> Result[tuple[str, str], str]:
+    """Read the query kind and normalize a structured term once before selecting records."""
+    if index + 1 >= len(arguments):
+        return Err("--query needs a value")
+    if index + 2 >= len(arguments):
+        return Err("--query needs a query kind and TERM")
+    term = arguments[index + 2]
+    return Ok((arguments[index + 1], normalized_term(term)))
+
+
+def normalized_term(term: str) -> str:
+    """Give a checked identity the same serialization as the exported identity object."""
+    if term.strip().startswith("{"):
+        if let Ok(value) = parse(term):
+            if value.as_object().is_some():
+                return value.to_json().unwrap_or(term)
+    return term
+
+
 pub def matches(record: JsonValue, term: str) -> bool:
     """Accept a complete compiler identity, a qualified name, or an exact final name component."""
     label = display(record)
     parts = label.split("::")
     by_name = term == label or term == parts[len(parts) - 1]
     by_id = term == text(record, "id") or term == text(record, "raw_id") or term == identity(record)
-    return by_name or by_id
+    if by_name or by_id:
+        return true
+    return term.startswith("{") and term == structured(record, "canonical_identity")
 
 
 def import_labels(record: JsonValue) -> list[str]:

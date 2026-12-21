@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
+use incan_lang::interop::RustItemMetadata;
 use incan_lang::interop::metadata::rust_thread_safety_owner;
-use incan_lang::interop::{RustItemKind, RustItemMetadata};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -96,19 +96,32 @@ impl RustLookupWitness {
         path: &str,
         item: &RustItemMetadata,
         declaration: Option<&NativeDeclaration>,
-        defining_kind: &RustItemKind,
-    ) -> Result<Self, serde_json::Error> {
+        projected_signature: bool,
+    ) -> Result<Self, RustWitnessError> {
         let definition = declaration.filter(|_| rust_thread_safety_owner(path).is_none());
         let alias = definition.and_then(|record| record.alias.as_ref());
         let definition_digest = definition
-            .map(|record| signature_digest(&(&record.definition, &record.defining_library, defining_kind)))
+            .map(|record| {
+                record
+                    .signature_digest
+                    .map(hex::encode)
+                    .ok_or_else(|| RustWitnessError::MissingSignatureDigest {
+                        identity: record.definition.identity.clone(),
+                    })
+            })
             .transpose()?;
         let alias_digest = definition
             .zip(alias)
             .map(|(record, alias)| signature_digest(&(alias, &record.exporting_library, &record.definition)))
             .transpose()?;
+        let item_digest = match &definition_digest {
+            Some(digest) if !projected_signature => {
+                signature_digest(&(&item.canonical_path, &item.definition_path, &item.visibility, digest))
+            }
+            _ => signature_digest(item),
+        }?;
         Ok(Self {
-            item_digest: Some(signature_digest(item)?),
+            item_digest: Some(item_digest),
             kind: definition.map(|record| record.definition.kind.name().to_owned()),
             identity: definition
                 .zip(definition_digest.as_deref())
@@ -123,7 +136,7 @@ impl RustLookupWitness {
     }
 
     /// Witness just the alias query result, whose reader does not open the full declaration.
-    pub(super) fn alias(alias: Option<&RustTypeAliasLookup>) -> Result<Self, serde_json::Error> {
+    pub(super) fn alias(alias: Option<&RustTypeAliasLookup>) -> Result<Self, RustWitnessError> {
         Ok(Self {
             item_digest: alias.map(signature_digest).transpose()?,
             ..Self::default()
@@ -167,7 +180,7 @@ mod tests {
 
     #[test]
     /// Different spellings of the same proof share a slot. A different proof of the same definition has its own slot.
-    fn a_rust_witness_addresses_the_selected_signature() -> Result<(), serde_json::Error> {
+    fn a_rust_witness_addresses_the_selected_signature() -> Result<(), Box<dyn std::error::Error>> {
         let declaration = NativeDeclaration {
             definition: LibraryDeclarationKey {
                 kind: LibraryDeclarationKind::Trait,
@@ -176,6 +189,7 @@ mod tests {
             defining_library: "provider".into(),
             exporting_library: None,
             alias: None,
+            signature_digest: None,
             body_digest: None,
             references: Vec::new(),
             fields: Vec::new(),
@@ -198,7 +212,18 @@ mod tests {
                 visibility: RustVisibility::Public,
                 kind: RustItemKind::Trait(info),
             };
-            RustLookupWitness::item(&item.canonical_path, &item, Some(&declaration), &item.kind)
+            let mut declaration = declaration.clone();
+            assert!(matches!(
+                RustLookupWitness::item(&item.canonical_path, &item, Some(&declaration), false),
+                Err(super::RustWitnessError::MissingSignatureDigest { identity }) if identity == declaration.definition.identity
+            ));
+            declaration.signature_digest = Some(declaration.digest_signature(true, &item.kind)?);
+            Ok(RustLookupWitness::item(
+                &item.canonical_path,
+                &item,
+                Some(&declaration),
+                false,
+            )?)
         };
         let original = observe("provider::Trait", trait_info.clone())?;
         let alias = observe("facade::Trait", trait_info.clone())?;
