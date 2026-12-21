@@ -11,7 +11,7 @@ use super::staged_products::{ProductExtent, RecordPlacement, RetainedFrame, Stag
 use crate::SourceInputs;
 use crate::async_::evaluator_name;
 use crate::function_frames::{FrameRequests, LoweredFrame};
-use crate::nominal_records::{product_nominal_table, sync_carriers};
+use crate::nominal_records::{product_nominal_table, sync_carriers, sync_product_models};
 use crate::plan_modules::AdmittedProduct;
 use crate::plan_product_inputs::{
     ProductInputs, linked_crates, ordinary_product_inputs, positioned_frame, producer_generation,
@@ -93,6 +93,11 @@ impl OrdinaryProducts {
     /// Describe the carriers that closed instances added to the unit since the last product was read or kept.
     pub(super) fn describe_carriers(&mut self, intrinsics: &[EnumDeclaration]) {
         sync_carriers(&mut self.nominals, intrinsics);
+    }
+
+    /// Name the models that an instance added to the unit after its products were selected.
+    pub(super) fn describe_models(&mut self, program: &mut ProgramContext) -> Result<(), String> {
+        sync_product_models(program, &mut self.nominals)
     }
 
     /// Select what one ordinary callable's product is known by. Without a positioned frame publication can't hold it.

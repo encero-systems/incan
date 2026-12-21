@@ -70,6 +70,9 @@ use positioned_modules::ModuleLease;
 #[path = "prepared_stored_headers.rs"]
 mod stored_headers;
 
+#[path = "prepared_late_layouts.rs"]
+mod late_layouts;
+
 #[path = "prepared_open_callables.rs"]
 mod open_callables;
 use open_callables::OpenLayoutScope;
@@ -164,7 +167,8 @@ fn retain_declarations(
     inputs: &mut SourceInputs,
     sources: Cow<'_, [String]>,
 ) -> UnitContinuation {
-    Finishing {
+    let layout_inputs_grew = prepared.awaits_models();
+    let mut continuation = Finishing {
         entry_owner: prepared.owners[prepared.entry].clone(),
         entry_file: inputs.files[prepared.entry].clone(),
         template_constructors: prepared.template_constructors,
@@ -185,7 +189,9 @@ fn retain_declarations(
         retained_nominals: prepared.nominal_instances,
         products: None,
     }
-    .into_continuation()
+    .into_continuation();
+    continuation.layout_inputs_grew = layout_inputs_grew;
+    continuation
 }
 
 impl CheckedDeclarationContinuation {

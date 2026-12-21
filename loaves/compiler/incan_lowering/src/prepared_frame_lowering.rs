@@ -129,10 +129,37 @@ pub(super) struct UnitScope<'a> {
     sources: &'a [String],
     witnesses: &'a BTreeMap<CompilerNodeId, String>,
     inherited: &'a BTreeMap<usize, String>,
-    provenance: BTreeMap<&'a str, usize>,
+    provenance: &'a BTreeMap<String, usize>,
+}
+
+/// What the unit's frames read beside its declaration tables, the same for every frame.
+#[derive(Clone, Copy)]
+struct UnitSources<'a> {
+    files: &'a [String],
+    sources: &'a [String],
+    witnesses: &'a BTreeMap<CompilerNodeId, String>,
+    inherited: &'a BTreeMap<usize, String>,
+    /// The position of each source, by the identity of its module.
+    provenance: &'a BTreeMap<String, usize>,
 }
 
 impl<'a> UnitScope<'a> {
+    /// Lend the unit's tables until an instance has to add a layout to them.
+    fn lend(prepared: &'a mut PreparedLowering, sources: UnitSources<'a>) -> Self {
+        Self {
+            context: &prepared.context,
+            program: &prepared.program,
+            unions: &prepared.unions,
+            intrinsics: &mut prepared.intrinsics,
+            templates: (&prepared.source_context, &prepared.template_constructors),
+            files: sources.files,
+            sources: sources.sources,
+            witnesses: sources.witnesses,
+            inherited: sources.inherited,
+            provenance: sources.provenance,
+        }
+    }
+
     /// Lend the tables as the frame being lowered reads them.
     pub(super) fn frames(&self) -> FrameScope<'a> {
         FrameScope {
@@ -233,25 +260,23 @@ impl SettledFrames {
             inputs,
             pages,
         );
-        let mut unit = UnitScope {
-            context: &prepared.context,
-            program: &prepared.program,
-            unions: &prepared.unions,
-            intrinsics: &mut prepared.intrinsics,
-            templates: (&prepared.source_context, &prepared.template_constructors),
+        let provenance = prepared.owners.iter().cloned().zip(0..).collect();
+        let sources = UnitSources {
             files: &inputs.files,
             sources: selection.sources,
             witnesses: &witnesses,
             inherited: &inherited,
-            provenance: prepared.owners.iter().map(String::as_str).zip(0..).collect(),
+            provenance: &provenance,
         };
+        let statics = computed_statics(&prepared.context, &prepared.owners)?;
         if self.callables.is_empty() {
-            self.callables = ordinary_callables(&unit, &prepared.owners[..selection.owners], selection.kind)?;
+            self.callables = ordinary_callables(prepared, &prepared.owners[..selection.owners], selection.kind)?;
         }
+        let mut unit = UnitScope::lend(prepared, sources);
         for (position, source) in self.callables.clone() {
             self.declare_checked(&mut unit, FrameAddress::Callable(position), source)?;
         }
-        for (slot, source, originals) in computed_statics(unit.context, &prepared.owners)? {
+        for (slot, source, originals) in statics {
             for binding in originals {
                 self.declare_checked(&mut unit, FrameAddress::ModuleOriginal(binding), source)?;
             }
@@ -259,7 +284,12 @@ impl SettledFrames {
         }
         enqueue_instances(&mut self.requests, &mut prepared.inventories.instances);
         while let Some(request) = self.requests.pending.pop_front() {
-            self.declare_instance(&mut unit, request)?;
+            if prepared.retain_late_layouts(&request)?
+                && let Some(keyed) = &mut self.keyed
+            {
+                keyed.describe_models(&mut prepared.program)?;
+            }
+            self.declare_instance(&mut UnitScope::lend(prepared, sources), request)?;
         }
         let missing = selected_runtime_requirements(
             &prepared.context,
@@ -270,6 +300,7 @@ impl SettledFrames {
         // A runtime provider that the unit doesn't hold yet can still request an instance of an authored template.
         if missing.is_empty() {
             prepared.program.recorded.release_templates()?;
+            prepared.declare_late_models(&inputs.files[prepared.entry], selection.kind)?;
         }
         Ok(missing)
     }
@@ -464,7 +495,7 @@ impl SettledFrames {
 }
 
 /// List the authored callables this unit declares, each with its source, in owner and body order.
-fn ordinary_callables(unit: &UnitScope<'_>, owners: &[String], kind: &str) -> Result<Vec<(usize, usize)>, String> {
+fn ordinary_callables(unit: &PreparedLowering, owners: &[String], kind: &str) -> Result<Vec<(usize, usize)>, String> {
     let positions = unit.program.body_indices.modules()?;
     let emitted = no_emitted_frames();
     Ok(owners
@@ -477,7 +508,7 @@ fn ordinary_callables(unit: &UnitScope<'_>, owners: &[String], kind: &str) -> Re
                 .flatten()
                 .map(move |&body| (body, source))
         })
-        .filter(|&(body, _)| ordinary_body(unit.context, &unit.context.bodies[body], &emitted, kind))
+        .filter(|&(body, _)| ordinary_body(&unit.context, &unit.context.bodies[body], &emitted, kind))
         .collect())
 }
 
