@@ -7,6 +7,7 @@ from bakery_records import (
     Fact, UnitVariant, claim_file, decode_unit_variants, layout_claim, layout_directory, name_key, record_key,
     staging_root, store_failure,
 )
+from bakery_link_inputs import LinkInputs, collect_link_inputs
 from bakery_selection_roots import (
     missing_project_views, native_selection_roots, retire_missing_projects, stale_standalone_selectors,
 )
@@ -47,7 +48,7 @@ pub from bakery_registration import lease_unit, register_root, leased_units
 pub model Collected:
     """
     Unit, root and staging counts, obsolete layout files and their logical bytes removed, the test slots a newer library
-    replaced, and the retained segments' bytes and live bytes before any compaction.
+    replaced, the retained segments' bytes and live bytes before any compaction, and the link inputs collected.
     """
 
     pub kept: int
@@ -65,13 +66,15 @@ pub model Collected:
     pub compacted_frames: int = 0
     pub compacted_segments: int = 0
     pub compacted_segment_bytes: int = 0
+    pub link_inputs: LinkInputs = LinkInputs()
 
 
 pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Result[Collected, str]:
     """
     Reclaim unreachable immutable storage and abandoned unit staging without invalidating readers or producers.
 
-    1. Trace live registrations, leases, installed libraries and saved selections, then expire unreachable units.
+    1. Trace live registrations, leases, installed libraries and saved selections, then expire unreachable units and
+       the link inputs no retained unit reads.
     2. Retire editor views whose owners ended, then reclaim storage without a current record or live lease. When the
        dead frames in retained segments reach half their live frames, rewrite the live frames and collect again.
     3. Clear abandoned staging and report the count retained by expiry.
@@ -106,6 +109,7 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
         tests_superseded=expired.tests_superseded,
         segment_bytes=collected.segment_bytes,
         live_segment_bytes=collected.live_segment_bytes,
+        link_inputs=expired.link_inputs,
     )
     compact_dead_frames(store, collected, result)?
     # 3. Staging is cleared only under its producer's free claim.
@@ -142,6 +146,7 @@ pub model Expired:
     pub records: int = 0
     pub roots: int = 0
     pub tests_superseded: int = 0
+    pub link_inputs: LinkInputs = LinkInputs()
 
 
 model Registrations:
@@ -215,6 +220,9 @@ def expire_unregistered(store: Path, installed: list[Path]) -> Result[tuple[Expi
     stale = stale_standalone_selectors(current, live, expired)?
     remove_expired_records(order, current, expired, stale)?
     remove_expired_layouts(store, facts, expired)?
+    # Link inputs leave while the lock keeps new producers out.
+    producing = running_producer(store, facts, registrations.leased)?
+    link_inputs = collect_link_inputs(store, facts, expired, producing)?
     for project in registrations.orphaned:
         remove_dir_all(project.0).map_err((error) => str(error))?
     # Older stores logged superseded identities. Collection now derives eligibility from reachability.
@@ -223,9 +231,23 @@ def expire_unregistered(store: Path, installed: list[Path]) -> Result[tuple[Expi
         log.unlink().map_err((error) => f"cannot {error.message()}")?
     counts = Expired(
         kept=len(facts) - len(expired), records=len(expired), roots=len(registrations.orphaned),
-        tests_superseded=superseded,
+        tests_superseded=superseded, link_inputs=link_inputs,
     )
     return Ok((counts, units.ownership))
+
+
+def running_producer(store: Path, facts: Borrowed[dict[str, list[Fact]]], leased: list[str]) -> Result[str, str]:
+    """
+    A producer still publishing: one leasing a unit that is not yet a record, or one holding its staging claim. Its
+    link may have written inputs no record names yet.
+    """
+    for identity in leased:
+        if identity not in facts:
+            return Ok(f"a producer is publishing {identity}")
+    for entry in staging_owners(store)?:
+        if claim_is_held(Path(entry.claim))?:
+            return Ok(f"a producer is staging {entry.path.name()}")
+    return Ok("")
 
 def remove_expired_layouts(
     store: Path, facts: Borrowed[dict[str, list[Fact]]], expired: Borrowed[dict[str, bool]],

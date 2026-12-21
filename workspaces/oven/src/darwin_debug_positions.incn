@@ -10,8 +10,11 @@ from pub::incan_platform.error_text import io_result
 from loaf.dwarf_line_program import LineAnchor
 from loaf.files import make_directory, write
 from loaf.macho_debug_object import authored_debug_object
+from loaf.mach64_layout import little_u32
 
 const XCRUN: str = "/usr/bin/xcrun"
+const MACHO_MAGIC: int = 4277009103
+const LINK_INPUTS: str = "/link-inputs/sha256/"
 
 
 class DebugArchive:
@@ -128,6 +131,42 @@ def archive_member(line: str, archives: Path) -> Result[Option[tuple[str, str]],
     if member == "" or Path(member).name() != member or Path(archive).parent().parent() != archives:
         return Err("Darwin debug map member is outside its admitted archive")
     return Ok(Some((archive, member)))
+
+
+pub def debug_map_link_inputs(image: Path) -> Result[list[str], str]:
+    """
+    The content names of the link inputs a Mach-O executable's debug map names, an archive member by its archive.
+    Any other file has no debug map.
+    """
+    if not macho_image(image)?:
+        return Ok([])
+    mut names: list[str] = []
+    for line in debug_tool(["--dump-debug-map", image.0])?.split("\n"):
+        if let Some(name) = mapped_link_input(line):
+            names.append(name)
+    return Ok(names)
+
+
+def macho_image(path: Path) -> Result[bool, str]:
+    """Whether a file starts with the 64-bit Mach-O magic."""
+    file = io_result(path.open("rb"))?
+    match file.read_exact(4):
+        Ok(header) => return Ok(little_u32(header, 0)? == MACHO_MAGIC)
+        Err(_) => return Ok(false)
+
+
+def mapped_link_input(line: str) -> Option[str]:
+    """The content-named object or archive one debug map filename names, under whichever Bakery linked it."""
+    if not line.startswith("  - filename:"):
+        return None
+    parts = line.split(LINK_INPUTS)
+    if len(parts) != 2:
+        return None
+    shard = parts[1][:3]
+    name = parts[1][3:69]
+    if shard != name[:2] + "/" or not (name.endswith(".o") or name.endswith(".a")):
+        return None
+    return Some(name)
 
 
 def debug_tool(arguments: list[str]) -> Result[str, str]:
