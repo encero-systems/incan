@@ -79,6 +79,7 @@ mod helpers;
 mod json_member_requirements;
 mod lowering_facts;
 mod member_bindings;
+mod member_owners;
 mod module_imports;
 mod mut_marker;
 mod native_call_state;
@@ -1130,6 +1131,8 @@ pub struct TypeChecker {
     native_queries: NativeQueryState,
     /// Checked Rust import rows and successful ABI witnesses for this module's publication boundaries.
     rust_public_path_inventory: RefCell<nominal_scope::RustPublicPathInventory>,
+    /// Which type declares each field and enum variant, for the dependencies that a record names.
+    member_owners: RefCell<member_owners::MemberOwners>,
 }
 
 /// Hash-key requirements retained from collection through checked signature publication.
