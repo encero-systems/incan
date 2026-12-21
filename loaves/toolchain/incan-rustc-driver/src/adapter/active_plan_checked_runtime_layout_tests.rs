@@ -21,7 +21,7 @@ mod recipe_omissions;
 use collection_source::COLLECTION_SOURCE;
 use recipe_omissions::RecipeOmission;
 
-/// Select runtime carrier layouts and a compiled facade's forwarding ABI before opening checked bodies.
+/// Select runtime carrier layouts before opening checked bodies.
 #[test]
 fn governed_zip_layouts_are_declared_before_checked_frame_demand() -> Result<(), Box<dyn std::error::Error>> {
     let source = concat!(
@@ -56,9 +56,34 @@ fn governed_zip_layouts_are_declared_before_checked_frame_demand() -> Result<(),
     assert!(checked.owners().any(|name| name.contains("paired")));
     let placed = eager_fixture_plan_for(directory.path(), source, "library", &[], module)?;
     assert_eq!(tables.zip_carriers, placed.zip_carriers);
-    compare_compiled_runtime_frame(directory.path())?;
-    compare_checked_collection_access(directory.path())?;
-    compare_checked_race_recipes(&directory.path().join("race"))?;
+    Ok(())
+}
+
+/// A compiled runtime facade forwards through the ABI its checked frame declared.
+#[test]
+fn compiled_runtime_frames_match_their_declaration() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    compare_compiled_runtime_frame(directory.path())
+}
+
+/// Checked collection declarations match lowering after the executable moves into its lease.
+#[test]
+fn checked_collection_access_matches_its_declaration() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    compare_checked_collection_access(directory.path())
+}
+
+/// A reached race claims its declared recipes in both placements.
+#[test]
+fn checked_race_recipes_match_their_declaration() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    compare_checked_race_recipes(&directory.path().join("race"))
+}
+
+/// A runtime declaration continues from the checked frame that selected it.
+#[test]
+fn runtime_declarations_continue_from_their_checked_frame() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
     compare_runtime_declaration_continuation(directory.path())
 }
 
