@@ -24,6 +24,8 @@ from relink import (
     readmit,
     refresh_compiler_home,
     relink_arguments,
+    relink_timing_lines,
+    relink_timings,
     release_seed_manifest,
     run,
     seed_candidate_toolchain,
@@ -49,6 +51,20 @@ const ENTRY_COMPONENT: int = 2
 const FIXTURE_OVEN_SOURCE: str = """
 {"rule":"incan.project.sources/1","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
 """
+
+
+def test_every_relink_reports_its_phases_and_a_build_only_one_has_no_install() -> Result[None, str]:
+    """Each phase is one `relink timing` line in order; a build-only relink reports no install phase."""
+    installed = relink_timings(2.5, 5.25, 9.5, true)
+    assert relink_timing_lines(installed) == [
+        "relink timing setup: 2.5",
+        "relink timing compilation: 2.75",
+        "relink timing install: 4.25",
+        "relink timing total: 9.5",
+    ], f"{installed}"
+    built = relink_timings(2.5, 5.25, 5.5, false)
+    assert [name for name, _ in built] == ["setup", "compilation", "total"], f"{built}"
+    return Ok(None)
 
 
 def test_relink_keeps_only_an_oven_with_the_same_source_identity() -> Result[None, str]:

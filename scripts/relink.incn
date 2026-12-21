@@ -258,6 +258,8 @@ def run_relink(relink: Relink, bootstrap: Option[tuple[Path, bool]]) -> Result[D
     if compiled.tools.support is not None:
         helper = compiled.tools.support
     if get_or("INCAN_DRIVER_INSTALL", "1") == "0":
+        timings = relink_timings(compiled.prepared, compiled.compiled, started.elapsed().as_secs_f64(), false)
+        report_relink_timing(relink.trace_directory, timings)
         return Ok(built)
     if relink.install:
         decision: OvenSourceDecision = match source:
@@ -281,14 +283,8 @@ def run_relink(relink: Relink, bootstrap: Option[tuple[Path, bool]]) -> Result[D
         )?
         println(f"{relink.profile} driver installed: {driver.0}")
         finish_relink(relink, helper, compiler_home)?
-    ended = started.elapsed().as_secs_f64()
-    report_relink_timing(
-        relink.trace_directory,
-        [
-            ("setup", compiled.prepared), ("compilation", compiled.compiled - compiled.prepared),
-            ("install", ended - compiled.compiled), ("total", ended),
-        ],
-    )
+    timings = relink_timings(compiled.prepared, compiled.compiled, started.elapsed().as_secs_f64(), true)
+    report_relink_timing(relink.trace_directory, timings)
     return Ok(built)
 
 
@@ -1238,10 +1234,10 @@ pub def readmit(builder: str, home: Path, removed: list[str], seed_driver_home: 
 
 def report_relink_timing(trace_directory: str, timings: list[tuple[str, float]]) -> None:
     """
-    Record the relink's phase timings as `relink` records in the tracing channel (`INCAN_ENGINE_TRACE`). For one more
-    release `INCAN_RELINK_TRACE=1` prints them, after one notice naming the replacement. A record that cannot be
-    written is dropped.
+    Print the relink's phase timings, and record them as `relink` records in the tracing channel
+    (`INCAN_ENGINE_TRACE`). A record that cannot be written is dropped.
     """
+    lines = relink_timing_lines(timings)
     mut directory = trace_directory.clone()
     if directory == "":
         directory = get_or("INCAN_ENGINE_TRACE", "")
@@ -1250,22 +1246,36 @@ def report_relink_timing(trace_directory: str, timings: list[tuple[str, float]])
             Err(_) => pass
             Ok(opened) =>
                 mut sink = opened.clone()
-                for name, seconds in timings:
+                for line in lines:
                     record = JsonValue.object(
                         {"schema": JsonValue.string("incan.engine.trace/1"), "kind": JsonValue.string("line"), "producer": JsonValue.string(
                             "relink",
                         ), "operation": JsonValue.string("relink"), "key": JsonValue.string(
-                            f"relink timing {name}: {seconds}",
+                            line,
                         ), "process": JsonValue.int(int(id()))},
                     )
                     match record.to_json():
                         Ok(text) => _ = sink.write(text + "\n")
                         Err(_) => pass
     if get_or("INCAN_RELINK_TRACE", "0") == "1":
-        println(
-            "relink: `INCAN_RELINK_TRACE` is replaced by `INCAN_ENGINE_TRACE`, whose `relink` records carry what it " + "selected; it is read for one more release",
-        )
-        for name, seconds in timings:
-            println(f"relink timing {name}: {seconds}")
+        println("relink: `INCAN_RELINK_TRACE` is no longer needed; every relink prints its phase timings")
+    for line in lines:
+        println(line)
 
+
+pub def relink_timing_lines(timings: list[tuple[str, float]]) -> list[str]:
+    """One `relink timing PHASE: SECONDS` line for each phase, in order."""
+    return [f"relink timing {name}: {seconds}" for name, seconds in timings]
+
+
+pub def relink_timings(prepared: float, compiled: float, ended: float, installed: bool) -> list[tuple[str, float]]:
+    """
+    A relink's phases from when it began: its setup until compiling, compiling the driver and the tools beside it, and
+    installing them when it installs (`installed`), then its total.
+    """
+    mut timings = [("setup", prepared), ("compilation", compiled - prepared)]
+    if installed:
+        timings.append(("install", ended - compiled))
+    timings.append(("total", ended))
+    return timings
 
