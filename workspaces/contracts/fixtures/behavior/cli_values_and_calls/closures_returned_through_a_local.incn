@@ -1,0 +1,53 @@
+# behavior: A function or method returns the closure that a local holds, also after a call of it and on several paths (RFC 154)
+# expect-stdout:
+#   2
+#   2
+#   Hello Ann
+#   2
+#   late
+#   2
+#   ["n", "n"]
+#   3
+#   ["a", "b"]
+
+class Names:
+    pub items: list[str]
+
+    pub def counted(self, more: list[str]) -> Callable[() -> int]:
+        run = () => len(more)
+        return run
+
+
+def counter(names: list[str]) -> Callable[() -> int]:
+    run = () => len(names)
+    println(run())
+    return run
+
+
+def greeter(name: str) -> Callable[(str) -> str]:
+    greet: Callable[(str) -> str] = (greeting) => f"{greeting} {name}"
+    return greet
+
+
+def either(names: list[str], early: bool) -> Callable[() -> int]:
+    run = () => len(names)
+    if early:
+        return run
+    println("late")
+    return run
+
+
+def repeated(name: str) -> Callable[(int) -> list[str]]:
+    run: Callable[(int) -> list[str]] = (count) => [name for _ in range(count)]
+    return run
+
+
+def main() -> None:
+    names = ["a", "b"]
+    println(counter(names)())
+    println(greeter("Ann")("Hello"))
+    println(either(names, true)())
+    println(either(names, false)())
+    println(repeated("n")(2))
+    println(Names(items=names).counted(["c", "d", "e"])())
+    println(names)
