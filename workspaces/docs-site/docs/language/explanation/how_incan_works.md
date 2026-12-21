@@ -1,6 +1,6 @@
 # How Incan works
 
-Incan source compiles to native machine code through the pinned Rust compiler. Dev.8 does not generate a Rust project as its normal compilation path.
+Incan source compiles to native machine code through the pinned Rust compiler. The 0.6 toolchain does not generate a Rust project as its normal compilation path.
 
 ## Pipeline
 

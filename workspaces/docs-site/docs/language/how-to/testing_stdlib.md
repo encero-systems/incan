@@ -135,8 +135,8 @@ Test markers control how `incan test` discovers and runs tests:
 | `@skipif(condition, reason?)`       | Skips the test when a collection-time condition is true.               |
 | `@xfail(reason?)`                   | Marks the test as expected to fail (XPASS if it passes).               |
 | `@xfailif(condition, reason?)`      | Marks the test expected-fail when a collection-time condition is true. |
-| `@slow`                             | Marks a slow test; dev.8 exposes no slow-test selection flag.          |
-| `@mark(name)`                       | Adds marker metadata; dev.8 exposes no marker-selection flag.         |
+| `@slow`                             | Marks a slow test. Include it with `incan test --slow`.          |
+| `@mark(name)`                       | Adds a marker. Select it with `incan test -m NAME`.         |
 | `@timeout(duration)`                | Overrides the timeout for the generated test batch.                    |
 | `@fixture`                          | Declares a test fixture (see below).                                   |
 | `@parametrize(argnames, argvalues)` | Runs the test once per parameter set.                                  |
@@ -374,7 +374,7 @@ def test_double(x: int, expected: int) -> None:
 
 ## Timeouts and worker termination
 
-The `@timeout("duration")` marker records a test timeout. Dev.8 exposes no CLI timeout override. Fixtures do not have their own timeout configuration.
+The `@timeout("duration")` marker records a test timeout. Set a run-wide default with `incan test --timeout DURATION`. A test's `@timeout` takes precedence. Fixtures have no separate timeout. See [runner options](../../tooling/reference/cli_reference.md#oven-test).
 
 For async fixtures, teardown after ordinary failures requires the worker to remain alive. External interruption or process termination can bypass remaining teardown. Keep teardown idempotent and prefer narrow fixture scopes for resources that must be released promptly.
 

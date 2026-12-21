@@ -3,7 +3,7 @@
 Incan's language and API contracts include async/await through a Tokio-backed runtime path. This guide covers that `std.async` source surface.
 
 !!! info "Runtime requirements"
-    Complete programs require the compiled async standard package for the selected dev.8 profile. Sections labeled with a compiler limitation illustrate the API rather than a runnable program.
+    Complete programs require the installed async standard package for the selected profile. Sections labeled with a compiler limitation illustrate the API rather than a runnable program.
 
 !!! important "Async syntax is always available"
     `async def`, `await`, and `race for <name>:` need no import. Import `std.async` only for library APIs such as `sleep`, `spawn`, channels, and locks.
@@ -705,7 +705,7 @@ match await race_timeout(2.0, slow_operation()):
 
 `race_timeout()` has the same cancellation contract as `timeout()`: if the deadline wins, the supplied future is cancelled. Use it only when the timed-out future may be safely abandoned. For spawned work that must continue, use `timeout_join()` instead.
 
-Future `race` syntax is planned as first-completion-wins composition. Losing race arms are cancelled, so loser arms must not contain side effects that are required for correctness after their final suspension point. Put required cleanup in cancellation-safe resources, or spawn durable work before the race and use a handle-preserving wait such as `timeout_join()` when you still need the result.
+[`race for`](../reference/stdlib/async.md) selects the first completed arm. Losing race arms are cancelled, so loser arms must not contain side effects that are required for correctness after their final suspension point. Put required cleanup in cancellation-safe resources, or spawn durable work before the race and use a handle-preserving wait such as `timeout_join()` when you still need the result.
 
 ## Runtime Integration
 

@@ -57,8 +57,6 @@ module tests:
 
 Run it:
 
-The tested dev.8 installation refuses this inline example with an unsupported collected-test-body error. The conventional test-file example below runs successfully; the inline form here illustrates the source contract and is not a verified native workflow.
-
 ```bash
 incan test src/math.incn
 ```
@@ -144,7 +142,7 @@ That's the end of the Incan Book (Basics)! You now know the core language. Here 
 - [Build a typed data processor](../typed_data_processor.md) — Test a typed transformation and produce a JSON report
 - [Build and consume an Incan library](../../../tooling/tutorials/build_and_consume_library.md) — Export a public API and import it through `pub::`
 - [Build an asynchronous worker pipeline](../async_worker_pipeline.md) — Spawn tasks, preserve join failures, and apply a deadline
-- [Build a Rust crate boundary](../add_a_rust_crate.md) — Declare, lock, explicitly bake, and run a versioned dependency
+- [Build a Rust crate boundary](../add_a_rust_crate.md) — Declare, lock, and build with a versioned dependency
 - [Standard library reference: `std.testing`](../../reference/stdlib/testing.md) — Full testing API: fixtures, parametrize, skip, xfail
 
 <section class="inc-learning-panel inc-learning-panel--complete inc-incus-slot" data-label="Complete" data-incus-category="success" markdown="1">

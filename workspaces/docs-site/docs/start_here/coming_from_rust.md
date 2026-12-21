@@ -18,11 +18,11 @@ This route is for Rust-first evaluators deciding whether Incan offers a useful h
 
 ## Add a scoped crate boundary
 
-[Add a Rust crate](../language/tutorials/add_a_rust_crate.md) locks `regex`, explicitly bakes a project extension, and runs the program through the normal Incan path. That proves the supported boundary without promising that every Rust crate API maps naturally into Incan.
+[Add a Rust crate](../language/tutorials/add_a_rust_crate.md) locks `regex`, builds the project with the installed registry closure, and runs the program.
 
 ## Install once
 
-Follow [Getting Started](../tooling/tutorials/getting_started.md) for the current stable release channel, installer choices, and canonical first-project commands. Development tutorials declare their required compiler range separately.
+Follow [Getting Started](../tooling/tutorials/getting_started.md) to install the development toolchain and create your first project.
 
 ## What transfers
 

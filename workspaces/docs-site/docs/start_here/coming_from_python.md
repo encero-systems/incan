@@ -18,11 +18,11 @@ This route is for Python developers evaluating Incan for application code, servi
 
 ## Build an application-shaped project
 
-The [typed data processor](../language/tutorials/typed_data_processor.md) and [typed API](../language/tutorials/build_your_first_api.md) carry familiar model, JSON, file, and service shapes into native 0.5 projects. Their standard-library closures are part of the toolchain's full Loaf, so both tutorials finish with runtime evidence rather than source inspection alone.
+The [typed data processor](../language/tutorials/typed_data_processor.md) and [typed API](../language/tutorials/build_your_first_api.md) carry familiar model, JSON, file, and service shapes into native projects. Both tutorials run with the compiled standard packages from the installed toolchain.
 
 ## Install once
 
-Follow [Getting Started](../tooling/tutorials/getting_started.md) for the current installer choices and canonical `new` → `run` → `test` → `build` loop. If you use Python tooling every day, the `pipx` option keeps the `incan` command isolated from project environments; it does not make Incan a Python package runtime.
+Follow [Getting Started](../tooling/tutorials/getting_started.md) to install the development toolchain and create, run, test, and build a project.
 
 ## What transfers
 

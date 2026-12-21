@@ -11,7 +11,7 @@ Use Incan when the thing you are building is primarily:
 - a native executable whose behavior should be tested, built, and deployed as a program;
 - orchestration that must make side effects and failure boundaries explicit.
 
-A command-line application, explicit workflow step, checked library boundary, or service controller is Incan-shaped. The 0.5 release envelope executes those paths through its full-standard-library Loaf and explicit project extensions. Rust interop remains deliberately scoped: an explicit bake can prepare a supported locked crate closure, but Incan does not promise that every Rust API will map cleanly.
+A command-line application, explicit workflow step, checked library boundary, or service controller is Incan-shaped. Standard packages are Loaves. For Rust interop, `oven lock` resolves declared Rust dependencies from the installed registry closure, and `oven build` uses that resolution.
 
 ## Choose IncQL-shaped work
 

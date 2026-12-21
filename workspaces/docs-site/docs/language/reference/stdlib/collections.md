@@ -36,7 +36,7 @@ Keys must implement the `OrdinalKey` trait. `OrdinalKey` provides deterministic 
 | API | Returns | Description |
 | --- | --- | --- |
 | `OrdinalMap.from_keys(keys: list[K])` | `Result[OrdinalMap[K], OrdinalMapError]` | Construct a map where each key's ordinal is its zero-based position in `keys`. Rejects duplicate keys. |
-| `OrdinalMap.from_pairs(entries: list[tuple[K, int]])` | `Result[OrdinalMap[K], OrdinalMapError]` | Construct a map from explicit ordinals. Rejects duplicate keys, negative ordinals, and duplicate ordinals. |
+| `OrdinalMap.from_pairs(pairs: list[tuple[K, int]])` | `Result[OrdinalMap[K], OrdinalMapError]` | Construct a map from explicit ordinals. Rejects duplicate keys, negative ordinals, and duplicate ordinals. |
 | `map.get(key)` | `Option[int]` | Exact safe lookup; returns `None` when the key is absent. |
 | `map.require(key)` | `Result[int, OrdinalMapError]` | Exact safe lookup; returns an error when the key is absent. |
 | `map[key]` | `int` | Exact lookup. Raises `KeyError` when the key is absent. |
@@ -164,7 +164,7 @@ Common decoding error kinds:
 | API | Returns | Description |
 | --- | --- | --- |
 | `Counter[T]()` | `Counter[T]` | Construct an empty counter. |
-| `Counter.from_iter(values: list[T])` | `Counter[T]` | Count values from an iterable collection. |
+| `Counter.from_iter(items: list[T])` | `Counter[T]` | Count values from an iterable collection. |
 | `counter.get(value)` | `int` | Count for one value, or zero when absent. |
 | `counter.set(value, count: int)` | `None` | Set the count for one value. |
 | `counter.update(values: list[T])` | `None` | Add one count for each value. |
@@ -256,7 +256,7 @@ Model and class field overlays use compiler-generated `__field_value__(name: str
 | `PriorityQueue[T]()` | `PriorityQueue[T]` | Construct an empty priority queue. |
 | `PriorityQueue.with_order(order)` | `PriorityQueue[T]` | Construct an empty queue with an explicit ordering policy. |
 | `PriorityQueue.max_first()` | `PriorityQueue[T]` | Construct an empty max-first queue. |
-| `PriorityQueue.from_iter(values, order)` | `PriorityQueue[T]` | Construct a queue from values and an ordering policy. |
+| `PriorityQueue.from_iter(items: list[T], order: PriorityOrder = PriorityOrder.MinFirst)` | `PriorityQueue[T]` | Construct a queue from values and an ordering policy. |
 | `queue.push(value)` | `None` | Add a value. |
 | `queue.peek()` | `Option[T]` | Read the next value without removing it. |
 | `queue.pop()` | `T` | Remove and return the next value. Empty queues fail through builtin list indexing behavior. |
