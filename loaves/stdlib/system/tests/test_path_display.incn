@@ -1,0 +1,12 @@
+"""How a filesystem path displays."""
+
+from std.fs import Path
+
+
+def test_a_path_displays_as_its_text() -> None:
+    """An f-string, `str()` and a companion path built from them use the path's text."""
+    path = Path("a/b.admitted")
+    assert f"{path}" == "a/b.admitted"
+    assert str(path) == "a/b.admitted"
+    assert Path(f"{path}.placement") == Path("a/b.admitted.placement")
+    assert f"{path:?}" == "Path(\"a/b.admitted\")"
