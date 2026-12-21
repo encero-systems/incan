@@ -117,6 +117,20 @@ const WHOLE_LIST_LITERAL: &str = concat!(
     "    return 0\n",
 );
 
+/// A list literal copies a whole list that a local holds after reading it from a list element.
+const ELEMENT_LIST_LITERAL: &str = concat!(
+    "def check(rows: list[list[str]]) -> int:\n",
+    "    return len(rows)\n\n",
+    "def pairs(rows: list[list[str]]) -> int:\n",
+    "    first = rows[0]\n",
+    "    count = check([first])\n",
+    "    assert len(first) == 1\n",
+    "    return count\n\n",
+    "def main() -> int:\n",
+    "    assert pairs([[\"a\"]]) == 1\n",
+    "    return 0\n",
+);
+
 /// Reads of a guarded static's fields copy each field through the copier its declaration selected: a plain field by
 /// value, and a text, list or model field by its declared clone.
 const GUARDED_FIELD_COPIES: &str = concat!(
@@ -386,6 +400,12 @@ fn checked_list_literals_copy_their_whole_collections() -> Result<(), Box<dyn st
 #[test]
 fn checked_guarded_field_copies_use_their_declared_copiers() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(GUARDED_FIELD_COPIES, "guarded-field-copies")
+}
+
+/// A list literal copies a whole list read from a list element.
+#[test]
+fn checked_list_literals_copy_element_lists() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(ELEMENT_LIST_LITERAL, "element-list-literal")
 }
 
 /// A comprehension reads a dictionary by the text keys it iterates.

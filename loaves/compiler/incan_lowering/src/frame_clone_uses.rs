@@ -162,16 +162,21 @@ fn retain_owned_clone(
         return None;
     }
     let local = read.place.local_id()?.index();
-    if read.place.projection.is_empty()
-        && (!can_own_nominal(body, local)
-            || kind == OwnedCloneKind::Value && boundary != CopyBoundary::ListElement && whole_collection(body, local))
-    {
+    if read.place.projection.is_empty() && !can_own_nominal(body, local) {
         return None;
     }
     let projection = match read.place.projection.as_slice() {
         [PlaceElem::Deref, referent @ ..] => referent,
         projection => projection,
     };
+    // A whole collection, held or lent, is copied by its boundary's own operand; only a list element retains it.
+    if projection.is_empty()
+        && kind == OwnedCloneKind::Value
+        && boundary != CopyBoundary::ListElement
+        && whole_collection(body, local)
+    {
+        return None;
+    }
     let (prefix, tuple_slot) = match projection.split_last() {
         Some((
             PlaceElem::Field {
@@ -269,13 +274,18 @@ fn can_own_payload(body: &Body, slot: usize) -> bool {
         })
 }
 
-/// A checked list, dictionary, or set local, whose copy is a native collection copy rather than a nominal Clone.
+/// A checked list, dictionary, or set local, or a reference to one, whose copy is a native collection copy rather than
+/// a nominal Clone.
 fn whole_collection(body: &Body, slot: usize) -> bool {
     use incan_lang::lang::types::collections::CollectionTypeId;
     body.locals.get(slot).is_some_and(|local| {
+        let held = match &local.ty {
+            IncanType::Ref(referent) | IncanType::RefMut(referent) => referent.as_ref(),
+            held => held,
+        };
         [CollectionTypeId::List, CollectionTypeId::Dict, CollectionTypeId::Set]
             .into_iter()
-            .any(|collection| local.ty.collection_arguments(collection).is_some())
+            .any(|collection| held.collection_arguments(collection).is_some())
     })
 }
 
