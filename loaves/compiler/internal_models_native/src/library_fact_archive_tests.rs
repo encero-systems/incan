@@ -54,11 +54,11 @@ fn directory_profiles_keep_their_own_schema_roster() -> Result<(), String> {
         let signatures = [(&b"decl"[..], 0)].into();
         let mut bytes = encode_directory(kinds, ranges, Vec::new(), signatures, &[], profile)?;
         bytes[..version.len()].copy_from_slice(version);
-        let directory = decode_directory(&bytes, 2, Path::new("test.incnrecords"))?;
+        let directory = decode_directory(&bytes, 2, Path::new("test.incnrecords"), None)?;
         assert_eq!(directory.entries.len(), 2);
         assert!(directory.documentation.is_empty());
         bytes[version.len() - 1] = 4;
-        assert!(decode_directory(&bytes, 2, Path::new("test.incnrecords")).is_err());
+        assert!(decode_directory(&bytes, 2, Path::new("test.incnrecords"), None).is_err());
         Ok(())
     };
     for (header, profile) in profiles {
@@ -123,6 +123,7 @@ fn documentation_slots_follow_the_admitted_directory() -> Result<(), String> {
         &bytes[start..end],
         start.try_into().map_err(|_| "bad index offset")?,
         Path::new("test.incnrecords"),
+        None,
     )?;
     let digest = |anchor: &[u8]| <[u8; 32]>::from(Sha256::digest(anchor));
     let slot = directory
