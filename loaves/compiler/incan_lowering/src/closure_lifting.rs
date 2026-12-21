@@ -549,7 +549,7 @@ fn capture_operand(
             let carrier = view.carrier().clone();
             return Ok((view.emit(builder, source, span), carrier));
         }
-        if let Some(expected) = crate::frame_capture_inputs::capture_loan(&ty, read.fact)? {
+        if let Some(expected) = crate::capture_storage::capture_loan(&ty, read.fact)? {
             let access = if read.fact == OwnershipFact::MutBorrow {
                 IncanInputAccess::Exclusive
             } else {
@@ -585,7 +585,7 @@ fn captured_value_carrier(builder: &Builder, capture: &SourceOperand, binding: L
         .get(table_position(source))
         .ok_or("invalid Body IR capture source")?
         .ty;
-    crate::frame_capture_inputs::value_capture_carrier(
+    crate::capture_storage::value_capture_carrier(
         storage,
         &checked.ty,
         builder.reference_values.contains(&source),
@@ -792,7 +792,6 @@ pub fn lifted_frame<'a>(
         loops: Vec::new(),
         loop_owners: Vec::new(),
         text_positions: Vec::new(),
-        checked_text_loops: None,
         in_unsafe_region: builder.in_unsafe_region,
         externals: Vec::new(),
         owned: Vec::new(),
@@ -1127,7 +1126,11 @@ pub fn lower_later_clause(
 
 /// Identify a generated step by its checked position within the enclosing native frame.
 fn generator_step_name(builder: &Builder) -> String {
-    crate::frame_generator_expressions::step_name(&builder.name, &builder.helper_site_suffix())
+    format!(
+        "__incan_generator_step_{}{}",
+        builder.name,
+        builder.helper_site_suffix()
+    )
 }
 
 /// Snapshot a list, set or zip source per item, or move a generator the step built.

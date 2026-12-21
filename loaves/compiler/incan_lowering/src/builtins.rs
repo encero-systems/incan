@@ -67,11 +67,6 @@ impl ScalarBuiltin {
             .map(Self)
     }
 
-    /// Reopen the same native contract from its retained runtime effect.
-    pub(crate) fn for_path(path: &str) -> Option<Self> {
-        SCALAR_BUILTINS.iter().find(|row| row.3 == path).map(Self)
-    }
-
     /// Lend the linkage name selected by this checked operation.
     pub(crate) fn path(&self) -> &'static str {
         self.0.3

@@ -1,11 +1,11 @@
 //! Select native storage for a checked frame's source parameters and locals.
 
+use crate::frame_storage_inputs::FrameStorage;
 use incan_mir_plan_native::{EnumDeclaration, Parameter, PlanType};
 use incan_semantics_core::body_ir::{
     Block, Body, BodyIrModule, CallableParam, EnumDeclaration as SourceEnumDeclaration, LocalDecl, NominalDeclaration,
 };
 use incan_semantics_core::{HirSourceSpan, IncanInputAccess};
-use internal_models_native::namespace_nominal_records::FrameStorageFacts;
 
 use crate::async_::future_type;
 use crate::call_arguments::{lacks_exclusive_parameter, stored_parameter_type_for_frame};
@@ -28,14 +28,13 @@ pub(super) fn frame_local_storage<T>(
     file: &str,
     intrinsics: &[EnumDeclaration],
     generator: bool,
-    storage: &FrameStorageFacts,
+    storage: &FrameStorage,
     mut finish: impl FnMut(PlanType, &HirSourceSpan) -> T,
 ) -> Result<Vec<T>, String> {
-    let FrameStorageFacts {
+    let FrameStorage {
         polls: iterators,
         taking,
         pairs,
-        ..
     } = storage;
     let mut locals = Vec::with_capacity(body.locals.len() + 1);
     locals.push(finish(return_type.clone(), &body.span));

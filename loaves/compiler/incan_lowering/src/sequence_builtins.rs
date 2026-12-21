@@ -1,16 +1,14 @@
 //! Lower sequence builtins: sorting, repetition, concatenation, truth, powers, and text splitting and joining.
 
 use incan_lang::lang::derives::DeriveId;
-use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_mir_plan_native::{
     BinaryOp, Constant, ExternalFunction, ListLeaf, Operand, Place, PlanType, RvalueKind, SourceSpan,
     assign as plan_assign, tuple_element_type,
 };
+use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
-    ArgumentElement, Body, BuiltinFnId, Callee, Constant as SourceConstant, HelperOp, Operand as SourceOperand,
-    Place as SourcePlace,
+    ArgumentElement, BuiltinFnId, Constant as SourceConstant, Operand as SourceOperand, Place as SourcePlace,
 };
-use incan_semantics_core::{IncanInputAccess, IncanPrimitiveType, IncanType};
 
 use crate::arithmetic_abi::ArithmeticCall;
 use crate::builtin_calls::{coerce_numeric_operand, validate_exact_float};
@@ -547,63 +545,12 @@ pub(crate) enum TextJoinInput {
 }
 
 impl TextJoinInput {
-    /// Determine the linkage from the checked string list. Only a whole local can lend the native slice.
-    pub(crate) fn for_checked_call(
-        body: &Body,
-        callee: &Callee,
-        arguments: &[ArgumentElement],
-        generator: impl FnOnce() -> bool,
-    ) -> Option<Self> {
-        let (Callee::Helper(HelperOp::StrJoin), [separator, values]) = (callee, arguments) else {
-            return None;
-        };
-        separator.as_one()?;
-        let SourceOperand::Place(read) = values.as_one()? else {
-            return None;
-        };
-        if !read.place.projection.is_empty() {
-            return Some(Self::List);
-        }
-        let local = read.place.local_id().map(|local| local.index());
-        let storage = match read.place.global() {
-            Some(global) => &global.ty,
-            None => &body.locals.get(local?)?.ty,
-        };
-        if storage.collection_arguments(CollectionTypeId::List)? != [IncanType::Primitive(IncanPrimitiveType::Str)] {
-            return None;
-        }
-        let Some(parameter) = body
-            .params
-            .iter()
-            .find(|parameter| Some(parameter.local.index()) == local)
-        else {
-            return Some(Self::List);
-        };
-        let native = crate::call_arguments::stored_parameter_type_for_frame(
-            body,
-            parameter,
-            PlanType::List(ListLeaf::Str, 1),
-            generator(),
-        )
-        .ok()?;
-        match native {
-            PlanType::SliceRef(_) => Some(Self::Slice),
-            PlanType::List(..) | PlanType::ListRef(..) | PlanType::ListMutRef(..) => Some(Self::List),
-            _ => None,
-        }
-    }
-
     /// Select the canonical runtime path matching the executable's representation.
     pub(crate) fn path(self) -> &'static str {
         match self {
             Self::Slice => "incan_std_primitives::strings::str_join",
             Self::List => "incan_native_runtime::join_text",
         }
-    }
-
-    /// Recover the same concrete contract from an ordered checked runtime row.
-    pub(crate) fn for_path(path: &str) -> Option<Self> {
-        [Self::Slice, Self::List].into_iter().find(|input| input.path() == path)
     }
 
     /// Declare the exact vector or instantiated slice call at the checked join site.

@@ -154,17 +154,6 @@ fn lower_signature_type_display(
     Ok(())
 }
 
-/// Resolve the exact checked model owner, using the declaration's effective type bindings before code generation.
-pub(crate) fn type_metadata_owner(
-    constructors: &ConstructorIndex,
-    nominals: &[NominalDeclaration],
-    target: &TypeMetadataTarget,
-    (names, arguments): (&[String], &[IncanType]),
-) -> Result<i64, String> {
-    let closed = substitute(&target.receiver_type, names, arguments)?;
-    resolved_metadata_owner(constructors, nominals, target, &closed)
-}
-
 /// Resolve the checked generated method's owner after the caller has substituted its bindings.
 fn resolved_metadata_owner(
     constructors: &ConstructorIndex,

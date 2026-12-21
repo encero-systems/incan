@@ -15,9 +15,9 @@ use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::{CompilerNodeId, IncanType};
 
 use super::{
-    Finishing, GeneratedRoot, LibraryDeclarationInputs, LibraryDeclarations, PendingDeclarations, PreparedLowering,
-    UnitContinuation, prepared_lowering, refresh_runtime_inventory, selected_runtime_modules,
-    validate_conversion_placement, validate_program_entry_selection,
+    Finishing, GeneratedRoot, LibraryDeclarationInputs, LibraryDeclarations, PreparedLowering, UnitContinuation,
+    prepared_lowering, refresh_runtime_inventory, selected_runtime_modules, validate_conversion_placement,
+    validate_program_entry_selection,
 };
 use crate::async_::{AsyncEvaluator, BoxedFutureDeclaration, declare_async_entry};
 use crate::computed_statics::{ModuleInitializer, static_owner};
@@ -30,10 +30,7 @@ use crate::generators::{GeneratorConstructor, declare_generator_constructor};
 use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
 use crate::program_entries::{PlanEntries, TestEntryAbi, async_entry_name, async_export_name, no_emitted_frames};
-use crate::runtime_calls::{
-    DeclaredRuntimeUse, RuntimeRedirects, ordinary_runtime_requirements, ordinary_runtime_uses,
-    selected_runtime_requirements,
-};
+use crate::runtime_calls::{RuntimeRedirects, selected_runtime_requirements};
 use crate::runtime_frames::RuntimeAdapter;
 use crate::runtime_layouts::runtime_zip_carriers;
 use crate::static_link_exports::{ScalarAccessor, declare_static_accessors};
@@ -95,45 +92,11 @@ pub struct OrdinaryFrameSignature<'a> {
     /// Generated callback operation, selected before either containing or injected executable is lowered.
     pub injected_call: Option<&'a Callee>,
     /// Checked native declarations selected by this owner before its executable opens.
-    pub native_effects: NativeFrameEffects<'a>,
+    pub native_effects: &'a [Callee],
     /// Named Rust constant paths retained for this callable's native body.
     pub rust_items: &'a [String],
     /// Generated callee rustc boxes directly under the constructor ABI.
     pub future_callee: Option<&'a Callee>,
-}
-
-/// Ordered effects of the callable's declaration.
-#[derive(Clone, Copy, Default)]
-pub struct NativeFrameEffects<'a> {
-    pub(crate) legacy: &'a [Callee],
-    pub(crate) operations: Option<&'a incan_mir_plan_native::operation_recipe::FrameOperationTable>,
-}
-
-impl<'a> NativeFrameEffects<'a> {
-    /// Lend the exact declaration sequence without rebuilding or allocating a target list.
-    pub fn iter(self) -> impl Iterator<Item = &'a Callee> {
-        let mut legacy = self.legacy.iter();
-        let mut positioned = self
-            .operations
-            .into_iter()
-            .flat_map(|table| table.declaration_effects())
-            .peekable();
-        (0..).map_while(move |position| {
-            if positioned.peek().is_some_and(|(next, _)| *next == position) {
-                positioned.next().map(|(_, callee)| callee)
-            } else {
-                legacy.next()
-            }
-        })
-    }
-
-    /// Keep a compiler-issued effect list whose owning declaration has no checked operation table.
-    pub(crate) fn independent(legacy: &'a [Callee]) -> Self {
-        Self {
-            legacy,
-            operations: None,
-        }
-    }
 }
 
 /// The native layout and linkage tables settled by ordinary declaration preparation.
@@ -177,19 +140,11 @@ pub enum CheckedDeclarationAttempt {
 pub struct CheckedDeclarationContinuation {
     state: UnitContinuation,
     options: SourceInputs,
-    pending: PendingDeclarations,
-    runtime_uses: RuntimeUsePrefix,
+    roots: Vec<GeneratedRoot>,
     frames: SettledFrames,
     entry: usize,
     original_owners: usize,
     kind: String,
-}
-
-/// Already visited ordinary owners and runtime uses across successive declaration generations.
-#[derive(Default)]
-struct RuntimeUsePrefix {
-    owners: usize,
-    uses: Vec<DeclaredRuntimeUse>,
 }
 
 /// Move only declaration and worklist state into the existing runtime continuation owner.
@@ -228,8 +183,7 @@ impl CheckedDeclarationContinuation {
         let Self {
             mut state,
             mut options,
-            mut pending,
-            runtime_uses,
+            mut roots,
             frames,
             entry,
             original_owners,
@@ -249,7 +203,7 @@ impl CheckedDeclarationContinuation {
             &kind,
             inputs.package_versions,
             inputs.dependency_diagnostics,
-            Some(&mut pending),
+            Some(&mut roots),
         )?;
         options.files = state.files;
         options.dependency_diagnostics = Arc::clone(inputs.dependency_diagnostics);
@@ -272,8 +226,7 @@ impl CheckedDeclarationContinuation {
             prepared,
             options,
             Cow::Owned(state.sources),
-            pending,
-            runtime_uses,
+            roots,
             frames,
             original_owners,
             &kind,
@@ -610,30 +563,21 @@ impl PreparedOrdinaryFrames {
         }
         let mut selected = inputs.unit(entry, kind);
         selected.sources = sources.as_ref();
-        let mut pending = PendingDeclarations::default();
-        let prepared = prepared_lowering(modules, &selected, false, Some(&mut pending))?;
+        let mut roots = Vec::new();
+        let prepared = prepared_lowering(modules, &selected, false, Some(&mut roots))?;
         let owner_count = prepared.owners.len();
         let witnesses = std::mem::take(&mut inputs.scalar_bodies).into_iter().collect();
         let frames = SettledFrames::beside(stores, witnesses)?;
-        Self::settle(
-            prepared,
-            inputs,
-            sources,
-            pending,
-            RuntimeUsePrefix::default(),
-            frames,
-            owner_count,
-            kind,
-        )
+        Self::settle(prepared, inputs, sources, roots, frames, owner_count, kind)
     }
 
-    /// Reuse the settled ordinary prefix while a new runtime generation contributes its own declaration uses.
+    /// Settle every frame, then declare the roster, or suspend for the runtime providers its products call. A resumed
+    /// unit keeps the frames it already settled.
     fn settle(
         mut prepared: PreparedLowering,
         mut inputs: SourceInputs,
         sources: Cow<'_, [String]>,
-        pending: PendingDeclarations,
-        mut runtime_uses: RuntimeUsePrefix,
+        roots: Vec<GeneratedRoot>,
         mut frames: SettledFrames,
         original_owners: usize,
         kind: &str,
@@ -646,23 +590,6 @@ impl PreparedOrdinaryFrames {
             &[],
         )?;
         if requirements.is_empty() {
-            let start = runtime_uses.owners;
-            if start < prepared.owners.len() {
-                runtime_uses.uses.extend(ordinary_runtime_uses(
-                    &prepared.context,
-                    &prepared.program,
-                    &prepared.owners[start..],
-                    &sources[start..],
-                    &inputs.files[start..],
-                    &no_emitted_frames(),
-                    kind,
-                )?);
-                runtime_uses.owners = prepared.owners.len();
-            }
-            requirements = ordinary_runtime_requirements(&prepared.context, &prepared.program, &runtime_uses.uses)?;
-        }
-        if requirements.is_empty() {
-            // The checked uses name most providers before any frame lowers. The products name whatever is left.
             let selection = UnitSelection {
                 sources: &sources,
                 owners: original_owners,
@@ -672,7 +599,7 @@ impl PreparedOrdinaryFrames {
         }
         if requirements.is_empty() {
             frames.keep_headers();
-            let ready = Self::declare_prepared(prepared, inputs, &sources, pending, frames, kind)?;
+            let ready = Self::declare_prepared(prepared, inputs, &sources, roots, frames, kind)?;
             return Ok(CheckedDeclarationAttempt::Ready(Box::new(ready)));
         }
         let entry = prepared.entry;
@@ -681,8 +608,7 @@ impl PreparedOrdinaryFrames {
             Box::new(CheckedDeclarationContinuation {
                 state,
                 options: inputs,
-                pending,
-                runtime_uses,
+                roots,
                 frames,
                 entry,
                 original_owners,
@@ -697,7 +623,7 @@ impl PreparedOrdinaryFrames {
         prepared: PreparedLowering,
         mut inputs: SourceInputs,
         sources: &[String],
-        pending: PendingDeclarations,
+        roots: Vec<GeneratedRoot>,
         frames: SettledFrames,
         kind: &str,
     ) -> Result<(Self, OrdinaryDeclarationTables), LoweringError> {
@@ -746,7 +672,7 @@ impl PreparedOrdinaryFrames {
             &inputs,
             sources,
             &mut inventories.external_declarations(),
-            pending.roots,
+            roots,
         )?;
         crate::callable_methods::declare_boxed_adopter_bridges(
             &prepared.program,

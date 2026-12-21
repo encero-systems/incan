@@ -440,8 +440,7 @@ pub fn lower_runtime_helper(
         _ => {}
     }
     if let Some(selected) = CheckedTextHelper::for_operation(helper) {
-        if let Some(operator) =
-            internal_models_native::namespace_nominal_records::CheckedComparison::from_text_helper(helper)
+        if let Some(operator) = CheckedTextHelper::compared_operator(helper)
             && let [ArgumentElement::One(left), ArgumentElement::One(right)] = arguments
             && let Some(value) = crate::operators::compare_static_place(builder, operator, left, right, span)?
         {

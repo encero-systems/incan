@@ -48,7 +48,6 @@ use crate::unions::lower_union_declaration;
 
 #[path = "carrier_payloads.rs"]
 mod payloads;
-pub(crate) use payloads::carrier_payload_clone_declaration;
 use payloads::emit_borrowed_native_value;
 pub use payloads::{carrier_payload_value, clone_tuple_operand};
 
@@ -976,7 +975,7 @@ pub fn none_operand(builder: &mut Builder, ty: &PlanType, span: &SourceSpan) -> 
 /// Render a retained standard carrier through legacy Debug formatting, without moving the source.
 pub fn format_carrier(builder: &mut Builder, source: Place, span: &SourceSpan) -> Result<Place, String> {
     let (owner, declaration) = carrier_layout(builder, &place_type(&builder.locals, &source))?;
-    let display = crate::frame_format_uses::carrier_display_declaration(owner, &declaration.name, span);
+    let display = crate::carrier_declarations::carrier_display_declaration(owner, &declaration.name, span);
     emit_borrowed_native_value(builder, source, display, span)
 }
 
@@ -1165,7 +1164,7 @@ fn unwrap_failure(
     destination: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let declaration = crate::frame_carrier_methods::unwrap_failure_declaration(name, type_arguments, span);
+    let declaration = crate::carrier_declarations::unwrap_failure_declaration(name, type_arguments, span);
     builder
         .claim_declared(declaration, span)?
         .emit_unowned(builder, arguments, destination, span)

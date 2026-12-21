@@ -1,7 +1,4 @@
-//! The copy a guarded field copier takes of one field of a model static, selected once when the copier is declared.
-//!
-//! Declaration preparation keeps the selection in the copier's header and lends the header to the owning frame, and
-//! executable lowering builds the copier's body from that header, so the copy and the native call it makes exist once.
+//! The copy a guarded field copier takes of one field of a model static.
 
 use incan_lang::lang::derives::DeriveId;
 use incan_mir_plan_native::{CalleeKind, ExternalFunction, PlanType, SourceSpan};

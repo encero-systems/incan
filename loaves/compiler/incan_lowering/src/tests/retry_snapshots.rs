@@ -87,7 +87,6 @@ fn runtime_declaration_suspends_before_ordinary_frames() -> Result<(), crate::Lo
             entry: 0,
             tests: Default::default(),
             owner_count: 0,
-            declared_runtime: None,
             checked_links: Default::default(),
             scalar_bodies: Default::default(),
             scalar_products: None,

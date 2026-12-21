@@ -5,11 +5,8 @@ use incan_mir_plan_native::{
     BinaryOp, Carrier, Constant, EnumDeclaration, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind,
     TupleElement, assign as plan_assign, carrier_index, place as plan_place,
 };
-use incan_semantics_core::body_ir::{
-    LocalId, MatchArm, Operand as CheckedOperand, OwnershipFact, Pattern, Place as CheckedPlace,
-};
+use incan_semantics_core::body_ir::{LocalId, MatchArm, Operand as CheckedOperand, Pattern, Place as CheckedPlace};
 use incan_semantics_core::{IncanType, generic};
-use internal_models_native::namespace_nominal_records::StaticMatchBinding;
 
 use crate::frame::{
     Builder, bind_read_value, drop_owned, forget_owned, literal, read_place, temporary, track_rvalue_moves,
@@ -25,26 +22,21 @@ use crate::tuples::tuple_fields;
 
 /// Visit each binding of a checked pattern, including the shared locals of binding alternations.
 pub(crate) fn pattern_locals(pattern: &Pattern, visit: &mut impl FnMut(LocalId)) {
-    visit_bindings(pattern, &mut |local, _| visit(local));
-}
-
-/// Visit each checked binding with the payload ownership that a guarded reader must preserve.
-fn visit_bindings(pattern: &Pattern, visit: &mut impl FnMut(LocalId, OwnershipFact)) {
     match pattern {
-        Pattern::Var(binding) => visit(binding.local, binding.fact),
+        Pattern::Var(binding) => visit(binding.local),
         Pattern::Tuple(fields) | Pattern::Or(fields) => {
             for field in fields {
-                visit_bindings(field, visit);
+                pattern_locals(field, visit);
             }
         }
         Pattern::Nominal { fields, .. } | Pattern::Struct { fields, .. } => {
             for (_, field) in fields {
-                visit_bindings(field, visit);
+                pattern_locals(field, visit);
             }
         }
         Pattern::Result { fields, .. } | Pattern::Enum { fields, .. } | Pattern::UnionMember { fields, .. } => {
             for field in fields {
-                visit_bindings(field, visit);
+                pattern_locals(field, visit);
             }
         }
         Pattern::Wildcard | Pattern::Literal(_) | Pattern::FieldlessEnumVariant(_) => {}
@@ -60,16 +52,12 @@ pub(crate) fn guarded_scrutinee<'a>(scrutinee: &'a CheckedOperand, arms: &[Match
 }
 
 /// Retain the distinct result slots in the order used to pack and unpack the observer's result.
-pub(crate) fn match_bindings(arms: &[MatchArm]) -> Vec<StaticMatchBinding> {
-    let mut bindings: Vec<StaticMatchBinding> = Vec::new();
+fn match_bindings(arms: &[MatchArm]) -> Vec<LocalId> {
+    let mut bindings = Vec::new();
     for arm in arms {
-        visit_bindings(&arm.pattern, &mut |local, fact| {
-            let local = local.index();
-            let copy_payload = matches!(fact, OwnershipFact::Clone | OwnershipFact::Borrow | OwnershipFact::Move);
-            if let Some(binding) = bindings.iter_mut().find(|binding| binding.local == local) {
-                binding.copy_payload |= copy_payload;
-            } else {
-                bindings.push(StaticMatchBinding { local, copy_payload });
+        pattern_locals(&arm.pattern, &mut |local| {
+            if !bindings.contains(&local) {
+                bindings.push(local);
             }
         });
     }
@@ -105,8 +93,7 @@ impl StaticMatch {
     ) -> Result<Self, String> {
         let bindings: Vec<_> = match_bindings(arms)
             .into_iter()
-            .map(|binding| {
-                let local = LocalId(u32::try_from(binding.local).map_err(|_| "invalid static match local")?);
+            .map(|local| {
                 let ty = builder.locals[table_position(builder.plan_local(local))].ty.clone();
                 let carrier = binding_layout(&ty, &builder.intrinsics)?;
                 Ok::<_, String>(Binding { local, ty, carrier })

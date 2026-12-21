@@ -9,7 +9,6 @@ use incan_mir_plan_native::{
 use incan_semantics_core::body_ir::{EnumDeclaration, NominalDeclaration};
 use incan_semantics_core::semantic_digest::semantic_digest;
 
-use crate::closure_evaluator::LiftedDeclaration;
 use crate::decls::has_derive;
 use crate::frame::{Builder, read_place, temporary, text_literal};
 use crate::plan_indices::table_position;
@@ -112,26 +111,6 @@ pub(crate) struct DictionaryKeyFormatter {
 }
 
 impl DictionaryKeyFormatter {
-    /// Lend the native helper declaration without constructing its body.
-    pub(crate) fn signature(&self) -> crate::OrdinaryFrameSignature<'_> {
-        crate::OrdinaryFrameSignature {
-            name: &self.name,
-            parameters: &self.parameters,
-            yield_parameter: None,
-            return_type: &PlanType::String,
-            span: &self.span,
-            is_async: false,
-            attributes: &[],
-            signature_lifetimes: &[],
-            generic_loans: &[],
-            retained_result_source: -1,
-            injected_call: None,
-            native_effects: crate::NativeFrameEffects::independent(std::slice::from_ref(&self.effect)),
-            rust_items: &[],
-            future_callee: None,
-        }
-    }
-
     /// Emit the already selected missing-key formatting operation.
     fn lower(self) -> Function {
         let span = &self.span;
@@ -157,40 +136,6 @@ impl DictionaryKeyFormatter {
             span.clone(),
         )
     }
-}
-
-/// Add the formatter requirements of this body's already selected keyed operations.
-pub(crate) fn declare_key_formatters(
-    owner: &str,
-    nominals: &[NominalDeclaration],
-    enums: &[EnumDeclaration],
-    externals: &mut Vec<ExternalFunction>,
-    helpers: &mut Vec<LiftedDeclaration>,
-) -> Result<(), String> {
-    let mut additional = Vec::new();
-    let mut names = std::collections::BTreeSet::new();
-    for lookup in externals.iter() {
-        let Some(probe) = DictionaryProbe::from_lookup(lookup)? else {
-            continue;
-        };
-        if let Some(external) = probe.external(&lookup.span) {
-            if names.insert(external.path.clone()) {
-                additional.push(external);
-            }
-        } else {
-            let name = probe.name(owner)?;
-            if names.insert(name.clone()) {
-                helpers.push(LiftedDeclaration::DictionaryKey(probe.local(
-                    name,
-                    nominals,
-                    enums,
-                    &lookup.span,
-                )));
-            }
-        }
-    }
-    externals.extend(additional);
-    Ok(())
 }
 
 /// Materialize the native callback for the exact selected lookup operation.

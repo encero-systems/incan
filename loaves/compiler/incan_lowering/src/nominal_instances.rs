@@ -15,8 +15,8 @@ use crate::native_type_identity::{
     ConstructorIndex, argument_identities, named_positions, native_owner, representation_arguments,
 };
 use crate::nominal_frames::{
-    ClosedCallable, MemberReceiverTypes, NominalFrame, SelectedMember, closed_arguments, computed_static_frames,
-    declaration_storage, instantiated_nominal_frames,
+    MemberReceiverTypes, NominalFrame, SelectedMember, closed_arguments, computed_static_frames, declaration_storage,
+    instantiated_nominal_frames,
 };
 use crate::nominal_records::RecordedLayouts;
 use crate::signature_lifetimes::{
@@ -139,13 +139,12 @@ pub(crate) fn specialize_nominals_with_instances(
     enum_layouts: &[EnumDeclaration],
     signatures: &mut NominalSignatures,
     recorded: &RecordedLayouts,
-    callables: Option<&mut Vec<ClosedCallable>>,
 ) -> Result<Vec<NominalInstance>, String> {
     let mut instances = NominalInstances::default();
     let mut selected: Vec<SelectedMember> = Vec::new();
     collect_declared_instances(constructors, module, enum_layouts, &mut instances)?;
     let (visited, instantiated_count) =
-        discover_frame_layouts(constructors, module, recorded, &mut instances, &mut selected, callables)?;
+        discover_frame_layouts(constructors, module, recorded, &mut instances, &mut selected)?;
     let mut declarations: Vec<NominalDeclaration> = Vec::new();
     let mut implementations = nongeneric_implementations(module);
     for declaration in &module.nominal_declarations {
@@ -285,10 +284,9 @@ fn discover_frame_layouts(
     recorded: &RecordedLayouts,
     instances: &mut NominalInstances,
     selected: &mut Vec<SelectedMember>,
-    callables: Option<&mut Vec<ClosedCallable>>,
 ) -> Result<(usize, usize), String> {
     let types = MemberReceiverTypes { module, constructors };
-    let instantiated = instantiated_nominal_frames(constructors, module, recorded, callables)?;
+    let instantiated = instantiated_nominal_frames(constructors, module, recorded)?;
     let instantiated_count = instantiated.len();
     let mut visited = 0;
     let authored = module.bodies.iter().map(|body| (body, recorded.namespace_frame(body)));

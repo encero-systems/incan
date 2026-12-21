@@ -407,9 +407,9 @@ pub fn sequence_read_storage(builder: &mut Builder, source: Place, span: &Source
         return display_plan_operand(builder, read_place(source, false, span), span);
     }
     if ty == PlanType::FrozenBytes {
-        let output = crate::frame_text_reads::emit_text_read(
+        let output = crate::text_reads::emit_text_read(
             builder,
-            crate::frame_text_reads::copy_frozen_bytes_declaration(span),
+            crate::text_reads::copy_frozen_bytes_declaration(span),
             vec![read_place(source, false, span)],
             span,
         )?;
@@ -486,18 +486,13 @@ fn read_native_array(
 /// Borrow retained String storage for a Unicode-scalar read, using the loop's checkpoints for invariant text.
 fn read_text_element(builder: &mut Builder, place: Place, index: Operand, span: &SourceSpan) -> Result<Place, String> {
     let cached = text_positions::borrow(builder, &place, span);
-    let declaration = crate::frame_text_reads::TextRead::Index.declare(cached.is_some(), span);
+    let declaration = crate::text_reads::TextRead::Index.declare(cached.is_some(), span);
     let reference = temporary(builder, PlanType::StringRef, span);
     builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(place), span));
     let mut operands = vec![read_place(reference, false, span), index];
     if let Some(positions) = cached {
         operands.push(positions);
-        return Ok(crate::frame_text_reads::emit_text_read(
-            builder,
-            declaration,
-            operands,
-            span,
-        )?);
+        return Ok(crate::text_reads::emit_text_read(builder, declaration, operands, span)?);
     }
     let output = temporary(builder, PlanType::String, span);
     builder

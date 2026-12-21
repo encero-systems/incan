@@ -1,11 +1,9 @@
 //! Admission table for Body IR's canonical text operations.
 
-use incan_lang::lang::builtins::BuiltinFnId;
 use incan_lang::lang::surface::string_methods::StringMethodId;
 use incan_mir_plan_native::{ExternalFunction, ListLeaf, Operand, Place, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
-    ArgumentElement, BinOp, BuiltinMethodId, CallableTarget, Callee, Constant as SourceConstant, HelperOp,
-    Operand as SourceOperand,
+    ArgumentElement, BinOp, Constant as SourceConstant, HelperOp, Operand as SourceOperand,
 };
 
 use crate::frame::{Builder, temporary};
@@ -185,40 +183,25 @@ impl CheckedTextHelper {
         Self::for_operation(operation)
     }
 
+    /// The comparison a checked text helper performs, or `None` when it computes something else.
+    pub(crate) fn compared_operator(operation: HelperOp) -> Option<BinOp> {
+        match operation {
+            HelperOp::StrEq => Some(BinOp::Eq),
+            HelperOp::StrNe => Some(BinOp::Ne),
+            HelperOp::StrLt => Some(BinOp::Lt),
+            HelperOp::StrLe => Some(BinOp::Le),
+            HelperOp::StrGt => Some(BinOp::Gt),
+            HelperOp::StrGe => Some(BinOp::Ge),
+            _ => None,
+        }
+    }
+
     /// Select a text method only when its receiver already supports the borrowed text ABI.
     pub(crate) fn for_method(method: StringMethodId, receiver: &PlanType) -> Option<&'static Self> {
         if !matches!(receiver, PlanType::String | PlanType::StringRef | PlanType::FrozenStr) {
             return None;
         }
         Self::select(CheckedTextOperation::Predicate(method))
-    }
-
-    /// Resolve text methods and intrinsic operations only from the checked callee.
-    pub(crate) fn for_call(callee: &Callee, arguments: &[ArgumentElement]) -> Option<&'static Self> {
-        let selected = match callee {
-            Callee::Helper(HelperOp::StrSplit) => return Self::for_split(arguments),
-            Callee::Helper(operation) => Self::for_operation(*operation),
-            Callee::Function(CallableTarget::Named(target))
-                if target.builtin == Some(BuiltinFnId::Len)
-                    && matches!(
-                        arguments.first().and_then(ArgumentElement::as_one),
-                        Some(SourceOperand::Constant(
-                            SourceConstant::Str(_) | SourceConstant::FrozenStr(_)
-                        ))
-                    ) =>
-            {
-                Self::for_operation(HelperOp::StrLen)
-            }
-            Callee::Method(target) => match target.builtin_operation()? {
-                BuiltinMethodId::Str(method) | BuiltinMethodId::FrozenStr(method) => {
-                    Self::select(CheckedTextOperation::Predicate(method))
-                }
-                _ => None,
-            },
-            _ => None,
-        }?;
-        (arguments.len() == selected.arity() && arguments.iter().all(|argument| argument.as_one().is_some()))
-            .then_some(selected)
     }
 
     /// Resolve the separator from its checked operand and retain the same borrowed signature for both stages.
@@ -236,16 +219,6 @@ impl CheckedTextHelper {
     /// Borrow the declaration of this checked operation from the shared text ABI table.
     fn select(operation: CheckedTextOperation) -> Option<&'static Self> {
         CHECKED_TEXT_HELPERS.iter().find(|helper| helper.operation == operation)
-    }
-
-    /// Restore the same signature from an admitted runtime effect's canonical path.
-    pub(crate) fn for_path(path: &str) -> Option<&'static Self> {
-        CHECKED_TEXT_HELPERS.iter().find(|helper| helper.path == path)
-    }
-
-    /// Lend the exact runtime facade path.
-    pub(crate) fn path(&self) -> &'static str {
-        self.path
     }
 
     /// Number of checked text operands borrowed by this operation.
@@ -300,9 +273,9 @@ pub fn emit_text_slice(
     cached: Option<Operand>,
     span: &SourceSpan,
 ) -> Result<Place, String> {
-    let declaration = crate::frame_text_reads::TextRead::Slice.declare(cached.is_some(), span);
+    let declaration = crate::text_reads::TextRead::Slice.declare(cached.is_some(), span);
     let mut operands = vec![text];
     operands.extend(bounds);
     operands.extend(cached);
-    crate::frame_text_reads::emit_text_read(builder, declaration, operands, span)
+    crate::text_reads::emit_text_read(builder, declaration, operands, span)
 }

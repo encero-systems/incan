@@ -77,11 +77,6 @@ impl CallFrame<'_> {
 /// arrives at a type with a shared executable form for a private callable, and at any read-only type for a published
 /// callable, as on the base; lowering lends both through the same carriers. An immutable list input of a synchronous
 /// frame is then lent as a slice of the caller's list (`read_only_list_slot`).
-pub fn stored_parameter_type(body: &Body, parameter: &CallableParam, ty: PlanType) -> Result<PlanType, String> {
-    stored_parameter_type_for_frame(body, parameter, ty, body.is_generator())
-}
-
-/// Determine storage from the checked declaration and its independently available deferred-execution fact.
 pub(crate) fn stored_parameter_type_for_frame(
     body: &Body,
     parameter: &CallableParam,
@@ -89,6 +84,12 @@ pub(crate) fn stored_parameter_type_for_frame(
     generator: bool,
 ) -> Result<PlanType, String> {
     stored_parameter_at_result(body, parameter, ty, &body.return_type, generator)
+}
+
+/// Read the storage decision for a frame that runs as its body says.
+#[cfg(test)]
+pub(crate) fn stored_parameter_type(body: &Body, parameter: &CallableParam, ty: PlanType) -> Result<PlanType, String> {
+    stored_parameter_type_for_frame(body, parameter, ty, body.is_generator())
 }
 
 /// Decide the storage once for either an ordinary frame or a selected generic signature's result type.
@@ -226,25 +227,6 @@ pub(crate) fn declare_call_parameter_type(
     stored_parameter_type_for_frame(body, parameter, ty, frame.is_generator(&program.recorded)?)
 }
 
-/// Settle a generic parameter's checked spelling and native storage without opening the callee's body.
-pub(crate) fn declare_instantiated_parameter_type(
-    program: &ProgramContext,
-    body: &Body,
-    parameter: &CallableParam,
-    arguments: &[IncanType],
-    result: &IncanType,
-    unions: &[IncanType],
-    intrinsics: &[EnumDeclaration],
-    file: &str,
-) -> Result<(PlanType, CallableParam), String> {
-    // An instance whose checked argument is a function pointer keeps the parameter at pointer storage.
-    let pointer = crate::type_parameters::pointer_instance_parameter(body, parameter, arguments);
-    let parameter = crate::type_parameters::instantiate_declaration_parameter(body, parameter, arguments)?;
-    let ty = declared_parameter_representation(program, body, &parameter, !pointer, unions, intrinsics, file)?;
-    let stored = stored_parameter_at_result(body, &parameter, ty, result, program.recorded.is_generator(body)?)?;
-    Ok((stored, parameter))
-}
-
 /// Resolve the parameter's checked type and, when `retained`, the representation retained for its original local.
 fn declared_parameter_representation(
     program: &ProgramContext,
@@ -282,72 +264,6 @@ pub fn has_defaulted_slots(binding: &ArgumentBinding) -> bool {
         | ArgumentBinding::ResolvedDeclarationOrder { defaulted_slots, .. } => !defaulted_slots.is_empty(),
         _ => false,
     }
-}
-
-/// Whether a closed direct source call materializes a text literal for its checked input ABI.
-/// The call site owns this dependency even when a later assertion uses the same runtime function.
-pub(crate) fn local_call_owns_literal_text<'a>(
-    declarations: impl Fn(&incan_semantics_core::CanonicalSymbolId) -> Option<&'a Body>,
-    callee: &incan_semantics_core::body_ir::Callee,
-    elements: &[ArgumentElement],
-) -> bool {
-    use incan_semantics_core::IncanPrimitiveType;
-    use incan_semantics_core::body_ir::{CallableTarget, Callee};
-
-    let Callee::Function(CallableTarget::Named(target)) = callee else {
-        return false;
-    };
-    if target.builtin.is_some()
-        || target.receiver_type.is_some()
-        || !target.type_args.is_empty()
-        || has_defaulted_slots(&target.binding)
-    {
-        return false;
-    }
-    let Some(bindings) = target.binding.slot_arguments() else {
-        return false;
-    };
-    if elements.len() != bindings.len()
-        || !elements.iter().any(|element| {
-            matches!(
-                element.as_one(),
-                Some(SourceOperand::Constant(
-                    SourceConstant::Str(_) | SourceConstant::FrozenStr(_)
-                ))
-            )
-        })
-    {
-        return false;
-    }
-    let Some(body) = target.canonical.as_ref().and_then(declarations) else {
-        return false;
-    };
-    body.type_parameters.is_empty()
-        && body.params.len() == bindings.len()
-        && elements.iter().zip(bindings).any(|(argument, binding)| {
-            let Some(parameter) = body.params.get(binding.slot) else {
-                return false;
-            };
-            if parameter.ty != IncanType::Primitive(IncanPrimitiveType::Str)
-                || parameter.kind != IncanCallableParamKind::Normal
-                || parameter.mutable
-                || parameter.native_owned
-            {
-                return false;
-            }
-            matches!(
-                (parameter.input_access, argument.as_one()),
-                (
-                    IncanInputAccess::Inferred | IncanInputAccess::InferredShared,
-                    Some(SourceOperand::Constant(
-                        SourceConstant::Str(_) | SourceConstant::FrozenStr(_)
-                    )),
-                ) | (
-                    IncanInputAccess::Owned,
-                    Some(SourceOperand::Constant(SourceConstant::Str(_)))
-                )
-            )
-        })
 }
 
 /// How a call fills its declared slots: an offset past a separately lowered receiver, owned collection slots, a

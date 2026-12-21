@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use incan_frontend::loaf_index::LoafIndex;
+use incan_frontend::typechecker::executable_frames::nominal_planning::{decode_nominal_frames, encode_nominal_frames};
 use incan_lowering::RecordedLayouts;
 use internal_models_native::namespace_layout_records::PlanFrameWitness;
 use serde::{Deserialize, Serialize};
@@ -69,7 +70,7 @@ impl PreparedBodyInputs {
                 .layouts
                 .native_dependency_nominals(&owner)
                 .ok_or("prepared Loaf body has no checked nominal tape")?;
-            let nominals = postcard::to_allocvec(facts)
+            let nominals = encode_nominal_frames(facts)
                 .map_err(|why| format!("encode checked Loaf layout facts for {owner}: {why}"))?;
             published.insert(
                 owner,
@@ -84,7 +85,7 @@ impl PreparedBodyInputs {
             .layouts
             .native_authored_nominals()
             .map(|(owner, facts)| {
-                postcard::to_allocvec(facts)
+                encode_nominal_frames(facts)
                     .map(|encoded| (owner.to_owned(), encoded))
                     .map_err(|why| format!("encode checked authored layout facts for {owner}: {why}"))
             })
@@ -113,7 +114,7 @@ impl NativeBodyInputReceipt {
             layouts.select_dependencies(Arc::new(dependencies));
         }
         for (owner, facts) in self.authored {
-            layouts.install_authored_nominals(&owner, postcard::from_bytes(&facts)?)?;
+            layouts.install_authored_nominals(&owner, decode_nominal_frames(&facts)?)?;
         }
         if let Some(namespace) = self.namespace {
             namespace.install_prepared(staging, ranges, &mut layouts)?;
@@ -125,7 +126,7 @@ impl NativeBodyInputReceipt {
         let segments = ranges.join("segments");
         for (owner, selected) in self.published {
             let receipt: NativeLoafReceipt = postcard::from_bytes(&selected.encoded)?;
-            let nominals = postcard::from_bytes(&selected.nominals)?;
+            let nominals = decode_nominal_frames(&selected.nominals)?;
             receipt.install_prepared(&owner, nominals, &segments, &mut layouts)?;
         }
         if let Some(spool) = self.spool {

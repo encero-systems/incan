@@ -10,7 +10,6 @@ use incan_mir_plan_native::{
 use incan_semantics_core::body_ir::{BodyIrModule, LoafCallable, StaticDeclaration};
 use incan_semantics_core::{CanonicalSymbolId, IncanType};
 
-use crate::OrdinaryFrameSignature;
 use crate::call_arguments::{CallFrame, declare_call_parameter_type};
 use crate::computed_statics::static_binding_suffix;
 use crate::decorator_caches::DecoratorDeclaration;
@@ -187,26 +186,6 @@ impl StaticSdkForwarder {
             parameters: self.parameters.iter().map(|parameter| parameter.ty.clone()).collect(),
             return_type: self.result.clone(),
             span: self.span.clone(),
-        }
-    }
-
-    /// Lend the prepared ABI while its enclosing frame still owns the executable.
-    pub(crate) fn signature(&self) -> OrdinaryFrameSignature<'_> {
-        OrdinaryFrameSignature {
-            name: &self.name,
-            parameters: &self.parameters,
-            yield_parameter: None,
-            return_type: &self.result,
-            span: &self.span,
-            is_async: false,
-            attributes: &[],
-            signature_lifetimes: &[],
-            generic_loans: &[],
-            retained_result_source: -1,
-            injected_call: None,
-            native_effects: crate::NativeFrameEffects::default(),
-            rust_items: &[],
-            future_callee: None,
         }
     }
 

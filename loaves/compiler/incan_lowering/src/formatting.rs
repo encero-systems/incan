@@ -2,7 +2,6 @@
 
 use crate::decls::has_derive;
 use incan_lang::lang::derives::DeriveId;
-use incan_mir_plan_native::operation_recipe::OperandAccess;
 use incan_mir_plan_native::{
     CalleeKind, Carrier, Constant, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan,
     assign as plan_assign, carrier_position, is_carrier_index,
@@ -50,10 +49,8 @@ pub(crate) fn lower_format(
 ) -> Result<(), String> {
     let mut parts = vec![String::new()];
     let mut values: Vec<Place> = Vec::new();
-    for (position, part) in retained.iter().enumerate() {
-        builder.at_helper_site(crate::helper_sites::HelperSite::FormatPart(position), |builder| {
-            append_format_part(builder, part, &mut parts, &mut values, span)
-        })?;
+    for part in retained {
+        append_format_part(builder, part, &mut parts, &mut values, span)?;
     }
     format_parts(builder, destination, &parts, &values, span)?;
     Ok(())
@@ -185,42 +182,6 @@ pub(crate) fn structural_debug_type(ty: &PlanType) -> bool {
             | PlanType::SliceRef(_)
             | PlanType::SliceMutRef(_)
     )
-}
-
-/// Close the direct routes that need no indexed or guarded observation.
-pub(crate) fn direct_trait_format_access(ty: &PlanType, style: FormatStyle, whole: bool) -> Option<OperandAccess> {
-    match style {
-        FormatStyle::Debug if matches!(ty, PlanType::Model(..)) => Some(OperandAccess::Shared),
-        FormatStyle::Debug if whole && matches!(ty, PlanType::ModelRef(..) | PlanType::ModelMutRef(..)) => {
-            Some(OperandAccess::Shared)
-        }
-        FormatStyle::Debug if structural_debug_type(ty) => match reference_contract(ty) {
-            Ok((_, false)) => Some(OperandAccess::Copy),
-            Ok((_, true)) => None,
-            Err(_) => Some(OperandAccess::Shared),
-        },
-        FormatStyle::Debug if matches!(ty, PlanType::StringRef | PlanType::StrRef) => Some(OperandAccess::Copy),
-        FormatStyle::Debug
-            if has_sized_numeric(ty)
-                || matches!(ty, PlanType::Int | PlanType::Float | PlanType::Bool | PlanType::Unit) =>
-        {
-            Some(OperandAccess::Materialize)
-        }
-        FormatStyle::TypeParameterDisplay if *ty == PlanType::Float || has_sized_numeric(ty) => {
-            Some(OperandAccess::Materialize)
-        }
-        _ => None,
-    }
-}
-
-/// Declare the same shared carrier used when a structural formatter borrows its input.
-pub(crate) fn borrowed_format_type(ty: PlanType) -> Result<PlanType, String> {
-    use crate::layout_types::shared_receiver_type;
-    match reference_contract(&ty) {
-        Ok((_, false)) => Ok(ty),
-        Ok((referent, true)) => shared_receiver_type(referent),
-        Err(_) => shared_receiver_type(ty),
-    }
 }
 
 /// Observe a container where it is stored, reborrowing an exclusive view for this one formatting call.

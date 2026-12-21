@@ -17,7 +17,7 @@ use internal_models_bindings::{
     Description, MappedView, RowSet, Value, binary_field_at, binary_message, read_field_at, row_field_count, row_key,
 };
 
-const ROW: &[u8] = b"nslay5\x00";
+const ROW: &[u8] = b"nslay6\x00";
 
 /// Refusals while admitting the exact namespace planning companion.
 #[derive(Debug, Clone)]
@@ -123,7 +123,7 @@ pub struct LayoutWitness {
 fn description() -> Description {
     model_description(
         ROW,
-        "incan.compiler.namespace-layouts/5",
+        "incan.compiler.namespace-layouts/6",
         &[
             ModelField::new(b"calls_", "call_targets", "list<string>"),
             ModelField::new(b"decls_", "declarations", "binary"),

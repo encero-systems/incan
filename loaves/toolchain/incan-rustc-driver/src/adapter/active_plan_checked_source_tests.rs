@@ -297,7 +297,7 @@ fn issue_fixture_module(
     source: &str,
     mut module: BodyIrModule,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let frames = namespace_nominal_frames(&module, &module.loaf_callables);
+    let frames = namespace_nominal_frames(&module);
     let nominal = encode_nominal_frames(&frames)?;
     let mut layouts = RecordedLayouts::default();
     layouts.record_plan_frames(module.module_id.path(), Vec::new(), frames, "test".into())?;

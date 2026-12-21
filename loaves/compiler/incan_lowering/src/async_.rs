@@ -202,17 +202,6 @@ pub(crate) struct BoxedFutureDeclaration {
 }
 
 impl BoxedFutureDeclaration {
-    /// Form the executable product of a constructor whose placed ABI is still shared by the frame roster.
-    pub(crate) fn lower_borrowed(&self) -> Function {
-        Self {
-            name: self.name.clone(),
-            parameters: self.parameters.clone(),
-            result: self.result.clone(),
-            callee: self.callee.clone(),
-        }
-        .lower()
-    }
-
     /// Declare the capture ABI and exact boxed evaluator without constructing the placeholder function.
     pub(crate) fn new(
         name: String,
@@ -252,7 +241,7 @@ impl BoxedFutureDeclaration {
             generic_loans: &[],
             retained_result_source: -1,
             injected_call: None,
-            native_effects: crate::NativeFrameEffects::default(),
+            native_effects: &[],
             rust_items: &[],
             future_callee: Some(&self.callee),
         }

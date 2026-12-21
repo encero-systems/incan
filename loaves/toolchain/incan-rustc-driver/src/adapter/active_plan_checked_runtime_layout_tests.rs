@@ -117,69 +117,6 @@ fn compare_checked_collection_access(directory: &std::path::Path) -> Result<(), 
     verify_collection_claims(checked, tables, layouts, placed.span)
 }
 
-/// Project the exact callback slot after publication has erased its authored binding identity.
-#[test]
-fn published_callable_parameters_keep_their_recipe_after_body_admission() -> Result<(), Box<dyn std::error::Error>> {
-    use std::collections::BTreeSet;
-
-    use incan_semantics_core::executable_representation::{SurfaceReader, build_surface};
-    use internal_models_native::namespace_operation_sites::{OperationFactKind, OperationInput};
-
-    let source = concat!(
-        "pub def verify_existing[Layout](label: str, layout: Borrowed[Layout], ",
-        "verify: Callable[(str, Borrowed[Layout]) -> Result[None, str]]) -> Result[None, str]:\n",
-        "    verify(label, layout)?\n",
-        "    return Ok(None)\n",
-    );
-    let mut module = check_fixture_for(source, Some("proof"))?;
-    let checked = module.bodies.first().ok_or("callback fixture has no declaration")?;
-    let owner = checked.canonical.clone().ok_or("callback fixture has no identity")?;
-    let public = BTreeSet::from([owner.clone()]);
-    let surface = build_surface(
-        std::slice::from_ref(&module),
-        "proof",
-        "0.1.0",
-        &public,
-        &BTreeSet::new(),
-    )?;
-    let published = SurfaceReader::open(&surface)?.declaration(&owner)?;
-    let callback = published.params.get(2).ok_or("published callback slot is missing")?;
-    assert!(published.locals[callback.local.index()].identity.is_none());
-    let slot = callback.local.index();
-    module.bodies = vec![published];
-    let frames = incan_lowering::namespace_nominal_frames(&module, &module.loaf_callables);
-    let frame = frames
-        .iter()
-        .find(|frame| frame.canonical == owner)
-        .ok_or("published callback has no checked frame")?;
-    let sites = frame
-        .demands
-        .operation_sites
-        .as_ref()
-        .ok_or("published frame has no operation directory")?;
-    let call = sites
-        .operations
-        .iter()
-        .filter(|operation| operation.address.input == OperationInput::Callee)
-        .find_map(|operation| {
-            operation
-                .facts
-                .iter()
-                .find(|fact| fact.kind == OperationFactKind::NativeCall)
-        })
-        .and_then(|fact| frame.demands.native_calls.get(fact.position))
-        .ok_or("published callback call lost its checked Callee recipe")?;
-    assert_eq!(call.receiver, Some(slot));
-    assert_eq!(
-        call.operands
-            .iter()
-            .map(|operand| operand.parameter)
-            .collect::<Vec<_>>(),
-        [0, 1]
-    );
-    Ok(())
-}
-
 /// Prepare the checked declaration and spool authorities through the same fixture entry point for both placements.
 fn retain_checked_frames(
     directory: &std::path::Path,
@@ -245,137 +182,17 @@ fn verify_collection_claims(
 
 /// Verify the producer and consumer agree on the authored nominal demand records.
 fn verify_collection_nominal_demands(module: &BodyIrModule) -> Result<(), Box<dyn std::error::Error>> {
-    let projected = incan_lowering::namespace_nominal_frames(module, &module.loaf_callables);
-    let callback = projected
-        .iter()
-        .find(|frame| frame.canonical.declaration_name == "invoke_layout_check")
-        .ok_or("missing generic callable template's declaration projection")?;
-    assert!(
-        callback.demands.operation_sites.as_ref().is_some_and(|sites| {
-            sites.operations.iter().any(|operation| {
-                operation.address.input == internal_models_native::namespace_operation_sites::OperationInput::Callee
-            })
-        }),
-        "generic callback lost the checked call position before specialization"
-    );
-    let value_caller = module
-        .bodies
-        .iter()
-        .find(|frame| frame.name == "invoke_bound_callable")
-        .ok_or("missing checked value call fixture")?;
-    let value_facts = projected
-        .iter()
-        .find(|frame| frame.owner == value_caller.direct_call_id.path())
-        .ok_or("missing checked value call demands")?;
-    assert!(
-        value_facts
-            .demands
-            .operation_sites
-            .as_ref()
-            .is_some_and(|sites| sites.operations.iter().any(
-                |op| op.address.input == internal_models_native::namespace_operation_sites::OperationInput::Callee
-            )),
-        "value call fixture did not publish its call position: {:?}\n{}",
-        value_caller.callable_representation,
-        value_caller.render_snapshot()
-    );
-    let defaulted = projected
-        .iter()
-        .find(|frame| frame.canonical.declaration_name == "forward_defaulted_pointer")
-        .ok_or("missing checked defaulted callback owner")?;
-    let [argument] = defaulted.demands.callable_arguments.as_slice() else {
-        return Err("defaulted call must retain exactly its written callable input".into());
-    };
-    assert_eq!(argument.slot, 0);
-    assert_eq!(argument.target.declaration_name, "apply_defaulted");
-    let demands = incan_lowering::namespace_nominal_frames(module, &module.loaf_callables);
-    let checkpoint_view = module
-        .bodies
-        .iter()
-        .find(|body| body.name == "checkpoint_view")
-        .ok_or("missing borrowed text checkpoint fixture")?;
-    let checkpoint_demand = demands
-        .iter()
-        .find(|frame| frame.owner == checkpoint_view.direct_call_id.path())
-        .ok_or("missing borrowed text checkpoint demands")?;
-    assert!(
-        checkpoint_demand
-            .demands
-            .runtime_calls
-            .iter()
-            .any(|call| { call.path == "incan_native_runtime::slice_text_cached" && call.local.is_some() }),
-        "checked frame omitted the borrowed text slice's cache: {}",
-        checkpoint_view.render_snapshot()
-    );
-    let length = demands
-        .iter()
-        .find(|frame| frame.canonical.declaration_name == "literal_text_length")
-        .ok_or("missing literal text length demands")?;
-    assert!(
-        length
-            .demands
-            .runtime_calls
-            .iter()
-            .any(|call| call.path == "incan_native_runtime::length_text")
-    );
-    let join = demands
-        .iter()
-        .find(|frame| frame.canonical.declaration_name == "join_tail")
-        .ok_or("missing sliced text join demands")?;
-    assert!(
-        join.demands
-            .runtime_calls
-            .iter()
-            .any(|call| call.path == "incan_native_runtime::join_text")
-    );
     use incan_frontend::typechecker::executable_frames::nominal_planning::{
         decode_nominal_frames, encode_nominal_frames,
     };
-    for demand in &demands {
-        let bytes = encode_nominal_frames(std::slice::from_ref(demand))
-            .map_err(|why| format!("encode nominal frame {}: {why}\n{:?}", demand.owner, demand.demands))?;
-        let decoded =
-            decode_nominal_frames(&bytes).map_err(|why| format!("decode nominal frame {}: {why}", demand.owner))?;
-        assert_eq!(decoded.as_slice(), std::slice::from_ref(demand));
-    }
-    use incan_semantics_core::body_ir::FormatStyle;
-    use internal_models_native::namespace_nominal_records::{CheckedComparison, StaticCollectionOperation};
-    for (name, operation) in [
-        (
-            "guarded_text_matches",
-            StaticCollectionOperation::Format(FormatStyle::Display),
-        ),
-        (
-            "guarded_text_differs",
-            StaticCollectionOperation::TextComparison(CheckedComparison::Unequal),
-        ),
-    ] {
-        let source = module
-            .bodies
-            .iter()
-            .find(|body| body.name == name)
-            .ok_or("missing guarded comparison fixture")?;
-        let facts = demands
-            .iter()
-            .find(|frame| frame.owner == source.direct_call_id.path())
-            .ok_or("missing guarded comparison demands")?;
-        assert!(
-            facts
-                .demands
-                .static_collections
-                .iter()
-                .any(|read| read.operation == operation),
-            "checked frame did not retain {operation:?}: {}",
-            source.render_snapshot()
-        );
-    }
+
+    let demands = incan_lowering::namespace_nominal_frames(module);
+    assert!(demands.iter().any(|frame| !frame.demands.callable_uses.is_empty()));
     let encoded = encode_nominal_frames(&demands).map_err(|why| format!("encode nominal frames: {why}"))?;
     assert_eq!(
         decode_nominal_frames(&encoded).map_err(|why| format!("decode nominal frames: {why}"))?,
         demands
     );
-    compare_isolated_declaration_facts(demands)?;
-
     Ok(())
 }
 
@@ -986,103 +803,6 @@ fn checked_spool_retains_its_source_on_staging_failure() -> Result<(), Box<dyn s
             .executable_roles()
             .map(|(frame, _)| frame.block.stmts.len())
             .eq(authored)
-    );
-    Ok(())
-}
-/// Round-trip a checked collection loan and a native record constructor with isolated declaration facts.
-fn compare_isolated_declaration_facts(
-    frames: Vec<internal_models_native::namespace_nominal_records::NominalFrameFacts>,
-) -> Result<(), String> {
-    use incan_frontend::typechecker::executable_frames::nominal_planning::{
-        decode_nominal_frames, encode_nominal_frames,
-    };
-    use internal_models_native::namespace_nominal_records::{
-        CheckedCollectionMethod, CheckedOperandAccess, CheckedTextInput, CollectionCallFacts, CollectionCallKind,
-        CollectionMethodFacts, ExternalUseOrder, FrameDemandFacts, NativeCallFacts, NativeOperandFacts,
-    };
-    let mut frame = frames
-        .into_iter()
-        .find(|frame| frame.local_count != 0)
-        .ok_or("checked fixture has no declared local")?;
-    // The projected operand adds the storage identity of a checked dereference.
-    frame.demands = FrameDemandFacts::default();
-    frame.demands.collection_calls.push(CollectionCallFacts {
-        kind: CollectionCallKind::Method(CollectionMethodFacts {
-            fields: Vec::new(),
-            receiver_index: None,
-            receiver_path: None,
-            method: CheckedCollectionMethod::List(incan_lang::lang::surface::list_methods::ListMethodId::Append),
-            inputs: vec![CheckedTextInput::Other],
-            projected_inputs: vec![NativeOperandFacts {
-                parameter: 0,
-                value: CheckedTextInput::Local { slot: 0, clone: true },
-                fields: Vec::new(),
-                access: CheckedOperandAccess::Direct,
-                indexed_field: Vec::new(),
-                payload_steps: Vec::new(),
-            }],
-            result: None,
-        }),
-        local: 0,
-        start: 0,
-        text_literal: None,
-    });
-    frame.demands.external_order.push(ExternalUseOrder::Collection);
-    frame.demands.collection_calls.push(CollectionCallFacts {
-        kind: CollectionCallKind::ProjectedReturn(NativeOperandFacts {
-            parameter: 0,
-            value: CheckedTextInput::Local { slot: 0, clone: true },
-            fields: Vec::new(),
-            access: CheckedOperandAccess::Direct,
-            indexed_field: Vec::new(),
-            payload_steps: Vec::new(),
-        }),
-        local: 0,
-        start: 0,
-        text_literal: None,
-    });
-    frame.demands.external_order.push(ExternalUseOrder::Collection);
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-    assert_eq!(
-        decode_nominal_frames(&encoded)?.as_slice(),
-        std::slice::from_ref(&frame)
-    );
-
-    let target = incan_semantics_core::body_ir::rust_item_identity("fixture::CheckedRecord")
-        .ok_or("checked fixture lacks a Rust record identity")?;
-    // Keep the frame's checked local roster and select the constructor wire version with its sole demand.
-    frame.demands = FrameDemandFacts::default();
-    frame.demands.native_calls.push(NativeCallFacts {
-        target,
-        arguments: Vec::new(),
-        receiver: None,
-        trait_arguments: None,
-        future_site: None,
-        result: Some(0),
-        operands: vec![NativeOperandFacts {
-            parameter: 0,
-            value: CheckedTextInput::Local { slot: 0, clone: true },
-            fields: Vec::new(),
-            access: Default::default(),
-            indexed_field: Vec::new(),
-            payload_steps: Vec::new(),
-        }],
-        defaults: Vec::new(),
-        native_constructor: true,
-        start: 0,
-    });
-    frame.demands.external_order.push(ExternalUseOrder::Native);
-    let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
-    assert!(encoded.starts_with(b"NSNT\x43"));
-    assert_eq!(
-        decode_nominal_frames(&encoded)?.as_slice(),
-        std::slice::from_ref(&frame)
-    );
-    frame.demands.native_calls[0].receiver = Some(0);
-    let encoded = encode_nominal_frames(&[frame])?;
-    assert_eq!(
-        decode_nominal_frames(&encoded).err().as_deref(),
-        Some("invalid namespace native record constructor")
     );
     Ok(())
 }

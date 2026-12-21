@@ -16,16 +16,6 @@ impl ClaimedCall {
         }
     }
 
-    /// The declared parameters, for a caller that prepares each operand in its declared carrier.
-    pub(crate) fn parameters(&self) -> &[incan_mir_plan_native::PlanType] {
-        &self.declaration.parameters
-    }
-
-    /// The native result this call returns, for a caller that prepares its destination first.
-    pub(crate) fn result(&self) -> &incan_mir_plan_native::PlanType {
-        &self.declaration.return_type
-    }
-
     /// Terminate the block with this call into a fresh `destination` and record returned text in the drop ledger.
     pub(crate) fn emit(
         self,

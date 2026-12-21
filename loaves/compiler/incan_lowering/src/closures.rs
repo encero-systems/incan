@@ -196,30 +196,6 @@ pub fn function_pointer_storage(body: &Body) -> Vec<i64> {
     locals
 }
 
-/// Whether checked storage fixes a callable local's pointer ABI before any specialized result can change it.
-pub(crate) fn declared_pointer_slot(body: &Body, slot: usize) -> bool {
-    let representation = body.callable_representation.as_ref();
-    representation.is_some_and(|checked| {
-        checked
-            .function_pointer_locals
-            .iter()
-            .any(|local| local.index() == slot)
-    }) || body.params.iter().any(|parameter| {
-        parameter.local.index() == slot
-            && matches!(parameter.ty, IncanType::Function { .. })
-            && representation.is_none_or(|checked| !checked.closure_holding_locals.contains(&parameter.local))
-    })
-}
-
-/// Whether the checker stored an explicit callable object rather than an inferred callable result.
-pub(crate) fn checked_callable_object(ty: &IncanType) -> bool {
-    matches!(ty, IncanType::Generic { base, .. }
-        if matches!(base.as_str(),
-            incan_semantics_core::OWNED_CALLABLE_STORAGE
-                | incan_semantics_core::BORROWING_CALLABLE_STORAGE
-                | incan_semantics_core::MUTABLE_CALLABLE_STORAGE))
-}
-
 /// Refuse callable signatures whose closure-holding contract the checker did not record.
 pub fn validate_callable_representation(body: &Body) -> Result<(), String> {
     if body.callable_representation.is_some() {
@@ -628,37 +604,6 @@ impl PointerForwarder {
         })
     }
 
-    /// Lend the pointer evaluator’s native parameters and result before the function value is lowered.
-    pub(crate) fn signature(&self) -> crate::OrdinaryFrameSignature<'_> {
-        crate::OrdinaryFrameSignature {
-            name: &self.name,
-            parameters: &self.parameters,
-            yield_parameter: None,
-            return_type: &self.result,
-            span: &self.callee.span,
-            is_async: false,
-            attributes: &[],
-            signature_lifetimes: &[],
-            generic_loans: &[],
-            retained_result_source: -1,
-            injected_call: None,
-            native_effects: crate::NativeFrameEffects::default(),
-            rust_items: &[],
-            future_callee: None,
-        }
-    }
-
-    /// Materialize the native evaluator body from the ABI shared with its pending declaration.
-    pub(crate) fn lower_borrowed(&self) -> Function {
-        Self {
-            name: self.name.clone(),
-            parameters: self.parameters.clone(),
-            result: self.result.clone(),
-            callee: self.callee.clone(),
-        }
-        .lower()
-    }
-
     /// Emit the forwarding evaluator when the owning checked body reaches its callable argument.
     pub(crate) fn lower(self) -> Function {
         let Self {
@@ -746,26 +691,6 @@ impl BorrowedCallableForwarder {
                 span: span.clone(),
             },
         })
-    }
-
-    /// Lend the generated evaluator's exact native callable declaration.
-    pub(crate) fn signature(&self) -> crate::OrdinaryFrameSignature<'_> {
-        crate::OrdinaryFrameSignature {
-            name: &self.name,
-            parameters: &self.parameters,
-            yield_parameter: None,
-            return_type: &self.result,
-            span: &self.callee.span,
-            is_async: false,
-            attributes: &[],
-            signature_lifetimes: &[],
-            generic_loans: &[],
-            retained_result_source: -1,
-            injected_call: None,
-            native_effects: crate::NativeFrameEffects::independent(std::slice::from_ref(&self.callee)),
-            rust_items: &[],
-            future_callee: None,
-        }
     }
 
     /// Forward the declared inputs in their packed order without changing the source view's access.

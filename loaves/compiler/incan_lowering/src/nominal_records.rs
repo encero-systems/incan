@@ -6,8 +6,8 @@ use incan_mir_plan_native::{
     describe_nominals, encode_checked_layout, product_nominals, unit_nominals,
 };
 use incan_semantics_core::body_ir::{
-    BodyIrModule, EnumDeclaration as SourceEnum, LinkedLayoutWitness, LoafCallable, NominalDeclaration,
-    StaticDeclaration, StaticInitializer,
+    BodyIrModule, EnumDeclaration as SourceEnum, LinkedLayoutWitness, NominalDeclaration, StaticDeclaration,
+    StaticInitializer,
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::semantic_digest::{enum_layout_witness, model_layout_witness, semantic_digest};
@@ -263,16 +263,15 @@ impl RecordedLayouts {
     }
 
     /// Admit the declaration facts for a fresh authored module that has no graph companion.
-    /// When a graph reader already admitted the module, its declaration authority stays selected. `callables` is the
-    /// checked callable inventory that declares the module's Rust callees.
-    pub fn admit_authored_frames(&mut self, module: &BodyIrModule, callables: &[LoafCallable]) {
+    /// When a graph reader already admitted the module, its declaration authority stays selected.
+    pub fn admit_authored_frames(&mut self, module: &BodyIrModule) {
         let owner = module.module_id.path();
         if !self.has_source_roster(owner) {
             self.frames.insert(
                 owner.to_owned(),
                 Arc::new(RecordedPlanFrames::Produced {
                     frames: Vec::new(),
-                    nominals: crate::namespace_nominal_frames(module, callables),
+                    nominals: crate::namespace_nominal_frames(module),
                     revision: None,
                 }),
             );
@@ -529,24 +528,6 @@ impl RecordedLayouts {
         self.nominal_record(body, &role.record_owner(&body.direct_call_id))
     }
 
-    /// Borrow the declaration-side demands of the exact selected model field default.
-    pub(crate) fn namespace_model_default(
-        &self,
-        body: &incan_semantics_core::body_ir::Body,
-        slot: usize,
-    ) -> Result<Option<RecordedNominalFrame<'_>>, String> {
-        self.nominal_record(body, &crate::nominal_frames::model_default_owner(body, slot))
-    }
-
-    /// Select a lifted evaluator's demands from the same authenticated namespace as its parent.
-    pub(crate) fn namespace_evaluator(
-        &self,
-        body: &incan_semantics_core::body_ir::Body,
-        address: &str,
-    ) -> Result<Option<RecordedNominalFrame<'_>>, String> {
-        self.nominal_record(body, address)
-    }
-
     /// Resolve a checked record from its module and exact address within the shared planning rows.
     fn nominal_record(
         &self,
@@ -650,7 +631,8 @@ fn count_witness() {
 }
 
 /// How many model, enum and static rows of the program are described.
-pub fn described_rows(program: &ProgramContext) -> (usize, usize, usize) {
+#[cfg(test)]
+pub(crate) fn described_rows(program: &ProgramContext) -> (usize, usize, usize) {
     let described = &program.described;
     (described.models.len(), described.enums.len(), described.statics.len())
 }

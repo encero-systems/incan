@@ -98,26 +98,6 @@ pub fn clone_tuple_operand(builder: &mut Builder, value: Place, span: &SourceSpa
     Ok(read_place(result, true, span))
 }
 
-/// Instantiate one native callee against a checked carrier or payload type and its shared reference.
-pub fn borrowed_native_value(
-    builder: &mut Builder,
-    path: &str,
-    source: Place,
-    ty: PlanType,
-    reference_type: PlanType,
-    result_type: PlanType,
-    span: &SourceSpan,
-) -> Result<Place, String> {
-    let declaration = ExternalFunction {
-        path: path.to_owned(),
-        type_arguments: vec![ty],
-        parameters: vec![reference_type],
-        return_type: result_type,
-        span: span.clone(),
-    };
-    emit_borrowed_native_value(builder, source, declaration, span)
-}
-
 /// Borrow storage once and emit the selected native transformation of that exact reference.
 pub(super) fn emit_borrowed_native_value(
     builder: &mut Builder,

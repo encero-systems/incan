@@ -241,24 +241,10 @@ pub(crate) fn invariant_roots(body: &Block) -> Vec<usize> {
         .collect()
 }
 
-/// Borrow the exact declaration record for this loop's checked position.
-pub(crate) fn loop_roots(
-    records: &[internal_models_native::namespace_nominal_records::TextLoopFacts],
-    site: (usize, usize),
-) -> &[usize] {
-    records
-        .binary_search_by_key(&site, |record| (record.scope, record.start))
-        .ok()
-        .map_or(&[], |index| &records[index].roots)
-}
-
 /// A loop can store Unicode checkpoints only for an ordinary owned or shared string local.
 pub(crate) fn checkpoint_owner(ty: &PlanType) -> bool {
     matches!(ty, PlanType::String | PlanType::StringRef)
 }
-
-/// Native identity of the vector seeded for a string's lazy scalar positions.
-pub(crate) const CHECKPOINT_STORAGE_PATH: &str = "incan_native_runtime::empty_list";
 
 /// Allocate one vector whose entries are lazily populated by checked text observations.
 pub(crate) fn checkpoint_declaration(span: &SourceSpan) -> incan_mir_plan_native::ExternalFunction {
@@ -272,20 +258,12 @@ pub(crate) fn checkpoint_declaration(span: &SourceSpan) -> incan_mir_plan_native
 }
 
 /// Allocate an empty, lazy index for each invariant string the loop indexes, sharing any enclosing loop's index.
-pub fn enter(builder: &mut Builder, body: &Block, start: usize, span: &SourceSpan) -> Result<usize, String> {
+pub fn enter(builder: &mut Builder, body: &Block, span: &SourceSpan) -> Result<usize, String> {
     let enclosing = builder.text_positions.len();
     if builder.in_unsafe_region {
         return Ok(enclosing);
     }
-    let records = builder.checked_text_loops.clone().filter(|_| builder.local_offset == 0);
-    let unrecorded;
-    let roots = if let Some(records) = &records {
-        loop_roots(records, (body.scope.0 as usize, start))
-    } else {
-        unrecorded = invariant_roots(body);
-        &unrecorded
-    };
-    for &local in roots {
+    for local in invariant_roots(body) {
         let slot = crate::plan_indices::plan_index(local) + 1 + builder.local_offset;
         let Some(declaration) = builder.locals.get(table_position(slot)) else {
             continue;

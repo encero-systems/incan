@@ -29,23 +29,6 @@ pub fn decimal_literal(
     Ok(read_place(output, false, span))
 }
 
-/// Whether one reached statement directly materializes a checked decimal constant.
-pub(crate) fn uses_decimal_literal(statement: &incan_semantics_core::body_ir::Statement) -> bool {
-    use incan_semantics_core::body_ir::{Constant, Operand, StorageAccess};
-
-    let mut selected = false;
-    statement.kind.visit_storage_accesses(|access| {
-        selected |= matches!(
-            access,
-            StorageAccess::Operand(
-                Operand::Constant(Constant::TypedNumeric(TypedNumericConstant::Decimal { .. })),
-                _
-            )
-        );
-    });
-    selected
-}
-
 /// Select the canonical Decimal128 comparison ABI from the checked source operator.
 pub(crate) fn decimal_comparison_declaration(operator: BinOp, span: &SourceSpan) -> Result<ExternalFunction, String> {
     let name = match operator {

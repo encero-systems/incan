@@ -37,7 +37,6 @@ use crate::native_type_identity::{
     ConstructorIndex, constructor_index_with_packages as index_constructors, extend_constructor_authority,
     extend_constructor_index, extend_generic_constructor_arities, with_generic_constructor_arities,
 };
-use crate::nominal_frames::ClosedCallable;
 use crate::nominal_instances::{NominalInstance, specialize_nominals_with_instances};
 use crate::options::{ClosedCarrierSignatures, intrinsic_declarations};
 use crate::plan_indices::plan_index;
@@ -48,10 +47,7 @@ use crate::program_entries::{
     validate_program_entry_selection,
 };
 use crate::project::{project_context, project_context_parallel};
-use crate::runtime_calls::{
-    DeclaredRuntimeUse, RuntimeDeclarations, ordinary_runtime_requirements, ordinary_runtime_uses,
-    selected_runtime_requirements,
-};
+use crate::runtime_calls::{RuntimeDeclarations, selected_runtime_requirements};
 use crate::runtime_layouts::runtime_zip_carriers;
 use crate::runtime_requirements::{RuntimeRequirement, RuntimeRetention};
 use crate::static_link_exports::publish_static_accessors;
@@ -69,8 +65,8 @@ use generated_roots::{GeneratedRoot, generated_roots};
 #[path = "prepared_ordinary_frames.rs"]
 mod prepared_ordinary_frames;
 pub use prepared_ordinary_frames::{
-    CheckedDeclarationAttempt, CheckedDeclarationContinuation, NativeFrameEffects, NativeFrameStores,
-    OrdinaryDeclarationTables, OrdinaryFrameSignature, PreparedOrdinaryFrames,
+    CheckedDeclarationAttempt, CheckedDeclarationContinuation, NativeFrameStores, OrdinaryDeclarationTables,
+    OrdinaryFrameSignature, PreparedOrdinaryFrames,
 };
 
 /// Ordinary-frame work retained while the frontend resolves only the runtime declarations that work selected.
@@ -399,7 +395,6 @@ fn lowered_plan(
             entry,
             tests: Cow::Borrowed(inputs.tests),
             owner_count,
-            declared_runtime: None,
             checked_links,
             scalar_bodies,
             scalar_products: inputs.scalar_products.clone(),
@@ -416,7 +411,6 @@ struct OrdinaryInputs<'a> {
     entry: usize,
     tests: Cow<'a, [String]>,
     owner_count: usize,
-    declared_runtime: Option<Vec<DeclaredRuntimeUse>>,
     checked_links: BTreeSet<String>,
     scalar_bodies: BTreeMap<CompilerNodeId, String>,
     scalar_products: Option<String>,
@@ -430,7 +424,6 @@ impl OrdinaryInputs<'_> {
             entry: self.entry,
             tests: Cow::Owned(self.tests.into_owned()),
             owner_count: self.owner_count,
-            declared_runtime: self.declared_runtime,
             checked_links: self.checked_links,
             scalar_bodies: self.scalar_bodies,
             scalar_products: self.scalar_products,
@@ -440,10 +433,10 @@ impl OrdinaryInputs<'_> {
 }
 
 impl Finishing<'_> {
-    /// Resolve runtime uses from the declaration producers, then settle the ordinary roster once.
+    /// Settle the ordinary roster once, then ask for the runtime providers its frames call.
     fn start_ordinary(
         mut self,
-        mut inputs: OrdinaryInputs<'_>,
+        inputs: OrdinaryInputs<'_>,
         kind: &str,
         trace: bool,
         admissions: &mut PlanAdmissions,
@@ -454,26 +447,6 @@ impl Finishing<'_> {
             &self.inventories.externals,
             &self.inventories.functions,
         )?;
-        let requirements = if requirements.is_empty() {
-            if inputs.declared_runtime.is_none() {
-                inputs.declared_runtime = Some(ordinary_runtime_uses(
-                    &self.context,
-                    &self.program,
-                    &self.owners[..inputs.owner_count],
-                    &self.sources,
-                    &self.files,
-                    &self.emitted_frames,
-                    kind,
-                )?);
-            }
-            ordinary_runtime_requirements(
-                &self.context,
-                &self.program,
-                inputs.declared_runtime.as_deref().unwrap_or_default(),
-            )?
-        } else {
-            requirements
-        };
         if !requirements.is_empty() {
             let mut continuation = self.into_continuation();
             continuation.ordinary = Some(inputs.retain());
@@ -548,19 +521,12 @@ struct PreparedLowering {
     program: ProgramContext,
 }
 
-/// Declaration selection can reserve native roots and closed callable applications without opening their bodies.
-#[derive(Default)]
-struct PendingDeclarations {
-    roots: Vec<GeneratedRoot>,
-    callables: Vec<ClosedCallable>,
-}
-
 /// Validate the checked inputs, then prepare their shared contexts, layout tables and plan roots.
 fn prepared_lowering(
     modules: &[BodyIrModule],
     inputs: &UnitInputs<'_>,
     trace: bool,
-    mut pending: Option<&mut PendingDeclarations>,
+    roots: Option<&mut Vec<GeneratedRoot>>,
 ) -> Result<PreparedLowering, String> {
     let _stage = planning_stage("prepare_joined_layouts");
     let source_files = source_file_index(modules, inputs.files)?;
@@ -585,7 +551,6 @@ fn prepared_lowering(
         &modules[entry],
         &empty_templates,
         inputs.recorded_layouts,
-        pending.as_deref_mut().map(|pending| &mut pending.callables),
     )?;
     let context = Arc::new(context);
     let mut closed_carrier_signatures = ClosedCarrierSignatures::default();
@@ -616,7 +581,7 @@ fn prepared_lowering(
         trace,
         &mut inventories,
         inputs.recorded_layouts,
-        pending.map(|pending| &mut pending.roots),
+        roots,
     )?;
     program.recorded = Arc::clone(inputs.recorded_layouts);
     program.member_owners = Arc::clone(inputs.member_owners);
@@ -1017,7 +982,6 @@ pub(crate) fn plan_contexts(
     validation_context: &BodyIrModule,
     retained_templates: &ConstructorIndex,
     recorded: &crate::RecordedLayouts,
-    callables: Option<&mut Vec<ClosedCallable>>,
 ) -> Result<PlanContexts, String> {
     let footprint_trace = traced("INCAN_TRACE_LOWERING_FOOTPRINT")
         || std::env::var_os("INCAN_NATIVE_TIMING").is_some_and(|mode| mode == "heap");
@@ -1036,7 +1000,6 @@ pub(crate) fn plan_contexts(
         trace,
         &mut nominal_signatures,
         recorded,
-        callables,
     )?;
     Ok(PlanContexts {
         source_context,
@@ -1062,7 +1025,6 @@ fn plan_contexts_parallel(
     validation_context: &BodyIrModule,
     retained_templates: &ConstructorIndex,
     recorded: &crate::RecordedLayouts,
-    callables: Option<&mut Vec<ClosedCallable>>,
 ) -> Result<PlanContexts, String> {
     let footprint_trace = traced("INCAN_TRACE_LOWERING_FOOTPRINT")
         || std::env::var_os("INCAN_NATIVE_TIMING").is_some_and(|mode| mode == "heap");
@@ -1081,7 +1043,6 @@ fn plan_contexts_parallel(
         trace,
         &mut nominal_signatures,
         recorded,
-        callables,
     )?;
     Ok(PlanContexts {
         source_context,
@@ -1104,7 +1065,6 @@ fn specialize_plan_context(
     trace: bool,
     nominal_signatures: &mut crate::signature_lifetimes::NominalSignatures,
     recorded: &crate::RecordedLayouts,
-    callables: Option<&mut Vec<ClosedCallable>>,
 ) -> Result<(BodyIrModule, ConstructorIndex, Vec<NominalInstance>, Vec<String>), String> {
     trace_lowering_footprint(footprint_trace, "joined project");
     // Later generic-instance and publication work reads only source nominal and enum declarations. Retain that
@@ -1124,14 +1084,8 @@ fn specialize_plan_context(
     trace_lowering(trace, "discover enum payload dependencies");
     let enum_layouts = specialized_enum_layouts(context)?;
     trace_lowering(trace, "specialize nominals");
-    let nominal_instances = specialize_nominals_with_instances(
-        &constructors,
-        context,
-        &enum_layouts,
-        nominal_signatures,
-        recorded,
-        callables,
-    )?;
+    let nominal_instances =
+        specialize_nominals_with_instances(&constructors, context, &enum_layouts, nominal_signatures, recorded)?;
     trace_lowering_footprint(footprint_trace, "specialized nominals");
     trace_lowering(trace, "specialize enums");
     specialize_enums(context)?;

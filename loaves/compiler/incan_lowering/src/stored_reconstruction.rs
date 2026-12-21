@@ -1,15 +1,14 @@
 //! Fill a reached reconstruction through the selected source's typed slots.
 
 use incan_lang::lang::magic_methods::{self, MagicMethodId};
-use incan_lang::lang::stdlib::stored_value as slots;
+use incan_lang::lang::stdlib::{self, stored_value as slots};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::{Constant, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind, assign};
 use incan_semantics_core::body_ir::{
     ArgumentElement, BinOp, BodyIrModule, Constant as SourceConstant, NamedCallableTarget, NewtypePredicate,
     NominalDeclaration, Place as SourcePlace, TypedNumericConstant,
 };
-use incan_semantics_core::{IncanType, generic};
-use internal_models_native::namespace_nominal_records::is_stored_reconstruction;
+use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin, generic};
 
 use crate::callable_calls::checked_type_arguments;
 use crate::calls::instantiated_external_call;
@@ -34,6 +33,15 @@ use crate::stored_operation::{StoredOperation, invalid_value, malformed_value, m
 use crate::stored_scalar::StoredScalar;
 use crate::stored_sequence::{StoredOptional, StoredSequenceKind};
 use crate::stored_walking::{argument_place, frozen_item, metadata_field, sequence_kind};
+
+/// Identify the primitive Loaf's checked associated reconstruction slot.
+fn is_stored_reconstruction(identity: &CanonicalSymbolId) -> bool {
+    identity.kind == SemanticSourceTargetKind::Method
+        && identity.declaration_name == magic_methods::as_str(MagicMethodId::Reconstruct)
+        && matches!(&identity.origin, SymbolOrigin::Package { library, module_path }
+            if library == stdlib::STDLIB_PRIMITIVES_LOAF
+                && module_path.as_slice() == stdlib::PRIMITIVE_REFLECTION_MODULE)
+}
 
 /// Resolve the closed receiver and preserve written reconstructions before filling a source-owned slot.
 pub(super) fn lower_stored_reconstruction(
@@ -593,7 +601,7 @@ impl Restore<'_> {
         &mut self,
         builder: &mut Builder,
         owner: i64,
-        validator: &incan_semantics_core::CanonicalSymbolId,
+        validator: &CanonicalSymbolId,
         rejection: &StoredCallback<'_>,
         instance: &Place,
     ) -> Result<(), String> {

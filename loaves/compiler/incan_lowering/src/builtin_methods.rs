@@ -392,9 +392,9 @@ fn lower_string_slice(
         ];
         emit_text_slice(builder, text, bounds, Some(positions), span)?
     } else {
-        crate::frame_text_reads::emit_text_read(
+        crate::text_reads::emit_text_read(
             builder,
-            crate::frame_text_reads::TextRead::Bounds.declare(false, span),
+            crate::text_reads::TextRead::Bounds.declare(false, span),
             operands,
             span,
         )?
@@ -621,7 +621,7 @@ fn lower_selected_float(
     if method == FloatMethodId::Sqrt {
         return lower_float_square_root(builder, receiver, arguments, destination, span);
     }
-    match crate::frame_float_methods::select(method, &receiver, span) {
+    match crate::float_methods::select(method, &receiver, span) {
         Some(declaration) => lower_float_method(builder, declaration, arguments, destination, span),
         None => refuse_remaining_builtin_method(target),
     }

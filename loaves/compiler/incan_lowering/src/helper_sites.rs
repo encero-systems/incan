@@ -2,9 +2,6 @@
 
 use std::fmt::Write as _;
 
-use internal_models_native::namespace_nominal_records::ClosureBranch;
-use internal_models_native::namespace_operation_sites::LexicalComponent;
-
 use crate::computed_statics::static_binding_suffix;
 use crate::frame::Builder;
 
@@ -22,7 +19,6 @@ pub(crate) enum HelperSite {
     ArmResult,
     Input(usize),
     CallInput(usize),
-    FormatPart(usize),
     CollectionElement { local: usize, entry: usize, input: usize },
     CollectionWrite(usize),
     Store(usize),
@@ -60,7 +56,7 @@ impl HelperSite {
             Self::Statement(index) => write!(name, "_s{index}"),
             Self::Then => write!(name, "_then"),
             Self::Else => write!(name, "_else"),
-            Self::Block | Self::ArmResult | Self::FormatPart(_) => Ok(()),
+            Self::Block | Self::ArmResult => Ok(()),
             Self::MatchArm(index) => write!(name, "_m{index}"),
             Self::RaceArm(index) => write!(name, "_r{index}"),
             Self::MatchGuard => write!(name, "_guard"),
@@ -75,40 +71,20 @@ impl HelperSite {
         };
     }
 
-    /// Select only the structural components shared with the checked operation projection.
-    fn lexical(self) -> Option<LexicalComponent> {
-        Some(match self {
-            Self::Statement(position) => LexicalComponent::Statement(position),
-            Self::Then => LexicalComponent::Then,
-            Self::Else => LexicalComponent::Else,
-            Self::Block => LexicalComponent::Block,
-            Self::MatchArm(arm) => LexicalComponent::MatchArm(arm),
-            Self::MatchGuard => LexicalComponent::Guard,
-            Self::ArmResult => LexicalComponent::ArmResult,
-            Self::RaceArm(arm) => LexicalComponent::RaceArm(arm),
-            Self::Default(slot) => LexicalComponent::Default(slot),
-            _ => return None,
-        })
-    }
-
-    /// Name a checked literal closure through the same lexical path used by native emission.
-    pub(crate) fn closure_suffix(branches: &[ClosureBranch], position: usize) -> String {
-        let mut suffix = String::new();
-        for branch in branches {
-            Self::Statement(branch.statement).append(&mut suffix);
-            let (region, nested) = LexicalComponent::from_closure_region(branch.region);
-            match region {
-                LexicalComponent::Then => Self::Then.append(&mut suffix),
-                LexicalComponent::Else => Self::Else.append(&mut suffix),
-                LexicalComponent::MatchArm(arm) => Self::MatchArm(arm).append(&mut suffix),
-                _ => {}
-            }
-            if nested == Some(LexicalComponent::Guard) {
-                Self::MatchGuard.append(&mut suffix);
-            }
-        }
-        Self::Statement(position).append(&mut suffix);
-        suffix
+    /// Whether the position is part of the path to a statement, rather than an input or a store inside one.
+    fn leads_to_statement(self) -> bool {
+        matches!(
+            self,
+            Self::Statement(_)
+                | Self::Then
+                | Self::Else
+                | Self::Block
+                | Self::MatchArm(_)
+                | Self::MatchGuard
+                | Self::ArmResult
+                | Self::RaceArm(_)
+                | Self::Default(_)
+        )
     }
 
     /// Name a helper belonging to one direct statement, before its enclosing frame emits native storage.
@@ -175,7 +151,7 @@ impl Builder {
             .helper_sites
             .iter()
             .copied()
-            .filter(|site| site.lexical().is_some());
+            .filter(|site| site.leads_to_statement());
         format!("{}{}", self.static_binding(slot), Self::format_helper_sites(statement))
     }
 

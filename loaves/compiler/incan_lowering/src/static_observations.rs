@@ -4,9 +4,10 @@ use incan_mir_plan_native::{
     Function, Local, Operand, Place, PlanType, Projection, RvalueKind, SourceSpan, assign as plan_assign,
     place as plan_place,
 };
-use incan_semantics_core::SemanticSourceTargetKind;
-use incan_semantics_core::body_ir::{GlobalPlace, Operand as SourceOperand, Place as SourcePlace, PlaceElem};
-use internal_models_native::namespace_nominal_records::CheckedComparison;
+use incan_semantics_core::body_ir::{
+    GlobalPlace, Operand as SourceOperand, OwnershipFact, Place as SourcePlace, PlaceElem, PlaceOperand,
+};
+use incan_semantics_core::{IncanPrimitiveType, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 
 use crate::computed_statics::{declared_static_guard, has_native_static_cell, initialize_module_statics, static_owner};
 use crate::decls::static_slot;
@@ -21,10 +22,6 @@ use crate::string_input::{SyntheticFrame, synthetic_builder};
 
 /// One checked comparison with a statically addressable, guarded operand and a separately evaluated input.
 pub(crate) struct GuardedComparison<'a> {
-    /// Comparison family selected from the checked binary or text helper.
-    pub(crate) operator: CheckedComparison,
-    /// Guarded cell's checked identity and source type.
-    pub(crate) global: &'a GlobalPlace,
     /// Exact checked field path, with an empty path observing the whole cell.
     pub(crate) place: &'a SourcePlace,
     /// Input evaluated before taking the cell's guard.
@@ -34,17 +31,13 @@ pub(crate) struct GuardedComparison<'a> {
 }
 
 impl<'a> GuardedComparison<'a> {
-    /// Identify the checked input eligible for guarded observation. Only declaration preparation supplies storage.
-    pub(crate) fn candidate(
-        operator: CheckedComparison,
-        left: &'a SourceOperand,
-        right: &'a SourceOperand,
-    ) -> Option<Self> {
+    /// Identify the checked input eligible for guarded observation.
+    pub(crate) fn candidate(left: &'a SourceOperand, right: &'a SourceOperand) -> Option<Self> {
         for (selected, other, reversed) in [(left, right, false), (right, left, true)] {
             let SourceOperand::Place(read) = selected else { continue };
             let Some(global) = read.place.global() else { continue };
             if global.identity.kind != SemanticSourceTargetKind::Static
-                || crate::frame_static_access::checked_scalar_read(selected).is_some()
+                || copies_scalar_cell(read)
                 || matches!(other, SourceOperand::Place(read) if read.place.global().is_some())
                 || !read.place.projection.iter().all(|step| {
                     matches!(
@@ -60,8 +53,6 @@ impl<'a> GuardedComparison<'a> {
                 continue;
             }
             return Some(Self {
-                operator,
-                global,
                 place: &read.place,
                 other,
                 reversed,
@@ -69,6 +60,19 @@ impl<'a> GuardedComparison<'a> {
         }
         None
     }
+}
+
+/// Whether a read copies the whole of a scalar cell that this module or a sibling stores. Its accessor already returns
+/// the value without a guard.
+fn copies_scalar_cell(read: &PlaceOperand) -> bool {
+    use IncanPrimitiveType::{Bool, Float, Int};
+
+    read.fact == OwnershipFact::Copy
+        && read.place.projection.is_empty()
+        && read.place.global().is_some_and(|cell| {
+            matches!(cell.identity.origin, SymbolOrigin::Module(_))
+                && matches!(cell.ty, IncanType::Primitive(Bool | Float | Int))
+        })
 }
 
 /// A checked cell and a projection that can be observed through a shared loan of that cell.
@@ -192,30 +196,6 @@ impl StaticObservation {
             span,
             observe,
         )
-    }
-
-    /// Build the observer place from declaration-owned projections.
-    pub(crate) fn from_projection(
-        slot: usize,
-        receiver: &PlanType,
-        projection: &Projection,
-        span: &SourceSpan,
-    ) -> Result<Self, String> {
-        let selected = match projection {
-            Projection::Deref(root) => root,
-            Projection::DerefFields(fields) => &fields.last().ok_or("empty native observer field projection")?.ty,
-            _ => return Err("invalid closed native observer projection".into()),
-        };
-        Ok(Self {
-            slot,
-            receiver: receiver.clone(),
-            place: Place {
-                local: 1,
-                projection: projection.clone(),
-                span: span.clone(),
-            },
-            selected: selected.clone(),
-        })
     }
 
     /// Execute an observer by lending the issued ABI and exact guard without selecting either again.

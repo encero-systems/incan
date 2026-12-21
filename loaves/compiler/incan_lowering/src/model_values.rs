@@ -47,27 +47,6 @@ pub fn nominal_place(builder: &mut Builder, value: &SourceOperand, span: &Source
     }
 }
 
-/// Lend a whole model or enum operand to a writer whose parameter borrows it, from its retained storage.
-pub(crate) fn lend_nominal(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) -> Result<Operand, String> {
-    if let Some(place) = nominal_place(builder, value, span)? {
-        let ty = place_type(&builder.locals, &place);
-        return borrow_model(builder, place, &ty, span);
-    }
-    let SourceOperand::Place(read) = value else {
-        return Err("unsupported Body IR JSON writer operand".into());
-    };
-    let place = scalar_place(builder, &read.place, span)?;
-    match place_type(&builder.locals, &place) {
-        PlanType::Enum(owner, name) => {
-            let reference = temporary(builder, PlanType::EnumRef(owner, name), span);
-            builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(place), span));
-            Ok(read_place(reference, false, span))
-        }
-        PlanType::ModelRef(..) | PlanType::EnumRef(..) => Ok(read_place(place, false, span)),
-        _ => Err("unsupported Body IR JSON writer nominal operand".into()),
-    }
-}
-
 /// Borrow a nominal value for a runtime trait call, retaining its owner's initialized storage.
 fn borrow_model(builder: &mut Builder, value: Place, ty: &PlanType, span: &SourceSpan) -> Result<Operand, String> {
     let PlanType::Model(owner, name) = ty else {

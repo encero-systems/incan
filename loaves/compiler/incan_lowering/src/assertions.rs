@@ -11,7 +11,7 @@ use crate::formatting::display_operand;
 use crate::frame::{Builder, place_type, read_place, temporary, value_type};
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::matches::bind_enum_payload;
-use crate::options::{carrier_layout, intrinsic_pattern, intrinsic_variant, variant_condition};
+use crate::options::{carrier_layout, intrinsic_pattern, variant_condition};
 use crate::patterns::has_refutable_payload;
 use crate::text_plan::owned_literal;
 
@@ -52,30 +52,6 @@ const PATTERN_FAILURES: &[(Carrier, i64, [&str; 2])] = &[
 ];
 
 const ASSERT_RAISES_DEFERRED: &str = "incan_native_runtime::assert_raises_deferred";
-
-/// Select the failure ABI and whether the assertion materializes owned text before it calls that ABI.
-pub(crate) fn checked_failure_runtime(
-    kind: &AssertionKind,
-    message: Option<&SourceOperand>,
-) -> Option<(&'static str, bool)> {
-    let with_message = match message {
-        None => false,
-        Some(SourceOperand::Constant(SourceConstant::Str(_))) => true,
-        Some(_) => return None,
-    };
-    match kind {
-        AssertionKind::Pattern {
-            scrutinee: SourceOperand::Place(_),
-            pattern,
-        } if !has_refutable_payload(pattern) => {
-            let (carrier, slot, _) = intrinsic_variant(pattern)?;
-            let path = pattern_failure(&carrier, slot, with_message)?;
-            Some((path, with_message))
-        }
-        AssertionKind::Raises { .. } => Some((ASSERT_RAISES_DEFERRED, true)),
-        _ => None,
-    }
-}
 
 /// Declare one exact assertion failure ABI shared by preparation and native emission.
 pub(crate) fn assertion_runtime_declaration(path: &str, span: &SourceSpan) -> Option<ExternalFunction> {

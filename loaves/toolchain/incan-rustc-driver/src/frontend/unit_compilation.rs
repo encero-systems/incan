@@ -66,7 +66,7 @@ mod checked_fixture {
             bakery,
             &["main.incn", "reader.incn", "provider.incn"],
             UnitKind::Program,
-            verify_sibling_scalar_wire,
+            |_| Ok(()),
         )?;
         if transfer {
             let (native, stage) = prepared.reopen_fixture_transfer(output)?;
@@ -126,100 +126,6 @@ mod checked_fixture {
         checked.prepare_checked_native(&arguments)
     }
 
-    /// Check the reader's own projected directory before native preparation joins the producer module.
-    fn verify_sibling_scalar_wire(program: &super::CheckedProgram) -> Result<(), String> {
-        use incan_frontend::typechecker::executable_frames::nominal_planning::{
-            decode_nominal_frames, encode_nominal_frames,
-        };
-        use internal_models_native::namespace_nominal_records::StaticCollectionOperation;
-        use internal_models_native::namespace_operation_sites::{OperationFact, OperationFactKind, OperationInput};
-
-        let reader = program.modules[program.own..]
-            .iter()
-            .find(|module| module.bodies.iter().any(|body| body.name == "read"))
-            .ok_or("sibling scalar fixture lost its reader module")?;
-        assert!(reader.static_declarations.is_empty());
-        let frames = incan_lowering::namespace_nominal_frames(reader, &reader.loaf_callables);
-        let restored = decode_nominal_frames(&encode_nominal_frames(&frames)?)?;
-        assert_eq!(restored, frames);
-        let frame = restored
-            .iter()
-            .find(|frame| frame.canonical.declaration_name == "read")
-            .ok_or("sibling scalar fixture lost its checked read")?;
-        let [read] = frame.demands.static_collections.as_slice() else {
-            return Err("sibling scalar fixture did not retain one whole-cell intent".into());
-        };
-        assert_eq!(read.operation, StaticCollectionOperation::ScalarRead);
-        assert_eq!(read.storage.storage.declaration_name, "VALUE");
-        let sites = frame
-            .demands
-            .operation_sites
-            .as_ref()
-            .ok_or("sibling scalar lost its checked operation sites")?;
-        assert!(
-            sites.operations.iter().any(|operation| {
-                operation.address.input == OperationInput::Result
-                    && operation.facts
-                        == [OperationFact {
-                            kind: OperationFactKind::StaticCollection,
-                            position: 0,
-                        }]
-            }),
-            "sibling scalar did not retain the exact result position"
-        );
-        let frame = restored
-            .iter()
-            .find(|frame| frame.canonical.declaration_name == "combine")
-            .ok_or("sibling scalar fixture lost its checked binary inputs")?;
-        let sites = frame
-            .demands
-            .operation_sites
-            .as_ref()
-            .ok_or("binary inputs lost their operation sites")?;
-        let cell = |operation: &internal_models_native::namespace_operation_sites::CheckedOperation| {
-            let [
-                OperationFact {
-                    kind: OperationFactKind::StaticCollection,
-                    position,
-                },
-            ] = operation.facts.as_slice()
-            else {
-                return None;
-            };
-            Some(
-                frame
-                    .demands
-                    .static_collections
-                    .get(*position)?
-                    .storage
-                    .storage
-                    .declaration_name
-                    .as_str(),
-            )
-        };
-        assert!(
-            sites.operations.iter().any(|left| {
-                left.address.input == OperationInput::WrittenArgument(0)
-                    && cell(left) == Some("VALUE")
-                    && sites.operations.iter().any(|right| {
-                        right.address.site != left.address.site
-                            && sites.sites[left.address.site.0].parent == sites.sites[right.address.site.0].parent
-                            && right.address.input == OperationInput::WrittenArgument(0)
-                            && cell(right) == Some("OTHER")
-                    })
-            }),
-            "the checked temporaries must each retain their own source cell read: {:?}\n{}",
-            sites.operations,
-            reader
-                .bodies
-                .iter()
-                .find(|body| body.name == "combine")
-                .ok_or("missing combine body")?
-                .render_snapshot()
-        );
-        Ok(())
-    }
-
     /// Verify that the published tape retains the stored receiver carrier selected by ordinary checking.
     fn verify_stored_carrier_wire(program: &super::CheckedProgram) -> Result<(), String> {
         use incan_frontend::typechecker::executable_frames::nominal_planning::{
@@ -228,9 +134,8 @@ mod checked_fixture {
         use internal_models_native::namespace_nominal_records::FrameCarrierRead;
 
         let mut stored_walk = false;
-        let mut stored_restore = false;
         for module in &program.modules[program.own..] {
-            let facts = incan_lowering::namespace_nominal_frames(module, &module.loaf_callables);
+            let facts = incan_lowering::namespace_nominal_frames(module);
             let restored = decode_nominal_frames(&encode_nominal_frames(&facts)?)?;
             assert_eq!(restored, facts);
             stored_walk |= restored.iter().any(|frame| {
@@ -240,19 +145,8 @@ mod checked_fixture {
                     .iter()
                     .any(|read| matches!(read, FrameCarrierRead::StoredWalk(_)))
             });
-            stored_restore |= restored.iter().any(|frame| {
-                frame
-                    .demands
-                    .native_calls
-                    .iter()
-                    .any(|call| call.stored_reconstruction_arguments().is_some())
-            });
         }
         assert!(stored_walk, "the published tape never exercised a stored walk receiver");
-        assert!(
-            stored_restore,
-            "the published tape never exercised a stored reconstruction"
-        );
         Ok(())
     }
 }

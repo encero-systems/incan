@@ -34,13 +34,11 @@ use crate::list_values::{
 };
 use crate::lists::{list_element, list_shape, require_list_shape};
 use crate::model_lists::prefix_place;
-use crate::operand_borrows::{borrow_slice_operand, list_slice_declaration, list_slice_view, lower_text_helper};
+use crate::operand_borrows::{borrow_slice_operand, list_slice_view, lower_text_helper};
 use crate::options::none_operand;
 use crate::plan_indices::table_position;
 use crate::sequence_builtins::argument_type;
-use crate::slice_inputs::{
-    lower_slice_method, slice_argument, slice_element, slice_view, snapshot_slice_place, viewed_list_shape,
-};
+use crate::slice_inputs::{lower_slice_method, slice_argument, slice_view, snapshot_slice_place, viewed_list_shape};
 use crate::static_projections;
 use crate::static_storage::{persist_static_value, read_static};
 
@@ -222,32 +220,6 @@ pub fn lower_list_iter(
 /// Whether iterator construction can transfer the vector with no borrow or snapshot.
 fn transfers_list_to_generator(source: &PlanType, may_move: bool) -> bool {
     may_move && matches!(source, PlanType::List(..))
-}
-
-/// Declare the checked iterator's selected list transfer or exact slice loan.
-pub(crate) fn declare_list_generator(
-    source: PlanType,
-    may_move: bool,
-    span: &SourceSpan,
-    externals: &mut Vec<ExternalFunction>,
-) -> Result<(), String> {
-    if transfers_list_to_generator(&source, may_move) {
-        externals.push(crate::generator_expressions::list_source_declaration(source, span)?);
-        return Ok(());
-    }
-    let (leaf, depth) = viewed_list_shape(&source).ok_or("checked iterator source has no list shape")?;
-    let declaration = borrowed_list_generator_declaration(&leaf, depth, span);
-    if slice_element(&source).is_none() {
-        let element = list_element(&leaf, depth);
-        externals.push(list_slice_declaration(
-            PlanType::ListRef(leaf, depth),
-            std::slice::from_ref(&element),
-            false,
-            span,
-        )?);
-    }
-    externals.push(declaration);
-    Ok(())
 }
 
 /// Convert one checked vector loan to its native slice and construct a lazy cursor without copying the list.
@@ -492,9 +464,7 @@ pub fn lower_list_method(
             match arguments[index + 1].as_one() {
                 Some(value) => {
                     let argument = builder.at_helper_site(HelperSite::Input(index + 1), |builder| {
-                        if crate::frame_collection_methods::stores_arguments(
-                            internal_models_native::namespace_nominal_records::CheckedCollectionMethod::List(method),
-                        ) {
+                        if method == ListMethodId::Append {
                             return builder.at_helper_site(HelperSite::mutation(span, index), |builder| {
                                 boundary_operand(builder, value, parameter, span)
                             });
@@ -744,57 +714,6 @@ pub fn lower_list_builtin(
     emit_collection_length(builder, declaration, reference, destination, span)
 }
 
-/// Match a checked local collection position represented by the native length declaration walk.
-fn is_positioned_collection_length(argument: &ArgumentElement, carrier: &PlanType) -> bool {
-    let Some(SourceOperand::Place(read)) = argument.as_one() else {
-        return false;
-    };
-    let vector = matches!(
-        carrier,
-        PlanType::List(..) | PlanType::ListRef(..) | PlanType::ListMutRef(..)
-    );
-    let hash_table = matches!(
-        carrier,
-        PlanType::Set(_)
-            | PlanType::SetRef(_)
-            | PlanType::SetMutRef(_)
-            | PlanType::Dict(..)
-            | PlanType::DictRef(..)
-            | PlanType::DictMutRef(..)
-    );
-    read.place.local_id().is_some()
-        && (vector || hash_table)
-        && (read.place.projection.iter().all(|step| {
-            matches!(
-                step,
-                PlaceElem::Field {
-                    canonical: Some(_),
-                    structural: false,
-                    ..
-                }
-            )
-        }) || vector && matches!(read.place.projection.as_slice(), [PlaceElem::Deref]))
-}
-
-/// Prepare the checked receiver according to its declared length signature and issue that exact target.
-fn lower_declared_collection_length(
-    builder: &mut Builder,
-    arguments: &[ArgumentElement],
-    destination: &Option<SourcePlace>,
-    declaration: ExternalFunction,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    if declaration.return_type != PlanType::Int {
-        return Err("checked collection length has a mismatched native result".into());
-    }
-    let receiver = shared_receiver_place(builder, arguments, 0, span)?;
-    let reference = length_receiver(builder, receiver, &declaration, span)?;
-    if declaration.parameters.as_slice() != [value_type(builder, &reference)?] {
-        return Err("checked collection length has a mismatched native receiver".into());
-    }
-    emit_collection_length(builder, declaration, reference, destination, span)
-}
-
 /// Lend the receiver according to the already declared vector or hash table parameter.
 fn length_receiver(
     builder: &mut Builder,
@@ -860,26 +779,6 @@ fn frozen_bytes_length_declaration(span: &SourceSpan) -> ExternalFunction {
         parameters: vec![PlanType::FrozenBytes],
         return_type: PlanType::Int,
         span: span.clone(),
-    }
-}
-
-/// Close the already checked immutable carrier against its native length observation.
-pub(crate) fn frozen_length_declaration(ty: &PlanType, span: &SourceSpan) -> Result<Option<ExternalFunction>, String> {
-    match ty {
-        PlanType::FrozenBytes => Ok(Some(frozen_bytes_length_declaration(span))),
-        PlanType::FrozenCollection(name, elements) => Ok(Some(frozen_collection_length_declaration(
-            name,
-            elements.clone(),
-            frozen_reference_type(ty)?,
-            span,
-        ))),
-        PlanType::FrozenCollectionRef(name, elements) => Ok(Some(frozen_collection_length_declaration(
-            name,
-            elements.clone(),
-            ty.clone(),
-            span,
-        ))),
-        _ => Ok(None),
     }
 }
 

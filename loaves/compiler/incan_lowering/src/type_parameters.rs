@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, VecDeque};
 
 use incan_lang::lang::types::collections::{CollectionTypeId, from_str as collection_type};
 use incan_semantics_core::body_ir::{
-    Body, BodyIrModule, CallableParam, LocalDecl, LocalId, NOMINAL_CARRIER_KEY_PREFIX, NamedCallableTarget,
-    TraitDefaultInstantiation, TraitTypeArgument, nominal_carrier_key,
+    Body, CallableParam, LocalDecl, LocalId, NOMINAL_CARRIER_KEY_PREFIX, TraitDefaultInstantiation, TraitTypeArgument,
+    nominal_carrier_key,
 };
 use incan_semantics_core::{
     CanonicalSymbolId, HirSourceSpan, IncanType, SemanticSourceTargetKind, SymbolOrigin, function_type, generic,
@@ -182,13 +182,6 @@ fn instance_matches(
         && retained.callable_defaults == defaults
 }
 
-/// An associated call's checked owner arguments followed by its method arguments.
-pub fn static_type_arguments(module: &BodyIrModule, target: &NamedCallableTarget) -> Result<Vec<IncanType>, String> {
-    let mut arguments = static_owner_arguments(module, target)?;
-    arguments.extend(target.type_args.iter().cloned());
-    Ok(arguments)
-}
-
 /// Validate the checked receiver and place its arguments before the call's own arguments.
 pub fn indexed_associated_type_arguments(
     constructors: &ConstructorIndex,
@@ -211,25 +204,6 @@ pub fn indexed_associated_type_arguments(
     }
     arguments.extend(type_args.iter().cloned());
     Ok(arguments)
-}
-
-/// Read an applied receiver only when its retained canonical template confirms the owner and arity.
-fn static_owner_arguments(module: &BodyIrModule, target: &NamedCallableTarget) -> Result<Vec<IncanType>, String> {
-    let Some(IncanType::Generic { base, args }) = &target.receiver_type else {
-        return Ok(Vec::new());
-    };
-    for declaration in &module.nominal_declarations {
-        if declaration.template_carrier_name() != *base {
-            continue;
-        }
-        if declaration.type_parameters.len() != args.len() {
-            return Err(format!(
-                "unsupported Body IR static owner type argument arity on {base}"
-            ));
-        }
-        return Ok(args.clone());
-    }
-    Err(format!("unsupported Body IR static receiver {base}"))
 }
 
 /// Incan's list text, `["a", "b"]`, as diagnostics name a binding scope.
@@ -351,12 +325,6 @@ pub(crate) fn instantiate_declaration_parameter(
     let mut resolved = instantiate_parameter(parameter, &body.type_parameters, arguments)?;
     resolved.ty = source_nominal_storage(&body.named_type_identities, &resolved.ty)?;
     Ok(resolved)
-}
-
-/// Determine the result type that can affect parameter lending without copying the callee's locals.
-pub(crate) fn instantiated_signature_result(body: &Body, arguments: &[IncanType]) -> Result<IncanType, String> {
-    validate_instantiation(body, arguments)?;
-    instantiated_result_type(body, arguments)
 }
 
 /// Close a checked local type at its original owner, preserving the diagnostic from full instantiation.
@@ -669,12 +637,6 @@ fn retain_pointer_callable_storage(original: &Body, result: &mut Body, arguments
     }
     result.callable_representation = Some(retained);
     Ok(())
-}
-
-/// Whether an instance keeps this declared parameter at pointer storage, as `retain_pointer_callable_storage` does.
-pub(crate) fn pointer_instance_parameter(body: &Body, parameter: &CallableParam, arguments: &[IncanType]) -> bool {
-    arguments.len() == body.type_parameters.len()
-        && pointer_instantiation(&parameter.ty, &body.type_parameters, arguments)
 }
 
 /// Recognize a generic value's checked pointer argument; an authored callable keeps its environment capability.

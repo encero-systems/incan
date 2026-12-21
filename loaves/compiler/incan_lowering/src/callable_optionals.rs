@@ -1,8 +1,8 @@
 //! Native presence storage for the omittable arguments of an erased callable.
 
 use incan_mir_plan_native::{
-    Callee, CalleeKind, Carrier, EnumDeclaration, Function, Operand, Parameter, Place, PlanType, RvalueKind,
-    SourceSpan, TerminatorKind, assign, carrier_position, is_carrier_index, place,
+    CalleeKind, Carrier, EnumDeclaration, Function, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind,
+    assign, carrier_position, is_carrier_index, place,
 };
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::{IncanType, OPTIONAL_CALLABLE_INPUT, generic};
@@ -87,72 +87,18 @@ pub(crate) struct OptionalAdapter {
     name: String,
     constructor: String,
     span: SourceSpan,
-    /// The implementation selected once when the adapter is queued; its header and its body both call it.
-    implementation: CalleeKind,
     exclusive: bool,
 }
 
-/// A checked erased view's forwarding signature and its exact implementation before either body is lowered.
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct OptionalAdapterHeader {
-    name: String,
-    parameters: Vec<Parameter>,
-    result: PlanType,
-    implementation: Callee,
-}
-
-impl OptionalAdapterHeader {
-    /// Name one adapter per native owner, selected implementation, and exact erased signature.
-    pub(crate) fn declare(
-        owner: &str,
-        implementation: CalleeKind,
-        item: &str,
-        caller_signature: &[PlanType],
-        exclusive: bool,
-        span: &SourceSpan,
-    ) -> Result<(Self, ClosureConstructor), String> {
-        let (result, inputs) = caller_signature.split_last().ok_or("erased callable has no result")?;
-        let encoded = postcard::to_allocvec(caller_signature).map_err(|why| why.to_string())?;
-        let signature = hex::encode(Sha256::digest(encoded));
-        let access = if exclusive { "exclusive" } else { "shared" };
-        let name = format!(
-            "__incan_optional_adapter_{}_{owner}_{item}_{access}_{signature}",
-            owner.len()
-        );
-        let constructor = ClosureConstructor::for_named_item(owner, &name, caller_signature, exclusive, span);
-        Ok((
-            Self {
-                name,
-                parameters: argument_parameters(inputs, span),
-                result: result.clone(),
-                implementation: Callee {
-                    kind: implementation,
-                    span: span.clone(),
-                },
-            },
-            constructor,
-        ))
-    }
-
-    /// Lend the exact placement and link dependency of the capture-free adapter.
-    pub(crate) fn signature(&self) -> crate::OrdinaryFrameSignature<'_> {
-        crate::OrdinaryFrameSignature {
-            name: &self.name,
-            parameters: &self.parameters,
-            yield_parameter: None,
-            return_type: &self.result,
-            span: &self.implementation.span,
-            is_async: false,
-            attributes: &[],
-            signature_lifetimes: &[],
-            generic_loans: &[],
-            retained_result_source: -1,
-            injected_call: Some(&self.implementation),
-            native_effects: crate::NativeFrameEffects::default(),
-            rust_items: &[],
-            future_callee: None,
-        }
-    }
+/// Name one adapter per native owner, named item, and exact erased signature.
+fn adapter_name(owner: &str, item: &str, caller_signature: &[PlanType], exclusive: bool) -> Result<String, String> {
+    let encoded = postcard::to_allocvec(caller_signature).map_err(|why| why.to_string())?;
+    let signature = hex::encode(Sha256::digest(encoded));
+    let access = if exclusive { "exclusive" } else { "shared" };
+    Ok(format!(
+        "__incan_optional_adapter_{}_{owner}_{item}_{access}_{signature}",
+        owner.len()
+    ))
 }
 
 /// Queue one adapter for this named item and view, and construct its zero-sized environment at the flow site.
@@ -176,25 +122,17 @@ pub(crate) fn adapt_named_item(
     let constructor = if let Some(adapter) = existing {
         adapter.constructor.clone()
     } else {
-        let implementation = crate::function_items::function_item_callee(builder, item, span).kind;
-        let (header, environment) = OptionalAdapterHeader::declare(
-            &builder.name,
-            implementation.clone(),
-            item,
-            caller_signature,
-            exclusive,
-            span,
-        )?;
+        let name = adapter_name(&builder.name, item, caller_signature, exclusive)?;
+        let environment = ClosureConstructor::for_named_item(&builder.name, &name, caller_signature, exclusive, span);
         let constructor = environment.signature().name.to_owned();
         builder.optional_adapters.push(OptionalAdapter {
             item: item.to_owned(),
             source: source.clone(),
             inputs_and_result: inputs_and_result.to_vec(),
             caller_signature: caller_signature.to_vec(),
-            name: header.name,
+            name,
             constructor: constructor.clone(),
             span: span.clone(),
-            implementation,
             exclusive,
         });
         synthesize(builder, environment.lower());

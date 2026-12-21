@@ -28,7 +28,7 @@ pub(crate) fn string_ingress_signature<'a>(
         generic_loans: &[],
         retained_result_source: -1,
         injected_call: None,
-        native_effects: crate::NativeFrameEffects::default(),
+        native_effects: &[],
         rust_items: &[],
         future_callee: None,
     }
@@ -95,7 +95,6 @@ pub fn synthetic_builder(program: ProgramContext, frame: SyntheticFrame) -> Buil
         loops: Vec::new(),
         loop_owners: Vec::new(),
         text_positions: Vec::new(),
-        checked_text_loops: None,
         in_unsafe_region: false,
         externals: Vec::new(),
         owned: frame.owned,

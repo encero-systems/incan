@@ -18,7 +18,6 @@ use incan_semantics_core::stable_identity::StableDeclarationId;
 use crate::body_index::BodyIndex;
 use crate::compiler_record_adapters::{checked_type, native_checked_type};
 use crate::frame::Builder;
-use crate::function_frames::FrameSelection;
 use crate::function_items::ItemDefaultSource;
 use crate::generic_callables::argument_storage;
 use crate::instance_products::template_position;
@@ -26,7 +25,6 @@ use crate::method_calls::is_std_primitives_method;
 use crate::plan_indices::plan_index;
 use crate::plan_product_inputs::signed_template;
 use crate::program_context::ProgramContext;
-use internal_models_native::namespace_nominal_records::{CallableSupplier, FrameDemandFacts, NativeCallFacts};
 
 /// Default authority for one generic parameter. Its portable identity excludes source positions.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
@@ -325,65 +323,6 @@ pub(crate) fn omission_binding(binding: &ArgumentBinding) -> Option<(usize, &[us
     Some((arguments.len() + defaulted.len(), defaulted))
 }
 
-/// Issue the same supplier identity as executable lowering, using only the producer's selected declaration facts.
-pub(crate) fn declared_defaults(
-    frame: &FrameSelection<'_>,
-    call: &NativeCallFacts,
-    target: &Body,
-    facts: Option<&FrameDemandFacts>,
-    forwarded: &[GenericCallableDefault],
-) -> Result<Vec<GenericCallableDefault>, String> {
-    let Some(supplies) = facts.and_then(|facts| facts.callable_defaults.supplies.get(&call.start)) else {
-        return Ok(Vec::new());
-    };
-    let mut defaults = Vec::new();
-    for selected in supplies {
-        if !target
-            .params
-            .get(selected.parameter)
-            .is_some_and(|parameter| matches!(parameter.ty, IncanType::TypeVar(_)))
-        {
-            continue;
-        }
-        let source = match &selected.source {
-            CallableSupplier::Named(declaration, arguments) => {
-                let provider_item = frame
-                    .module
-                    .loaf_callables
-                    .iter()
-                    .find(|callable| callable.canonical == *declaration)
-                    .map(|callable| callable.item.clone());
-                ItemDefaultSource {
-                    declaration: declaration.clone(),
-                    arguments: crate::frame_call_types::close_arguments(frame, arguments)?,
-                    provider_item,
-                }
-            }
-            CallableSupplier::Forwarded(slot) => {
-                let Some(binding) = forwarded.iter().find(|binding| binding.slot == *slot) else {
-                    continue;
-                };
-                binding.source.clone()
-            }
-        };
-        let (_, arity) = default_target(frame.module, &source)?;
-        let omitted = projected_omissions(frame.module, frame.program, target, selected.parameter, arity)?
-            .ok_or("generic callable has no checked omission witness")?
-            .into_iter()
-            .collect::<Vec<_>>();
-        let (supplier, witness) = supplier_witness(frame.module, Some(frame.program), &source, &omitted)?;
-        defaults.push(GenericCallableDefault {
-            slot: selected.parameter,
-            supplier,
-            source,
-            omitted,
-            witness,
-        });
-    }
-    defaults.sort_by_key(|binding| binding.slot);
-    Ok(defaults)
-}
-
 /// Traverse checked forwarding edges without opening the generic template or the supplied implementation.
 fn projected_omissions(
     module: &BodyIrModule,
@@ -402,7 +341,7 @@ fn projected_omissions(
         let Some(record) = program.recorded.namespace_frame(template)? else {
             return Ok(None);
         };
-        let Some(uses) = record.facts.demands.callable_defaults.parameters.get(&parameter) else {
+        let Some(uses) = record.facts.demands.callable_uses.get(&parameter) else {
             return Ok(None);
         };
         if uses.mutable {
@@ -649,41 +588,6 @@ pub(crate) fn current_default_requests(
             .flatten()
             .eq(selected.omitted.iter().copied())
     })
-}
-
-/// The demanded default a call through a callable parameter omits, which `specialize_default_calls` binds to the
-/// item's own declaration in the closed frame, with the checked slots that name the invoked value: the standard
-/// callable method's receiver precedes the item's parameters. A provider item keeps its metadata route.
-pub(crate) fn forwarded_default<'a>(
-    body: &Body,
-    call: &internal_models_native::namespace_nominal_records::NativeCallFacts,
-    sources: &'a [GenericCallableDefault],
-) -> Option<(&'a GenericCallableDefault, usize)> {
-    use incan_semantics_core::SemanticSourceTargetKind;
-
-    let slot = call.receiver.filter(|_| !call.defaults.is_empty())?;
-    let receiver_slots = match call.target.kind {
-        SemanticSourceTargetKind::Local | SemanticSourceTargetKind::Parameter => 0,
-        _ if crate::method_calls::is_std_primitives_identity(
-            &call.target,
-            "traits",
-            "callable",
-            callables::METHOD_NAME,
-        ) =>
-        {
-            1
-        }
-        _ => return None,
-    };
-    let selected = sources.iter().find(|selected| {
-        selected.demanded()
-            && selected.source.provider_item.is_none()
-            && body
-                .params
-                .get(selected.slot)
-                .is_some_and(|parameter| parameter.local.index() == slot)
-    })?;
-    Some((selected, receiver_slots))
 }
 
 /// Bind omitted calls in the closed frame to the original declaration, using the checked argument evaluation.

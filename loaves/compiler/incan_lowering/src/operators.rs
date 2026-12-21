@@ -11,7 +11,6 @@ use incan_semantics_core::body_ir::{
     ArgumentElement, BinOp, BodyIrModule, Constant as SourceConstant, MethodTarget, Operand as SourceOperand,
     OwnershipFact, Place as SourcePlace, Rvalue, UnOp,
 };
-use internal_models_native::namespace_nominal_records::CheckedComparison;
 
 use crate::assignments::lower_assignment;
 use crate::bytes_plan::bytes_literal;
@@ -291,8 +290,8 @@ fn scalar_binary(
     if let Some(result) = optional_none_comparison(builder, operator, left, right, span)? {
         return Ok(result);
     }
-    if let Some(comparison) = CheckedComparison::from_operator(operator)
-        && let Some(result) = compare_static_place(builder, comparison, left, right, span)?
+    if (matches!(operator, BinOp::Eq | BinOp::Ne) || is_ordering(operator))
+        && let Some(result) = compare_static_place(builder, operator, left, right, span)?
     {
         return Ok(RvalueKind::Use(result));
     }
@@ -358,12 +357,12 @@ fn open_parameter_comparison(
 /// Compare one guarded place and an already-evaluated operand without taking a snapshot of the guarded field.
 pub(crate) fn compare_static_place(
     builder: &mut Builder,
-    operator: CheckedComparison,
+    operator: BinOp,
     left: &SourceOperand,
     right: &SourceOperand,
     span: &SourceSpan,
 ) -> Result<Option<Operand>, String> {
-    let Some(candidate) = GuardedComparison::candidate(operator, left, right) else {
+    let Some(candidate) = GuardedComparison::candidate(left, right) else {
         return Ok(None);
     };
     let Some(observation) = StaticObservation::for_place(builder, candidate.place, span)? else {
@@ -393,7 +392,7 @@ pub(crate) fn compare_static_place(
             } else {
                 [source, other]
             };
-            crate::guarded_comparison_body::emit(frame, operator.operator(), &selected, places, span)
+            crate::guarded_comparison_body::emit(frame, operator, &selected, places, span)
         },
     )?;
     Ok(Some(read_place(output, false, span)))
@@ -406,47 +405,47 @@ fn observed_comparison_argument(
     other: &SourceOperand,
     span: &SourceSpan,
 ) -> Result<Option<(PlanType, Operand)>, String> {
-    use incan_mir_plan_native::operation_recipe::GuardedArgument;
-
     if selected == &PlanType::String {
         return Ok(match text_comparison_operand(builder, other, span)? {
             true => Some((PlanType::StringRef, borrow_text_operand(builder, other, span)?)),
             false => None,
         });
     }
-    if !observes_structure(selected) {
+    if !matches!(selected, PlanType::Enum(..) | PlanType::Tuple(_))
+        && equality_shape(selected).as_ref() != Some(selected)
+    {
         return Ok(None);
     }
     let other_type = comparison_operand_type(builder, other, span)?;
-    let Some((reference, argument)) = structural_observation_parameter(selected, &other_type)? else {
+    let Some((reference, comparand)) = structural_observation_parameter(selected, &other_type)? else {
         return Ok(None);
     };
-    let lent = match argument {
-        GuardedArgument::Slice => read_place(comparison_collection_place(builder, other, span)?, false, span),
-        GuardedArgument::Collection => {
+    let lent = match comparand {
+        LentComparand::Slice => read_place(comparison_collection_place(builder, other, span)?, false, span),
+        LentComparand::Collection => {
             let place = comparison_collection_place(builder, other, span)?;
             list_borrow(builder, place, false, span)?
         }
-        _ => shared_nominal_argument(builder, other, &reference, span)?,
+        LentComparand::Nominal => shared_nominal_argument(builder, other, &reference, span)?,
     };
     Ok(Some((reference, lent)))
 }
 
-/// Whether a guarded comparison lends its other operand to the observer in this static's own shape.
-fn observes_structure(selected: &PlanType) -> bool {
-    matches!(selected, PlanType::Enum(..) | PlanType::Tuple(_)) || equality_shape(selected).as_ref() == Some(selected)
+/// The storage that supplies the other operand of a guarded structural comparison.
+enum LentComparand {
+    /// Lend the already evaluated slice.
+    Slice,
+    /// Borrow the evaluated vector or an equivalent collection.
+    Collection,
+    /// Borrow a value of the observed type itself.
+    Nominal,
 }
 
 /// Select the common guarded comparison ABI from both closed carriers before either operand is evaluated.
-pub(crate) fn structural_observation_parameter(
+fn structural_observation_parameter(
     selected: &PlanType,
     other: &PlanType,
-) -> Result<Option<(PlanType, incan_mir_plan_native::operation_recipe::GuardedArgument)>, String> {
-    use incan_mir_plan_native::operation_recipe::GuardedArgument;
-
-    if !observes_structure(selected) {
-        return Ok(None);
-    }
+) -> Result<Option<(PlanType, LentComparand)>, String> {
     let same_collection = equality_shape(other).as_ref() == Some(selected);
     let same_tuple =
         matches!(selected, PlanType::Tuple(_)) && tuple_comparison_layout(other) == tuple_comparison_layout(selected);
@@ -454,16 +453,16 @@ pub(crate) fn structural_observation_parameter(
         return Ok(None);
     }
     if same_collection && matches!(other, PlanType::SliceRef(_)) {
-        return Ok(Some((other.clone(), GuardedArgument::Slice)));
+        return Ok(Some((other.clone(), LentComparand::Slice)));
     }
-    let argument = if same_collection {
-        GuardedArgument::Collection
+    let comparand = if same_collection {
+        LentComparand::Collection
     } else {
-        GuardedArgument::Nominal
+        LentComparand::Nominal
     };
     Ok(Some((
         crate::layout_types::shared_receiver_type(selected.clone())?,
-        argument,
+        comparand,
     )))
 }
 

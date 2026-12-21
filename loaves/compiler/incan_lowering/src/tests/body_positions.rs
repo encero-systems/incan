@@ -103,7 +103,7 @@ fn native_body_positions_keep_nested_order_and_utf8_offsets() -> Result<(), Stri
     for positioned in [false, true] {
         let direct = required(&body, &produced, positioned)?;
         let mut staged = RecordedLayouts::default();
-        staged.admit_authored_frames(&producer, &producer.loaf_callables);
+        staged.admit_authored_frames(&producer);
         staged.admit_authored_products(&producer, text, &[&body.direct_call_id].into(), positioned)?;
         let selected = staged
             .select_authored_spool(std::iter::once(&producer))?

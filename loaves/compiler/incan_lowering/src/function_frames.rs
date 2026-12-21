@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
-    Callee, Constant, EnumDeclaration, ExternalFunction, Function, GenericLoan, Local, NativeAttribute, Parameter,
-    PlanType, RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign, place as plan_place,
+    Constant, EnumDeclaration, ExternalFunction, Function, GenericLoan, Local, NativeAttribute, Parameter, PlanType,
+    RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign, place as plan_place,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule, EntrypointEffect};
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, IncanType};
@@ -16,7 +16,6 @@ use crate::attributes::native_attributes;
 use crate::call_arguments::{owned_collection, stored_parameter_type_for_frame};
 use crate::checked_values::{builder_location, indexed_location, line_starts};
 use crate::classes::{body_module_identity, body_type_bindings, frame_type, function_name, is_program_entry};
-use crate::closure_evaluator::LiftedDeclaration;
 use crate::closures::{function_pointer_storage, return_representation, validate_callable_representation};
 use crate::computed_statics::{ModuleInitializationCall, enters_module_initialization};
 use crate::decorator_caches::{DecoratorFrame, callable_name_profile, frame_name, validate_binding_policy};
@@ -25,7 +24,7 @@ use crate::explicit_arguments::direct_view_access;
 use crate::frame::{Builder, drop_all_owned, literal, read_place, temporary, text_literal};
 use crate::frame_instances::{InstanceAbi, entry_result};
 use crate::frame_runtime::FrameRuntimeCall;
-use crate::frame_storage_inputs::FrameStorageProjection;
+use crate::frame_storage_inputs::FrameStorage;
 use crate::generators::{generator_shape, producer_frame, producer_name};
 use crate::layout_types::native_source_type;
 use crate::namespace_executable::NamespaceBodyDemand;
@@ -40,10 +39,6 @@ use crate::trace_channel::{emit, traced};
 use crate::traits::append_default_type_bindings;
 use crate::type_parameters::{Instance, substitute};
 use crate::unions::retain_body_unions;
-use internal_models_native::namespace_nominal_records::FrameStorageFacts;
-
-#[path = "frame_native_uses.rs"]
-mod native_uses;
 
 #[path = "function_frame_storage.rs"]
 mod storage;
@@ -76,45 +71,18 @@ pub(crate) struct FrameDeclaration {
     retained_result_source: i64,
     signature_loans: Result<FrameSignatureLoans, String>,
     locals: Option<CheckedFrameLocals>,
-    authored_storage: Option<FrameStorageFacts>,
-    #[serde(with = "crate::receipt_fields::maybe_shared")]
-    text_loops: Option<Arc<[internal_models_native::namespace_nominal_records::TextLoopFacts]>>,
-    native_effects: Vec<Callee>,
-    rust_items: Vec<String>,
-    required_callables: Vec<crate::frame_method_arguments::CheckedCallableRequest>,
-    helpers: Vec<LiftedDeclaration>,
-    /// Native selections closed before this declaration's executable lease is opened.
-    #[serde(skip)]
-    pub(crate) operation_table: Option<incan_mir_plan_native::operation_recipe::FrameOperationTable>,
-    /// Borrowed native helper declarations bound by the exact pending roster.
-    #[serde(skip)]
-    pub(crate) operation_helpers: BTreeMap<usize, Arc<LiftedDeclaration>>,
 }
 
 /// The entry setup calls one frame declaration selected, in the order its entry block makes them.
 struct FramePrologue {
     /// The program entry loads its invocation's authority first.
     invocation: Option<ExternalFunction>,
-    /// A linked module initializer the frame enters before its body.
-    initializer: Option<ExternalFunction>,
     /// The program entry then installs its panic hook.
     panic_hook: Option<ExternalFunction>,
     /// Every `f32` parameter is validated finite on entry through this one call.
     float_ingress: Option<ExternalFunction>,
     /// Each retained entry effect materializes its text and prints it.
     effects: Vec<[ExternalFunction; 2]>,
-}
-
-impl FramePrologue {
-    /// Lend every selected call to the frame's roster in entry order.
-    fn externals(self) -> Vec<ExternalFunction> {
-        let mut externals: Vec<_> = [self.invocation, self.initializer, self.panic_hook, self.float_ingress]
-            .into_iter()
-            .flatten()
-            .collect();
-        externals.extend(self.effects.into_iter().flatten());
-        externals
-    }
 }
 
 /// The generator's checked native symbol and hidden yield input, shared by frame storage and the native signature.
@@ -340,22 +308,6 @@ impl OpenFrame<'_> {
 }
 
 impl FrameDeclaration {
-    /// Select the single ordered declaration view shared with the executable's typed targets.
-    fn effect_view(&self) -> crate::NativeFrameEffects<'_> {
-        crate::NativeFrameEffects {
-            legacy: &self.native_effects,
-            operations: self.operation_table.as_ref(),
-        }
-    }
-
-    /// Remove each moved declaration effect after the existing closure and deferred ordering complete.
-    pub(crate) fn compact_native_effects(&mut self) -> Result<(), String> {
-        let Some(table) = self.operation_table.as_ref() else {
-            return Ok(());
-        };
-        crate::operation_recipes::compact_native_effects(table, &mut self.native_effects)
-    }
-
     /// Apply checked generic loan provenance to the exact ABI shared by the declaration and body readers.
     pub(crate) fn include_instance_abi(&mut self, abi: InstanceAbi) {
         if let Ok(loans) = &mut self.signature_loans {
@@ -391,8 +343,8 @@ impl FrameDeclaration {
             generic_loans: &loans.generic,
             retained_result_source: self.retained_result_source,
             injected_call: None,
-            native_effects: self.effect_view(),
-            rust_items: &self.rust_items,
+            native_effects: &[],
+            rust_items: &[],
             future_callee: None,
         })
     }
@@ -400,11 +352,6 @@ impl FrameDeclaration {
     /// Whether this callable declares a separate producer and lazy wrapper.
     pub(crate) fn has_generator_constructor(&self) -> bool {
         self.producer.as_ref().is_ok_and(Option::is_some)
-    }
-
-    /// Declare the entry setup and exact float ingress in their frame order, before any body is opened.
-    pub(crate) fn prologue_externals(&self, module: &BodyIrModule, file: &str) -> Vec<ExternalFunction> {
-        self.prologue(module, file).externals()
     }
 
     /// Select the entry setup calls once from this declaration. The roster lends them and the frame's entry block
@@ -429,10 +376,6 @@ impl FrameDeclaration {
         };
         FramePrologue {
             invocation: entry(FrameRuntimeCall::InitializeInvocation),
-            initializer: self
-                .module_initializer
-                .as_ref()
-                .and_then(|call| call.external(&self.span)),
             panic_hook: entry(FrameRuntimeCall::InitializePanicHook),
             float_ingress: self
                 .parameters
@@ -441,23 +384,6 @@ impl FrameDeclaration {
                 .then(|| FrameRuntimeCall::ValidateFloat.declare(&self.span)),
             effects,
         }
-    }
-
-    /// Lend the declared native storage order, including callable bindings that settle when their site runs.
-    pub(crate) fn local_types(&self) -> Option<impl Iterator<Item = &PlanType>> {
-        let storage = self.locals.as_ref()?;
-        let (output, authored) = storage.types.split_first()?;
-        let yield_type = self
-            .producer
-            .as_ref()
-            .ok()?
-            .as_ref()
-            .map(|producer| &producer.yield_parameter.ty);
-        let authored = authored
-            .iter()
-            .enumerate()
-            .map(|(position, ty)| storage.final_carriers.get(&(position + 1)).unwrap_or(ty));
-        Some(std::iter::once(output).chain(yield_type).chain(authored))
     }
 
     /// Lend the checked location shared by a native frame and the storage it initializes.
@@ -575,14 +501,6 @@ pub(crate) fn prepare_frame_declaration(
         retained_result_source: retained_result_source(body),
         signature_loans,
         locals: None,
-        authored_storage: None,
-        text_loops: None,
-        native_effects: Vec::new(),
-        rust_items: Vec::new(),
-        required_callables: Vec::new(),
-        helpers: Vec::new(),
-        operation_table: None,
-        operation_helpers: BTreeMap::new(),
     })
 }
 
@@ -874,7 +792,7 @@ fn body_builder(
         ty,
         span: indexed_location(&start.line_starts, span, file),
     };
-    let storage = FrameStorageProjection::for_body(body);
+    let storage = FrameStorage::of(body);
     let locals = frame_local_storage(
         &program.constructors,
         module,
@@ -903,7 +821,6 @@ fn body_builder(
         loops: Vec::new(),
         loop_owners: Vec::new(),
         text_positions: Vec::new(),
-        checked_text_loops: storage.text_loops,
         in_unsafe_region: false,
         externals: Vec::new(),
         owned: Vec::new(),

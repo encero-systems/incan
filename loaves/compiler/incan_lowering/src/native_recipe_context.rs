@@ -137,7 +137,7 @@ pub(crate) mod nominals {
 
 /// Keep linked enum witnesses with the program-owned declaration inventory.
 pub(crate) mod enums {
-    use super::{Arc, Deserialize, Deserializer, EnumDeclaration, Serialize, Serializer};
+    use super::{Arc, Deserialize, Deserializer, EnumDeclaration, Serializer};
 
     /// Encode each enum's checked declaration with its linked layout witness.
     pub(crate) fn serialize<S: Serializer>(

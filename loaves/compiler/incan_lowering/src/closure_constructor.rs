@@ -125,21 +125,10 @@ impl ClosureConstructor {
             generic_loans: &[],
             retained_result_source: -1,
             injected_call: Some(&self.callback),
-            native_effects: crate::NativeFrameEffects::default(),
+            native_effects: &[],
             rust_items: &[],
             future_callee: None,
         }
-    }
-
-    /// Materialize the environment from its already declared callback and captures.
-    pub(crate) fn lower_borrowed(&self) -> Function {
-        Self {
-            name: self.name.clone(),
-            parameters: self.parameters.clone(),
-            object_type: self.object_type.clone(),
-            callback: self.callback.clone(),
-        }
-        .lower()
     }
 
     /// Produce the canonical Plan record for the generated closure constructor.

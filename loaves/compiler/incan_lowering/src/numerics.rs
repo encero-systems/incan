@@ -98,37 +98,9 @@ pub fn has_sized_numeric(ty: &PlanType) -> bool {
     sized_numeric(ty).is_some()
 }
 
-/// Name the matching monomorphic legacy-runtime boundary.
-pub fn numeric_name(ty: &PlanType) -> &'static str {
-    match ty {
-        PlanType::I8 => "i8",
-        PlanType::I16 => "i16",
-        PlanType::I32 => "i32",
-        PlanType::I128 => "i128",
-        PlanType::U8 => "u8",
-        PlanType::U16 => "u16",
-        PlanType::U32 => "u32",
-        PlanType::U64 => "u64",
-        PlanType::U128 => "u128",
-        PlanType::F32 => "f32",
-        PlanType::F64 => "f64",
-        PlanType::ISize => "isize",
-        PlanType::USize => "usize",
-        _ => "",
-    }
-}
-
 /// Distinguish width-specific integers from exact floating carriers.
 pub fn sized_integer(ty: &PlanType) -> bool {
     has_sized_numeric(ty) && *ty != PlanType::F32 && *ty != PlanType::F64
-}
-
-/// Select only the carriers admitting overflow-checked unary negation.
-pub fn sized_signed_integer(ty: &PlanType) -> bool {
-    matches!(
-        ty,
-        PlanType::I8 | PlanType::I16 | PlanType::I32 | PlanType::I128 | PlanType::ISize
-    )
 }
 
 /// Recognize the ordinary and sized integer carriers that admit bit operations.

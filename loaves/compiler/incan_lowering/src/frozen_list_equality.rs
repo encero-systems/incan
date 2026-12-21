@@ -9,8 +9,8 @@ use crate::builtins::emit_list_declaration;
 use crate::element_borrows::shared_list_element;
 use crate::frame::{Builder, literal, place_type, read_place, temporary};
 use crate::list_values::list_borrow;
-use crate::lists::{list_element, list_shape, require_list_shape};
-use crate::operand_borrows::{list_slice_declaration, list_slice_view};
+use crate::lists::{list_shape, require_list_shape};
+use crate::operand_borrows::list_slice_view;
 use crate::optional_text_equality::text_argument;
 
 /// Recognize equal-depth lists whose terminal values are the same text or byte family.
@@ -29,49 +29,6 @@ pub fn supports_frozen_list_equality(left: &PlanType, right: &PlanType) -> bool 
     }
     (first == ListLeaf::FrozenBytes && second == ListLeaf::U8 && second_depth == first_depth + 1)
         || (first == ListLeaf::U8 && second == ListLeaf::FrozenBytes && first_depth == second_depth + 1)
-}
-
-/// Declare the borrowed accessors at each active list level and the single terminal content comparison.
-pub(crate) fn declare_frozen_list_equality(
-    mut elements: [PlanType; 2],
-    span: &SourceSpan,
-    externals: &mut Vec<ExternalFunction>,
-) -> Result<(), String> {
-    while supports_frozen_list_equality(&elements[0], &elements[1]) {
-        for owner in &mut elements {
-            let (leaf, depth) = require_list_shape(owner, "invalid frozen list equality owner")?;
-            let element = list_element(&leaf, depth);
-            externals.push(crate::list_methods::list_length_declaration(leaf.clone(), depth, span));
-            externals.push(list_slice_declaration(
-                PlanType::ListRef(leaf, depth),
-                std::slice::from_ref(&element),
-                false,
-                span,
-            )?);
-            externals.push(crate::slice_inputs::slice_element_declaration(&element, span)?);
-            *owner = element;
-        }
-    }
-    if elements.iter().all(is_text) {
-        let parameters = elements.map(|element| {
-            if element == PlanType::FrozenStr {
-                element
-            } else {
-                PlanType::StringRef
-            }
-        });
-        externals.push(text_equality_declaration(parameters, span));
-    } else {
-        externals.push(frozen_bytes_view_declaration(span));
-        externals.push(list_slice_declaration(
-            PlanType::ListRef(ListLeaf::U8, 1),
-            &[PlanType::U8],
-            false,
-            span,
-        )?);
-        externals.push(byte_equality_declaration(span));
-    }
-    Ok(())
 }
 
 /// Identify the terminal text payloads that share the checked string comparison.

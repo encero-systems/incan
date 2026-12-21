@@ -284,43 +284,6 @@ pub(crate) static STORED_FUNCTION_SCHEMA: Schema = Schema::new(&[
 .with_revisions(FUNCTION_REVISIONS)
 .with_scoped_revisions(AGGREGATE_REVISIONS);
 
-/// A bounded recipe root extends the native target and type dictionary with frame-local positions.
-pub(crate) static OPERATION_RECIPE_SCHEMA: Schema = Schema::new(&[
-    &super::schema_operation_recipe::ROOT_SHAPE,
-    &super::schema_operation_recipe::FRAME,
-    &super::schema_operation_recipe::ROLE,
-    &super::schema_operation_recipe::LEXICAL,
-    &super::schema_operation_recipe::INPUT,
-    &super::schema_operation_recipe::EFFECT,
-    &super::schema_operation_recipe::OPERATION,
-    &super::schema_operation_recipe::ROUTE,
-    &super::schema_operation_recipe::HASH_ACTION,
-    &super::schema_operation_recipe::DYNAMIC_RECEIVER,
-    &super::schema_operation_recipe::COMPARISON,
-    &super::schema_operation_recipe::GUARDED_ARGUMENT,
-    &super::schema_operation_recipe::GUARDED_BODY,
-    &super::schema_operation_recipe::SOURCE,
-    &super::schema_operation_recipe::ACCESS,
-    &super::schema_operation_recipe::RESULT,
-    &SHAPE_BODY_RECORDS_STORED_CONSTANT,
-    &SHAPE_BODY_RECORDS_STORED_FIELD_STEP,
-    &SHAPE_BODY_RECORDS_STORED_FROZEN_VALUE,
-    &SHAPE_BODY_RECORDS_STORED_OPERAND,
-    &SHAPE_BODY_RECORDS_STORED_PLACE,
-    &SHAPE_BODY_RECORDS_STORED_PROJECTION,
-    &SHAPE_BODY_RECORDS_STORED_READ,
-    &SHAPE_BODY_RECORDS_STORED_SPAN,
-    &SHAPE_BODY_RECORDS_STORED_TYPE,
-    &SHAPE_FUNCTION_RECORDS_STORED_TARGET,
-    &SHAPE_LAYOUT_RECORDS_STORED_SPAN,
-    &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF,
-    &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_PLAN_TYPE,
-    &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_SIZED_NUMERIC,
-    &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
-])
-.with_revisions(FUNCTION_REVISIONS)
-.with_scoped_revisions(AGGREGATE_REVISIONS);
-
 /// The descriptions a `StoredExternal` row carries, in profile-key order.
 pub(crate) static STORED_EXTERNAL_SCHEMA: Schema = Schema::new(&[
     &SHAPE_BODY_RECORDS_STORED_SPAN,

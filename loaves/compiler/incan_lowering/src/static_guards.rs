@@ -6,15 +6,14 @@
 //! shared guard, as every guarded accessor's are, and its result is an owned local of the reading frame, so a later
 //! write of the static cannot change a value already read.
 
-use incan_lang::lang::surface::{dict_methods::DictMethodId, methods::CLEAR, set_methods::SetMethodId};
+use incan_lang::lang::surface::dict_methods::DictMethodId;
+use incan_lang::lang::surface::methods::CLEAR;
 use incan_mir_plan_native::{
     Callee, CalleeKind, ExternalFunction, FieldProjection, Function, Local, Operand, Parameter, Place, PlanType,
     Projection, RvalueKind, SourceSpan, TerminatorKind, Unwind, assign as plan_assign, block as plan_block,
     place as plan_place,
 };
 use incan_semantics_core::body_ir::{ArgumentElement, GlobalPlace, Operand as SourceOperand, OwnershipFact, PlaceElem};
-
-use internal_models_native::namespace_nominal_records::StaticCollectionOperation;
 
 use crate::collections::{
     collection_declaration, collection_insert_declaration, collection_reference, is_owned_collection,
@@ -275,7 +274,6 @@ pub(crate) struct GuardedReadSignature {
     pub(crate) parameters: Vec<Parameter>,
     pub(crate) result: PlanType,
     pub(crate) span: SourceSpan,
-    pub(crate) native_effects: Vec<Callee>,
     /// The copy a field copier's body is built from, selected once when the copier is declared.
     pub(crate) field_copy: Option<DeclaredFieldCopy>,
 }
@@ -301,31 +299,6 @@ impl GuardedReadSignature {
             parameters,
             result,
             span: span.clone(),
-            native_effects: Vec::new(),
-            field_copy: None,
-        }
-    }
-
-    /// Declare the entry reader shared by calls that supply a key for the same checked dictionary.
-    pub(crate) fn dictionary_entry(
-        owner: &str,
-        binding: &str,
-        root: &PlanType,
-        key: &PlanType,
-        formatter: &PlanType,
-        result: PlanType,
-        span: &SourceSpan,
-    ) -> Self {
-        Self {
-            name: Self::dictionary_entry_name(owner, binding),
-            parameters: vec![
-                parameter("__incan_receiver", root, span),
-                parameter("__incan_key", key, span),
-                parameter("__incan_formatter", formatter, span),
-            ],
-            result,
-            span: span.clone(),
-            native_effects: Vec::new(),
             field_copy: None,
         }
     }
@@ -358,28 +331,7 @@ impl GuardedReadSignature {
             parameters,
             result,
             span: span.clone(),
-            native_effects: Vec::new(),
             field_copy: None,
-        }
-    }
-
-    /// Lend the helper's signature independently of its selected field projections.
-    pub(crate) fn signature(&self) -> crate::OrdinaryFrameSignature<'_> {
-        crate::OrdinaryFrameSignature {
-            name: &self.name,
-            parameters: &self.parameters,
-            yield_parameter: None,
-            return_type: &self.result,
-            span: &self.span,
-            is_async: false,
-            attributes: &[],
-            signature_lifetimes: &[],
-            generic_loans: &[],
-            retained_result_source: -1,
-            injected_call: None,
-            native_effects: crate::NativeFrameEffects::independent(&self.native_effects),
-            rust_items: &[],
-            future_callee: None,
         }
     }
 }
@@ -480,17 +432,6 @@ pub(crate) enum GuardedHashMutation {
 }
 
 impl GuardedHashMutation {
-    /// Resolve the checked method against the exact closed storage carrier.
-    pub(crate) fn for_operation(operation: StaticCollectionOperation, root: &PlanType) -> Option<Self> {
-        match (operation, root) {
-            (StaticCollectionOperation::DictionaryWrite(DictMethodId::Insert), PlanType::Dict(..))
-            | (StaticCollectionOperation::SetWrite(SetMethodId::Add), PlanType::Set(..)) => Some(Self::Insert),
-            (StaticCollectionOperation::DictionaryWrite(DictMethodId::Clear), PlanType::Dict(..))
-            | (StaticCollectionOperation::SetWrite(SetMethodId::Clear), PlanType::Set(..)) => Some(Self::Clear),
-            _ => None,
-        }
-    }
-
     /// Declare the native ABI used inside the selected static's exclusive guard.
     pub(crate) fn declare(self, ty: &PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
         match self {

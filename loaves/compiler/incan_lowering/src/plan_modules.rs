@@ -365,7 +365,8 @@ impl ModulePage {
     }
 
     /// The page this worker keeps for this content.
-    pub fn resident(&self) -> &Arc<ResidentPage> {
+    #[cfg(test)]
+    pub(crate) fn resident(&self) -> &Arc<ResidentPage> {
         &self.resident
     }
 

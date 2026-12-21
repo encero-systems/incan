@@ -17,7 +17,7 @@ use crate::element_borrows::shared_element_place;
 use crate::element_places::is_element_place;
 use crate::formatting::{display_operand, display_plan_operand};
 use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, text_literal, value_type};
-use crate::frame_runtime::{FrameRuntimeCall, ScalarFormatter};
+use crate::frame_runtime::ScalarFormatter;
 use crate::layout_types::{mutable_receiver_type, shared_receiver_type};
 use crate::list_values::value_operand;
 use crate::list_values::{checked_list_argument, has_slice_projection, list_borrow};
@@ -160,14 +160,6 @@ impl TextBorrowConversion {
         }
     }
 
-    /// The linkage selected before the borrower receives the materialized owner.
-    pub(crate) fn path(&self) -> &'static str {
-        match self {
-            Self::Slice => FrameRuntimeCall::CloneTextSlice.path(),
-            Self::Frozen(formatter) => formatter.path(),
-        }
-    }
-
     /// Materialize the precise selected owner while preserving the existing temporary lifetime.
     fn materialize(self, builder: &mut Builder, value: Operand, span: &SourceSpan) -> Result<Place, String> {
         match self {
@@ -273,9 +265,9 @@ pub(crate) fn lower_text_helper(
         cached = true;
     }
     let text = if cached {
-        crate::frame_text_reads::emit_text_read(
+        crate::text_reads::emit_text_read(
             builder,
-            crate::frame_text_reads::TextRead::Length.declare(true, span),
+            crate::text_reads::TextRead::Length.declare(true, span),
             operands,
             span,
         )?

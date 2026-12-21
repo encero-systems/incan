@@ -661,28 +661,6 @@ pub(crate) fn span_length_declaration(storage: &PlanType, span: &SourceSpan) -> 
     ))
 }
 
-/// The element view a span pointer, a C string pointer or a finished span's prefix copy takes of the owned vector.
-pub(crate) fn span_view_declaration(
-    storage: &PlanType,
-    mutable: bool,
-    span: &SourceSpan,
-) -> Result<ExternalFunction, String> {
-    let (leaf, depth) = require_list_shape(storage, "invalid checked C span storage")?;
-    let element = list_element(&leaf, depth);
-    let reference = if mutable {
-        PlanType::ListMutRef(leaf, depth)
-    } else {
-        PlanType::ListRef(leaf, depth)
-    };
-    crate::operand_borrows::list_slice_declaration(reference, std::slice::from_ref(&element), mutable, span)
-}
-
-/// The owned copy of a finished span's written prefix.
-pub(crate) fn span_prefix_declaration(storage: &PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
-    let (leaf, depth) = require_list_shape(storage, "invalid checked C span storage")?;
-    Ok(crate::list_values::list_range_declaration(leaf, depth, span))
-}
-
 /// Branch to `keep` only for `0 <= written <= capacity`, and to `refuse` otherwise.
 fn within_capacity(
     builder: &mut Builder,

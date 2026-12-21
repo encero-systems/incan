@@ -6,7 +6,6 @@ use incan_mir_plan_native::{
     place as plan_place,
 };
 
-use crate::OrdinaryFrameSignature;
 use crate::frame::{literal, read_place};
 use crate::layout_types::mutable_receiver_type;
 
@@ -45,26 +44,6 @@ impl StaticFieldWriter {
             reference,
             span: span.clone(),
         })
-    }
-
-    /// Lend the writer ABI before the enclosing frame opens its executable.
-    pub(crate) fn signature(&self) -> OrdinaryFrameSignature<'_> {
-        OrdinaryFrameSignature {
-            name: &self.name,
-            parameters: &self.parameters,
-            yield_parameter: None,
-            return_type: &PlanType::Unit,
-            span: &self.span,
-            is_async: false,
-            attributes: &[],
-            signature_lifetimes: &[],
-            generic_loans: &[],
-            retained_result_source: -1,
-            injected_call: None,
-            native_effects: crate::NativeFrameEffects::default(),
-            rust_items: &[],
-            future_callee: None,
-        }
     }
 
     /// Lend the exact Rust replacement operation for this field and its exclusive reference.

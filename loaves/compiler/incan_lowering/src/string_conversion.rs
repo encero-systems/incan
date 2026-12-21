@@ -2,18 +2,14 @@
 
 use std::sync::Arc;
 
-use incan_mir_plan_native::operation_recipe::OperandAccess;
 use incan_mir_plan_native::{
     CalleeKind, EnumDeclaration, ExternalFunction, Function, Parameter, PlanType, RvalueKind, SourceSpan,
     TerminatorKind, assign as plan_assign, place as plan_place, source_span as plan_span,
 };
 use incan_semantics_core::body_ir::{BodyIrModule, NamedCallableTarget, NominalDeclaration, StringConversionContract};
 use incan_semantics_core::{IncanPrimitiveType, IncanType, generic};
-use internal_models_native::namespace_nominal_records::NativeCallFacts;
-use internal_models_native::namespace_operation_sites::OperationAddress;
 
 use crate::frame::{Builder, drop_all_owned, forget_owned, read_place, temporary, terminate_call, track_rvalue_moves};
-use crate::function_frames::FrameSelection;
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::options::{propagate_result, result_layout, retain_carrier};
@@ -272,69 +268,6 @@ fn selected_conversion(
         if selection.method_identity == *target)
             && !conversion_trait(module)?.is_empty(),
     )
-}
-
-/// Declare the selected parser or planned newtype root once the checked receiver is closed, and close the call's
-/// recipe at its checked address with that same target.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn declare_string_conversion(
-    frame: &FrameSelection<'_>,
-    call: &NativeCallFacts,
-    receiver: &IncanType,
-    intrinsics: &[EnumDeclaration],
-    span: &SourceSpan,
-    externals: &mut Vec<ExternalFunction>,
-    effects: &mut Vec<incan_mir_plan_native::Callee>,
-    recipe: Option<(&mut crate::operation_recipes::OperationClosure, OperationAddress)>,
-) -> Result<bool, String> {
-    if !selected_conversion(frame.module, &call.target)? {
-        return Ok(false);
-    }
-    let closed = substitute(
-        &crate::frame_call_types::owner_scoped_type(frame, receiver),
-        &frame.body.type_parameters,
-        frame.type_arguments,
-    )?;
-    let result = native_source_type(
-        &frame.program.constructors,
-        &frame.program.nominals,
-        &frame.program.enums,
-        frame.unions,
-        &conversion_result(closed.clone()),
-        intrinsics,
-        frame.file,
-    )?;
-    let (kind, external) = conversion_callee(frame.module, &closed, &result, span)?;
-    for input in &call.operands {
-        crate::frame_native_operands::declare_retained_operand(
-            frame,
-            input,
-            &PlanType::String,
-            intrinsics,
-            span,
-            externals,
-            effects,
-        )?;
-    }
-    if let Some((operations, address)) = recipe {
-        let input = (std::slice::from_ref(&PlanType::String), OperandAccess::OwnedInput);
-        match (&kind, &external) {
-            (_, Some(external)) => operations.declared_call(address, external, OperandAccess::OwnedInput),
-            (CalleeKind::Planned(root), None) => {
-                operations.planned_root_call(address, root.clone(), input, result.clone(), span)
-            }
-            _ => return Err("checked string conversion has no declared target".into()),
-        }
-    }
-    if let Some(external) = external {
-        externals.push(external);
-    } else {
-        effects.push(incan_mir_plan_native::Callee {
-            kind,
-            span: span.clone(),
-        });
-    }
-    Ok(true)
 }
 
 /// Form the standard conversion's owned success or text error carrier.

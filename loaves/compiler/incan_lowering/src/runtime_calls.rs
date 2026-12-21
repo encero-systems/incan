@@ -7,7 +7,7 @@ use incan_mir_plan_native::{
     CalleeKind, EnumDeclaration, ExternalFunction, Function, FunctionSlot, PlanType, SourceSpan, TerminatorKind,
     source_span,
 };
-use incan_semantics_core::body_ir::{ArgumentElement, Body, BodyIrModule, Constant, HelperOp, Operand};
+use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SymbolOrigin};
 
@@ -15,7 +15,6 @@ use crate::body_index::BodyIndex;
 use crate::classes::function_name;
 use crate::frame_instances::{ExternalBatch, ExternalIndex};
 
-use crate::frame_runtime::{FrameRuntimeCall, MAKE_CODED_VALIDATION_ERROR, VALIDATE_RANGE};
 use crate::frame_runtime_bindings::{RuntimeFrameCall, retain_runtime_adapter, retain_runtime_frame_call};
 use crate::function_frames::frame_parameter_type_for_frame;
 use crate::layout_types::native_source_type;
@@ -247,34 +246,9 @@ pub fn selected_runtime_requirements<'a>(
     Ok(redirects.missing)
 }
 
-/// A checked runtime use and the first exact source position that selected it.
-pub(crate) struct DeclaredRuntimeUse {
-    path: String,
-    span: SourceSpan,
-}
-
-#[path = "runtime_facade_uses.rs"]
-mod facade_uses;
-pub(crate) use facade_uses::{
-    checked_scalar_type, visit_checked_call_facades, visit_checked_statement_facades, visit_text_borrow_facade,
-};
-
-#[path = "runtime_declaration_uses.rs"]
-mod declaration_uses;
-pub(crate) use declaration_uses::{module_original_positions, ordinary_runtime_uses};
-
-/// Resolve the stable ordinary demand roster against the runtime authority of this attempt.
-pub(crate) fn ordinary_runtime_requirements(
-    module: &BodyIrModule,
-    program: &ProgramContext,
-    uses: &[DeclaredRuntimeUse],
-) -> Result<Vec<RuntimeRequirement>, String> {
-    let mut redirects = runtime_redirects();
-    for usage in uses {
-        retain_runtime_requirement(module, program, &usage.path, &usage.span, &mut redirects)?;
-    }
-    Ok(redirects.missing)
-}
+#[path = "module_originals.rs"]
+mod module_originals;
+pub(crate) use module_originals::module_original_positions;
 
 /// Load generic-callable state layouts before any frame publishes combined enum indices.
 ///
@@ -414,129 +388,13 @@ fn retain_runtime_requirement(
 #[cfg(test)]
 mod tests {
     use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
-    use incan_mir_plan_native::{ExternalFunction, FunctionSlot, PlanType, source_span};
-    use incan_semantics_core::body_ir::{
-        ArgumentElement, Block, BodyIrModule, Callee, Constant, HelperOp, Operand, RuntimeCallableBinding, Statement,
-        StatementKind,
-    };
-    use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, HirSourceSpan, SemanticSourceTargetKind};
+    use incan_mir_plan_native::{ExternalFunction, PlanType, source_span};
+    use incan_semantics_core::body_ir::{BodyIrModule, RuntimeCallableBinding};
+    use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind};
     use std::sync::Arc;
 
-    use super::{
-        VALIDATE_RANGE, layout_runtime_requirements, ordinary_runtime_requirements, ordinary_runtime_uses,
-        runtime_package, sealed_runtime_path, selected_runtime_requirements,
-    };
-    use crate::body_index::body_index;
-    use crate::nominal_frames::namespace_nominal_frames;
-    use crate::nominal_records::RecordedLayouts;
+    use super::{layout_runtime_requirements, runtime_package, sealed_runtime_path, selected_runtime_requirements};
     use crate::program_context::synthetic_program_context;
-    use crate::program_entries::no_emitted_frames;
-    use crate::tests::bodies::empty_body;
-
-    /// A retained ordinary roster selects its checked runtime declaration before any executable row is opened.
-    #[test]
-    fn projected_ordinary_frame_selects_runtime_without_statements() -> Result<(), String> {
-        let mut entry = BodyIrModule::declarations_only("main".into());
-        entry.runtime_binding_scopes = vec![("incan_native_runtime".into(), Vec::new())];
-        let mut body = empty_body("compute");
-        body.direct_call_id = CompilerNodeId::declaration_span("main", 0, 27);
-        body.canonical = Some(CanonicalSymbolId::module_declaration(
-            vec!["main".into()],
-            "compute",
-            SemanticSourceTargetKind::Function,
-            HirSourceSpan::new(0, 59),
-        ));
-        let args = [0, 4, 1]
-            .into_iter()
-            .map(|value| ArgumentElement::One(Operand::Constant(Constant::Int(value))))
-            .collect();
-        std::sync::Arc::make_mut(&mut body.block).stmts.push(Statement {
-            kind: StatementKind::Call {
-                destination: None,
-                callee: Callee::Helper(HelperOp::RangeValidate),
-                args,
-                may_panic: true,
-            },
-            span: HirSourceSpan::new(19, 24),
-        });
-        let scope = body.block.scope;
-        std::sync::Arc::make_mut(&mut body.block).stmts.push(Statement {
-            kind: StatementKind::If {
-                cond: Operand::Constant(Constant::Bool(false)),
-                then_block: Block {
-                    scope,
-                    stmts: vec![Statement {
-                        kind: StatementKind::Call {
-                            destination: None,
-                            callee: Callee::Helper(HelperOp::ValidationErrorNew),
-                            args: vec![ArgumentElement::One(Operand::Constant(Constant::Int(7)))],
-                            may_panic: false,
-                        },
-                        span: HirSourceSpan::new(26, 27),
-                    }],
-                },
-                else_block: Some(Block {
-                    scope,
-                    stmts: vec![Statement {
-                        kind: StatementKind::Call {
-                            destination: None,
-                            callee: Callee::Helper(HelperOp::ValidationErrorWithCode),
-                            args: vec![
-                                ArgumentElement::One(Operand::Constant(Constant::Str("invalid".into()))),
-                                ArgumentElement::One(Operand::Constant(Constant::Str("code".into()))),
-                            ],
-                            may_panic: false,
-                        },
-                        span: HirSourceSpan::new(40, 45),
-                    }],
-                }),
-            },
-            span: HirSourceSpan::new(25, 59),
-        });
-        entry.bodies.push(body);
-        let mut recorded = RecordedLayouts::default();
-        let facts = namespace_nominal_frames(&entry, &entry.loaf_callables);
-        assert_eq!(
-            facts[0]
-                .demands
-                .runtime_calls
-                .iter()
-                .map(|call| (call.path.as_str(), call.start, call.local))
-                .collect::<Vec<_>>(),
-            vec![
-                (VALIDATE_RANGE, 19, None),
-                (crate::frame_runtime::CLONE_TEXT_SLICE, 40, None),
-                (super::MAKE_CODED_VALIDATION_ERROR, 40, None)
-            ],
-        );
-        recorded.record_plan_frames("main", Vec::new(), facts, "test".into())?;
-        std::sync::Arc::make_mut(&mut entry.bodies[0].block).stmts.clear();
-        let mut program = synthetic_program_context(&entry, Arc::default());
-        program.body_indices = body_index(&entry);
-        program.recorded = Arc::new(recorded);
-        let uses = ordinary_runtime_uses(
-            &entry,
-            &program,
-            &["main".into()],
-            &["def compute():\n    range(4)\n    if False: pass\n".into()],
-            &["main.incn".into()],
-            &no_emitted_frames(),
-            "program",
-        )?;
-        let requirements = ordinary_runtime_requirements(&entry, &program, &uses)?;
-        assert_eq!(requirements.len(), 3);
-        assert_eq!(requirements[2].path, super::MAKE_CODED_VALIDATION_ERROR);
-        assert_eq!(requirements[1].path, crate::frame_runtime::CLONE_TEXT_SLICE);
-        assert_eq!(requirements[0].path, VALIDATE_RANGE);
-        assert_eq!(requirements[0].span, source_span("main.incn", 2, 5));
-        entry.runtime_binding_scopes[0].1.extend([
-            VALIDATE_RANGE.to_owned(),
-            crate::frame_runtime::CLONE_TEXT_SLICE.to_owned(),
-            super::MAKE_CODED_VALIDATION_ERROR.to_owned(),
-        ]);
-        assert!(ordinary_runtime_requirements(&entry, &program, &uses)?.is_empty());
-        Ok(())
-    }
 
     /// The entry's runtime facade table names `initialize_binding`, but nothing in the program calls it.
     #[test]

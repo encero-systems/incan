@@ -311,17 +311,6 @@ fn tuple_formatter(ty: &PlanType, span: &SourceSpan) -> Result<ExternalFunction,
     })
 }
 
-/// Declare the element formatters a flat tuple's display calls, in element order.
-pub(crate) fn declare_tuple_display(ty: &PlanType, span: &SourceSpan) -> Result<Vec<ExternalFunction>, String> {
-    let PlanType::Tuple(elements) = ty else {
-        return Err("checked tuple display has no owned tuple".into());
-    };
-    elements
-        .iter()
-        .map(|element| tuple_formatter(&tuple_element_type(element), span))
-        .collect()
-}
-
 /// Format each scalar element with legacy debug spelling while borrowing owned string fields.
 pub fn display_tuple(builder: &mut Builder, value: Place, span: &SourceSpan) -> Result<Place, String> {
     let ty = place_type(&builder.locals, &value);

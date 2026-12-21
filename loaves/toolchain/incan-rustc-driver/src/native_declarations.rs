@@ -180,10 +180,7 @@ impl TryFrom<(incan_lowering::OrdinaryFrameSignature<'_>, i64)> for CallableHead
 }
 
 /// Apply the same native carrier placement to checked effects under either process placement.
-fn place_checked_effects(
-    effects: incan_lowering::NativeFrameEffects<'_>,
-    source_enums: i64,
-) -> Result<Vec<Callee>, String> {
+fn place_checked_effects(effects: &[Callee], source_enums: i64) -> Result<Vec<Callee>, String> {
     effects
         .iter()
         .map(|callee| {

@@ -298,7 +298,7 @@ fn owned_union_member(
     target: &PlanType,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    if crate::frame_boundary_payloads::declared_union(target, &builder.intrinsics).is_none() {
+    if crate::carrier_declarations::declared_union(target, &builder.intrinsics).is_none() {
         return Ok(value);
     }
     match value_type(builder, &value)? {

@@ -31,7 +31,6 @@ use crate::element_borrows::borrow_element_mut;
 use crate::element_places::has_element_steps;
 use crate::frame::{Builder, forget_owned, literal, place_type, read_place, temporary, terminate_call};
 use crate::frame_instances::{FunctionNames, append_synthesized, function_names, named_functions};
-use crate::frame_static_access::linked_load_declaration;
 use crate::frozen_plan::frozen_observation_type;
 use crate::function_frames::{FrameSelection, lower_function};
 use crate::hashed_collections::dictionary_value_read;
@@ -447,9 +446,9 @@ fn guarded_field(
             _ => None,
         }),
     );
-    let copy = crate::frame_static_field_copies::declare_field_copy(
+    let copy = crate::static_field_copies::declare_field_copy(
         &result,
-        crate::frame_static_field_copies::enum_field_clone_supported(builder.enums(), &result),
+        crate::static_field_copies::enum_field_clone_supported(builder.enums(), &result),
         span,
     )?
     .ok_or_else(|| format!("invalid checked static field copy for {result:?}"))?
@@ -661,7 +660,7 @@ pub(crate) fn linked_snapshot_declaration(
     let receiver = shared_receiver_type(ty.clone())?;
     let binding = static_binding_suffix(declaration, decorated);
     let name = format!("{owner}__incan_static_snapshot{binding}");
-    let mut header = crate::static_guards::GuardedReadSignature::new(name, receiver.clone(), &[], ty.clone(), span);
+    let header = crate::static_guards::GuardedReadSignature::new(name, receiver.clone(), &[], ty.clone(), span);
     let copy = if snapshot_owns(ty) {
         let path = "core::clone::Clone::clone";
         externals.push(ExternalFunction {
@@ -672,10 +671,6 @@ pub(crate) fn linked_snapshot_declaration(
             span: span.clone(),
         });
         let callee = CalleeKind::Instantiated(path.into(), vec![ty.clone()]);
-        header.native_effects.push(Callee {
-            kind: callee.clone(),
-            span: span.clone(),
-        });
         FieldCopy::Clone {
             reference: receiver,
             callee,
@@ -1244,6 +1239,25 @@ pub(crate) fn linked_store_declaration(
         type_arguments: Vec::new(),
         parameters: vec![ty.clone()],
         return_type: PlanType::Unit,
+        span: span.clone(),
+    }))
+}
+
+/// Resolve the exact producer getter shared by scalar and decorated-callable reads.
+fn linked_load_declaration(
+    storage: &StaticDeclaration,
+    ty: &PlanType,
+    span: &SourceSpan,
+) -> Result<Option<ExternalFunction>, String> {
+    let Some(accessors) = linked_static(storage) else {
+        return Ok(None);
+    };
+    let path = linked_static_item(storage, &accessors.load).ok_or("linked static has no declaring Loaf")?;
+    Ok(Some(ExternalFunction {
+        path,
+        type_arguments: Vec::new(),
+        parameters: Vec::new(),
+        return_type: ty.clone(),
         span: span.clone(),
     }))
 }

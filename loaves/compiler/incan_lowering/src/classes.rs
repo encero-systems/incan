@@ -138,37 +138,6 @@ fn declared_frame_name(
     }
 }
 
-/// Bind a free function's instance symbol without rebuilding any locals or executable statements.
-pub(crate) fn positioned_instance_name<'a>(
-    module: &BodyIrModule,
-    body: &Body,
-    arguments: &[IncanType],
-    parameters: (usize, impl Iterator<Item = &'a IncanType>),
-    result: &IncanType,
-) -> Result<String, String> {
-    let identity = body
-        .canonical
-        .as_ref()
-        .ok_or("checked instance has no canonical owner")?;
-    let owner = canonical_module_identity(identity).ok_or("checked instance has no source module")?;
-    let local = owner == module.module_id.path();
-    let prefix = if local {
-        "__incan_body".to_owned()
-    } else {
-        module_prefix(&owner)
-    };
-    let name = crate::type_parameters::instance_name(&body.name, arguments, &[]);
-    free_frame_name(
-        &name,
-        identity,
-        local,
-        &prefix,
-        |identity| has_overloaded_name(module, identity),
-        || signature_parts(&name, identity, parameters, result),
-    )
-    .ok_or_else(|| "checked instance has no visible native free function".into())
-}
-
 /// Choose the native scope and spelling shared by a free function and each application of its checked signature.
 fn free_frame_name(
     name: &str,

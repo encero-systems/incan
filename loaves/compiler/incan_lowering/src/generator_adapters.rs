@@ -7,11 +7,9 @@ use incan_mir_plan_native::{
     place as plan_place,
 };
 
-use crate::closure_constructor::ClosureConstructor;
-use crate::closure_evaluator::LiftedDeclaration;
 use crate::closure_lifting::{step_callable, synthesize};
 use crate::frame::{Builder, read_place, temporary, value_type};
-use crate::generator_expressions::{chain_declaration, construct_chain, step_result_declaration};
+use crate::generator_expressions::{construct_chain, step_result_declaration};
 use crate::generators::{generator_element, generator_shape};
 use crate::plan_indices::table_position;
 
@@ -43,7 +41,6 @@ pub(crate) enum AdapterAbi {
 
 /// A model mapper retains its owned source, input item, and distinct checked output carrier.
 pub(crate) struct ModelMapAbi {
-    source: PlanType,
     item: PlanType,
     mapped: PlanType,
     result: PlanType,
@@ -149,7 +146,6 @@ pub(crate) fn adapter_declaration(
             let mapped = source_element(&result)?;
             if matches!(element, PlanType::Model(..)) {
                 return Ok(AdapterAbi::ModelMap(ModelMapAbi {
-                    source,
                     item: element,
                     mapped,
                     result,
@@ -236,46 +232,6 @@ fn flat_map_abi(
 }
 
 impl ModelMapAbi {
-    /// Declare the mapper and its owning callable environment at the unchanged lexical helper site.
-    pub(crate) fn declare(
-        &self,
-        owner: &str,
-        suffix: &str,
-        span: &SourceSpan,
-        externals: &mut Vec<ExternalFunction>,
-        helpers: &mut Vec<LiftedDeclaration>,
-    ) -> Result<(), String> {
-        let name = mapping_step_name(owner, suffix);
-        let once = step_result_declaration(self.result.clone(), true, span)?;
-        let pointer = self.pointer();
-        let signature = vec![self.item.clone(), self.result.clone()];
-        let evaluator = ModelMapStep::new(&name, pointer.clone(), &self.item, &self.mapped, &self.result, span);
-        let constructor = ClosureConstructor::new(
-            &format!("{name}_new"),
-            &name,
-            &[pointer],
-            &signature,
-            false,
-            span,
-            false,
-            false,
-            false,
-        );
-        externals.push(once);
-        externals.push(chain_declaration(
-            self.item.clone(),
-            true,
-            self.source.clone(),
-            self.result.clone(),
-            span,
-        )?);
-        helpers.extend([
-            LiftedDeclaration::ModelMapStep(evaluator),
-            LiftedDeclaration::Constructor(constructor),
-        ]);
-        Ok(())
-    }
-
     /// The callback accepts one owned source item and returns one owned mapped item.
     fn pointer(&self) -> PlanType {
         PlanType::FunctionPointer(vec![self.item.clone(), self.mapped.clone()])
@@ -352,26 +308,6 @@ impl ModelMapStep {
             mapped: mapped.clone(),
             result: result.clone(),
             span: span.clone(),
-        }
-    }
-
-    /// Lend the lifted mapper's checked declaration independently of its executable.
-    pub(crate) fn signature(&self) -> crate::OrdinaryFrameSignature<'_> {
-        crate::OrdinaryFrameSignature {
-            name: &self.name,
-            parameters: &self.parameters,
-            yield_parameter: None,
-            return_type: &self.result,
-            span: &self.span,
-            is_async: false,
-            attributes: &[],
-            signature_lifetimes: &[],
-            generic_loans: &[],
-            retained_result_source: -1,
-            injected_call: None,
-            native_effects: crate::NativeFrameEffects::default(),
-            rust_items: &[],
-            future_callee: None,
         }
     }
 

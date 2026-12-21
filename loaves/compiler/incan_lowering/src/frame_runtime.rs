@@ -56,19 +56,6 @@ impl ScalarFormatter {
             .map(|(ty, path)| Self(ty, path))
     }
 
-    /// Restore the same primitive from its checked runtime declaration fact.
-    pub(crate) fn for_path(path: &str) -> Option<Self> {
-        SCALAR_FORMATTERS
-            .iter()
-            .find(|(_, candidate)| *candidate == path)
-            .map(|(ty, path)| Self(ty, path))
-    }
-
-    /// Lend the primitive's canonical facade or native lookup path.
-    pub(crate) fn path(&self) -> &'static str {
-        self.1
-    }
-
     /// Declare the matching monomorphic call at the displayed value's source position.
     pub(crate) fn declare(&self, span: &SourceSpan) -> ExternalFunction {
         ExternalFunction {
@@ -223,46 +210,6 @@ impl FrameRuntimeCall {
                 PlanType::String,
             ),
         }
-    }
-
-    /// Lend the fixed declarations contributed by a selected ordinary call in its internal emission order.
-    pub(crate) fn for_checked_call(path: &str) -> &'static [Self] {
-        match path {
-            PRINTLN_TEXT => &[Self::FormatText, Self::PrintLine],
-            CLONE_TEXT_SLICE => &[Self::CloneTextSlice],
-            CLONE_TEXT => &[Self::CloneText],
-            "incan_native_runtime::decimal_from_parts" => &[Self::DecimalFromParts],
-            CALLABLE_NAME => &[Self::CloneTextSlice, Self::CallableName],
-            FORMAT_TEXT => &[Self::FormatText],
-            ASSERT_FAILURE => &[Self::AssertFailure],
-            VALIDATE_RANGE => &[Self::ValidateRange],
-            CONSTRUCT_RANGE => &[Self::ConstructRange],
-            SQUARE_ROOT => &[Self::SquareRoot],
-            VALIDATE_NEWTYPE_CONSTRAINT => &[Self::CloneTextSlice, Self::ValidateNewtype],
-            MAKE_VALIDATION_ERROR => &[Self::ValidationError { coded: false }],
-            MAKE_CODED_VALIDATION_ERROR => &[Self::ValidationError { coded: true }],
-            FORMAT_VALIDATION_ERROR => &[Self::FormatValidationError],
-            AUTHORITY_SCOPE_TEXT => &[Self::AuthorityScopeText],
-            PROVIDER_REFUSAL => &[Self::ProviderRefusal],
-            RESTRICTION_SPECIFICATION => &[Self::RestrictionSpecification],
-            "incan_native_runtime::enter_capability_scope" => &[Self::EnterCapabilityScope],
-            REQUIRE_FINITE_F32 => &[Self::ValidateFloat],
-            _ => &[],
-        }
-    }
-
-    /// The runtime call a checked operation names at its own address, so its declaration closes the executable call.
-    pub(crate) fn positioned_call(path: &str) -> Option<Self> {
-        match path {
-            MAKE_VALIDATION_ERROR => Some(Self::ValidationError { coded: false }),
-            MAKE_CODED_VALIDATION_ERROR => Some(Self::ValidationError { coded: true }),
-            _ => None,
-        }
-    }
-
-    /// Lend the runtime selection from the same declaration the emitter uses.
-    pub(crate) fn path(self) -> &'static str {
-        self.signature().0
     }
 
     /// Produce the linkage declaration for a known checked source position.

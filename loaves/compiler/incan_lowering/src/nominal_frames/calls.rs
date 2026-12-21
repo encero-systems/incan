@@ -1,6 +1,6 @@
 //! The checked call inputs that can introduce nominal types or select a concrete member.
 
-use incan_semantics_core::body_ir::{ArgumentElement, CallableTarget, Callee, Statement, StatementKind};
+use incan_semantics_core::body_ir::{ArgumentElement, CallableTarget, Callee, Rvalue, Statement, StatementKind};
 use incan_semantics_core::{CanonicalSymbolId, IncanType};
 use internal_models_native::namespace_nominal_records::GenericCallFacts;
 
@@ -61,17 +61,19 @@ impl<'a> GenericCall<'a> {
     }
 }
 
-/// Visit the checked call sites nominal discovery has always consumed, in statement order. Deferred closure and
-/// generator blocks contribute their own frames when lowered.
+/// Visit the checked call sites that can introduce a layout, in statement order. A closure's calls close with its
+/// frame's type arguments, so its frame lists them. A generator block contributes its own frame when it lowers.
 pub(super) fn visit_nominal_calls<E>(
     statements: &[Statement],
-    visit: &mut impl FnMut(&Callee, &[ArgumentElement], usize) -> Result<(), E>,
+    visit: &mut impl FnMut(&Callee, &[ArgumentElement]) -> Result<(), E>,
 ) -> Result<(), E> {
-    crate::frame_storage_inputs::visit_frame_statements(statements, true, &mut |statement| {
-        if let StatementKind::Call { callee, args, .. } = &statement.kind {
-            visit(callee, args, statement.span.start)?;
-        }
-        Ok(())
+    crate::frame_storage_inputs::visit_frame_statements(statements, &mut |statement| match &statement.kind {
+        StatementKind::Call { callee, args, .. } => visit(callee, args),
+        StatementKind::Assign {
+            rvalue: Rvalue::Closure { body, .. },
+            ..
+        } => visit_nominal_calls(&body.stmts, visit),
+        _ => Ok(()),
     })
 }
 
@@ -146,7 +148,7 @@ mod tests {
         let mut module = BodyIrModule::declarations_only(owner);
         module.bodies = vec![main, template];
         let constructors = constructor_index_with_packages(&[], &BTreeMap::new(), &BTreeMap::new());
-        let frames = instantiated_nominal_frames(&constructors, &module, &recorded, None)?;
+        let frames = instantiated_nominal_frames(&constructors, &module, &recorded)?;
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].result(), &integer);
         Ok(())
@@ -204,10 +206,10 @@ mod tests {
         });
         let constructors = constructor_index_with_packages(&[], &BTreeMap::new(), &BTreeMap::new());
         let defaults = RecordedLayouts::default();
-        let authored = instantiated_nominal_frames(&constructors, &module, &defaults, None)?;
+        let authored = instantiated_nominal_frames(&constructors, &module, &defaults)?;
         assert_eq!(authored.len(), 1);
         assert_eq!(authored[0].result(), &integer);
-        let facts = super::super::namespace_nominal_frames(&module, &module.loaf_callables);
+        let facts = super::super::namespace_nominal_frames(&module);
         drop(authored);
         let StaticInitializer::Computed(initializer) = &mut module.static_declarations[0].initial else {
             return Err("fixture has no checked initializer".into());
@@ -221,7 +223,7 @@ mod tests {
                 .namespace_role(initializer, CheckedBodyRole::StaticInitializer)?
                 .is_some()
         );
-        let projected = instantiated_nominal_frames(&constructors, &module, &recorded, None)?;
+        let projected = instantiated_nominal_frames(&constructors, &module, &recorded)?;
         assert_eq!(projected.len(), 1);
         assert_eq!(projected[0].result(), &integer);
         Ok(())
@@ -285,7 +287,7 @@ mod tests {
         let mut recorded = RecordedLayouts::default();
         recorded.record_plan_frames("app", Vec::new(), facts, "test".into())?;
         let constructors = constructor_index_with_packages(&[], &BTreeMap::new(), &BTreeMap::new());
-        let frames = instantiated_nominal_frames(&constructors, &module, &recorded, None)?;
+        let frames = instantiated_nominal_frames(&constructors, &module, &recorded)?;
         assert_eq!(
             frames.iter().map(|frame| frame.result()).collect::<Vec<_>>(),
             [&integer, &integer, &integer, &boolean, &float],

@@ -21,26 +21,6 @@ impl IntegerEntry {
         Self { name, evaluator, span }
     }
 
-    /// Lend the wrapper ABI before either the wrapper or its evaluator is asked for.
-    pub(crate) fn signature(&self) -> crate::OrdinaryFrameSignature<'_> {
-        crate::OrdinaryFrameSignature {
-            name: &self.name,
-            parameters: &[],
-            yield_parameter: None,
-            return_type: &PlanType::Unit,
-            span: &self.span,
-            is_async: false,
-            attributes: &[],
-            signature_lifetimes: &[],
-            generic_loans: &[],
-            retained_result_source: -1,
-            injected_call: None,
-            native_effects: crate::NativeFrameEffects::default(),
-            rust_items: &[],
-            future_callee: None,
-        }
-    }
-
     /// Emit the wrapper from its declaration without opening its checked evaluator.
     pub(crate) fn lower(self) -> Function {
         let Self { name, evaluator, span } = self;
@@ -114,7 +94,7 @@ impl AsyncRunner {
             generic_loans: &[],
             retained_result_source: -1,
             injected_call: None,
-            native_effects: crate::NativeFrameEffects::default(),
+            native_effects: &[],
             rust_items: &[],
             future_callee: None,
         }

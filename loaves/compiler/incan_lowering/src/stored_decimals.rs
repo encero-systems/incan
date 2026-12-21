@@ -66,24 +66,6 @@ impl DecimalNative {
     }
 }
 
-/// Admit precisely the native arithmetic used in the selected direction of the decimal protocol.
-pub(super) fn stored_decimal_declarations(
-    restore: bool,
-    span: &SourceSpan,
-) -> impl Iterator<Item = ExternalFunction> + '_ {
-    let calls: &[DecimalNative] = if restore {
-        &[
-            DecimalNative::Power,
-            DecimalNative::Divide,
-            DecimalNative::Remainder,
-            DecimalNative::Construct,
-        ]
-    } else {
-        &[DecimalNative::Coefficient, DecimalNative::Scale, DecimalNative::Power]
-    };
-    calls.iter().map(|call| call.declaration(span))
-}
-
 /// Reify the checked decimal's declared scale, including decimal zeros that its native value may have elided.
 pub(super) fn walk_value(
     builder: &mut Builder,

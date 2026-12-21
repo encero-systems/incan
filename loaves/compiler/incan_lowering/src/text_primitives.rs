@@ -1,7 +1,6 @@
 //! Calls into primitive-owned UTF-8 conversion selected by compiler-introduced operations.
 
 use incan_mir_plan_native::{ExternalFunction, ListLeaf, Operand, Place, PlanType, SourceSpan, TupleElement};
-use incan_semantics_core::body_ir::Callee;
 
 use crate::frame::{Builder, temporary};
 
@@ -41,21 +40,6 @@ pub(crate) enum TextPrimitive {
 }
 
 impl TextPrimitive {
-    /// Resolve a checked runtime path whose signature does not depend on an intrinsic layout.
-    pub(crate) fn for_path(path: &str) -> Option<Self> {
-        Some(match path {
-            VALIDATE_ENCODER_LABEL => Self::ValidateEncoderLabel,
-            ENCODE_UTF8 => Self::Encode,
-            ENCODE_FROZEN_UTF8 => Self::EncodeFrozen,
-            DECODE_REPLACEMENT_POLICY => Self::DecodePolicy,
-            INVALID_DECODER_OPTIONS => Self::InvalidOptions,
-            COPY_FROZEN_BYTES => Self::CopyFrozenBytes,
-            DECODE_UTF8 => Self::Decode,
-            INVALID_UTF8_ERROR => Self::InvalidUtf8,
-            _ => return None,
-        })
-    }
-
     /// Issue the native contract shared by declaration preparation and byte/text lowering.
     pub(crate) fn declare(self, span: &SourceSpan) -> ExternalFunction {
         const LABELS: &[PlanType] = &[PlanType::StringRef, PlanType::StringRef];
@@ -106,49 +90,5 @@ impl TextPrimitive {
             builder.owned.push(output.local);
         }
         Ok(output)
-    }
-}
-
-/// Identify the ordered runtime declarations a checked codec or C bridge selects.
-pub(crate) fn checked_text_primitives(callee: &Callee) -> &'static [&'static str] {
-    use incan_lang::lang::builtins::BuiltinMethodId;
-    use incan_lang::lang::surface::{
-        bytes_methods::BytesMethodId, frozen_bytes_methods::FrozenBytesMethodId, string_methods::StringMethodId,
-    };
-    use incan_semantics_core::body_ir::CheckedBridgeOperation;
-
-    match callee {
-        Callee::CheckedBridge(call) => match call.operation {
-            CheckedBridgeOperation::CopyUtf8 => &[DECODE_UTF8],
-            _ => &[],
-        },
-        Callee::Method(call) if call.has_valid_builtin_selection() => match call.builtin_operation() {
-            Some(BuiltinMethodId::Str(StringMethodId::Encode)) => &[VALIDATE_ENCODER_LABEL, ENCODE_UTF8],
-            Some(BuiltinMethodId::FrozenStr(StringMethodId::Encode)) => &[VALIDATE_ENCODER_LABEL, ENCODE_FROZEN_UTF8],
-            Some(BuiltinMethodId::Bytes(BytesMethodId::Decode)) => &[
-                DECODE_REPLACEMENT_POLICY,
-                INVALID_DECODER_OPTIONS,
-                DECODE_UTF8,
-                INVALID_UTF8_ERROR,
-            ],
-            Some(BuiltinMethodId::FrozenBytes(FrozenBytesMethodId::Decode)) => &[
-                DECODE_REPLACEMENT_POLICY,
-                INVALID_DECODER_OPTIONS,
-                COPY_FROZEN_BYTES,
-                DECODE_UTF8,
-                INVALID_UTF8_ERROR,
-            ],
-            _ => &[],
-        },
-        _ => &[],
-    }
-}
-
-/// Select the first codec argument whose native consumer borrows its `String` storage.
-pub(crate) fn codec_text_start(paths: &[&str]) -> Option<usize> {
-    match paths {
-        [VALIDATE_ENCODER_LABEL, ENCODE_UTF8] => Some(0),
-        [VALIDATE_ENCODER_LABEL, ENCODE_FROZEN_UTF8] | [DECODE_REPLACEMENT_POLICY, ..] => Some(1),
-        _ => None,
     }
 }

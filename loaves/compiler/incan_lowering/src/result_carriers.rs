@@ -13,7 +13,6 @@ use incan_semantics_core::body_ir::{
     ArgumentElement, Constant as SourceConstant, MethodTarget, Operand as SourceOperand, OwnershipFact,
     Place as SourcePlace, PlaceElem, ResultVariant, ResultVariantKind, TryErrorRouting,
 };
-use internal_models_native::namespace_nominal_records::CarrierWriteVariant;
 
 use crate::assignments::assignment_place;
 use crate::carrier_operands::boundary_operand;
@@ -255,16 +254,8 @@ pub fn lower_try_propagation(
     propagate_result(builder, source, target, span)
 }
 
-/// Lend the payload of the exact checked intrinsic variant shared by declaration preparation and emission.
-pub(crate) fn construction_payload(
-    declaration: &EnumDeclaration,
-    variant: CarrierWriteVariant,
-) -> Result<&PlanType, String> {
-    let (carrier, slot) = match variant {
-        CarrierWriteVariant::Some => (Carrier::Option, 1),
-        CarrierWriteVariant::Ok => (Carrier::Result, 0),
-        CarrierWriteVariant::Err => (Carrier::Result, 1),
-    };
+/// Lend the payload type of one variant slot of an Option or Result declaration.
+fn construction_payload(declaration: &EnumDeclaration, carrier: Carrier, slot: usize) -> Result<&PlanType, String> {
     if declaration.carrier != carrier {
         return Err("invalid Body IR intrinsic payload identity".into());
     }
@@ -289,11 +280,11 @@ pub fn lower_result_construction(
     if !variant.has_complete_canonical_types() {
         return Err("invalid Body IR Result payload identity".into());
     }
-    let (selected, slot) = match variant.kind {
-        ResultVariantKind::Err => (CarrierWriteVariant::Err, 1),
-        ResultVariantKind::Ok => (CarrierWriteVariant::Ok, 0),
+    let slot = match variant.kind {
+        ResultVariantKind::Err => 1,
+        ResultVariantKind::Ok => 0,
     };
-    let ty = construction_payload(declaration, selected)?.clone();
+    let ty = construction_payload(declaration, Carrier::Result, slot)?.clone();
     let operand = carrier_payload(builder, &variant.payload, &ty, span)?;
     replace_owned_destination(
         builder,
@@ -319,7 +310,7 @@ pub fn lower_option_construction(
         return Err("unsupported Body IR Some spread payload".into());
     };
     let declaration = &builder.intrinsics[table_position(carrier_position(owner))];
-    let ty = construction_payload(declaration, CarrierWriteVariant::Some)?.clone();
+    let ty = construction_payload(declaration, Carrier::Option, 1)?.clone();
     let value = carrier_payload(builder, payload, &ty, span)?;
     replace_owned_destination(builder, target, RvalueKind::Enum(owner, 1, vec![value]), span);
     Ok(())
@@ -338,6 +329,21 @@ pub fn lower_none_assignment(builder: &mut Builder, target: Place, span: &Source
     Ok(())
 }
 
+/// Identify the checked receiver whose indexed storage an observation can lend through the ordinary shared route.
+fn indexed_observation_source(argument: &ArgumentElement) -> Option<&SourcePlace> {
+    let SourceOperand::Place(read) = argument.as_one()? else {
+        return None;
+    };
+    (read.fact == OwnershipFact::Borrow
+        && read.place.local_id().is_some()
+        && read
+            .place
+            .projection
+            .iter()
+            .any(|step| matches!(step, PlaceElem::Index(_))))
+    .then_some(&read.place)
+}
+
 /// Materialize intrinsic call arguments, then delegate the carrier's branch and ownership operations.
 pub fn lower_carrier_method(
     builder: &mut Builder,
@@ -348,9 +354,8 @@ pub fn lower_carrier_method(
 ) -> Result<(), String> {
     let option_method = method.builtin_option();
     let result_method = method.builtin_result();
-    let predicate = method
-        .builtin_operation()
-        .is_some_and(internal_models_native::namespace_nominal_records::is_carrier_predicate);
+    let predicate = matches!(option_method, Some(OptionMethodId::IsSome | OptionMethodId::IsNone))
+        || matches!(result_method, Some(ResultMethodId::IsOk | ResultMethodId::IsErr));
     if predicate {
         if let [ArgumentElement::One(SourceOperand::Place(read))] = arguments
             && let Some(observation) = StaticObservation::for_place(builder, &read.place, span)?
@@ -379,7 +384,7 @@ pub fn lower_carrier_method(
     }
     let source = if predicate
         && let [argument] = arguments
-        && crate::frame_sequence_builtins::indexed_observation_source(argument).is_some()
+        && indexed_observation_source(argument).is_some()
     {
         crate::list_methods::shared_receiver_place(builder, arguments, 0, span)?
     } else {

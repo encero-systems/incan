@@ -114,18 +114,13 @@ fn refresh_runtime_inventory(
     kind: &str,
     package_versions: &BTreeMap<String, String>,
     dependency_diagnostics: &Arc<incan_semantics_core::executable_representation::ExecutableDiagnosticFacts>,
-    mut pending: Option<&mut PendingDeclarations>,
+    roots: Option<&mut Vec<GeneratedRoot>>,
 ) -> Result<Inventories, String> {
     let source_files = runtime_source_files(modules)?;
     let previous_nominal_count = continuation.context.nominal_declarations.len();
     let previous_model_count = continuation.models.len();
-    let (added_context, callables_changed) = extend_continuation_for_entry(
-        continuation,
-        modules,
-        entry,
-        package_versions,
-        pending.as_deref_mut().map(|pending| &mut pending.callables),
-    )?;
+    let (added_context, callables_changed) =
+        extend_continuation_for_entry(continuation, modules, entry, package_versions)?;
     let retained_union_count = refresh_continuation_layouts(
         continuation,
         &source_files,
@@ -156,7 +151,7 @@ fn refresh_runtime_inventory(
         previous_nominal_count,
         previous_model_count,
         &mut inventories,
-        pending.map(|pending| &mut pending.roots),
+        roots,
     )?;
     Ok(inventories)
 }
@@ -206,7 +201,6 @@ fn extend_continuation_for_entry(
     modules: &[RuntimeModule<'_>],
     entry: usize,
     package_versions: &BTreeMap<String, String>,
-    callables: Option<&mut Vec<ClosedCallable>>,
 ) -> Result<(bool, bool), String> {
     let entry_module = modules[entry].module;
     let bindings_changed = c.context.runtime_callable_bindings != entry_module.runtime_callable_bindings;
@@ -233,7 +227,6 @@ fn extend_continuation_for_entry(
             &c.context,
             &c.template_constructors,
             &c.program.recorded,
-            callables,
         )?;
         Arc::make_mut(&mut c.program.nominal_signatures).extend(nominal_signatures);
         extend_continuation_context(

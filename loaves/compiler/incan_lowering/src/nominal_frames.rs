@@ -6,15 +6,12 @@ use std::convert::Infallible;
 
 use incan_semantics_core::body_ir::{
     ArgumentElement, Body, BodyIrModule, Callee, Constant, DecoratedBinding, DecoratedInitialization, LocalOrigin,
-    MethodTarget, Operand, Place, PlaceElem, Statement, StaticInitializer,
+    MethodTarget, Operand, Place, PlaceElem, StaticInitializer,
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 pub(crate) use internal_models_native::namespace_nominal_records::SelectedMember;
-use internal_models_native::namespace_nominal_records::{
-    CloneCallFacts, CollectionCallFacts, CollectionCallKind, FrameFormatFacts, FrameMemberRead, FrameMemberReceiver,
-    FrameStorageFacts, NativeCallFacts, NominalFrameFacts, OwnedCloneFacts, StaticMethodFacts,
-};
+use internal_models_native::namespace_nominal_records::{FrameMemberRead, FrameMemberReceiver, NominalFrameFacts};
 
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_records::{RecordedLayouts, RecordedNominalFrame};
@@ -23,29 +20,11 @@ use crate::type_parameters::{
 };
 
 mod calls;
-mod native_calls;
 use calls::{GenericCall, visit_nominal_calls};
-use internal_models_native::namespace_operation_sites::OperationInput;
-use native_calls::selected_native_call;
-pub(crate) use native_calls::{
-    fixed_written_arguments, future_result_type, native_call, positioned_free_arguments, positioned_generic_arguments,
-    positioned_receiver_method, positioned_source_arguments,
-};
-
-#[path = "nominal_frame_walk.rs"]
-mod frame_walk;
-pub(crate) use frame_walk::StatementSelection;
-use frame_walk::{ReachedSites, StatementSites, visit_block};
-
-#[path = "closure_frame_facts.rs"]
-pub(crate) mod closure_frames;
 
 #[path = "nominal_frame_projection.rs"]
 mod projection;
 pub use projection::namespace_nominal_frames;
-pub(crate) use projection::{
-    evaluator_owner, model_default_owner, project_default, project_lifted_scope, project_race_arm,
-};
 
 /// The storage and selected-member inputs of a nominal frame. Closing a generic's types does not copy its statements.
 pub enum NominalFrame<'a> {
@@ -140,7 +119,7 @@ impl<'a> NominalFrame<'a> {
                 }
             }
             Self::Authored(body) | Self::Instantiated { template: body, .. } => {
-                let _: Result<(), Infallible> = visit_nominal_calls(&body.block.stmts, &mut |callee, args, _| {
+                let _: Result<(), Infallible> = visit_nominal_calls(&body.block.stmts, &mut |callee, args| {
                     retain_member_call(self, callee, args, types, selected);
                     Ok(())
                 });
@@ -198,306 +177,6 @@ fn receiver_field(step: &PlaceElem) -> Option<&CanonicalSymbolId> {
         PlaceElem::Field { canonical, .. } => canonical.as_ref(),
         _ => None,
     }
-}
-
-/// Visit directly selected runtime calls while checked control flow fixes their order.
-pub(crate) fn visit_runtime_calls<'a>(
-    declarations: impl Fn(&CanonicalSymbolId) -> Option<&'a Body>,
-    body: &'a Body,
-    mut visit: impl FnMut(&str, usize),
-) {
-    visit_declared_inputs(
-        declarations,
-        (body, &body.block.stmts),
-        None,
-        &FrameStorageFacts::default(),
-        None,
-        |input, start, _| {
-            if let DeclaredFrameInput::Runtime(path)
-            | DeclaredFrameInput::TypedRuntime(path, _)
-            | DeclaredFrameInput::JsonWriter(path, _) = input
-            {
-                visit(path, start);
-            }
-        },
-        None,
-    )
-}
-
-/// Exact checked effects that require independently injected native declarations.
-pub(crate) enum FrameNativeUse<'a> {
-    /// An admitted foreign ABI at its checked source position.
-    Foreign(&'a incan_semantics_core::body_ir::CheckedForeignCall),
-    /// A pure type-level field-table operation.
-    FieldTable(&'a incan_semantics_core::body_ir::TypeMetadataTarget),
-    /// A clone selected for a checked whole receiver.
-    Clone(&'a CloneCallFacts),
-    /// An implicit nominal copy selected by a value boundary or pattern binding.
-    OwnedClone(&'a OwnedCloneFacts),
-    /// An actual native guard needed by a checked static method, at its operation address when it has one.
-    StaticMethod(
-        &'a StaticMethodFacts,
-        Option<internal_models_native::namespace_operation_sites::OperationAddress>,
-    ),
-}
-
-/// Select foreign declarations and metadata only from their exact checked operations.
-pub(crate) fn checked_native_use<'a>(callee: &'a Callee, args: &[ArgumentElement]) -> Option<FrameNativeUse<'a>> {
-    use incan_semantics_core::body_ir::TypeMetadataOperation;
-    match callee {
-        Callee::CheckedForeign(target) => Some(FrameNativeUse::Foreign(target)),
-        Callee::TypeMetadata(target) if target.operation == TypeMetadataOperation::Fields && args.is_empty() => {
-            Some(FrameNativeUse::FieldTable(target))
-        }
-        _ => None,
-    }
-}
-
-/// The native linkage input selected by a reached checked statement.
-pub(crate) enum DeclaredFrameInput<'a> {
-    /// A fixed runtime signature shared by the declared and emitted operation.
-    Runtime(&'static str),
-    /// A selected runtime formatter or call at its checked operation input.
-    PositionedRuntime(
-        &'static str,
-        internal_models_native::namespace_operation_sites::OperationInput,
-    ),
-    /// Runtime facade whose exact native signature reads one checked carrier slot.
-    TypedRuntime(&'static str, usize),
-    /// The JSON writer a checked `json_stringify` call names at its primary input: a stored operand's slot closes
-    /// the writer's instantiation, and a literal names a fixed writer.
-    JsonWriter(&'static str, Option<usize>),
-    /// An exact checked call whose linkage can depend on its destination and argument contract.
-    Call(&'a Callee, &'a [ArgumentElement], Option<&'a Place>),
-    /// A canonical call whose checked operands and result have already been selected.
-    SelectedCall(NativeCallFacts),
-    /// Checked collection operation and the slot that determines its native declaration.
-    Collection(CollectionCallFacts),
-    /// An indexed value whose checked operand position must supply its read ABI.
-    IndexedValue(CollectionCallFacts, OperationInput),
-    /// A selected race also lends the exact authored evaluator inputs during declaration preparation.
-    Race(CollectionCallFacts, [&'a incan_semantics_core::body_ir::RaceArm; 2]),
-    /// Checked plain-local clone whose native carrier is selected after closing its receiver.
-    Clone(CloneCallFacts),
-    /// A formatting site belonging to this executable.
-    Format(OperationInput, FrameFormatFacts),
-    /// Literal interpolation part, recorded even though it has no native input or effect.
-    FormatText(usize),
-    /// Stored authority for an implicit copy.
-    OwnedClone(OwnedCloneFacts),
-    /// Checked borrower of a whole static model's native guard.
-    StaticMethod(StaticMethodFacts),
-    /// Whole checked static snapshot read.
-    StaticAccess(
-        internal_models_native::namespace_nominal_records::StaticAccessFacts,
-        Option<OperationInput>,
-    ),
-    /// A structural field written under the owning static cell's exclusive guard.
-    StaticWrite(internal_models_native::namespace_nominal_records::StaticFieldWriteFacts),
-    /// A shared guarded call on a dictionary or set retained by the static.
-    StaticCollectionRead(
-        internal_models_native::namespace_nominal_records::StaticCollectionReadFacts,
-        Option<OperationInput>,
-    ),
-    /// Path of one directly selected, named Rust constant operand.
-    RustItem(&'a str),
-}
-
-/// Project the native dependencies selected by checked statements, including their operand preparation.
-pub(crate) fn visit_declared_inputs<'a, 'visit>(
-    declarations: impl Fn(&CanonicalSymbolId) -> Option<&'a Body>,
-    (body, statements): (&'a Body, &'a [Statement]),
-    generator: Option<bool>,
-    storage: &FrameStorageFacts,
-    statics: Option<&[incan_semantics_core::body_ir::StaticDeclaration]>,
-    mut visit: impl FnMut(DeclaredFrameInput<'a>, usize, Option<frame_walk::ReachedStatement<'_>>),
-    reached: Option<&'visit mut StatementSites<'a, 'visit>>,
-) {
-    let generator = generator.map_or_else(std::cell::OnceCell::new, std::cell::OnceCell::from);
-    let mut reached = ReachedSites {
-        branches: Vec::new(),
-        text_loops: Vec::new(),
-        visit: reached,
-        named_return_source: None,
-    };
-    let mut cursors = BTreeMap::new();
-    visit_block(
-        body,
-        statements,
-        Some(body.block.scope),
-        false,
-        &mut false,
-        &mut |statement, site| {
-            let mut visit = |input, start| visit(input, start, site);
-            let start = statement.span.start;
-            if let Some(result) = site.and_then(|site| site.match_result) {
-                if let incan_semantics_core::body_ir::StatementKind::Assign { place, .. } = &statement.kind
-                    && let Some(boundary) =
-                        crate::frame_collection_uses::checked_value_store(body, place, result, start)
-                {
-                    visit(DeclaredFrameInput::Collection(boundary), start);
-                }
-                return;
-            }
-            if let Some(site) = site
-                && let Some(generator) = site.generator_expression
-            {
-                visit_generator_expression(site, generator, start, &mut visit);
-                return;
-            }
-            let active_loops = site
-                .filter(|site| !site.inside_unsafe)
-                .map_or(&[] as &[(usize, usize)], |site| site.text_loops);
-            let text_loops = storage.text_loops.as_deref().unwrap_or(&[]);
-            let cached = |slot| {
-                crate::frame_text_reads::checked_string_root(body, slot)
-                    && active_loops.iter().any(|&active| {
-                        crate::text_positions::loop_roots(text_loops, active)
-                            .binary_search(&slot)
-                            .is_ok()
-                    })
-            };
-            if let incan_semantics_core::body_ir::StatementKind::Loop { body } = &statement.kind {
-                if site.is_some_and(|site| !site.inside_unsafe) {
-                    for &slot in crate::text_positions::loop_roots(text_loops, (body.scope.0 as usize, start)) {
-                        if !cached(slot) {
-                            visit(
-                                DeclaredFrameInput::TypedRuntime(crate::text_positions::CHECKPOINT_STORAGE_PATH, slot),
-                                start,
-                            );
-                        }
-                    }
-                }
-                return;
-            }
-
-            visit_statement_storage(body, statement, site, statics, &mut visit);
-            visit_collection_inputs(body, statement, site, storage, &mut cursors, &cached, &mut visit);
-            if let incan_semantics_core::body_ir::StatementKind::Call {
-                callee,
-                args,
-                destination,
-                ..
-            } = &statement.kind
-            {
-                visit_call_inputs(
-                    body,
-                    (callee, args, destination.as_ref()),
-                    start,
-                    site,
-                    statics,
-                    &generator,
-                    &declarations,
-                    &cached,
-                    &mut visit,
-                );
-            } else {
-                use incan_semantics_core::body_ir::{Rvalue, StatementKind};
-                let input = match &statement.kind {
-                    StatementKind::Assign {
-                        rvalue: Rvalue::Use(input),
-                        ..
-                    }
-                    | StatementKind::Return { value: Some(input) } => Some(input),
-                    _ => None,
-                };
-                if let Some(copy) =
-                    input.and_then(|source| crate::frame_collection_uses::checked_field_clone(source, start))
-                {
-                    visit(DeclaredFrameInput::Collection(copy), start);
-                }
-                crate::runtime_calls::visit_checked_statement_facades(
-                    body,
-                    &statement.kind,
-                    &storage.polls,
-                    |path, position| {
-                        let input = match (site, position) {
-                            (Some(_), Some(position)) => DeclaredFrameInput::PositionedRuntime(path, position),
-                            _ => DeclaredFrameInput::Runtime(path),
-                        };
-                        visit(input, start);
-                    },
-                );
-                if let Some(frame_walk::ReachedStatement { position, branches, .. }) = site
-                    && let Some(statics) = statics
-                    && let Some(write) =
-                        crate::frame_static_writer::checked_field_write(statement, statics, position, branches)
-                {
-                    visit(DeclaredFrameInput::StaticWrite(write), start);
-                }
-            }
-        },
-        Some(&mut reached),
-    );
-}
-
-/// Project a generator's source into the owning reached statement's selected carrier.
-fn visit_generator_expression<'a>(
-    site: frame_walk::ReachedStatement<'_>,
-    generator: crate::frame_generator_expressions::GeneratorExpressionSite<'_>,
-    start: usize,
-    visit: &mut impl FnMut(DeclaredFrameInput<'a>, usize),
-) {
-    use crate::frame_generator_expressions::GeneratorFirstSource;
-    use incan_semantics_core::body_ir::OwnershipFact;
-    use internal_models_native::namespace_nominal_records::{FrozenGeneratorFacts, GeneratorExpressionFacts};
-
-    let kind = match generator.source {
-        GeneratorFirstSource::Frozen(source) => CollectionCallKind::FrozenGenerator(FrozenGeneratorFacts {
-            source: source.clone(),
-            item: generator.item,
-            statement: site.position,
-            branches: site.branches.to_vec(),
-        }),
-        GeneratorFirstSource::Local(source) => {
-            let may_move = matches!(source, Operand::Place(read) if read.fact == OwnershipFact::Move);
-            let Some(source) = crate::frame_native_operands::checked_operand(0, source) else {
-                return;
-            };
-            CollectionCallKind::GeneratorExpression(GeneratorExpressionFacts {
-                source,
-                may_move,
-                item: generator.item,
-                statement: site.position,
-                branches: site.branches.to_vec(),
-            })
-        }
-    };
-    visit(
-        DeclaredFrameInput::Collection(CollectionCallFacts {
-            local: generator.result,
-            kind,
-            text_literal: None,
-            start,
-        }),
-        start,
-    );
-}
-
-mod declared_inputs;
-use declared_inputs::{visit_call_inputs, visit_collection_inputs, visit_statement_storage};
-
-/// Project the lifted evaluator's formatting uses from its own reached statements.
-pub(crate) fn closure_format_uses(owner: &Body, statements: &[Statement]) -> Vec<FrameFormatFacts> {
-    let mut formats = Vec::new();
-    visit_block(
-        owner,
-        statements,
-        None,
-        false,
-        &mut false,
-        &mut |statement, site| {
-            if site.is_some_and(|site| site.match_result.is_none()) {
-                crate::frame_format_uses::visit_format_uses(owner, statement, |format| {
-                    if let crate::frame_format_uses::FormatInput::Value(_, format) = format {
-                        formats.push(format);
-                    }
-                });
-            }
-        },
-        None,
-    );
-    formats
 }
 
 /// Keep only a plain local's declaration index, independently of any projected storage.
@@ -624,14 +303,6 @@ struct ScheduledFrame<'a> {
     decoration: Option<&'a DecoratedBinding>,
 }
 
-/// A checked callable application that needs no separate receiver or callable-storage selection.
-pub(crate) struct ClosedCallable {
-    /// The positioned template declaration selected by the checked call.
-    pub(crate) template: CanonicalSymbolId,
-    /// Arguments closed against all enclosing binders.
-    pub(crate) arguments: Vec<IncanType>,
-}
-
 impl<'a> ScheduledFrame<'a> {
     /// A closed decorated wrapper materializes its original and one initializer under separate checked roles.
     fn roles(&self) -> impl Iterator<Item = (&'a Body, CheckedBodyRole)> {
@@ -683,7 +354,6 @@ pub(crate) fn instantiated_nominal_frames<'a>(
     constructors: &ConstructorIndex,
     module: &'a BodyIrModule,
     recorded: &'a RecordedLayouts,
-    mut callables: Option<&mut Vec<ClosedCallable>>,
 ) -> Result<Vec<NominalFrame<'a>>, String> {
     let mut frames = Vec::new();
     let mut pending = ScheduledFrames::default();
@@ -706,21 +376,6 @@ pub(crate) fn instantiated_nominal_frames<'a>(
         };
         let mut ancestry = request.ancestors.clone();
         ancestry.push(identity.render_compact());
-        if let Some(callables) = callables.as_deref_mut()
-            && matches!(
-                identity.kind,
-                SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Method
-            )
-            && !request
-                .arguments
-                .iter()
-                .any(|ty| matches!(ty, IncanType::Function { .. }))
-        {
-            callables.push(ClosedCallable {
-                template: identity.clone(),
-                arguments: request.arguments.clone(),
-            });
-        }
         for (body, role) in request.roles() {
             // An unresolved owner binder contributes no layout. Every other instantiation failure is refused.
             match NominalFrame::instantiated(body, role, &request.arguments, recorded) {
@@ -795,7 +450,7 @@ fn schedule_frame<'a>(
         }
         return Ok(());
     }
-    visit_nominal_calls(&body.block.stmts, &mut |callee, _, _| {
+    visit_nominal_calls(&body.block.stmts, &mut |callee, _| {
         if let Some(call) = GenericCall::from_callee(callee) {
             schedule(call, None)?;
         }

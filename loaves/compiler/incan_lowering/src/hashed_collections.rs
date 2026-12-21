@@ -5,20 +5,19 @@ use incan_lang::lang::surface::methods::CLEAR;
 use incan_lang::lang::surface::set_methods::SetMethodId;
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::{
-    Carrier, Constant, ExternalFunction, Operand, Place, PlanType, Projection, RvalueKind, SourceSpan, UnaryOp,
-    assign as plan_assign,
+    Carrier, Constant, Operand, Place, PlanType, Projection, RvalueKind, SourceSpan, UnaryOp, assign as plan_assign,
 };
 use incan_semantics_core::body_ir::{
     AggregateKind, ArgumentElement, DictEntry, Operand as SourceOperand, OwnershipFact, Place as SourcePlace,
     PlaceElem, PlaceOperand, Rvalue,
 };
 
-use crate::builtins::{list_call, list_declaration};
+use crate::builtins::list_call;
 use crate::carrier_operands::{element_operand, element_plan_operand};
 use crate::collections::{
-    begin_collection, borrow_collection, collection_arguments, collection_call, collection_declaration,
-    collection_owned, collection_reference, dictionary_method_signature, extend_collection, finish_collection,
-    insert_collection, is_collection, is_owned_collection, require_mutable_receiver, transfer_collection,
+    begin_collection, borrow_collection, collection_arguments, collection_call, collection_owned, collection_reference,
+    dictionary_method_signature, extend_collection, finish_collection, insert_collection, is_collection,
+    is_owned_collection, require_mutable_receiver, transfer_collection,
 };
 use crate::frame::{Builder, drop_owned, literal, place_type, read_place, temporary};
 use crate::list_iteration::{frozen_dictionary_contains, list_root_place, set_constructor_source};
@@ -675,22 +674,6 @@ impl CollectionPoll {
             PlanType::ListRef(leaf, depth)
         };
         Ok((operation, std::iter::once(receiver).chain(tail).collect(), result))
-    }
-
-    /// Contribute the exact checked cursor ABI without opening its executable.
-    pub(crate) fn declare(self, ty: &PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
-        let (operation, parameters, result) = self.signature(ty)?;
-        if is_collection(ty) {
-            return collection_declaration(ty, operation, parameters, result, span);
-        }
-        let (leaf, depth) = require_list_shape(ty, "unsupported Body IR nonlist cursor")?;
-        Ok(list_declaration(
-            operation,
-            list_element(&leaf, depth),
-            parameters,
-            result,
-            span,
-        ))
     }
 }
 

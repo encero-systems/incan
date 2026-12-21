@@ -3,7 +3,8 @@
 
 use incan_mir_plan_native::{CalleeKind, Operand, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
-    Block, BodyIrModule, Place as SourcePlace, RaceArm, Rvalue, StatementKind as SourceStatementKind,
+    Block, BodyIrModule, Operand as SourceOperand, OwnershipFact, Place as SourcePlace, RaceArm, Rvalue,
+    StatementKind as SourceStatementKind,
 };
 
 use crate::async_::{BoxedFutureDeclaration, await_future, construct_planned_future, future_constructor_name};
@@ -11,9 +12,9 @@ use crate::checked_values::scalar_place;
 use crate::closure_evaluator::ClosureEvaluator;
 use crate::closure_lifting::{adopt_lifted, bind_closure_input, lifted_frame, synthesize};
 use crate::frame::{Builder, place_type, read_place, temporary};
-use crate::frame_races::RaceSelection;
 use crate::generator_expressions::step_pointer;
 use crate::helper_sites::HelperSite;
+use crate::nominal_frames::whole_slot;
 use crate::numerics::numeric_carrier;
 use crate::plan_indices::table_position;
 use crate::statements::{finish_return, lower_statement, return_operand, source_future_place};
@@ -26,7 +27,12 @@ pub fn lower_native_race(
     arms: &[RaceArm],
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let RaceSelection { arms, .. } = RaceSelection::checked(destination.as_ref(), arms)?;
+    if destination.as_ref().and_then(whole_slot).is_none() {
+        return Err("unsupported Body IR native Race without a whole result local".into());
+    }
+    let [first, second] = arms else {
+        return Err("unsupported Body IR native Race arm count".into());
+    };
     let target = match destination {
         Some(place) => scalar_place(builder, place, span)?,
         None => return Err("unsupported Body IR Race without destination".into()),
@@ -39,8 +45,12 @@ pub fn lower_native_race(
     let mut operands = Vec::with_capacity(4);
     let mut inputs = Vec::with_capacity(2);
     let mut futures = Vec::with_capacity(2);
-    for (index, selected) in arms.into_iter().enumerate() {
-        let arm = selected.arm;
+    for (index, arm) in [first, second].into_iter().enumerate() {
+        if !matches!(&arm.awaitable, SourceOperand::Place(read)
+            if read.fact == OwnershipFact::Move && whole_slot(&read.place).is_some())
+        {
+            return Err("unsupported Body IR native Race without an owned future local".into());
+        }
         let future = source_future_place(builder, &arm.awaitable, span)?;
         let binding = builder.plan_local(arm.binding);
         let input = builder.locals[table_position(binding)].ty.clone();

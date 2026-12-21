@@ -78,7 +78,6 @@ pub use records::lowering_events::{
     native_interface_plan_is_empty, open_lowering_event, open_positioned_event, place_admitted_event, placed_admission,
     projected_definition, take_lowering_event,
 };
-pub use records::operation_recipe;
 pub use records::plan_function::{
     CHECKED_MEMBER_INSTANCE, LoweringDemands, PlanFunctionRecord, decode_plan_function_record, encode_entry_record,
     encode_lowering_demand, encode_plan_function_record, open_plan_function_record, plan_function_digest,

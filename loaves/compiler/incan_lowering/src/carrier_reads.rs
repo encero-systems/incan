@@ -6,7 +6,7 @@ use incan_semantics_core::body_ir::{Block, Body, CallableTarget, Callee, Constan
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind};
 use internal_models_native::namespace_nominal_records::FrameCarrierRead;
 
-use crate::frame_storage_inputs::FrameStorageProjection;
+use crate::frame_storage_inputs::FrameStorage;
 use crate::nominal_frames::closed_arguments;
 use crate::static_matches::pattern_locals;
 
@@ -54,9 +54,9 @@ impl<'a> From<&'a FrameCarrierRead> for CarrierRead<'a> {
 }
 
 /// Capture carrier inputs without retaining a second statement tree.
-pub(crate) fn record_carrier_reads(body: &Body, taking: &[i64]) -> Vec<FrameCarrierRead> {
+pub(crate) fn record_carrier_reads(body: &Body) -> Vec<FrameCarrierRead> {
     let mut reads = Vec::new();
-    let _: Result<(), Infallible> = visit_block(&body.block, taking, &mut |read| {
+    let _: Result<(), Infallible> = visit_carrier_reads(body, &mut |read| {
         reads.push(read.record());
         Ok(())
     });
@@ -68,7 +68,7 @@ pub(crate) fn visit_carrier_reads<'a, E>(
     body: &'a Body,
     visit: &mut impl FnMut(CarrierRead<'a>) -> Result<(), E>,
 ) -> Result<(), E> {
-    let taking = FrameStorageProjection::taking_slots(body);
+    let taking = FrameStorage::taking_slots(body);
     visit_block(&body.block, &taking, visit)
 }
 

@@ -296,22 +296,6 @@ pub fn insert_collection(
     )
 }
 
-/// Prepare the replacement from its declared ABI before acquiring the receiver's exclusive loan.
-pub(crate) fn insert_declared_collection(
-    builder: &mut Builder,
-    receiver: &Place,
-    values: Vec<Operand>,
-    declaration: ExternalFunction,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    let (_, types) = declaration
-        .parameters
-        .split_first()
-        .ok_or("checked collection insertion has no receiver ABI")?;
-    let admitted = prepare_insert_values(builder, values, types, span)?;
-    emit_insert(builder, receiver, admitted, || Ok(declaration), span)
-}
-
 /// Materialize inserted keys and values before the method can borrow its destination.
 fn prepare_insert_values(
     builder: &mut Builder,

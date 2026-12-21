@@ -1,19 +1,11 @@
 //! Preserve checked callback environments in their exact native generic argument positions.
 
-use std::collections::BTreeMap;
-
-use incan_mir_plan_native::{EnumDeclaration, ExternalFunction, PlanType};
+use incan_mir_plan_native::PlanType;
 use incan_semantics_core::body_ir::{
     ArgumentBinding, ArgumentElement, BoundArgument, LoafCallable, NativeCallableParameter,
 };
 
-use internal_models_native::namespace_nominal_records::{
-    CallableArgumentFacts, CallableArgumentSource, ClosureFrameFacts, NativeCallFacts,
-};
-
 use crate::frame::Builder;
-use crate::frame_collection_uses::selected_field_type;
-use crate::function_frames::FrameSelection;
 use crate::generic_callables::argument_storage;
 
 /// Keep the environment representation chosen by checking at each native callback boundary.
@@ -36,75 +28,6 @@ pub fn native_callable_storage(
         }
     }
     Ok((inputs, generics))
-}
-
-/// The sources and exact native storage already chosen for this frame's callable arguments.
-pub(crate) struct CheckedNativeCallbacks<'a> {
-    pub(crate) arguments: &'a [CallableArgumentFacts],
-    pub(crate) sites: &'a [ClosureFrameFacts],
-    pub(crate) carriers: &'a BTreeMap<usize, PlanType>,
-}
-
-/// Close the retained Rust callback ABI using the same refinements as executable lowering.
-pub(crate) fn declare_native_callbacks(
-    frame: &FrameSelection<'_>,
-    call: &NativeCallFacts,
-    positions: &[NativeCallableParameter],
-    mut declaration: ExternalFunction,
-    checked: &CheckedNativeCallbacks<'_>,
-    intrinsics: &[EnumDeclaration],
-) -> Result<ExternalFunction, String> {
-    for positions in positions {
-        let argument = checked
-            .arguments
-            .iter()
-            .find(|argument| {
-                argument.target == call.target
-                    && argument.start == call.start
-                    && argument.slot == positions.parameter_slot
-            })
-            .ok_or_else(|| {
-                format!(
-                    "{} has no checked native callback at {}",
-                    call.target.render_compact(),
-                    call.start
-                )
-            })?;
-        let source = selected_callback_carrier(frame, argument, checked, intrinsics)?;
-        refine_callback(
-            positions,
-            &source,
-            &mut declaration.parameters,
-            &mut declaration.type_arguments,
-        )?;
-    }
-    Ok(declaration)
-}
-
-/// Read a stored callable from its exact checked binding or its already selected lifted evaluator.
-fn selected_callback_carrier<'a>(
-    frame: &FrameSelection<'_>,
-    argument: &CallableArgumentFacts,
-    checked: &CheckedNativeCallbacks<'a>,
-    intrinsics: &[EnumDeclaration],
-) -> Result<std::borrow::Cow<'a, PlanType>, String> {
-    use std::borrow::Cow;
-    if let CallableArgumentSource::Local(local) = argument.source {
-        if argument.fields.is_empty()
-            && let Some(carrier) = checked.carriers.get(&(local + 1))
-        {
-            return Ok(Cow::Borrowed(carrier));
-        }
-        return selected_field_type(frame, local, &argument.fields, intrinsics).map(Cow::Owned);
-    }
-    let site = argument
-        .closure_source(checked.sites)
-        .ok_or("native callback lost its checked closure site")?;
-    checked
-        .carriers
-        .get(&(site.destination + 1))
-        .map(Cow::Borrowed)
-        .ok_or_else(|| "native callback's checked closure site has no selected storage".into())
 }
 
 /// Refine only the declared generic position, preserving the signature and any previous selection of that position.

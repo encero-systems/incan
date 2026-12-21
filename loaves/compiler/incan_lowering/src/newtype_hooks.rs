@@ -65,16 +65,6 @@ impl NewtypeExtract {
         })
     }
 
-    /// Resolve the native identity already retained by the declaration-side producer.
-    pub(crate) fn for_path(path: &str) -> Option<Self> {
-        Some(match path {
-            CHECKED_NEWTYPE_RESULT => Self::Construction,
-            CHECKED_NEWTYPE_FIELD_RESULT => Self::Field,
-            CHECKED_SUM_RESULT => Self::Sum,
-            _ => return None,
-        })
-    }
-
     /// The linkage identity of the checked operation.
     pub(crate) fn path(self) -> &'static str {
         match self {

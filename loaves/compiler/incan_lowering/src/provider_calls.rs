@@ -5,20 +5,17 @@ use incan_mir_plan_native::{
     Carrier, Operand, PlanType, RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign,
 };
 use incan_semantics_core::body_ir::{
-    ArgumentBinding, ArgumentElement, Body, BodyIrModule, BuiltinFnId, Callee, Constant as SourceConstant, HelperOp,
-    NamedCallableTarget, Operand as SourceOperand, Place as SourcePlace, ProviderActivationState,
-    ProviderOperationPlan,
+    ArgumentBinding, ArgumentElement, BodyIrModule, BuiltinFnId, Constant as SourceConstant, NamedCallableTarget,
+    Operand as SourceOperand, Place as SourcePlace, ProviderActivationState, ProviderOperationPlan,
 };
-use incan_semantics_core::{
-    CompilerNodeId, IncanPrimitiveType, IncanType, SemanticSourceTargetKind, SymbolOrigin, canonical_module_identity,
-};
+use incan_semantics_core::{CompilerNodeId, SemanticSourceTargetKind, SymbolOrigin, canonical_module_identity};
 
 use crate::assignments::assignment_place;
 use crate::builtins::ScalarBuiltin;
 use crate::callable_calls::lower_named_target;
 use crate::formatting::display_operand;
 use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, text_literal};
-use crate::frame_runtime::{FrameRuntimeCall, ScalarFormatter};
+use crate::frame_runtime::FrameRuntimeCall;
 use crate::matches::join_branch_owners;
 use crate::operand_borrows::borrow_text_operand;
 use crate::options::{carrier_layout, replace_owned_destination};
@@ -48,82 +45,6 @@ pub(super) fn operation_target(plan: &ProviderOperationPlan, argument_count: usi
         receiver_type: None,
         trait_arguments: None,
     }
-}
-
-/// Project the linkage used to decide a checked provider request or to construct a restriction.
-pub(super) fn visit_authority_calls(
-    body: &Body,
-    callee: &Callee,
-    arguments: &[ArgumentElement],
-    destination: Option<&SourcePlace>,
-    mut visit: impl FnMut(&'static str),
-) {
-    match callee {
-        Callee::ProviderOperation(plan) if plan.provider.state == ProviderActivationState::Active => {
-            for input in plan.inputs.iter().filter(|input| input.scope_dimension.is_some()) {
-                if let Some(argument) = arguments.get(input.slot).and_then(ArgumentElement::as_one) {
-                    visit_scope_text(argument, Some(&input.ty), &mut visit);
-                }
-            }
-            visit(FrameRuntimeCall::ProviderRefusal.path());
-            if let Some(truth) = ScalarBuiltin::select(BuiltinFnId::Bool, &PlanType::StringRef) {
-                visit(truth.path());
-            }
-            visit(FrameRuntimeCall::CloneTextSlice.path());
-        }
-        Callee::Helper(HelperOp::BuildRestriction) => {
-            for argument in arguments.iter().skip(1).filter_map(ArgumentElement::as_one) {
-                let ty = match argument {
-                    SourceOperand::Place(read) => read
-                        .place
-                        .local_id()
-                        .and_then(|local| body.locals.get(local.index()))
-                        .map(|local| &local.ty),
-                    _ => None,
-                };
-                visit_scope_text(argument, ty, &mut visit);
-            }
-            let lexical = destination
-                .and_then(SourcePlace::local_id)
-                .and_then(|local| body.locals.get(local.index()))
-                .is_some_and(|local| matches!(&local.ty, IncanType::RustInteropPath(path) if path == stdlib::RESTRICTION_GUARD_TYPE));
-            let operation = if lexical {
-                FrameRuntimeCall::EnterCapabilityScope
-            } else {
-                FrameRuntimeCall::RestrictionSpecification
-            };
-            visit(operation.path());
-        }
-        _ => {}
-    }
-}
-
-/// Retain the conversion needed by an already checked scope argument before the runtime sees its text.
-fn visit_scope_text(value: &SourceOperand, ty: Option<&IncanType>, visit: &mut impl FnMut(&'static str)) {
-    use IncanPrimitiveType::{Bool, FrozenStr, Int};
-    let display = match (value, ty) {
-        (SourceOperand::Constant(SourceConstant::Str(_)), _) => return,
-        (SourceOperand::Constant(SourceConstant::FrozenStr(_)), _) => {
-            visit(FrameRuntimeCall::CloneTextSlice.path());
-            None
-        }
-        (SourceOperand::Constant(SourceConstant::Int(_)), _) | (_, Some(IncanType::Primitive(Int))) => {
-            Some(PlanType::Int)
-        }
-        (SourceOperand::Constant(SourceConstant::Bool(_)), _) | (_, Some(IncanType::Primitive(Bool))) => {
-            Some(PlanType::Bool)
-        }
-        (_, Some(IncanType::Primitive(FrozenStr))) => Some(PlanType::FrozenStr),
-        (_, Some(IncanType::Ref(ty))) if matches!(ty.as_ref(), IncanType::RustInteropPath(path) if path == "str") => {
-            visit(FrameRuntimeCall::CloneTextSlice.path());
-            None
-        }
-        _ => None,
-    };
-    if let Some(formatter) = display.as_ref().and_then(ScalarFormatter::for_type) {
-        visit(formatter.path());
-    }
-    visit(FrameRuntimeCall::AuthorityScopeText.path());
 }
 
 /// Decide an admitted operation before calling its retained native target. A refusal constructs the checked error.

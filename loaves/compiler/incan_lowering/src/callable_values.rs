@@ -37,17 +37,6 @@ const WRITE_REGISTRATION: &str = "incan_native_runtime::write_static_bool_in_uni
 
 const REGISTER_CALLABLE_NAME: &str = "incan_native_runtime::register_callable_name";
 
-/// The fixed runtime declarations used to register an authenticated name in evaluation order.
-pub(crate) fn callable_registration_paths() -> [&'static str; 5] {
-    [
-        READ_REGISTRATION,
-        FrameRuntimeCall::CloneTextSlice.path(),
-        FrameRuntimeCall::CloneTextSlice.path(),
-        REGISTER_CALLABLE_NAME,
-        WRITE_REGISTRATION,
-    ]
-}
-
 /// Lend the same unit-keyed cell ABI and named registration used by the callable read.
 pub(crate) fn callable_registration_declaration(path: &str, span: &SourceSpan) -> Option<ExternalFunction> {
     let (entry, parameters, return_type) = match path {

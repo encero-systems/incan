@@ -316,20 +316,6 @@ pub(crate) fn frozen_list_borrow_declaration(
     }))
 }
 
-/// Lend the physical value that a shared display path observes at one checked index.
-pub(crate) fn shared_index_type(storage: &PlanType) -> Option<PlanType> {
-    if let Some([item]) = frozen_elements(storage, CollectionTypeId::FrozenList) {
-        return Some(item.clone());
-    }
-    if let Some(item) = slice_element(storage) {
-        return Some(item);
-    }
-    if let Some((leaf, depth)) = crate::lists::list_shape(storage) {
-        return Some(list_element(&leaf, depth));
-    }
-    dictionary_types(storage).ok().map(|[_, value]| value)
-}
-
 /// Evaluate the key once and borrow the corresponding value in an indexed source place.
 pub(crate) fn shared_dictionary_element(
     builder: &mut Builder,

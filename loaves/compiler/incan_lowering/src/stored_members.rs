@@ -14,7 +14,6 @@ use sha2::{Digest, Sha256};
 
 use crate::callable_calls::lower_callable_result;
 use crate::frame::{Builder, literal, temporary};
-use crate::function_frames::FrameSelection;
 use crate::layout_types::native_source_type;
 use crate::list_methods::call_destination;
 use crate::owner_implementations::owner_implementation;
@@ -144,14 +143,6 @@ pub(crate) fn checked_shape_receiver<'a>(
 pub(crate) fn is_shape_slot(target: &CanonicalSymbolId) -> bool {
     target.kind == SemanticSourceTargetKind::Method
         && target.declaration_name == magic_methods::as_str(MagicMethodId::Shape)
-}
-
-/// Name the immutable metadata read synthesized by either a checked shape call or a stored walk.
-pub(super) fn declare_shape_accessor(frame: &FrameSelection<'_>, receiver: &IncanType) -> Result<CalleeKind, String> {
-    let PlanType::Model(index, _) = declared_shape_carrier(&frame.program.nominals)? else {
-        return Err("invalid generated stored shape carrier".into());
-    };
-    shape_accessor(frame.module, frame.program, receiver, index)
 }
 
 /// Use the same immutable ShapeInfo table and symbol for the native declaration and its call sites.

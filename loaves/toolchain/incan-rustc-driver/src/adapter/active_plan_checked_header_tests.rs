@@ -112,7 +112,7 @@ impl Build {
             .collect::<TestResult<Vec<_>>>()?;
         let admitted = witnesses.iter().map(|(owner, _)| owner).collect();
         let mut layouts = RecordedLayouts::default();
-        layouts.admit_authored_frames(&module, &module.loaf_callables);
+        layouts.admit_authored_frames(&module);
         layouts.admit_authored_products(&module, source, &admitted, true)?;
         let private = tempfile::tempdir_in(state)?;
         let lease = CheckedUnitSpool::issue(private.path(), &mut layouts, std::slice::from_mut(&mut module))?

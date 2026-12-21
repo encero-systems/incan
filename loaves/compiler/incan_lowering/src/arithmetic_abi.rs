@@ -28,29 +28,6 @@ impl ArithmeticCall {
         })
     }
 
-    /// Admit a selected linkage identity only if it names a checked arithmetic family.
-    pub(crate) fn for_path(path: &str) -> Option<Self> {
-        match path {
-            "incan_native_runtime::boolean_and" => Some(Self::And),
-            "incan_native_runtime::boolean_or" => Some(Self::Or),
-            "f32::powf" | "f64::powf" => Some(Self::Power),
-            path => {
-                let operation = path
-                    .strip_prefix("incan_std_primitives::num::")
-                    .or_else(|| path.strip_prefix("incan_native_runtime::"))?;
-                if operation.starts_with("py_floor_div_") {
-                    Some(Self::FloorDivide)
-                } else if operation.starts_with("py_mod_") {
-                    Some(Self::Remainder)
-                } else if operation.starts_with("power_") {
-                    Some(Self::Power)
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
     /// Select the exact symbol without allocating the checked runtime path.
     pub(crate) fn path(self, carrier: &PlanType) -> Option<&'static str> {
         match (self, carrier) {

@@ -57,7 +57,7 @@ impl FrameHeader {
             generic_loans: &declared.generic_loans,
             retained_result_source: declared.retained_result_source,
             injected_call: None,
-            native_effects: crate::NativeFrameEffects::independent(&self.effects),
+            native_effects: &self.effects,
             rust_items: &self.rust_items,
             future_callee: declared.future_callee.as_ref(),
         }
