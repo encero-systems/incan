@@ -45,7 +45,7 @@ pub(super) fn checked_seed_with_standard(
 }
 
 /// Check `source` with `checker` and build its Body IR seed.
-fn seed_with(source: &str, mut checker: TypeChecker) -> Result<CheckedSeed, Box<dyn std::error::Error>> {
+pub(super) fn seed_with(source: &str, mut checker: TypeChecker) -> Result<CheckedSeed, Box<dyn std::error::Error>> {
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     checker

@@ -638,7 +638,10 @@ impl TypeChecker {
             },
         };
         if is_string {
-            self.type_info.record_body_ir_native_constructor(span, owner.clone());
+            let native = incan_semantics_core::body_ir::native_nominal_item(owner)
+                .and_then(|path| self.rust_public_item_identity(&path))
+                .unwrap_or_else(|| owner.clone());
+            self.type_info.record_body_ir_native_constructor(span, native);
             self.type_info
                 .calls
                 .body_ir_native_argument_types

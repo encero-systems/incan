@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use incan_lang::interop::{RustItemKind, RustItemMetadata, RustTypeInfo};
-use incan_semantics_core::{SemanticSourceTargetKind, body_ir};
+use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, body_ir};
 
 use super::TypeChecker;
 use crate::ast::{CallArg, Expr, ParamKind, Span, Spanned};
@@ -31,6 +31,11 @@ impl TypeChecker {
             .cloned()
             .or_else(|| self.loaves.projected_rust_type_name(path))
             .unwrap_or_else(|| path.to_owned())
+    }
+
+    /// Name a Rust item by its public carrier, so that every spelling of one item selects one retained layout.
+    pub(in crate::typechecker) fn rust_public_item_identity(&self, path: &str) -> Option<CanonicalSymbolId> {
+        body_ir::rust_item_identity(&self.rust_public_type_path(path))
     }
 
     /// Read a complete native enum template for both construction and matching. Exact field displays retain Box and
@@ -318,10 +323,11 @@ impl TypeChecker {
             return;
         }
         let path = Self::rust_generic_base_and_args(path).map_or(path, |(base, _)| base);
+        let owner = self.rust_public_type_path(path);
         self.type_info
             .rust
             .checked_layouts
-            .entry(path.to_owned())
+            .entry(owner)
             .or_insert_with(|| RustCheckedLayout {
                 field_public: Vec::new(),
                 is_copy: true,
@@ -335,10 +341,11 @@ impl TypeChecker {
     /// storage for adapter validation; source reads and construction require their own metadata authority.
     pub(in crate::typechecker::check_expr) fn retain_rust_layout(&mut self, path: &str, info: &RustTypeInfo) {
         let path = Self::rust_generic_base_and_args(path).map_or(path, |(base, _)| base);
-        let existing = self.type_info.rust.checked_layouts.get(path);
+        let owner = self.rust_public_type_path(path);
+        let existing = self.type_info.rust.checked_layouts.get(&owner);
         if let Some(layout) = self.rust_layout_from_metadata(path, info, existing) {
-            self.candidate_map_write(|checker| &mut checker.type_info.rust.checked_layouts, path);
-            self.type_info.rust.checked_layouts.insert(path.to_owned(), layout);
+            self.candidate_map_write(|checker| &mut checker.type_info.rust.checked_layouts, &owner);
+            self.type_info.rust.checked_layouts.insert(owner, layout);
         }
     }
 
@@ -355,7 +362,7 @@ impl TypeChecker {
         }) {
             return None;
         }
-        let owner = body_ir::rust_item_identity(path)?;
+        let owner = self.rust_public_item_identity(path)?;
         let fields = info
             .fields
             .iter()
@@ -409,7 +416,8 @@ impl TypeChecker {
         }
         self.retain_rust_layout(path, info);
         let base = Self::rust_generic_base_and_args(path).map_or(path, |(base, _)| base);
-        let layout = self.type_info.rust.checked_layouts.get(base)?;
+        let owner = self.rust_public_type_path(base);
+        let layout = self.type_info.rust.checked_layouts.get(&owner)?;
         let mut bindings = HashMap::new();
         let mut slots = Vec::with_capacity(args.len());
         for (arg, selected) in args.iter().zip(selected) {
@@ -448,7 +456,7 @@ impl TypeChecker {
         self.type_info.calls.body_ir_native_constructor_bindings.insert(
             span,
             (
-                body_ir::rust_item_identity(base)?,
+                body_ir::rust_item_identity(&owner)?,
                 ConstructorFieldBinding {
                     argument_slots: slots,
                     defaulted_slots: defaulted.to_vec(),

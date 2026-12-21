@@ -9,6 +9,7 @@ use super::{
 use crate::stable_identity::source_signature::SourceSignatureContext;
 use crate::stable_identity::{StableDeclarationContext, StableDeclarationId};
 use crate::{IncanCallableParam, SymbolNamespace};
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -216,11 +217,25 @@ impl Body {
                 input_access: param.input_access,
             })
             .collect();
+        let binders = self.signature_binders();
         let signature = SourceSignatureContext {
             nominals: self.named_type_identities.as_ref(),
-            binders: &self.type_parameters,
+            binders: &binders,
         };
         signature.method(&parameters, &self.return_type, self.is_async, &self.implements)
+    }
+
+    /// The type parameters a checked signature binds, the declaring type's before the callable's own. A method of a
+    /// generic type lists only its own, and its open receiver names the type's.
+    fn signature_binders(&self) -> Cow<'_, [String]> {
+        let Some(IncanType::Generic { args, .. }) = self.declaring_receiver_type() else {
+            return Cow::Borrowed(&self.type_parameters);
+        };
+        let owner = args.iter().filter_map(|argument| match argument {
+            IncanType::TypeVar(name) => Some(name),
+            _ => None,
+        });
+        Cow::Owned(owner.chain(&self.type_parameters).cloned().collect())
     }
 
     /// Find a member's exact nominal declaration in the frame's retained checked type environment.

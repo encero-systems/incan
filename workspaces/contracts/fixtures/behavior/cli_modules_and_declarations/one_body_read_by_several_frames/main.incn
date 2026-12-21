@@ -1,0 +1,73 @@
+# behavior: one checked body reaches several native frames: a method that classes inherit, override or call on their base, a trait's default, a method alias, a method partial, a generic owner's method, a function that a facade exports again under another name, and a method that takes a callable
+# expect-stdout:
+#   feed 1 2 2
+#   twice 2 4 4
+#   total 4
+#   scaled 7 10 13
+#   tripled 4 7 10
+#   sized 3 5 7
+#   through 2 4 9
+#   kept one 2 three
+#   louder 6 8 10
+#   held 5 five
+#   size 1 2
+#   halved 4 4 4 4
+
+"""Call every body through each declaration that reaches it."""
+
+from animals import halved as direct
+from animals import Animal, Holder, Loud, half, halved
+from facade import cut
+
+
+class Dog extends Animal:
+    def grow(self) -> int:
+        return 2
+
+
+class Puppy extends Dog:
+    pub def total(self) -> int:
+        return self.twice()
+
+
+class Bell with Loud:
+    def volume(self) -> int:
+        return 3
+
+
+model Horn with Loud:
+    level: int
+
+    def volume(self) -> int:
+        return self.level
+
+
+class Siren with Loud:
+    def volume(self) -> int:
+        return 1
+
+    def louder(self) -> int:
+        return 10
+
+
+def doubled(value: int) -> int:
+    return value * 2
+
+
+def main() -> None:
+    animal = Animal(id=1)
+    dog = Dog(id=2)
+    puppy = Puppy(id=3)
+    println(f"feed {animal.feed()} {dog.feed()} {puppy.feed()}")
+    println(f"twice {animal.twice()} {dog.twice()} {puppy.twice()}")
+    println(f"total {puppy.total()}")
+    println(f"scaled {animal.scaled(3, 4)} {dog.scaled(3, 4)} {puppy.scaled(3, 4)}")
+    println(f"tripled {animal.tripled(plus=1)} {dog.tripled(plus=1)} {puppy.tripled(plus=1)}")
+    println(f"sized {animal.sized(2, 1)} {dog.sized(2, 1)} {puppy.sized(2, 1)}")
+    offset = 6
+    println(f"through {animal.through(doubled)} {dog.through(doubled)} {puppy.through((value) => value + offset)}")
+    println(f"kept {animal.kept('one')} {dog.kept(2)} {puppy.kept('three')}")
+    println(f"louder {Bell().louder()} {Horn(level=4).louder()} {Siren().louder()}")
+    println(f"held {Holder(value=5, count=1).held()} {Holder(value='five', count=2).held()}")
+    println(f"size {Holder(value=5, count=1).size()} {Holder(value='five', count=2).size()}")
+    println(f"halved {direct(8)} {halved(8)} {cut(8)} {half(8)}")

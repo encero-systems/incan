@@ -2,10 +2,10 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use incan_frontend::typechecker::executable_frames::{GraphExecutableBodyRows, static_initializer_scope_range};
-use incan_lowering::{BodyExecution, NamespaceBodyDemand};
+use incan_lowering::{BodyExecution, BodyReaders, NamespaceBodyDemand};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, StaticInitializer};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
@@ -15,13 +15,14 @@ use super::graph_scope_access::GraphScopeAccess;
 use super::namespace_admission::FrameAccess;
 use super::namespace_pages::EXECUTABLE_NAMESPACE;
 
-/// One body address in its original namespace list. Instances share a decoded template for the request.
+/// One body address in its original namespace list. Several readers share one decoded template for the request.
 #[derive(Debug)]
 struct BodySlot {
     position: usize,
     static_scope: Option<usize>,
     canonical: Option<CanonicalSymbolId>,
     witness: Option<usize>,
+    readers: Mutex<BodyReaders>,
     template: OnceLock<Result<BodyExecution, String>>,
 }
 
@@ -159,11 +160,23 @@ impl NamespaceExecutableFrames {
             .map(|index| self.directory.witnesses[index].1.as_str()))
     }
 
-    /// Read one exact source frame, keeping only templates that can have multiple independent instance consumers.
+    /// Keep the count of the frames and instances that read one address.
+    pub(super) fn count_readers(
+        &self,
+        frame: &Body,
+        role: CheckedBodyRole,
+        readers: BodyReaders,
+    ) -> Result<(), String> {
+        *self.slot(frame, role)?.readers.lock().map_err(|why| why.to_string())? = readers;
+        Ok(())
+    }
+
+    /// Read one exact source frame, keeping the decoded body only while another reader still needs it.
     pub(super) fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Cow<'_, BodyExecution>, String> {
         let slot = self.slot(frame, demand.role())?;
         let read = || self.read_body(slot, frame, demand);
-        if demand.shares_template(frame) {
+        let shared = slot.readers.lock().map_err(|why| why.to_string())?.read(demand);
+        if shared || slot.template.get().is_some() {
             slot.template
                 .get_or_init(read)
                 .as_ref()
@@ -263,6 +276,7 @@ fn add_slot(
         static_scope,
         canonical: body.canonical.clone(),
         witness: None,
+        readers: Mutex::default(),
         template: OnceLock::new(),
     });
 }
@@ -286,6 +300,7 @@ mod tests {
                     static_scope: None,
                     canonical: None,
                     witness: None,
+                    readers: Default::default(),
                     template: Default::default(),
                 }],
             )])
