@@ -893,7 +893,7 @@ fn declare_collection_storage(
     ));
     if matches!(call.kind, CollectionCallKind::Elements) {
         if literal == Some(0) {
-            externals.push(FrameRuntimeCall::ConcatText.declare(span));
+            externals.push(FrameRuntimeCall::CloneTextSlice.declare(span));
         }
         externals.push(list_declaration(
             APPEND_LIST,
@@ -903,7 +903,7 @@ fn declare_collection_storage(
             span,
         ));
         if literal.is_some_and(|position| position > 0) {
-            externals.push(FrameRuntimeCall::ConcatText.declare(span));
+            externals.push(FrameRuntimeCall::CloneTextSlice.declare(span));
         }
     }
     Ok(())
@@ -1141,7 +1141,7 @@ fn declare_collection_access(
             let (operation, mut parameters, result) = dictionary_method_signature(&selected, DictMethodId::Get, 3)?;
             parameters.insert(0, collection_reference(&selected, false));
             if call.text_literal.is_some() {
-                externals.push(FrameRuntimeCall::ConcatText.declare(span));
+                externals.push(FrameRuntimeCall::CloneTextSlice.declare(span));
             }
             externals.push(collection_declaration(&selected, &operation, parameters, result, span)?);
         }
@@ -1260,7 +1260,7 @@ pub(crate) fn declare_text_input(
     let formatter = || ScalarFormatter::for_type(&PlanType::FrozenStr).map(|formatter| formatter.declare(span));
     Ok(match input {
         CheckedTextInput::Other => None,
-        CheckedTextInput::Literal => Some(FrameRuntimeCall::ConcatText.declare(span)),
+        CheckedTextInput::Literal => Some(FrameRuntimeCall::CloneTextSlice.declare(span)),
         CheckedTextInput::Frozen => formatter(),
         CheckedTextInput::Local { slot, clone } => {
             let ty = selected_local_type(frame, slot, intrinsics)?;

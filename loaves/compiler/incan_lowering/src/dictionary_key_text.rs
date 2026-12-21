@@ -52,7 +52,7 @@ impl<'a> DictionaryProbe<'a> {
     /// Keep a text probe on its existing Rust string-copy ABI.
     fn external(&self, span: &SourceSpan) -> Option<ExternalFunction> {
         let path = match self.reference {
-            PlanType::StrRef => "incan_native_runtime::clone_text_slice",
+            PlanType::StrRef => crate::frame_runtime::CLONE_TEXT_SLICE,
             PlanType::StringRef => "incan_native_runtime::clone_text",
             _ => return None,
         };

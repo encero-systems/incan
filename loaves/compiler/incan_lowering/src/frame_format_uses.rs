@@ -352,7 +352,7 @@ pub(crate) fn declare_format_carrier(
             None
         }
         PlanType::StrRef if !debug => {
-            externals.push(FrameRuntimeCall::ConcatText.declare(span));
+            externals.push(FrameRuntimeCall::CloneTextSlice.declare(span));
             None
         }
         PlanType::Float if style == FormatStyle::TypeParameterDisplay => Some(ty),

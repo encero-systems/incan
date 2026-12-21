@@ -50,7 +50,7 @@ fn dictionary_alias_write_targets_the_saved_reference() -> Result<(), String> {
     // The entry's key text is copied for its lookup; the loan of the stored value is the dictionary's own operation.
     let mut calls = crate::tests::dictionary_calls(&PlanType::Dict(ListLeaf::Str, ListLeaf::Int), &span)?;
     calls.extend([
-        FrameRuntimeCall::ConcatText.declare(&span),
+        FrameRuntimeCall::CloneTextSlice.declare(&span),
         FrameRuntimeCall::CloneText.declare(&span),
     ]);
     crate::tests::issue_calls(&mut builder, &crate::tests::with_key_formatters("write_value", calls)?);

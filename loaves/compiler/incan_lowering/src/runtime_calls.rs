@@ -505,7 +505,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 (VALIDATE_RANGE, 19, None),
-                (crate::frame_runtime::CONCAT_TEXT, 40, None),
+                (crate::frame_runtime::CLONE_TEXT_SLICE, 40, None),
                 (super::MAKE_CODED_VALIDATION_ERROR, 40, None)
             ],
         );
@@ -524,14 +524,16 @@ mod tests {
             "program",
         )?;
         let requirements = ordinary_runtime_requirements(&entry, &program, &uses)?;
-        assert_eq!(requirements.len(), 2);
-        assert_eq!(requirements[1].path, super::MAKE_CODED_VALIDATION_ERROR);
+        assert_eq!(requirements.len(), 3);
+        assert_eq!(requirements[2].path, super::MAKE_CODED_VALIDATION_ERROR);
+        assert_eq!(requirements[1].path, crate::frame_runtime::CLONE_TEXT_SLICE);
         assert_eq!(requirements[0].path, VALIDATE_RANGE);
         assert_eq!(requirements[0].span, source_span("main.incn", 2, 5));
-        entry.runtime_binding_scopes[0].1.push(VALIDATE_RANGE.into());
-        entry.runtime_binding_scopes[0]
-            .1
-            .push(super::MAKE_CODED_VALIDATION_ERROR.into());
+        entry.runtime_binding_scopes[0].1.extend([
+            VALIDATE_RANGE.to_owned(),
+            crate::frame_runtime::CLONE_TEXT_SLICE.to_owned(),
+            super::MAKE_CODED_VALIDATION_ERROR.to_owned(),
+        ]);
         assert!(ordinary_runtime_requirements(&entry, &program, &uses)?.is_empty());
         Ok(())
     }

@@ -138,7 +138,7 @@ impl FrameSelection<'_> {
                 // Each field name is copied into owned text before the key is compared with it.
                 dependencies
                     .externals
-                    .push(crate::frame_runtime::FrameRuntimeCall::ConcatText.declare(&span));
+                    .push(crate::frame_runtime::FrameRuntimeCall::CloneTextSlice.declare(&span));
                 crate::frame_runtime::FrameRuntimeCall::EqualText.declare(&span)
             } else {
                 return Ok(false);
@@ -161,7 +161,7 @@ impl FrameSelection<'_> {
         }
         dependencies
             .externals
-            .push(crate::frame_runtime::FrameRuntimeCall::ConcatText.declare(&span));
+            .push(crate::frame_runtime::FrameRuntimeCall::CloneTextSlice.declare(&span));
         Ok(true)
     }
 

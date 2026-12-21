@@ -173,11 +173,14 @@ fn emit_runtime_display(
         .as_ref()
         .filter(|_| instruction.source == OperandSource::Written(0))
         .ok_or("checked display has no written input carrier")?;
-    let extra = match (&instruction.access, carrier) {
-        (OperandAccess::Copy, PlanType::StrRef) => Some(PlanType::StrRef),
-        (OperandAccess::Shared, PlanType::StringRef) | (OperandAccess::Materialize, _) => None,
-        _ => return Err("checked display changed its native operand access".into()),
-    };
+    if !matches!(
+        (&instruction.access, carrier),
+        (OperandAccess::Copy, PlanType::StrRef)
+            | (OperandAccess::Shared, PlanType::StringRef)
+            | (OperandAccess::Materialize, _)
+    ) {
+        return Err("checked display changed its native operand access".into());
+    }
     before(builder);
     let operand = match instruction.access {
         OperandAccess::Copy => {
@@ -200,23 +203,17 @@ fn emit_runtime_display(
     if value_type(builder, &operand)? != *carrier {
         return Err("checked display disagrees with its admitted input carrier".into());
     }
-    let mut operands = vec![operand];
-    let mut parameters = vec![carrier.clone()];
-    if let Some(suffix) = extra {
-        operands.push(text_literal("", span));
-        parameters.push(suffix);
-    }
     let output = temporary(builder, PlanType::String, span);
     let declaration = incan_mir_plan_native::ExternalFunction {
         path: path.clone(),
         type_arguments: Vec::new(),
-        parameters,
+        parameters: vec![carrier.clone()],
         return_type: PlanType::String,
         span: callee.span.clone(),
     };
     builder
         .claim_declared(declaration, span)?
-        .emit(builder, operands, output.clone(), span)?;
+        .emit(builder, vec![operand], output.clone(), span)?;
     Ok(output)
 }
 

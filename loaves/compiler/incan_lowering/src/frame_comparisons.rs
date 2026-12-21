@@ -158,7 +158,7 @@ pub(crate) fn declare_indexed_comparison(
         let slot = match operand.value {
             CheckedTextInput::Local { slot, .. } => slot,
             CheckedTextInput::Literal | CheckedTextInput::Frozen => {
-                externals.push(FrameRuntimeCall::ConcatText.declare(span));
+                externals.push(FrameRuntimeCall::CloneTextSlice.declare(span));
                 carriers.push(PlanType::String);
                 continue;
             }
@@ -329,7 +329,7 @@ pub(crate) fn declare_closed_comparison(
     {
         for input in [&left, &right] {
             if *input == PlanType::StrRef {
-                externals.push(FrameRuntimeCall::ConcatText.declare(span));
+                externals.push(FrameRuntimeCall::CloneTextSlice.declare(span));
             } else if *input == PlanType::FrozenStr {
                 externals.extend(ScalarFormatter::for_type(input).map(|formatter| formatter.declare(span)));
             }

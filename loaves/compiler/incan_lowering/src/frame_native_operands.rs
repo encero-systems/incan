@@ -597,9 +597,9 @@ fn declare_literal_operand(
     let expected = payload.as_ref().unwrap_or(expected);
     match expected {
         PlanType::String => externals.extend(declare_text_input(frame, input, expected, intrinsics, span)?),
-        PlanType::StringRef => externals.push(FrameRuntimeCall::ConcatText.declare(span)),
+        PlanType::StringRef => externals.push(FrameRuntimeCall::CloneTextSlice.declare(span)),
         PlanType::StrRef if input == CheckedTextInput::Frozen => {
-            externals.push(FrameRuntimeCall::ConcatText.declare(span));
+            externals.push(FrameRuntimeCall::CloneTextSlice.declare(span));
             externals.push(crate::operand_borrows::string_slice_declaration(span));
         }
         _ => {}

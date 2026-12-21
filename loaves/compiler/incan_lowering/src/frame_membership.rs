@@ -30,7 +30,7 @@ pub(crate) fn declare(
             .next()
             .ok_or("checked hash membership has no key type")?;
         if literal && key == PlanType::String {
-            externals.push(FrameRuntimeCall::ConcatText.declare(span));
+            externals.push(FrameRuntimeCall::CloneTextSlice.declare(span));
         }
         let contains = collection_declaration(
             receiver,
@@ -46,7 +46,7 @@ pub(crate) fn declare(
     };
     let element = list_element(&leaf, depth);
     if literal && element == PlanType::String {
-        externals.push(FrameRuntimeCall::ConcatText.declare(span));
+        externals.push(FrameRuntimeCall::CloneTextSlice.declare(span));
     }
     let view = if slice_element(receiver).is_none() {
         Some(list_slice_declaration(

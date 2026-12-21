@@ -131,7 +131,7 @@ impl LiteralStatic {
         let mut externals = vec![empty];
         if let Some((text, insert)) = populated {
             if text {
-                externals.push(FrameRuntimeCall::ConcatText.declare(span));
+                externals.push(FrameRuntimeCall::CloneTextSlice.declare(span));
             }
             externals.push(insert);
         }

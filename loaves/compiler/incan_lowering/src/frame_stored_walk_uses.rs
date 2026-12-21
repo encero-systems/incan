@@ -394,7 +394,7 @@ impl StoredDeclaration<'_, '_, '_, '_> {
                 {
                     self.dependencies
                         .externals
-                        .push(FrameRuntimeCall::ConcatText.declare(self.span));
+                        .push(FrameRuntimeCall::CloneTextSlice.declare(self.span));
                     self.dependencies
                         .externals
                         .push(FrameRuntimeCall::ValidationError { coded: false }.declare(self.span));
@@ -683,7 +683,7 @@ impl StoredDeclaration<'_, '_, '_, '_> {
     fn malformed(&mut self, callback: &StoredCallback<'_>) -> Result<(), String> {
         self.dependencies
             .externals
-            .push(FrameRuntimeCall::ConcatText.declare(self.span));
+            .push(FrameRuntimeCall::CloneTextSlice.declare(self.span));
         self.callback(callback)?;
         Ok(())
     }

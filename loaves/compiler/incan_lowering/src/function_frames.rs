@@ -492,7 +492,7 @@ impl FrameDeclaration {
                     let EntrypointEffect::PrintText { span, .. } = effect;
                     let span = indexed_location(&self.line_starts, span, file);
                     [
-                        FrameRuntimeCall::ConcatText.declare(&span),
+                        FrameRuntimeCall::CloneTextSlice.declare(&span),
                         FrameRuntimeCall::PrintLine.declare(&span),
                     ]
                 })
@@ -1182,9 +1182,8 @@ fn lower_entrypoint_effects(
         } = effect;
         let span = builder_location(builder, source_span);
         let value = temporary(builder, PlanType::String, &span);
-        let parts = vec![text_literal(text, &span), text_literal("", &span)];
-        let concat = builder.claim_declared(text_call, &span)?;
-        concat.emit(builder, parts, value.clone(), &span)?;
+        let copy = builder.claim_declared(text_call, &span)?;
+        copy.emit(builder, vec![text_literal(text, &span)], value.clone(), &span)?;
         let output = temporary(builder, PlanType::Unit, &span);
         let print = builder.claim_declared(print, &span)?;
         print.emit(builder, vec![read_place(value, true, &span)], output, &span)?;

@@ -284,7 +284,7 @@ fn stored_operations_declare_the_calls_they_lower() -> Result<(), Box<dyn std::e
         ("native_slice_position", "incan_std_primitives::collections::list_index"),
         ("native_slice_item", "incan_std_primitives::collections::list_get"),
         ("native_frozen_difference", "incan_native_runtime::unequal_model"),
-        ("native_state_message", "incan_std_primitives::strings::str_concat"),
+        ("native_state_message", "incan_native_runtime::clone_text_slice"),
         ("native_generator_sum", "core::iter::Sum::sum"),
     ] {
         verify_body_externals(&native, body, &[operation])?;

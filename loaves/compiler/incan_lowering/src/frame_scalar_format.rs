@@ -6,7 +6,7 @@ use internal_models_native::namespace_nominal_records::RuntimeCallFacts;
 use internal_models_native::namespace_operation_sites::{OperationAddress, OperationFactKind};
 
 use super::{FrameDependencies, FrameSelection, ScalarFormatter};
-use crate::frame_runtime::{CLONE_TEXT, CONCAT_TEXT, FrameRuntimeCall};
+use crate::frame_runtime::{CLONE_TEXT, CLONE_TEXT_SLICE, FrameRuntimeCall};
 
 impl FrameSelection<'_> {
     /// Use the original runtime inventory position to distinguish ordinary effects from a formatted input.
@@ -79,7 +79,7 @@ pub(super) fn declare_positioned_facade(
         return Ok(());
     }
     let (declaration, access) = match path {
-        CONCAT_TEXT => (FrameRuntimeCall::ConcatText.declare(span), OperandAccess::Copy),
+        CLONE_TEXT_SLICE => (FrameRuntimeCall::CloneTextSlice.declare(span), OperandAccess::Copy),
         CLONE_TEXT => (FrameRuntimeCall::CloneText.declare(span), OperandAccess::Shared),
         _ => {
             let formatter = ScalarFormatter::for_path(path).ok_or("checked display has no runtime signature")?;

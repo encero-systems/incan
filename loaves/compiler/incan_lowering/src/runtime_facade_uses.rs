@@ -69,12 +69,14 @@ pub(crate) fn visit_checked_call_facades(
         }
     }
     // A positioned call takes owned text, so each literal argument is first copied into its own allocation.
-    if calls.iter().any(|&path| FrameRuntimeCall::positioned_call(path).is_some())
+    if calls
+        .iter()
+        .any(|&path| FrameRuntimeCall::positioned_call(path).is_some())
         && arguments
             .iter()
             .any(|argument| matches!(argument.as_one(), Some(Operand::Constant(Constant::Str(_)))))
     {
-        retain(FrameRuntimeCall::ConcatText.path());
+        retain(FrameRuntimeCall::CloneTextSlice.path());
     }
     for &path in calls {
         let position = FrameRuntimeCall::positioned_call(path).map(|_| OperationInput::Primary);
@@ -122,7 +124,7 @@ fn visit_scalar_builtin(
     }
     if builtin == BuiltinFnId::Str {
         match arguments {
-            [] => emit(FrameRuntimeCall::ConcatText.path(), None),
+            [] => emit(FrameRuntimeCall::CloneTextSlice.path(), None),
             [value] => {
                 if let Some(value) = value.as_one() {
                     visit_display_at(body, value, OperationInput::WrittenArgument(0), emit);
@@ -144,7 +146,7 @@ fn visit_scalar_builtin(
             if let Some(operation) = crate::builtins::ScalarBuiltin::select(builtin, &PlanType::StringRef) {
                 if builtin == BuiltinFnId::Bool {
                     if literal {
-                        retain(FrameRuntimeCall::ConcatText.path());
+                        retain(FrameRuntimeCall::CloneTextSlice.path());
                     } else if ty == Some(PlanType::FrozenStr) {
                         visit_display_facades(body, value, retain);
                     }
@@ -222,7 +224,7 @@ pub(crate) fn visit_checked_statement_facades(
             if let Some(message) = message {
                 visit_display_at(body, message, OperationInput::WrittenArgument(1), &mut emit);
             } else {
-                emit(FrameRuntimeCall::ConcatText.path(), None);
+                emit(FrameRuntimeCall::CloneTextSlice.path(), None);
             }
             emit(FrameRuntimeCall::AssertFailure.path(), None);
         }
@@ -270,7 +272,7 @@ pub(crate) fn visit_checked_statement_facades(
         StatementKind::Assert { kind, message, .. } => {
             if let Some((path, needs_text)) = crate::assertions::checked_failure_runtime(kind, message.as_ref()) {
                 if needs_text {
-                    retain(FrameRuntimeCall::ConcatText.path());
+                    retain(FrameRuntimeCall::CloneTextSlice.path());
                 }
                 retain(path);
             }
@@ -346,7 +348,7 @@ fn display_facade(body: &Body, value: &Operand) -> Option<DisplayFacade> {
     if let Operand::Constant(constant) = value
         && crate::formatting::literal_text(constant).is_some()
     {
-        return Some(DisplayFacade::Fixed(FrameRuntimeCall::ConcatText.path()));
+        return Some(DisplayFacade::Fixed(FrameRuntimeCall::CloneTextSlice.path()));
     }
     let ty = scalar_builtin_input_type(body, value)?;
     if ty == PlanType::StringRef

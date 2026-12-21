@@ -400,8 +400,8 @@ pub fn lower_enum_message(
     let branches = tag_branches(builder, source, names.len(), span);
     for (branch, name) in branches.into_iter().zip(names) {
         builder.select(branch);
-        let texts = vec![text_literal(&name, span), text_literal("", span)];
-        crate::frame_runtime::FrameRuntimeCall::ConcatText.emit(builder, texts, output.clone(), span)?;
+        let name = text_literal(&name, span);
+        crate::frame_runtime::FrameRuntimeCall::CloneTextSlice.emit(builder, vec![name], output.clone(), span)?;
         builder.finish(TerminatorKind::Goto(join), span);
         builder.owned = owners.clone();
     }

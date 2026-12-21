@@ -6,7 +6,7 @@ use crate::frame::{Builder, temporary};
 
 pub(crate) const PRINTLN_TEXT: &str = "incan_native_runtime::println_text";
 pub(crate) const REQUIRE_FINITE_F32: &str = "incan_std_primitives::num::require_finite_f32";
-pub(crate) const CONCAT_TEXT: &str = "incan_std_primitives::strings::str_concat";
+pub(crate) const CLONE_TEXT_SLICE: &str = "incan_native_runtime::clone_text_slice";
 pub(crate) const FORMAT_TEXT: &str = "incan_std_primitives::strings::fstring";
 pub(crate) const CLONE_TEXT: &str = "incan_native_runtime::clone_text";
 pub(crate) const CALLABLE_NAME: &str = "incan_native_runtime::callable_name";
@@ -100,8 +100,8 @@ pub(crate) enum FrameRuntimeCall {
     ValidateFloat,
     /// Materialize a checked decimal literal at its exact coefficient and written scale.
     DecimalFromParts,
-    /// Materialize an owned string from two static string slices.
-    ConcatText,
+    /// Copy one borrowed text slice, such as a literal, into owned text.
+    CloneTextSlice,
     /// Compare the owned-string borrows prepared for a generated field lookup.
     EqualText,
     /// Create owned text from one already retained shared text value.
@@ -152,7 +152,7 @@ impl FrameRuntimeCall {
                 &[PlanType::I128, PlanType::U8],
                 PlanType::Decimal,
             ),
-            Self::ConcatText => (CONCAT_TEXT, &[PlanType::StrRef, PlanType::StrRef], PlanType::String),
+            Self::CloneTextSlice => (CLONE_TEXT_SLICE, &[PlanType::StrRef], PlanType::String),
             Self::EqualText => (
                 "incan_native_runtime::equal_text",
                 &[PlanType::StringRef, PlanType::StringRef],
@@ -229,16 +229,16 @@ impl FrameRuntimeCall {
     pub(crate) fn for_checked_call(path: &str) -> &'static [Self] {
         match path {
             PRINTLN_TEXT => &[Self::FormatText, Self::PrintLine],
-            CONCAT_TEXT => &[Self::ConcatText],
+            CLONE_TEXT_SLICE => &[Self::CloneTextSlice],
             CLONE_TEXT => &[Self::CloneText],
             "incan_native_runtime::decimal_from_parts" => &[Self::DecimalFromParts],
-            CALLABLE_NAME => &[Self::ConcatText, Self::CallableName],
+            CALLABLE_NAME => &[Self::CloneTextSlice, Self::CallableName],
             FORMAT_TEXT => &[Self::FormatText],
             ASSERT_FAILURE => &[Self::AssertFailure],
             VALIDATE_RANGE => &[Self::ValidateRange],
             CONSTRUCT_RANGE => &[Self::ConstructRange],
             SQUARE_ROOT => &[Self::SquareRoot],
-            VALIDATE_NEWTYPE_CONSTRAINT => &[Self::ConcatText, Self::ValidateNewtype],
+            VALIDATE_NEWTYPE_CONSTRAINT => &[Self::CloneTextSlice, Self::ValidateNewtype],
             MAKE_VALIDATION_ERROR => &[Self::ValidationError { coded: false }],
             MAKE_CODED_VALIDATION_ERROR => &[Self::ValidationError { coded: true }],
             FORMAT_VALIDATION_ERROR => &[Self::FormatValidationError],

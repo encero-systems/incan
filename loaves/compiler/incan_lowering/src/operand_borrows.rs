@@ -163,7 +163,7 @@ impl TextBorrowConversion {
     /// The linkage selected before the borrower receives the materialized owner.
     pub(crate) fn path(&self) -> &'static str {
         match self {
-            Self::Slice => FrameRuntimeCall::ConcatText.path(),
+            Self::Slice => FrameRuntimeCall::CloneTextSlice.path(),
             Self::Frozen(formatter) => formatter.path(),
         }
     }

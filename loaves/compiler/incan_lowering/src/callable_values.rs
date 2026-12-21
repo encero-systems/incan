@@ -43,8 +43,8 @@ const REGISTER_CALLABLE_NAME: &str = "incan_native_runtime::register_callable_na
 pub(crate) fn callable_registration_paths() -> [&'static str; 5] {
     [
         READ_REGISTRATION,
-        FrameRuntimeCall::ConcatText.path(),
-        FrameRuntimeCall::ConcatText.path(),
+        FrameRuntimeCall::CloneTextSlice.path(),
+        FrameRuntimeCall::CloneTextSlice.path(),
         REGISTER_CALLABLE_NAME,
         WRITE_REGISTRATION,
     ]

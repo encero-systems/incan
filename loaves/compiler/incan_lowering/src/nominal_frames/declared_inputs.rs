@@ -27,7 +27,10 @@ pub(super) fn visit_statement_storage<'a>(
         value: incan_semantics_core::body_ir::Operand::Constant(incan_semantics_core::body_ir::Constant::Str(_)),
     } = &statement.kind
     {
-        visit(DeclaredFrameInput::Runtime(FrameRuntimeCall::ConcatText.path()), start);
+        visit(
+            DeclaredFrameInput::Runtime(FrameRuntimeCall::CloneTextSlice.path()),
+            start,
+        );
     }
     if let Some(frame_walk::ReachedStatement { position, branches, .. }) = site
         && let StatementKind::Race { destination, arms } = &statement.kind
@@ -293,13 +296,16 @@ pub(super) fn visit_call_inputs<'a>(
     }
     if crate::call_arguments::local_call_owns_literal_text(declarations, callee, args) {
         visit(
-            DeclaredFrameInput::Runtime(crate::frame_runtime::FrameRuntimeCall::ConcatText.path()),
+            DeclaredFrameInput::Runtime(crate::frame_runtime::FrameRuntimeCall::CloneTextSlice.path()),
             start,
         );
     }
     if let Some((kind, local, literals)) = TypedRuntimeCall::checked(callee, args, destination) {
         for _ in 0..literals {
-            visit(DeclaredFrameInput::Runtime(FrameRuntimeCall::ConcatText.path()), start);
+            visit(
+                DeclaredFrameInput::Runtime(FrameRuntimeCall::CloneTextSlice.path()),
+                start,
+            );
         }
         visit(DeclaredFrameInput::TypedRuntime(kind.path(), local), start);
     }

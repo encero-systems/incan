@@ -153,7 +153,7 @@ fn declared_reads(module: &BodyIrModule, intrinsics: &[EnumDeclaration]) -> Resu
         )
     };
     let root = stored_type(&IncanType::Named("Selection".into()))?;
-    let mut calls = vec![FrameRuntimeCall::ConcatText.declare(&span())];
+    let mut calls = vec![FrameRuntimeCall::CloneTextSlice.declare(&span())];
     for ty in &module.nominal_declarations[0].field_types {
         let writer = StaticFieldWriter::new("write".into(), root.clone(), stored_type(ty)?, &span())?;
         calls.push(writer.replacement());

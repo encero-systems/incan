@@ -369,7 +369,7 @@ impl CachedBinding {
     fn header(&self, role: BindingFrame) -> Vec<ExternalFunction> {
         match role {
             BindingFrame::Access => vec![
-                crate::frame_runtime::FrameRuntimeCall::ConcatText.declare(&self.span),
+                crate::frame_runtime::FrameRuntimeCall::CloneTextSlice.declare(&self.span),
                 initialize_binding_declaration(&self.span),
             ],
             _ => Vec::new(),

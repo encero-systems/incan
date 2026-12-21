@@ -6,7 +6,7 @@ use crate::frame::{Builder, drop_owned, forget_owned, read_place, temporary, tex
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::plan_indices::plan_index;
 
-/// Allocate an owned string from literal text, through the same runtime concatenation the legacy route uses.
+/// Allocate an owned string from literal text.
 pub fn owned_literal(builder: &mut Builder, text: &str, span: &SourceSpan) -> Result<Place, String> {
     owned_slice_text(builder, text_literal(text, span), span)
 }
@@ -91,7 +91,7 @@ pub fn format_parts(
 /// Materialize a retained native str view as the owned text the checked source result contract requires.
 pub fn owned_slice_text(builder: &mut Builder, value: Operand, span: &SourceSpan) -> Result<Place, String> {
     let result = temporary(builder, PlanType::String, span);
-    FrameRuntimeCall::ConcatText.emit(builder, vec![value, text_literal("", span)], result.clone(), span)?;
+    FrameRuntimeCall::CloneTextSlice.emit(builder, vec![value], result.clone(), span)?;
     Ok(result)
 }
 

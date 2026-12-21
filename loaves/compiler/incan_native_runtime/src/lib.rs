@@ -183,7 +183,7 @@ pub fn clone_text(value: &String) -> String {
     value.clone()
 }
 
-/// Own a borrowed text probe when a dictionary lookup needs its spelling for KeyError.
+/// Own a copy of a borrowed text slice, such as a text literal or the probe a dictionary lookup needs for KeyError.
 pub fn clone_text_slice(value: &str) -> String {
     value.to_owned()
 }

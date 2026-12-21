@@ -190,7 +190,7 @@ impl ScalarAccessor {
         } else {
             match &storage.initial {
                 StaticInitializer::Literal(CheckedConstant::Str(_)) => {
-                    externals.push(FrameRuntimeCall::ConcatText.declare(&self.span));
+                    externals.push(FrameRuntimeCall::CloneTextSlice.declare(&self.span));
                 }
                 _ => {}
             }

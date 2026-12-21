@@ -409,7 +409,7 @@ fn declare_method_inputs(
             )?;
         } else if lent_receiver && *expected == PlanType::StringRef {
             if matches!(input, CheckedTextInput::Literal | CheckedTextInput::Frozen) {
-                externals.push(crate::frame_runtime::FrameRuntimeCall::ConcatText.declare(span));
+                externals.push(crate::frame_runtime::FrameRuntimeCall::CloneTextSlice.declare(span));
             }
         } else {
             externals.extend(declare_text_input(frame, input, expected, intrinsics, span)?);

@@ -17,9 +17,7 @@ use crate::assignments::assignment_place;
 use crate::builtins::ScalarBuiltin;
 use crate::callable_calls::lower_named_target;
 use crate::formatting::display_operand;
-use crate::frame::{
-    Builder, drop_owned, forget_owned, place_type, read_place, temporary, text_literal,
-};
+use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, text_literal};
 use crate::frame_runtime::{FrameRuntimeCall, ScalarFormatter};
 use crate::matches::join_branch_owners;
 use crate::operand_borrows::borrow_text_operand;
@@ -71,7 +69,7 @@ pub(super) fn visit_authority_calls(
             if let Some(truth) = ScalarBuiltin::select(BuiltinFnId::Bool, &PlanType::StringRef) {
                 visit(truth.path());
             }
-            visit(FrameRuntimeCall::ConcatText.path());
+            visit(FrameRuntimeCall::CloneTextSlice.path());
         }
         Callee::Helper(HelperOp::BuildRestriction) => {
             for argument in arguments.iter().skip(1).filter_map(ArgumentElement::as_one) {
@@ -106,7 +104,7 @@ fn visit_scope_text(value: &SourceOperand, ty: Option<&IncanType>, visit: &mut i
     let display = match (value, ty) {
         (SourceOperand::Constant(SourceConstant::Str(_)), _) => return,
         (SourceOperand::Constant(SourceConstant::FrozenStr(_)), _) => {
-            visit(FrameRuntimeCall::ConcatText.path());
+            visit(FrameRuntimeCall::CloneTextSlice.path());
             None
         }
         (SourceOperand::Constant(SourceConstant::Int(_)), _) | (_, Some(IncanType::Primitive(Int))) => {
@@ -117,7 +115,7 @@ fn visit_scope_text(value: &SourceOperand, ty: Option<&IncanType>, visit: &mut i
         }
         (_, Some(IncanType::Primitive(FrozenStr))) => Some(PlanType::FrozenStr),
         (_, Some(IncanType::Ref(ty))) if matches!(ty.as_ref(), IncanType::RustInteropPath(path) if path == "str") => {
-            visit(FrameRuntimeCall::ConcatText.path());
+            visit(FrameRuntimeCall::CloneTextSlice.path());
             None
         }
         _ => None,
@@ -171,9 +169,12 @@ pub(super) fn lower_provider_call(
     let denied = temporary(builder, PlanType::Bool, span);
     let truth = ScalarBuiltin::select(BuiltinFnId::Bool, &PlanType::StringRef)
         .ok_or("checked authority decision has no text condition")?;
-    builder
-        .claim_declared(truth.declare(span), span)?
-        .emit(builder, vec![read_place(reason_ref, false, span)], denied.clone(), span)?;
+    builder.claim_declared(truth.declare(span), span)?.emit(
+        builder,
+        vec![read_place(reason_ref, false, span)],
+        denied.clone(),
+        span,
+    )?;
     let invoke = builder.new_block(span);
     let deny = builder.new_block(span);
     let join = builder.new_block(span);
