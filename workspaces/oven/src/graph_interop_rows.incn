@@ -1,0 +1,150 @@
+"""Render Oven's admitted mixed-unit receipts alongside compiler-owned inspection rows."""
+
+from std.json import JsonValue
+from rust::std::mem import take
+from error_text import json_result
+from files import json_text
+from graph_cache import GraphUnit
+from graph_queries import nested, text
+from json_fields import array_value, string_value
+from unit_freshness import fingerprint
+
+
+pub class InteropRows:
+    """Collect receipt projections with one identity per node or edge in the exported document."""
+
+    rows: list[JsonValue] = []
+    seen: set[str] = set()
+
+    pub def append(mut self, row: JsonValue) -> None:
+        """Keep the first projection of an endpoint shared by several receipts."""
+        identifier = text(row, "id")
+        if identifier not in self.seen:
+            self.seen.add(identifier)
+            self.rows.append(row)
+
+    pub def take_rows(mut self) -> list[JsonValue]:
+        """Transfer the completed record list to the export."""
+        return take(self.rows)
+
+    pub def add_rust(mut self, proof: JsonValue, local_incan: bool) -> Result[None, str]:
+        """Emit the Rust target and its package, product and verified Incan library reach."""
+        name = text(proof, "package")
+        version = text(proof, "version")
+        package = f"package:{name}@{version}"
+        target = self.add_target(proof, package, text(proof, "crate"), "rust")?
+        if local_incan:
+            self.append(package_row(package, name, version, "incan"))
+            self.append(edge("shared_package_boundary", package, target, "rust", "oven_resolved", proof))
+        else:
+            self.append(package_row(package, name, version, "rust"))
+        for dependency in array_value(nested(proof, "dependencies"))?:
+            identifier = text(dependency, "id")
+            mut fields = json_result(dependency.expect_object())?
+            self.append(row("target", identifier, "incan", "oven_resolved", fields))
+            self.append(edge("rust_consumes_incan_library", target, identifier, "rust", "oven_resolved", proof))
+        return Ok(None)
+
+    pub def add_program(mut self, package: JsonValue, origin: JsonValue, proof: JsonValue) -> Result[None, str]:
+        """Relate a native program product to the checked declaration at its recorded entry."""
+        name = text(package, "name")
+        version = text(package, "version")
+        package_id = f"package:{name}@{version}"
+        self.append(package_row(package_id, name, version, "incan"))
+        _ = self.add_target(proof, package_id, text(proof, "artifact"), "incan")?
+        artifact = artifact_id(proof)
+        declaration = text(origin, "id")
+        anchor = nested(origin, "span")
+        for kind, from_id, to_id, language in [
+            ("incan_generates_rust_artifact", declaration, artifact, "incan"),
+            ("generated_from", artifact, declaration, "rust"),
+        ]:
+            mut fields = json_result(edge(kind, from_id, to_id, language, "generated", proof).expect_object())?
+            fields["span"] = anchor
+            self.append(JsonValue.object(fields))
+        return Ok(None)
+
+    def add_target(mut self, proof: JsonValue, package: str, name: str, language: str) -> Result[str, str]:
+        """Project the artifact and its target independently of the payload's filesystem layout."""
+        target = text(proof, "target")
+        profile = text(proof, "profile")
+        features = proof.get("features").unwrap_or(JsonValue.array([]))
+        key = fingerprint([package, name, target, profile, json_text(features)?])?
+        identifier = f"target:{key}"
+        mut selected: Dict[str, JsonValue] = {}
+        selected["package_id"] = JsonValue.string(package)
+        selected["name"] = JsonValue.string(name)
+        selected["target"] = JsonValue.string(target)
+        selected["profile"] = JsonValue.string(profile)
+        selected["features"] = features
+        selected["native_publication"] = proof
+        self.append(row("target", identifier, language, "oven_resolved", selected))
+        artifact = nested(proof, "artifact")
+        mut output = {"target_id": JsonValue.string(identifier), "name": artifact, "native_publication": proof}
+        self.append(row("artifact", artifact_id(proof), "rust", "generated", output))
+        return Ok(identifier)
+
+
+pub def interop_rows(units: list[GraphUnit], records: list[JsonValue]) -> Result[list[JsonValue], str]:
+    """Reuse the export's checked declaration rows to address an origin already named by the bake."""
+    mut result = InteropRows()
+    header = records[0]
+    package = nested(header, "package")
+    languages = unit_languages(header)?
+    for unit in units:
+        if let Some(product) = unit.program_product:
+            source = text(product, "source")
+            for record in records[1:]:
+                if program_entry(record, unit.root.0, source):
+                    result.add_program(package, record, nested(product, "publication"))?
+                    break
+        if let Some(proof) = unit.native_publication:
+            mixed = text(package, "name") == text(proof, "package") and "incan" in languages
+            result.add_rust(proof, mixed)?
+    return Ok(result.take_rows())
+
+
+def unit_languages(header: JsonValue) -> Result[list[str], str]:
+    """Read the compiler's declared set of languages."""
+    return Ok([string_value(item)? for item in array_value(nested(header, "languages"))?])
+
+
+def program_entry(record: JsonValue, root: str, source: str) -> bool:
+    """Match the selected source's ordinary program entry to its checked declaration."""
+    if text(record, "record") != "declaration" or text(record, "name") != "main":
+        return false
+    if text(record, "language") != "incan" or text(record, "provenance") != "checked":
+        return false
+    path = text(nested(record, "span"), "file")
+    return path == source or path == f"{root}/{source}"
+
+
+def package_row(identifier: str, name: str, version: str, language: str) -> JsonValue:
+    """Give the target a Loaf endpoint under its recorded name and version."""
+    mut fields = {"name": JsonValue.string(name), "version": JsonValue.string(version)}
+    return row("package", identifier, language, "oven_resolved", fields)
+
+
+def artifact_id(proof: JsonValue) -> str:
+    """Name one completed producer's output independently of its path and separate payload identity."""
+    return f"artifact:{text(proof, "unit")}:{text(proof, "artifact")}"
+
+
+def edge(kind: str, source: str, target: str, language: str, provenance: str, proof: JsonValue) -> JsonValue:
+    """Render a directional relationship with the receipt that supplies its evidence."""
+    mut fields: Dict[str, JsonValue] = {}
+    fields["kind"] = JsonValue.string(kind)
+    fields["source_id"] = JsonValue.string(source)
+    fields["target_id"] = JsonValue.string(target)
+    fields["native_publication"] = proof
+    return row("edge", f"{kind}:{source}:{target}", language, provenance, fields)
+
+
+def row(kind: str, identifier: str, language: str, provenance: str, mut fields: Dict[str, JsonValue]) -> JsonValue:
+    """Use the same identity, language and provenance fields as the compiler's records."""
+    fields["record"] = JsonValue.string(kind)
+    fields["id"] = JsonValue.string(identifier)
+    fields["language"] = JsonValue.string(language)
+    fields["provenance"] = JsonValue.string(provenance)
+    fields["degraded"] = JsonValue.bool(false)
+    return JsonValue.object(fields)

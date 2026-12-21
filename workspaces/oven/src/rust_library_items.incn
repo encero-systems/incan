@@ -3,6 +3,7 @@
 from std.fs import Path
 from std.json import JsonValue
 from home_paths import installed, installed_native_state
+from graph_interop import publication as receipt_fields, rust_dependencies
 from publication import place
 from macro_policy import RELAXED_MACRO_REFUSAL
 from toolchain_types import NativeCrate
@@ -68,7 +69,9 @@ pub def append_linked_record_sets(
     return Ok(None)
 
 
-pub def graph_publication(native: NativeCrate, graph: Path, profile: str) -> Result[Option[JsonValue], str]:
+pub def graph_publication(
+    native: NativeCrate, graph: Path, profile: str, target: str, package: str, version: str, features: list[str],
+) -> Result[Option[JsonValue], str]:
     """Correlate a published Rust declaration with the verified Oven unit and its linked artifact."""
     items = declaration_set(graph)
     if items.is_file() and record_path(items).is_file():
@@ -80,11 +83,13 @@ pub def graph_publication(native: NativeCrate, graph: Path, profile: str) -> Res
             return Err(producer.refusal)
         if publication(graph)?.0 != producer.identity or publication(items)?.0 != producer.identity:
             return Err(f"{graph.0}: Rust graph names another native library")
-        return Ok(Some(JsonValue.object(
-            {"engine": JsonValue.string("oven"), "unit": JsonValue.string(producer.identity),
-             "crate": JsonValue.string(native.name), "profile": JsonValue.string(profile),
-             "artifact": JsonValue.string(artifact.name()), "payload_digest": JsonValue.string(producer.payload)},
-        )))
+        mut fields = receipt_fields(producer.identity, producer.identity, artifact.name(), producer.payload, profile, target)?
+        fields["crate"] = JsonValue.string(native.name)
+        fields["package"] = JsonValue.string(package)
+        fields["version"] = JsonValue.string(version)
+        fields["features"] = JsonValue.array([JsonValue.string(feature) for feature in sorted(features)])
+        fields["dependencies"] = JsonValue.array(rust_dependencies(artifact.parent(), artifact, producer.identity, producer.payload)?)
+        return Ok(Some(JsonValue.object(fields)))
     return Ok(None)
 
 
