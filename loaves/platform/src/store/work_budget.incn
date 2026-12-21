@@ -25,7 +25,10 @@ pub model WorkBudget:
     pub def open(ceiling: int) -> Result[WorkBudget, StoreError]:
         """Require a positive reservation before starting an inventory."""
         if ceiling <= 0:
-            return Err(failure(StoreFailure.Busy, "working resources", "working byte limit must be positive"))
+            return Err(failure(
+                StoreFailure.Resource, "working resources",
+                "working byte limit must be positive; supply a positive operation allowance",
+            ))
         return Ok(WorkBudget(ceiling=ceiling, usage=Rc.new(RefCell.new(Use()))))
 
     pub def remaining(self) -> int:
@@ -46,8 +49,13 @@ pub model WorkBudget:
         """Charge capacity before allocating it, leaving the budget unchanged on refusal."""
         mut seen = self.usage.replace(Use())
         if bytes < 0 or bytes > self.ceiling - seen.live:
+            available = self.ceiling - seen.live
             _ = self.usage.replace(seen)
-            return Err(failure(StoreFailure.Busy, object, f"working byte limit {self.ceiling} exceeded"))
+            return Err(failure(
+                StoreFailure.Resource, object,
+                f"working byte limit {self.ceiling} exceeded: requested {bytes}, available {available}"
+                + "; retain the store and report this phase and its object to the maintainer",
+            ))
         seen.live += bytes
         seen.peak = max([seen.peak, seen.live])
         _ = self.usage.replace(seen)
@@ -67,3 +75,16 @@ pub model WorkBudget:
 pub def inventory_bytes(name: str) -> int:
     """Charge one indexed name with space for its hash entry, reference and ordering scratch."""
     return 256 + len(name) * 8
+
+
+pub def reserve_decode(work: WorkBudget, length: int, object: str) -> Result[int, StoreError]:
+    """Reserve one selected metadata image and its decoder scratch before opening either."""
+    if length < 0 or length > (work.remaining() - 512) // 32:
+        return Err(failure(
+            StoreFailure.Resource, object,
+            f"collection mark decode needs 512 + 32 * {length} bytes; available {work.remaining()}"
+            + "; retain the store and report this phase and its object to the maintainer",
+        ))
+    bytes = 512 + length * 32
+    work.reserve(bytes, object)?
+    return Ok(bytes)

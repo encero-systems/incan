@@ -25,7 +25,7 @@ from std.primitives.text import copy_frozen_bytes
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.encoding.hex import unhexlify
-from std.primitives.views import MappedFile, MappedView
+from std.primitives.views import MappedView
 from loaf.errors import DbError, DbFailure, codec_error, failure, store_error
 from loaf.projections import BinarySelector
 from loaf.row_keys import record_prefix, schema_key
@@ -533,10 +533,7 @@ def candidate_row(write: Borrowed[Write]) -> Result[Option[MappedView], DbError]
     """Retain a staged row's encoded bytes only while deriving its index projection."""
     if write.kind != KIND_VALUE:
         return Ok(None)
-    if write.mapped is not None:
-        return Ok(write.mapped)
-    backing = MappedFile.owned(write.value).map_err((_) => failure(DbFailure.Resource, "index row", write.key))?
-    return Ok(backing.view(0, backing.len()))
+    return write.payload_view().map_err((_) => failure(DbFailure.Resource, "index row", write.key))
 
 
 def projected_value(definition: IndexDefinition, row: MappedView) -> Result[bytes, DbError]:
@@ -666,7 +663,7 @@ def entries_for(definition: IndexDefinition, binding: str, value: bytes, kind: i
 
 def index_write(key: str, kind: int, value: bytes) -> Rc[Write]:
     """Prepare an internal write selected atomically with the typed records."""
-    return Rc.new(Write(key=key, kind=kind, value=value, expect=EXPECT_ANY))
+    return Rc.new(Write.create(key=key, kind=kind, value=value, expect=EXPECT_ANY))
 
 
 def next_entry(mut cursor: IndexCursor) -> Result[Option[Entry], DbError]:

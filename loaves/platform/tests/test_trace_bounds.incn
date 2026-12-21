@@ -1,0 +1,52 @@
+"""A trace text over its bound keeps its start and a note of its length instead of being dropped."""
+
+from rust::std::string import String as RustString
+from std.tempfile import TemporaryDirectory
+from loaf.error_text import io_result
+from loaf.trace import MAX_RECORD, MAX_TEXT, Emitter, Operation, append, begin, flush, shortened
+
+
+pub def test_a_trace_text_over_its_bound_is_shortened_with_a_note() -> Result[None, str]:
+    """
+    1. A text within the bound stays as it is.
+    2. A longer text, also one of characters wider than a byte, keeps its start and names how long it was.
+    3. An emitted key and an appended line over their bounds are written, shortened, instead of being refused.
+    """
+    # 1. A text within the bound stays as it is.
+    assert shortened("short", 10) == "short"
+    # 2. Each `é` takes two bytes, so a cut by characters alone would overrun the bound.
+    for text in [repeated("x", 5000), repeated("é", 3000)]:
+        size = int(RustString.len(text))
+        kept = shortened(text, MAX_TEXT)
+        assert int(RustString.len(kept)) <= MAX_TEXT, f"{int(RustString.len(kept))} bytes kept"
+        assert kept.startswith(text[:100]), kept[:100]
+        assert kept.endswith(f" ... [shortened from {size} bytes]"), kept[len(kept) - 60:]
+    # 3. Both channels write the record and keep its note.
+    scratch = io_result(TemporaryDirectory.try_new())?
+    events = scratch.path().joinpath("events.jsonl")
+    emitter = match Emitter.open(events.0, "test"):
+        Ok(opened) => opened
+        Err(_) => return Err("the event channel didn't open")
+
+    clock = match begin(true):
+        Some(started) => started
+        None => return Err("no host clock")
+
+    if emitter.emit(clock, Operation.Reason, repeated("k", 10000)).is_err():
+        return Err("an emitted key over the bound was refused")
+    lines = scratch.path().joinpath("lines.txt")
+    if append(lines.0, repeated("y", MAX_RECORD) + "\n").is_err():
+        return Err("an appended line over the bound was refused")
+    if flush().is_err():
+        return Err("the channels didn't flush")
+    event = io_result(events.read_text("utf-8", "strict"))?
+    assert event.contains(" ... [shortened from 10000 bytes]\",\"snapshot\""), event[len(event) - 300:]
+    line = io_result(lines.read_text("utf-8", "strict"))?
+    assert int(RustString.len(line)) <= MAX_RECORD, f"{int(RustString.len(line))} bytes written"
+    assert line.endswith(f" ... [shortened from {MAX_RECORD} bytes]\n"), line[len(line) - 60:]
+    return Ok(None)
+
+
+def repeated(text: str, count: int) -> str:
+    """The text written `count` times in a row."""
+    return "".join(list.repeat(text, count))

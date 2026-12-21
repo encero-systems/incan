@@ -60,7 +60,7 @@ from loaf.retained_refs import require_value as retained_value
 pub from loaf.retained_refs import PayloadRef, PayloadView, RetainingRevision
 from loaf.reference_claims import CLAIM_PREFIX
 pub from loaf.reference_claims import ReferenceClaim, read_claim
-from loaf.row_reads import decode_binding, decode_row, read_selected, view_bytes
+from loaf.row_reads import decode_binding, decode_row, read_selected, staged_view, view_bytes
 pub from loaf.scalars import (
     ProjectedScalar, ScalarType, scalar_bool, scalar_bytes, scalar_float, scalar_int, scalar_str,
 )
@@ -1032,14 +1032,16 @@ pub model Transaction:
             view = backing.view(0, backing.len())
             if view is None:
                 return Err(failure(DbFailure.Corruption, "stage", key))
-            self.pending[key] = Rc.new(Write(key=key, kind=kind, value=b"", expect=expect, mapped=view, shared=shared))
+            self.pending[key] = Rc.new(Write.create(
+                key=key, kind=kind, value=b"", expect=expect, mapped=view, shared=shared,
+            ))
         elif shared:
             view = view_bytes(value, "stage", key)?
-            self.pending[key] = Rc.new(Write(
+            self.pending[key] = Rc.new(Write.create(
                 key=key, kind=kind, value=b"", expect=expect, mapped=Some(view), shared=true,
             ))
         else:
-            self.pending[key] = Rc.new(Write(key=key, kind=kind, value=value, expect=expect))
+            self.pending[key] = Rc.new(Write.create(key=key, kind=kind, value=value, expect=expect))
         self.pending_bytes = size
         return Ok(None)
 
@@ -1289,10 +1291,3 @@ def validate_schema[T](
     return check_descriptor(data, family.shape(), budget, compatibility).map_err(
         (error) => DbError(kind=DbFailure.Schema, operation="family", object=family.name(), cause=Some(error)),
     )
-
-
-def staged_view(write: Borrowed[Write], op: str, key: str) -> Result[MappedView, DbError]:
-    """Read an unpublished row using its existing backing when it has one."""
-    match write.mapped:
-        Some(view) => return Ok(view)
-        None => return view_bytes(write.value, op, key)

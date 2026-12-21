@@ -1,0 +1,220 @@
+"""Collection bounds manifest, physical-name and backing ownership during mark traversal."""
+
+from std.tempfile import TemporaryDirectory
+from loaf.error_text import io_result, store_io_result, store_result
+from loaf.store import (
+    admit_manifest, begin, commit, commit_group, get, lease, manifest_path, put, snapshot, view_snapshot,
+)
+from loaf.store.collection import collect_records, registered_readers
+from loaf.store.collection_manifests import CollectionManifests
+from loaf.store.collection_names import CollectionNames
+from loaf.store.disk import root as disk_root
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, failure, observe_work
+from loaf.store.path import StorePath
+from loaf.store.payloads import PayloadInput, payload_path, prepare_payloads
+from loaf.store.retention_roots import retention_marker
+from loaf.store.work_budget import COLLECTION_WORK_BYTES, WorkBudget, inventory_bytes, reserve_decode
+from loaf.trace import Clock, Operation, WorkObserver, begin as begin_span
+
+static manifests: dict[str, int] = {}
+
+
+pub def test_collection_bounds_retained_manifests_in_one_mark_page() -> Result[None, str]:
+    """
+    Collect a dense retained-root graph without multiplying its manifest inventories.
+
+    1. Publish payloads whose eager manifest reservations exceed the unchanged limit.
+    2. Collect once and validate retained payloads and one manifest admission.
+    3. Check public descriptors, scratch cleanup and resource refusals.
+    """
+    # 1. Keep no fixture handles that could retain the old payloads independently of their edges.
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store = disk_root(temporary.path().0).managed()
+    generation, digest, names, digests, orphan = retained_payload_fixture(store)?
+    manifest = manifest_path(store, generation, digest)
+    manifest_bytes = store_io_result(manifest.store_stat())?.length
+    eager_bytes = manifest_bytes * 32 * len(names)
+    println(f"retained manifest bytes={manifest_bytes}; eager reservation={eager_bytes}")
+    assert eager_bytes > COLLECTION_WORK_BYTES
+
+    # 2. Observe the normal collector, including its reclamation of the unowned payload.
+    observe_work(WorkObserver(start=Some(start_observation), finish=Some(count_manifest)))
+    collected = collect_records(store, payloads_for_record)
+    observe_work(WorkObserver())
+    result = store_result(collected)?
+    println(f"collection mark peak={result.mark_peak_bytes}; limit={COLLECTION_WORK_BYTES}")
+    assert result.mark_peak_bytes < 16000000
+    assert result.mark_peak_bytes < COLLECTION_WORK_BYTES
+    assert result.payloads == 1 and not payload_path(store, orphan).exists()
+    assert manifests.get(manifest.value, 0) == 1, "a retained manifest was admitted more than once"
+    for number in range(len(names)):
+        selected = store_result(admit_manifest(store, generation, digest, names[number], None))?
+        assert store_result(get(selected, "payload"))? == Some(digests[number].encode("utf-8"))
+        assert payload_path(store, digests[number]).is_file(), "collection removed a retained payload"
+    # 3. Public snapshots stay complete, and both successful and refused collection release their scratch.
+    complete_reader_inventory(store, generation, digest, names[0], len(names))?
+    staging = store.joinpath("publication-staging")
+    assert len(store_io_result(staging.store_children())?) == 0, "collection retained projection scratch"
+    refused = collect_records(store, refuse_retained_payload)
+    assert refused.is_err(), "collection ignored an owning codec's refusal"
+    assert len(store_io_result(staging.store_children())?) == 0, "failed collection retained projection scratch"
+    missing_manifest_stays_an_integrity_failure(store)?
+    physical_marks_stay_bounded(store)?
+    repacking_releases_the_collectors_starting_pin(store.joinpath("repacking"))?
+    return resource_failures_name_the_phase()
+
+def retained_payload_fixture(store: StorePath) -> Result[tuple[int, str, list[str], list[str], str], str]:
+    """Publish 64 old selections and distinct payloads, release all handles, and leave one dead payload."""
+    store_io_result(store.store_mkdir(true, true))?
+    mut inputs: list[PayloadInput] = []
+    for number in range(64):
+        path = store.joinpath(f"input-{number}")
+        store_io_result(path.store_write_bytes(f"payload {number}".encode("utf-8")))?
+        inputs.append(PayloadInput(path=path))
+    prepared = store_result(prepare_payloads(store, inputs))?
+    digests = [payload.digest for payload in prepared]
+    suffix = "".join(list.repeat("v", 2048))
+    names = [f"view-{number}-{suffix}" for number in range(len(inputs))]
+    changes = [
+        put(begin(store_result(snapshot(store, names[number]))?), "payload", digests[number].encode("utf-8"))
+        for number in range(len(names))
+    ]
+    first = store_result(commit_group(changes))?
+    mut writes = begin(store_result(snapshot(store))?)
+    for name in names:
+        selected = store_result(view_snapshot(first, name))?
+        writes = put(writes, retention_marker("owner", name[:7], selected), b"")
+    _ = store_result(commit(writes))?
+    replacements = [put(begin(store_result(snapshot(store, name))?), "payload", b"") for name in names]
+    _ = store_result(commit_group(replacements))?
+    source = store.joinpath("orphan")
+    store_io_result(source.store_write_bytes(b"orphan"))?
+    orphaned = store_result(prepare_payloads(store, [PayloadInput(path=source)]))?
+    return Ok((first.generation, first.digest, names, digests, orphaned[0].digest))
+
+def complete_reader_inventory(
+    store: StorePath, generation: int, digest: str, name: str, views: int,
+) -> Result[None, str]:
+    """The public inventory keeps complete proven snapshots even though private marking uses projections."""
+    selected = store_result(admit_manifest(store, generation, digest, name, None))?
+    held = store_result(lease(selected))?
+    inventory = store_result(registered_readers(store))?
+    assert len(inventory) == 1
+    assert inventory[0].proves_root(), "the public reader inventory lost its manifest proof"
+    assert len(inventory[0].views.as_ref()) == views, "private marking facts escaped as a public Snapshot"
+    return Ok(None)
+
+def missing_manifest_stays_an_integrity_failure(store: StorePath) -> Result[None, str]:
+    """A named immutable manifest that disappeared remains damaged evidence, rather than a host-resource refusal."""
+    mut projections = CollectionManifests.open(store)
+    work = store_result(WorkBudget.open(COLLECTION_WORK_BYTES))?
+    absent = "".join(list.repeat("0", 64))
+    selected = projections.read(store, 999, absent, f"999-{absent}-{absent}", work)
+    match projections.finish(selected):
+        Ok(_) => return Err("a missing retained manifest was admitted")
+        Err(error) => assert error.kind == StoreFailure.Integrity, error.message()
+    return Ok(None)
+
+def physical_marks_stay_bounded(store: StorePath) -> Result[None, str]:
+    """A growing physical inventory consumes storage, while reservations stay bounded by one row and counter."""
+    projections = CollectionManifests.open(store)
+    work = store_result(WorkBudget.open(65536))?
+    directory = store_result(projections.namespace("physical-budget"))?
+    return store_result(projections.finish(physical_mark_probe(directory, work)))
+
+def physical_mark_probe(directory: StorePath, work: WorkBudget) -> Result[None, StoreError]:
+    """Exercise membership iteration and counter eviction beyond the equivalent in-memory name allowance."""
+    mut names = CollectionNames.open(directory.joinpath("names"), work)
+    suffix = "".join(list.repeat("n", 128))
+    assert inventory_bytes(suffix) * 512 > 65536
+    for number in range(512):
+        names.add(f"{number}-{suffix}")?
+    for number in range(512):
+        assert names.contains(f"{number}-{suffix}")
+    assert not names.contains("missing")
+    mut cursor = names.cursor()?
+    mut count = 0
+    while let Some(_name) = cursor.next()?:
+        count += 1
+    assert count == 512
+    mut amounts = CollectionNames.open(directory.joinpath("amounts"), work)
+    amounts.increment("first", 10)?
+    amounts.increment("second", 20)?
+    amounts.increment("first", 30)?
+    assert amounts.value("first")? == 40 and amounts.value("second")? == 20
+    amounts.increment("new", 1)?
+    assert amounts.contains("new") and amounts.value("new")? == 1
+    amounts.increment("", 2)?
+    assert amounts.contains("") and amounts.value("")? == 2
+    mut counted = amounts.cursor()?
+    mut members = 0
+    while let Some(_name) = counted.next()?:
+        members += 1
+    assert members == 4, "the membership cursor omitted the pending counter"
+    println(f"physical marks=512; reserved peak={work.peak()}; limit=65536")
+    assert work.peak() < 65536
+    return Ok(None)
+
+def repacking_releases_the_collectors_starting_pin(store: StorePath) -> Result[None, str]:
+    """The collector's own admitted descriptor must not keep the pre-repack manifest through its first sweep."""
+    generation, digest = repacking_fixture(store)?
+    _ = store_result(collect_records(store, (_key, _value) => Ok([])))?
+    current = store_result(snapshot(store))?
+    assert current.generation > generation, "the fixture did not force index repacking"
+    assert not manifest_path(store, generation, digest).exists(), "collection kept its own obsolete descriptor"
+    return Ok(None)
+
+def repacking_fixture(store: StorePath) -> Result[tuple[int, str], str]:
+    """Replace half the leaves of a multi-leaf pack, then end every fixture reader before collection."""
+    mut writes = begin(store_result(snapshot(store))?)
+    for number in range(256):
+        writes = put(writes, f"key-{100000 + number}", b"before")
+    _ = store_result(commit(writes))?
+    mut edits = begin(store_result(snapshot(store))?)
+    for number in range(0, 256, 64):
+        edits = put(edits, f"key-{100000 + number}", b"after")
+    selected = store_result(commit(edits))?
+    return Ok((selected.generation, selected.digest))
+
+def resource_failures_name_the_phase() -> Result[None, str]:
+    """A refused reservation preserves its accounting and gives a phase, byte counts and next action."""
+    work = store_result(WorkBudget.open(1024))?
+    match work.reserve(1025, "collection mark page"):
+        Ok(_) => return Err("an oversized reservation was accepted")
+        Err(error) =>
+            assert error.kind == StoreFailure.Resource
+            assert error.object == "collection mark page"
+            assert "requested 1025, available 1024" in error.detail
+            assert "retain the store" in error.detail
+    assert work.remaining() == 1024 and work.peak() == 0
+    match reserve_decode(work, 9223372036854775807, "collection retained manifest"):
+        Ok(_) => return Err("an oversized decoder reservation was accepted")
+        Err(error) =>
+            assert error.kind == StoreFailure.Resource
+            assert "collection mark decode" in error.detail and "report this phase" in error.detail
+    return Ok(None)
+
+def payloads_for_record(key: str, value: bytes) -> Result[list[str], StoreError]:
+    """Only a populated payload record owns a canonical prepared digest."""
+    if key == "payload" and len(value) == 64:
+        digest = value.decode("utf-8", "strict").map_err(
+            (_) => failure(StoreFailure.Format, key, "payload reference is not UTF-8"),
+        )?
+        return Ok([digest])
+    return Ok([])
+
+def refuse_retained_payload(key: str, value: bytes) -> Result[list[str], StoreError]:
+    """Fail only after collection opened a retained manifest's projection, exercising failed-owner cleanup."""
+    if key == "payload" and len(value) == 64:
+        return Err(failure(StoreFailure.Format, "fixture ownership codec", "intentional codec refusal"))
+    return Ok([])
+
+def start_observation() -> Option[Clock]:
+    """Enable the store's manifest-read observer during the collection only."""
+    return begin_span(true)
+
+def count_manifest(operation: Operation, key: str, clock: Option[Clock], _bytes: int) -> None:
+    """Count authenticated manifests by their exact physical filename."""
+    if operation == Operation.StoreManifestRead and clock is not None:
+        manifests[key] = manifests.get(key, 0) + 1

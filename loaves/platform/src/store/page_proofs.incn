@@ -1,0 +1,64 @@
+"""Bounded span metadata authenticated by one request's existing immutable index mapping owner."""
+
+from rust::std::sync import Arc
+
+pub const REQUEST_PAGE_PROOF_BYTES: int = 8388608
+
+
+pub model Span:
+    """The key offset, key length and following field offset checked within one index page."""
+
+    pub key: int
+    pub size: int
+    pub field: int
+
+
+pub model PageProof:
+    """Checked layout facts sharing the cursor's span allocation, with no view or mapping retained."""
+
+    pub level: int
+    pub spans: Arc[list[Span]]
+    pub version: int
+    pub pack: str
+
+
+pub class RequestPages:
+    """
+    Keep checked metadata only for the last observed PageRequest owner, under a fixed byte ceiling.
+
+    The private index reader owns its instance and is the only producer of admitted facts. The request retains
+    its original mapping independently; a different request serial discards these facts before reading any.
+    """
+
+    serial: int = -1
+    pages: Dict[str, PageProof] = {}
+    bytes: int = 0
+
+    @staticmethod
+    pub def open() -> RequestPages:
+        """Create the empty metadata table used by the private index reader."""
+        let pages: Dict[str, PageProof] = {}
+        return RequestPages(serial=-1, pages=pages, bytes=0)
+
+    pub def find(mut self, serial: int, binding: str) -> Option[PageProof]:
+        """Reuse a complete physical binding only inside its original mapping admission's lifetime."""
+        self.select(serial)
+        return self.pages.get(binding)
+
+    pub def keep(mut self, serial: int, binding: str, proof: PageProof) -> None:
+        """Share checked spans without copying page bytes or extending a mapping's lifetime."""
+        self.select(serial)
+        if binding in self.pages:
+            return
+        charge = 512 + len(binding) * 4 + len(proof.spans.as_ref()) * 48
+        if charge > REQUEST_PAGE_PROOF_BYTES - self.bytes:
+            return
+        self.pages[binding] = proof
+        self.bytes += charge
+
+    def select(mut self, serial: int) -> None:
+        """Retire the preceding owner's metadata before admitting another independent request."""
+        if self.serial != serial:
+            self.pages = {}
+            self.bytes = 0
+            self.serial = serial

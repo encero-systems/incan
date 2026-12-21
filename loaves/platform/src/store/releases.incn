@@ -434,10 +434,7 @@ def history_changes(
 
 def selection(manifest: Snapshot, entry: ViewRoot) -> Snapshot:
     """Share the checked next manifest's inventory without registering a reader."""
-    return Snapshot(
-        root=manifest.root, generation=manifest.generation, digest=manifest.digest, view=entry.view,
-        index=entry.root, views=manifest.views, histories=manifest.histories,
-    )
+    return manifest.scope_to(entry.view, entry.root)
 
 
 def selection_key(view: Snapshot) -> str:

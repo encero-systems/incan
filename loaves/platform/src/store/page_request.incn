@@ -1,0 +1,99 @@
+"""Share backing admission for all index operations in one store request."""
+
+from loaf.store.backing import StoreBacking
+from loaf.store.path import StoreIoError, StorePath
+
+
+model PageBackings:
+    """The backing identities admitted for one operation, with lazy mappings where needed."""
+
+    pub serial: int = 0
+    backings: dict[str, StoreBacking] = {}
+
+    def admit(mut self, path: StorePath, key: str) -> Result[StoreBacking, StoreIoError]:
+        """Observe this placement name once and reuse the exact opened generation across its extents."""
+        if let Some(prior) = self.backings.get(key):
+            return Ok(prior)
+        found = path.store_open_backing()?
+        self.backings[key] = found
+        backings_observed += 1
+        return Ok(found)
+
+    def store(mut self, key: str, backing: StoreBacking) -> None:
+        """Transfer backing lifetime to a freshly mapped view of the same inode."""
+        self.backings[key] = backing
+
+
+pub model PageRequest:
+    """Borrow the live outer admissions, switching to a fresh local inventory if a retained cursor outlives them."""
+
+    pub shared: bool
+    pub serial: int
+    local: PageBackings = PageBackings()
+
+    pub def admit(mut self, path: StorePath, key: str) -> Result[StoreBacking, StoreIoError]:
+        """Reuse only an observation made in this request, without probing on repeated hits."""
+        self.retain_owner()
+        if self.shared:
+            return shared_backings.admit(path, key)
+        return self.local.admit(path, key)
+
+    pub def generation(self, found: Borrowed[StoreBacking]) -> str:
+        """Use a request-scoped identity when the placement supplied no reusable generation."""
+        match found.generation:
+            Some(witness) => return witness
+            None => return f"request:{self.serial}"
+
+    pub def store_mapping(mut self, key: str, backing: StoreBacking) -> None:
+        """Keep the request's first mapping for its later pages."""
+        self.retain_owner()
+        if self.shared:
+            shared_backings.store(key, backing)
+        else:
+            self.local.store(key, backing)
+
+    def retain_owner(mut self) -> None:
+        """Detach a deferred cursor into a fresh local admission after its borrowed outer scope has ended."""
+        if self.shared and (depth == 0 or self.serial != shared_backings.serial):
+            self.shared = false
+            next_request += 1
+            self.serial = next_request
+
+
+static shared_backings: PageBackings = PageBackings()
+static next_request: int = 0
+static depth: int = 0
+static backings_observed: int = 0
+
+
+pub def begin_page_request() -> None:
+    """Keep admission evidence across the outermost store request and any nested operations."""
+    if depth == 0:
+        next_request += 1
+        shared_backings = PageBackings(serial=next_request)
+    depth += 1
+
+
+pub def end_page_request() -> None:
+    """Drop the backing admissions once the outermost request returns."""
+    depth -= 1
+    if depth == 0:
+        shared_backings = PageBackings()
+
+
+pub def page_request() -> PageRequest:
+    """Share the current scope or give an independent traversal its own admission inventory."""
+    if depth > 0:
+        return PageRequest(shared=true, serial=shared_backings.serial)
+    return isolated_page_request()
+
+
+pub def isolated_page_request() -> PageRequest:
+    """Own one transient page admission without extending an outer request's growing backing inventory."""
+    next_request += 1
+    return PageRequest(shared=false, serial=next_request)
+
+
+pub def observed_page_backings() -> int:
+    """Count first backing observations independently of page layout hits and misses."""
+    return backings_observed

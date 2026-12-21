@@ -1,15 +1,17 @@
 """Disk placement for the shared segment-store engine."""
 
-from rust::std::fs import File, metadata, read_dir
+from rust::std::fs import File, metadata, read_dir, symlink_metadata
 from rust::std::os::unix::fs import MetadataExt
 from rust::std::path import Path as RustPath
 from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
 from std.primitives.locking import LockGuard
 from std.primitives.fs import MappedFile, Path, exclusive, map_read, try_exclusive, shared
 from std.primitives.fs import open_read, read_chunk
 from loaf.durability import barrier, sync_ordered
 from loaf.store.path import StoreContextRef, StorePath, StorePathOps, directory_entry_bytes, store_context
 from loaf.store.segment_data import SegmentData
+from loaf.store.backing import CapturedPayload, StoreBacking, disk_generation, disk_observation
 
 
 pub def root(value: str) -> StorePath:
@@ -34,6 +36,7 @@ def _operations() -> StorePathOps:
         children=_children,
         length=_length,
         copy=_copy,
+        capture_payload=_capture_payload,
         set_readonly=_set_readonly,
         remove=_remove,
         remove_tree=_remove_tree,
@@ -43,6 +46,7 @@ def _operations() -> StorePathOps:
         barrier=_barrier,
         map_read=_map_read,
         file_generation=_file_generation,
+        open_backing=_open_backing,
         lock_shared=_lock_shared,
         lock_exclusive=_lock_exclusive,
         try_lock_exclusive=_try_lock_exclusive,
@@ -138,6 +142,40 @@ def _copy(_context: StoreContextRef, source: str, target: str) -> Result[None, s
     return Ok(None)
 
 
+def _capture_payload(
+    context: StoreContextRef, source: str, target: str, length: Option[int], consumed: bool,
+) -> Result[CapturedPayload, str]:
+    """
+    Give a regular file's bytes a private name and hash them there, once. A consumed file with no other name is
+    renamed, so nothing is written. Any other file is copied by the filesystem, as a clone where it can, and must
+    show one generation before and after. Either way no producer keeps a name for the bytes the store installs.
+    """
+    found = symlink_metadata(source).map_err((error) => str(error))?
+    before = metadata(source).map_err((error) => str(error))?
+    if not before.is_file():
+        return Err("payload source is not a regular file")
+    size = int(before.len())
+    if let Some(expected) = length:
+        if size != expected:
+            return Err("payload source length does not match the admitted extent")
+    mut written = 0
+    # A link shares its bytes with another name, and a move to another filesystem fails: both are copied instead.
+    exclusively = consumed and found.is_file() and found.nlink() == 1
+    if exclusively and _path(source).replace(_path(target)).is_ok():
+        if metadata(target).map_err((error) => str(error))?.nlink() != 1:
+            return Err("payload source gained another name during capture")
+    else:
+        _copy(context, source, target)?
+        written = size
+        after = metadata(source).map_err((error) => str(error))?
+        if disk_observation(before) != disk_observation(after):
+            return Err("payload source changed during capture")
+    digest = hexlify(_digest(context, target, "sha256")?)
+    return Ok(CapturedPayload(
+        digest=digest, generation=disk_generation(before), read_bytes=size, written_bytes=written,
+    ))
+
+
 def _set_readonly(_context: StoreContextRef, path: str, readonly: bool) -> Result[None, str]:
     """Set one disk entry's read-only bit."""
     return _path(path).set_readonly(readonly)
@@ -188,10 +226,12 @@ def _map_read(_context: StoreContextRef, path: str) -> Result[MappedFile, str]:
 def _file_generation(_context: StoreContextRef, path: str) -> Result[Option[str], str]:
     """Observe replacement, writes and permission changes with one status query."""
     observed = metadata(path).map_err((error) => str(error))?
-    if not observed.is_file() or observed.ctime_nsec() == 0:
-        # A whole-second change timestamp may conceal a write in the same tick.
-        return Ok(None)
-    return Ok(Some(f"{observed.dev()}:{observed.ino()}:{observed.size()}:{observed.mode()}:{observed.mtime()}:{observed.mtime_nsec()}:{observed.ctime()}:{observed.ctime_nsec()}"))
+    return Ok(disk_generation(observed))
+
+
+def _open_backing(_context: StoreContextRef, path: str) -> Result[StoreBacking, str]:
+    """Bind the disk generation to the open inode used by the index reader."""
+    return StoreBacking.disk(path)
 
 
 def _lock_shared(_context: StoreContextRef, path: str) -> Result[LockGuard, str]:

@@ -77,12 +77,13 @@ fn selection_digest(parts: &[&str], value: &[u8]) -> String {
     hexlify(&Sha256::digest(preimage.as_bytes()))
 }
 
-/// The read fault of the store's failure kind. Read faults are a closed set the Incan record model shares, so the
-/// kind is kept and the store's free text stays out. A lookup meets damage, a segment or index page it cannot open or
-/// map, and a request shape the store refuses; the store's other kinds refuse writes and collection.
+/// Map a store refusal to the compiler's closed read-fault set without retaining free-form diagnostics.
+///
+/// Host I/O failures and exhausted working resources indicate an unavailable read while preserving content validity.
+/// Other store kinds preserve their existing read-fault mapping.
 fn store_fault(kind: &StoreFailure) -> ReadFault {
     match kind {
-        StoreFailure::Io => ReadFault::UnreadableStore,
+        StoreFailure::Io | StoreFailure::Resource => ReadFault::UnreadableStore,
         StoreFailure::Format => ReadFault::InvalidEvidence,
         StoreFailure::Integrity | StoreFailure::Conflict | StoreFailure::Expired | StoreFailure::Busy => {
             ReadFault::DamagedRecord

@@ -1,16 +1,47 @@
 """Check store write preconditions and discard frames the selected view already holds."""
 
 from rust::std::rc import Rc
-from loaf.store import Lookup, Snapshot, lookup, read_frame
+from loaf.store import Lookup, Snapshot, Transaction, read_frame
 from loaf.store.codec import (
     EXPECT_ABSENT_OR_DAMAGED, EXPECT_ANY, EXPECT_REPAIR, KIND_REMOVE, KIND_VALUE, Write, matches_value_frame,
 )
 from std.primitives.views import MappedView
 from loaf.store.files import StoreError, failure
 from loaf.store.failure_kind import StoreFailure
+from loaf.store.history import current_revision
 from loaf.store.index import Location
 from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
 from loaf.store.view_layers import visible_entries_for_keys
+
+
+pub model ViewComparison:
+    """The effective logical and physical bases of a grouped publication to one view."""
+
+    physical: Option[str] = None
+    logical: Option[int] = None
+    incompatible: bool = false
+
+    pub def include(mut self, physical: Option[str], logical: Option[int]) -> None:
+        """A logical comparison supersedes the physical comparison of the same transaction."""
+        if let Some(revision) = logical:
+            if self.logical is not None and self.logical != Some(revision):
+                self.incompatible = true
+            self.logical = Some(revision)
+        elif let Some(index) = physical:
+            if self.physical is not None and self.physical != Some(index):
+                self.incompatible = true
+            self.physical = Some(index)
+
+    pub def moved(self, selected: Snapshot) -> bool:
+        """Check every kind of requested base against the same current selection."""
+        if self.incompatible:
+            return true
+        if let Some(index) = self.physical:
+            if index != selected.index:
+                return true
+        if let Some(revision) = self.logical:
+            return revision != current_revision(selected)
+        return false
 
 
 pub def pending_writes(latest: Snapshot, writes: list[Rc[Write]]) -> Result[list[Rc[Write]], StoreError]:
@@ -33,9 +64,7 @@ def select_writes(latest: Snapshot, writes: list[Rc[Write]]) -> Result[list[Rc[W
         Err(_) => return pending_each(latest, writes)
         Ok(found) =>
             for entry in found:
-                match entry.location:
-                    Some(location) => located[entry.key] = location
-                    None => pass
+                groups[positions[entry.key]].previous = entry.location
     mut remaining: list[Rc[Write]] = []
     for staged in writes:
         let write: Borrowed[Write] = staged.as_ref()
@@ -53,7 +82,7 @@ def select_writes(latest: Snapshot, writes: list[Rc[Write]]) -> Result[list[Rc[W
 
 
 def pending_each(latest: Snapshot, writes: list[Rc[Write]]) -> Result[list[Rc[Write]], StoreError]:
-    """The writes not already committed in `latest`, each key looked up on its own."""
+    """Identify the exact damaged keys when the batch index walk cannot complete."""
     mut remaining: list[Rc[Write]] = []
     for staged in writes:
         let write: Borrowed[Write] = staged.as_ref()
@@ -66,13 +95,16 @@ def kept(write: Borrowed[Write], found: Result[Lookup, StoreError]) -> Result[bo
     """Whether `write` stays pending given its key's lookup, refusing it when its precondition no longer holds."""
     match found:
         Err(error) =>
-            if write.expect not in [EXPECT_ABSENT_OR_DAMAGED, EXPECT_REPAIR] or error.kind != StoreFailure.Integrity:
+            if not repairs_group(group, error.kind):
                 return Err(error)
             return Ok(true)
-        Ok(outcome) => return needed(write, outcome)
+        Ok(outcome) =>
+            for guard in group.guards:
+                _ = needed(guard.as_ref(), outcome)?
+            return needed(group.last.as_ref(), outcome)
 
 
-def needed(write: Borrowed[Write], found: Lookup) -> Result[bool, StoreError]:
+def needed(write: Borrowed[Write], found: Borrowed[Lookup]) -> Result[bool, StoreError]:
     """Whether `write` changes what is committed, refusing it when its precondition no longer holds."""
     match found:
         Lookup.Found(value) =>
