@@ -1,6 +1,6 @@
 //! Adapt kernel-owned checked types to the standard Crumb metadata grammar.
 
-use incan_publication_codec::{Metadata, MetadataEntry};
+use incan_crumb_codec::crumb::rows::Meta;
 use serde::Serialize;
 use serde::ser::{
     SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple, SerializeTupleStruct,
@@ -17,13 +17,13 @@ macro_rules! signed_or_small_unsigned {
     ($($method:ident: $type:ty),+ $(,)?) => {$(
         /// Retain the source integer in Crumb's signed metadata carrier.
         fn $method(self, value: $type) -> Result<Self::Ok, Self::Error> {
-            Ok(Metadata::Integer(i128::from(value)))
+            Ok(Meta::Integer(i128::from(value)))
         }
     )+};
 }
 
 impl<const NAMED: bool> serde::Serializer for Project<NAMED> {
-    type Ok = Metadata;
+    type Ok = Meta;
     type Error = ProjectionError;
     type SerializeSeq = Sequence<NAMED>;
     type SerializeTuple = Sequence<NAMED>;
@@ -39,70 +39,70 @@ impl<const NAMED: bool> serde::Serializer for Project<NAMED> {
     }
 
     /// Use the unsigned binary carrier only when a value cannot fit the metadata integer domain.
-    fn serialize_u128(self, value: u128) -> Result<Metadata, ProjectionError> {
-        Ok(i128::try_from(value).map_or_else(|_| Metadata::Binary(value.to_le_bytes().to_vec()), Metadata::Integer))
+    fn serialize_u128(self, value: u128) -> Result<Meta, ProjectionError> {
+        Ok(i128::try_from(value).map_or_else(|_| Meta::Binary(value.to_le_bytes().to_vec()), Meta::Integer))
     }
 
     /// Preserve the assigned float width and all its IEEE bits.
-    fn serialize_f32(self, value: f32) -> Result<Metadata, ProjectionError> {
+    fn serialize_f32(self, value: f32) -> Result<Meta, ProjectionError> {
         if NAMED {
             self.serialize_f64(f64::from(value))
         } else {
-            Ok(Metadata::Binary(value.to_le_bytes().to_vec()))
+            Ok(Meta::Binary(value.to_le_bytes().to_vec()))
         }
     }
 
     /// Preserve signed zeros, infinities and other exact constant bit patterns.
-    fn serialize_f64(self, value: f64) -> Result<Metadata, ProjectionError> {
+    fn serialize_f64(self, value: f64) -> Result<Meta, ProjectionError> {
         if NAMED && !value.is_finite() {
-            return Ok(Metadata::Null);
+            return Ok(Meta::Null);
         }
-        Ok(Metadata::Binary(value.to_le_bytes().to_vec()))
+        Ok(Meta::Binary(value.to_le_bytes().to_vec()))
     }
 
     /// Keep a boolean in its own logical domain.
-    fn serialize_bool(self, value: bool) -> Result<Metadata, ProjectionError> {
-        Ok(Metadata::Boolean(value))
+    fn serialize_bool(self, value: bool) -> Result<Meta, ProjectionError> {
+        Ok(Meta::Boolean(value))
     }
 
     /// Carry one Unicode scalar as text.
-    fn serialize_char(self, value: char) -> Result<Metadata, ProjectionError> {
-        Ok(Metadata::Text(value.to_string()))
+    fn serialize_char(self, value: char) -> Result<Meta, ProjectionError> {
+        Ok(Meta::Text(value.to_string()))
     }
 
     /// Retain the exact source text.
-    fn serialize_str(self, value: &str) -> Result<Metadata, ProjectionError> {
-        Ok(Metadata::Text(value.to_owned()))
+    fn serialize_str(self, value: &str) -> Result<Meta, ProjectionError> {
+        Ok(Meta::Text(value.to_owned()))
     }
 
     /// Retain byte strings without spelling them as text or integers.
-    fn serialize_bytes(self, value: &[u8]) -> Result<Metadata, ProjectionError> {
+    fn serialize_bytes(self, value: &[u8]) -> Result<Meta, ProjectionError> {
         if NAMED {
-            return Ok(Metadata::List(
-                value.iter().map(|&byte| Metadata::Integer(i128::from(byte))).collect(),
+            return Ok(Meta::List(
+                value.iter().map(|&byte| Meta::Integer(i128::from(byte))).collect(),
             ));
         }
-        Ok(Metadata::Binary(value.to_vec()))
+        Ok(Meta::Binary(value.to_vec()))
     }
 
     /// The empty option has no child.
-    fn serialize_none(self) -> Result<Metadata, ProjectionError> {
-        Ok(Metadata::Null)
+    fn serialize_none(self) -> Result<Meta, ProjectionError> {
+        Ok(Meta::Null)
     }
 
     /// Keep a present option distinct even when its child itself has an empty value.
-    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<Metadata, ProjectionError> {
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<Meta, ProjectionError> {
         let value = value.serialize(Project::<NAMED>)?;
-        Ok(if NAMED { value } else { Metadata::List(vec![value]) })
+        Ok(if NAMED { value } else { Meta::List(vec![value]) })
     }
 
     /// A unit value has no stored fields.
-    fn serialize_unit(self) -> Result<Metadata, ProjectionError> {
-        Ok(Metadata::Null)
+    fn serialize_unit(self) -> Result<Meta, ProjectionError> {
+        Ok(Meta::Null)
     }
 
     /// The caller's model determines the name of a fieldless struct.
-    fn serialize_unit_struct(self, _name: &'static str) -> Result<Metadata, ProjectionError> {
+    fn serialize_unit_struct(self, _name: &'static str) -> Result<Meta, ProjectionError> {
         self.serialize_unit()
     }
 
@@ -112,11 +112,11 @@ impl<const NAMED: bool> serde::Serializer for Project<NAMED> {
         _name: &'static str,
         _index: u32,
         variant: &'static str,
-    ) -> Result<Metadata, ProjectionError> {
+    ) -> Result<Meta, ProjectionError> {
         Ok(if NAMED {
-            Metadata::Text(variant.to_owned())
+            Meta::Text(variant.to_owned())
         } else {
-            tagged::<NAMED>(variant, Metadata::Null)
+            tagged::<NAMED>(variant, Meta::Null)
         })
     }
 
@@ -125,7 +125,7 @@ impl<const NAMED: bool> serde::Serializer for Project<NAMED> {
         self,
         _name: &'static str,
         value: &T,
-    ) -> Result<Metadata, ProjectionError> {
+    ) -> Result<Meta, ProjectionError> {
         value.serialize(Project::<NAMED>)
     }
 
@@ -136,7 +136,7 @@ impl<const NAMED: bool> serde::Serializer for Project<NAMED> {
         _index: u32,
         variant: &'static str,
         value: &T,
-    ) -> Result<Metadata, ProjectionError> {
+    ) -> Result<Meta, ProjectionError> {
         Ok(tagged::<NAMED>(variant, value.serialize(Project::<NAMED>)?))
     }
 
@@ -204,19 +204,16 @@ impl<const NAMED: bool> serde::Serializer for Project<NAMED> {
 }
 
 /// Carry the alternative's name with its payload under the selected field contract.
-fn tagged<const NAMED: bool>(name: &str, value: Metadata) -> Metadata {
+fn tagged<const NAMED: bool>(name: &str, value: Meta) -> Meta {
     if NAMED {
-        return Metadata::Map(vec![MetadataEntry {
-            key: name.to_owned(),
-            value,
-        }]);
+        return Meta::Map(vec![(name.to_owned(), value)]);
     }
-    Metadata::List(vec![Metadata::Text(name.to_owned()), value])
+    Meta::List(vec![Meta::Text(name.to_owned()), value])
 }
 
 /// Ordered children, optionally wrapped in their enclosing enum alternative.
 pub(super) struct Sequence<const NAMED: bool> {
-    values: Vec<Metadata>,
+    values: Vec<Meta>,
     variant: Option<&'static str>,
 }
 
@@ -230,8 +227,8 @@ impl<const NAMED: bool> Sequence<NAMED> {
     }
 
     /// Move the children into their Crumb list and wrap an enum alternative when needed.
-    fn finish(self) -> Metadata {
-        let values = Metadata::List(self.values);
+    fn finish(self) -> Meta {
+        let values = Meta::List(self.values);
         if let Some(variant) = self.variant {
             tagged::<NAMED>(variant, values)
         } else {
@@ -241,7 +238,7 @@ impl<const NAMED: bool> Sequence<NAMED> {
 }
 
 impl<const NAMED: bool> SerializeSeq for Sequence<NAMED> {
-    type Ok = Metadata;
+    type Ok = Meta;
     type Error = ProjectionError;
 
     /// Serialize each child once, in source sequence order.
@@ -251,7 +248,7 @@ impl<const NAMED: bool> SerializeSeq for Sequence<NAMED> {
     }
 
     /// Complete the list without traversing it a second time.
-    fn end(self) -> Result<Metadata, ProjectionError> {
+    fn end(self) -> Result<Meta, ProjectionError> {
         Ok(self.finish())
     }
 }
@@ -259,7 +256,7 @@ impl<const NAMED: bool> SerializeSeq for Sequence<NAMED> {
 macro_rules! ordered {
     ($($trait:ident: $method:ident),+ $(,)?) => {$(
         impl<const NAMED: bool> $trait for Sequence<NAMED> {
-            type Ok = Metadata;
+            type Ok = Meta;
             type Error = ProjectionError;
 
             /// Preserve the next checked field's position.
@@ -268,7 +265,7 @@ macro_rules! ordered {
             }
 
             /// Complete the ordered value under its declared shape.
-            fn end(self) -> Result<Metadata, ProjectionError> { Ok(self.finish()) }
+            fn end(self) -> Result<Meta, ProjectionError> { Ok(self.finish()) }
         }
     )+};
 }
@@ -277,26 +274,23 @@ ordered!(SerializeTuple: serialize_element, SerializeTupleStruct: serialize_fiel
 
 /// Named struct fields and their enclosing enum alternative, if any.
 pub(super) struct Fields<const NAMED: bool> {
-    values: Vec<MetadataEntry>,
+    values: Vec<(String, Meta)>,
     variant: Option<&'static str>,
 }
 
 impl<const NAMED: bool> SerializeStruct for Fields<NAMED> {
-    type Ok = Metadata;
+    type Ok = Meta;
     type Error = ProjectionError;
 
     /// Make the field name part of the stored value so a consumer only needs the declared model.
     fn serialize_field<T: ?Sized + Serialize>(&mut self, key: &'static str, value: &T) -> Result<(), ProjectionError> {
-        self.values.push(MetadataEntry {
-            key: key.to_owned(),
-            value: value.serialize(Project::<NAMED>)?,
-        });
+        self.values.push((key.to_owned(), value.serialize(Project::<NAMED>)?));
         Ok(())
     }
 
     /// Complete the named value and preserve the alternative which selected those fields.
-    fn end(self) -> Result<Metadata, ProjectionError> {
-        let values = Metadata::Map(self.values);
+    fn end(self) -> Result<Meta, ProjectionError> {
+        let values = Meta::Map(self.values);
         Ok(if let Some(variant) = self.variant {
             tagged::<NAMED>(variant, values)
         } else {
@@ -306,7 +300,7 @@ impl<const NAMED: bool> SerializeStruct for Fields<NAMED> {
 }
 
 impl<const NAMED: bool> SerializeStructVariant for Fields<NAMED> {
-    type Ok = Metadata;
+    type Ok = Meta;
     type Error = ProjectionError;
 
     /// Project the alternative's named field under the same field contract as any record.
@@ -315,20 +309,20 @@ impl<const NAMED: bool> SerializeStructVariant for Fields<NAMED> {
     }
 
     /// Complete the tagged named value.
-    fn end(self) -> Result<Metadata, ProjectionError> {
+    fn end(self) -> Result<Meta, ProjectionError> {
         SerializeStruct::end(self)
     }
 }
 
 /// A sequence of key/value pairs preserves nontext map keys and the producer's deterministic traversal.
 pub(super) struct Entries<const NAMED: bool> {
-    values: Vec<Metadata>,
-    named: Vec<MetadataEntry>,
-    key: Option<Metadata>,
+    values: Vec<Meta>,
+    named: Vec<(String, Meta)>,
+    key: Option<Meta>,
 }
 
 impl<const NAMED: bool> SerializeMap for Entries<NAMED> {
-    type Ok = Metadata;
+    type Ok = Meta;
     type Error = ProjectionError;
 
     /// Hold a typed key only until its value is available.
@@ -348,33 +342,32 @@ impl<const NAMED: bool> SerializeMap for Entries<NAMED> {
             .ok_or_else(|| ProjectionError("missing checked map key".into()))?;
         let value = value.serialize(Project::<NAMED>)?;
         if NAMED {
-            let key = named_map_key(key)?;
-            self.named.push(MetadataEntry { key, value });
+            self.named.push((named_map_key(key)?, value));
         } else {
-            self.values.push(Metadata::List(vec![key, value]));
+            self.values.push(Meta::List(vec![key, value]));
         }
         Ok(())
     }
 
     /// Reject a dangling key rather than publishing an incomplete record.
-    fn end(self) -> Result<Metadata, ProjectionError> {
+    fn end(self) -> Result<Meta, ProjectionError> {
         if self.key.is_some() {
             return Err(ProjectionError("unfinished checked map entry".into()));
         }
         Ok(if NAMED {
-            Metadata::Map(self.named)
+            Meta::Map(self.named)
         } else {
-            Metadata::List(self.values)
+            Meta::List(self.values)
         })
     }
 }
 
 /// Admit the scalar keys the named field contract can restore from a metadata map.
-fn named_map_key(value: Metadata) -> Result<String, ProjectionError> {
+fn named_map_key(value: Meta) -> Result<String, ProjectionError> {
     match value {
-        Metadata::Text(value) => Ok(value),
-        Metadata::Integer(value) => Ok(value.to_string()),
-        Metadata::Boolean(value) => Ok(value.to_string()),
+        Meta::Text(value) => Ok(value),
+        Meta::Integer(value) => Ok(value.to_string()),
+        Meta::Boolean(value) => Ok(value.to_string()),
         _ => Err(ProjectionError("expected a scalar library fact key".into())),
     }
 }

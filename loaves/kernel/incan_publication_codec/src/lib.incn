@@ -1,28 +1,84 @@
 """Standard Crumb storage for one checked executable publication record."""
 
 from rust::std::mem import take
-from rust::incan_std_primitives::mapping import MappedFile as NativeMapping
+from rust::incan_std_primitives::mapping import MappedFile as NativeMapping, MappedView as NativeView
 from std.primitives.crumb import Budget
 from std.primitives.crumb.descriptions import Description, DescriptionMode
+from std.primitives.crumb.errors import CrumbError
 from std.primitives.crumb.metadata_read import read_metadata
 from std.primitives.crumb.metadata_values import encode
 from std.primitives.crumb.records import RowRecord
 from std.primitives.crumb.registrations import KindRegistry
 from std.primitives.crumb.row_reader import read_rows
+from std.primitives.crumb.row_values import refusal
 from std.primitives.crumb.row_writer import write_rows
 from std.primitives.crumb.types import AbsentPolicy
 from std.primitives.crumb.values import Value, ValueField
 pub from std.primitives.crumb.values import Metadata, MetadataEntry
-from std.primitives.views import MappedFile
+from std.primitives.views import MappedFile, MappedView
 
 const VALUE_FIELD: bytes = b"value_"
+# The decoding stage that rebuilds a record's value.
+const RESTORING: str = "restore projection"
+
+
+pub model PublicationAllowance:
+    """What one record's encoding or decoding may still spend."""
+
+    pub bytes: int
+    pub elements: int
+    pub depth: int
+
+    pub def budget(self) -> Result[Budget, CrumbError]:
+        """The shared budget that holds exactly this allowance."""
+        return Budget.create(self.bytes, self.elements, self.depth)
+
+
+def left_of(budget: Budget) -> PublicationAllowance:
+    """What the work charged to `budget` left."""
+    bytes_left, elements_left = budget.codec_allowance()
+    return PublicationAllowance(bytes=bytes_left, elements=elements_left, depth=budget.depth_allowance())
+
+
+pub model OpenedPublication:
+    """An admitted record's encoded value, viewed in the record's own bytes, and the allowance left to read it."""
+
+    pub value: NativeView
+    pub allowance: PublicationAllowance
+
+
+pub def publication_allowance() -> PublicationAllowance:
+    """The allowance every executable record is written or read under."""
+    return PublicationAllowance(bytes=1073741824, elements=16777216, depth=512)
 
 
 pub def encode_executable_publication(selector: bytes, path: str, value: Metadata) -> Result[bytes, str]:
     """Store a checked native projection under one authenticated model and the standard Crumb envelope."""
-    mut budget = Budget.create(1073741824, 16777216, 512).map_err((error) => error.message())?
-    registry = KindRegistry.create([], budget).map_err((error) => error.message())?
+    payload, left = encode_value(value, publication_allowance())?
+    return publish_encoded_value(selector, path, payload, left)
+
+
+pub def encode_value(
+    value: Metadata, allowance: PublicationAllowance,
+) -> Result[tuple[bytes, PublicationAllowance], str]:
+    """
+    Encode a value without its envelope, and say what that left of `allowance`. A native projection encodes its values
+    itself; this is the encoding, the charges and the refusals it must match.
+    """
+    mut budget = allowance.budget().map_err((error) => error.message())?
     payload = encode(value, budget).map_err((error) => error.message())?
+    return Ok((payload, left_of(budget)))
+
+
+pub def publish_encoded_value(
+    selector: bytes, path: str, payload: bytes, allowance: PublicationAllowance,
+) -> Result[bytes, str]:
+    """
+    Store one encoded value in its model's single-row envelope. `allowance` is what the encoding left of
+    `publication_allowance`.
+    """
+    mut budget = allowance.budget().map_err((error) => error.message())?
+    registry = KindRegistry.create([], budget).map_err((error) => error.message())?
     row = RowRecord(key=selector, value=Value.Record([
         ValueField(identity=VALUE_FIELD, canonical=true, absent=AbsentPolicy.Required, value=Value.Binary(payload)),
     ]))
@@ -31,33 +87,76 @@ pub def encode_executable_publication(selector: bytes, path: str, value: Metadat
     ).map_err((error) => error.message())
 
 
+pub def refused_publication(rule: str, exhausted: str) -> str:
+    """The refusal of a value the native codec did not encode: the rule it broke, or the resource it exhausted."""
+    if rule == "":
+        return CrumbError.limit(exhausted).message()
+    return CrumbError.invalid_input(rule).message()
+
+
 pub def decode_executable_publication(selector: bytes, path: str, data: bytes) -> Result[Metadata, str]:
     """Admit the selected model from a byte value supplied by an Incan caller."""
     owner = MappedFile.owned(data).map_err((error) => decoding_failure(path, "anchor bytes", error))?
-    return decode_mapped_publication(selector, path, owner)
+    mut budget = decoding_budget(path)?
+    return restored_value(path, open_mapped_publication(selector, path, owner, budget)?, budget)
 
 
-pub def decode_publication_taking(selector: bytes, path: str, mut data: bytes) -> Result[Metadata, str]:
-    """Transfer an owned native buffer to the immutable backing that Crumb uses for selected fields."""
-    owner = NativeMapping.owned(take(data)).map_err((error) => decoding_failure(path, "anchor bytes", error))?
-    return decode_mapped_publication(selector, path, MappedFile(owner))
-
-
-def decode_mapped_publication(selector: bytes, path: str, owner: MappedFile) -> Result[Metadata, str]:
+pub def open_publication_taking(selector: bytes, path: str, mut data: bytes) -> Result[OpenedPublication, str]:
     """
-    Return the native projection under its exact publication model.
+    Admit a record as `decode_executable_publication` does, leaving its value for a native projection to read. The
+    record's buffer moves into the immutable backing that the value's view retains.
+    """
+    owner = NativeMapping.owned(take(data)).map_err((error) => decoding_failure(path, "anchor bytes", error))?
+    mut budget = decoding_budget(path)?
+    value = open_mapped_publication(selector, path, MappedFile(owner), budget)?
+    return Ok(OpenedPublication(value=value.0, allowance=left_of(budget)))
+
+
+pub def read_value(
+    path: str, encoded: bytes, allowance: PublicationAllowance,
+) -> Result[tuple[Metadata, PublicationAllowance], str]:
+    """
+    Read a value encoded without its envelope, and say what that left of `allowance`: the value, the charges and the
+    refusals a native projection must match when it reads what `open_publication_taking` opened.
+    """
+    owner = MappedFile.owned(encoded).map_err((error) => decoding_failure(path, "anchor bytes", error))?
+    mut budget = allowance.budget().map_err((error) => decoding_failure(path, "prepare budget", error.message()))?
+    match owner.view(0, owner.len()):
+        Some(view) =>
+            value = restored_value(path, view, budget)?
+            return Ok((value, left_of(budget)))
+        None => return Err(decoding_failure(path, "open value", "missing complete view"))
+
+
+pub def refused_restoration(path: str, category: str, offset: int) -> str:
+    """The refusal of a stored value the native codec did not read, at its byte offset in the value."""
+    return decoding_failure(path, RESTORING, refusal(category, offset, None, None, "").message())
+
+
+def restored_value(path: str, encoded: MappedView, mut budget: Budget) -> Result[Metadata, str]:
+    """Rebuild a record's value from its encoding."""
+    return read_metadata(encoded, 0, budget).map_err((error) => decoding_failure(path, RESTORING, error.message()))
+
+
+def decoding_budget(path: str) -> Result[Budget, str]:
+    """The budget one record's admission and value share."""
+    prepared = publication_allowance().budget()
+    return prepared.map_err((error) => decoding_failure(path, "prepare budget", error.message()))
+
+
+def open_mapped_publication(
+    selector: bytes, path: str, owner: MappedFile, mut budget: Budget,
+) -> Result[MappedView, str]:
+    """
+    View the encoded value of a record under its exact publication model.
 
     1. Admit the single bounded Crumb row.
-    2. Open and restore only the authenticated projection field.
+    2. Open only the authenticated projection field.
     """
     # 1. Admit the complete envelope under the expected description.
     view = match owner.view(0, owner.len()):
         Some(complete) => complete
         None => return Err(decoding_failure(path, "open envelope", "missing complete view"))
-    mut budget = (
-        Budget.create(1073741824, 16777216, 512)
-        .map_err((error) => decoding_failure(path, "prepare budget", error.message()))?
-    )
     registry = (
         KindRegistry.create([], budget)
         .map_err((error) => decoding_failure(path, "prepare registry", error.message()))?
@@ -69,13 +168,10 @@ def decode_mapped_publication(selector: bytes, path: str, owner: MappedFile) -> 
     if rows.len() != 1 or rows.key(0) != selector:
         return Err(decoding_failure(path, "select row", "unexpected publication record"))
 
-    # 2. Retain the field view while restoring its metadata.
-    value = (
+    # 2. The view retains the record's bytes while its value is restored.
+    return (
         rows.binary_field_view(0, VALUE_FIELD, budget)
-        .map_err((error) => decoding_failure(path, "select projection", error.message()))?
-    )
-    return read_metadata(value, 0, budget).map_err(
-        (error) => decoding_failure(path, "restore projection", error.message()),
+        .map_err((error) => decoding_failure(path, "select projection", error.message()))
     )
 
 

@@ -64,7 +64,7 @@ fn namespace_scopes_round_trip_and_restore_shared_bindings() -> Result<(), Box<d
 }
 
 /// Distinct package identities remain stable even when input bodies are reordered.
-fn identity(name: &str, ordinal: usize) -> CanonicalSymbolId {
+pub(super) fn identity(name: &str, ordinal: usize) -> CanonicalSymbolId {
     CanonicalSymbolId {
         namespace: SymbolNamespace::OrdinaryLexical,
         origin: SymbolOrigin::Package {
@@ -80,7 +80,7 @@ fn identity(name: &str, ordinal: usize) -> CanonicalSymbolId {
 
 /// Build a governed template with a stable identity so codec and body-audit tests retain executable statements.
 /// Tests of compiled contracts explicitly clear this fixture binder.
-fn body(name: &str, ordinal: usize) -> Body {
+pub(super) fn body(name: &str, ordinal: usize) -> Body {
     let identity = identity(name, ordinal);
     Body {
         nominal_instantiation: Vec::new(),
@@ -151,7 +151,7 @@ pub(super) fn module(bodies: Vec<Body>) -> BodyIrModule {
 }
 
 /// Build with an explicit public set, as the finalized manifest supplies at the real producer seam.
-fn publish(
+pub(super) fn publish(
     module: &BodyIrModule,
     public: &BTreeSet<CanonicalSymbolId>,
 ) -> Result<Vec<u8>, ExecutableRepresentationError> {
@@ -159,7 +159,7 @@ fn publish(
 }
 
 /// A canonical call participates in closure even before any branch is executed.
-fn call(target: CanonicalSymbolId) -> Statement {
+pub(super) fn call(target: CanonicalSymbolId) -> Statement {
     Statement {
         span: target.declaration_span,
         kind: StatementKind::Call {

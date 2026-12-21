@@ -5,7 +5,7 @@
 //! every proper prefix when the case asks for them, and positions every refusal as the Incan reader does; encoding
 //! writes the decoded descriptions and records back. Root records and typed cells live in `semantic_row_cells.rs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
@@ -14,7 +14,7 @@ use super::columns::{self, Budget, Cursor, Refused};
 use super::hash::{self, Node, Projection, RowView, Value};
 use super::row_cells::read_root;
 use super::row_cursor::{Place, Positioned, Refusal, Span, at, bounded_count, read_text};
-use crate::crumb::wide_count;
+use crate::crumb::{Encoded, wide_count};
 
 #[path = "semantic_description_references.rs"]
 mod references;
@@ -22,7 +22,7 @@ mod references;
 use references::ReferenceDescriptions;
 
 /// One complete D metadata tree.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Meta {
     /// An explicit null.
     Null,
@@ -1114,7 +1114,11 @@ fn read_node_inner(cursor: &mut Span, budget: &mut Budget) -> Positioned<Meta> {
             flag @ (0 | 1) => Meta::Boolean(flag == 1),
             _ => return Err(at("invalid_description", offset)),
         },
-        2 => Meta::Integer(columns::unzigzag(&cursor.groups(budget)?).ok_or_else(|| at("integer_overflow", offset))?),
+        2 => {
+            let groups = cursor.groups(budget)?;
+            charge_signed(&groups, budget).place(offset)?;
+            Meta::Integer(columns::unzigzag(&groups).ok_or_else(|| at("invalid_cell", offset))?)
+        }
         3 => Meta::Text(read_text(cursor, budget)?),
         4 => {
             let raw = cursor.frame(budget)?;
@@ -1134,6 +1138,31 @@ fn read_node_inner(cursor: &mut Span, budget: &mut Budget) -> Positioned<Meta> {
     })
 }
 
+/// Charge the work of rebuilding one signed value from its base-128 groups, as `framing.decode_native_signed` does: a
+/// multiplication and an addition per group over the magnitude so far, a halving, and an increment for a negative
+/// value. Each copies its magnitude, then works through it byte by byte.
+fn charge_signed(groups: &[u8], budget: &mut Budget) -> Result<(), Refused> {
+    let mut work = |copied: u64, worked: u64| budget.bytes(copied).and_then(|()| budget.steps(worked));
+    let mut bits = 0u64;
+    for &group in groups.iter().rev() {
+        let size = bits.div_ceil(8);
+        work(size + 1, size)?;
+        bits += if bits == 0 { 0 } else { 7 };
+        if group != 0 {
+            let size = bits.div_ceil(8).max(1);
+            work(size + 1, size)?;
+            bits = bits.max(u64::from(8 - group.leading_zeros()));
+        }
+    }
+    let size = bits.div_ceil(8);
+    work(size, size)?;
+    if groups.first().is_some_and(|group| group & 1 == 1) {
+        let size = size.max(1);
+        work(size + 1, size)?;
+    }
+    Ok(())
+}
+
 /// Read a D map whose property-name keys must already be unique and in UTF-8 byte order.
 fn read_map(cursor: &mut Span, budget: &mut Budget) -> Positioned<Meta> {
     let count = bounded_count(cursor, budget)?;
@@ -1141,7 +1170,7 @@ fn read_map(cursor: &mut Span, budget: &mut Budget) -> Positioned<Meta> {
     for _ in 0..count {
         let offset = cursor.absolute();
         let key = read_text(cursor, budget)?;
-        budget.bytes(key.len().saturating_mul(8)).place(offset)?;
+        charge_repeated(key.chars().count(), 8, budget).place(offset)?;
         if entries
             .last()
             .is_some_and(|(previous, _)| key.as_bytes() <= previous.as_bytes())
@@ -1154,23 +1183,67 @@ fn read_map(cursor: &mut Span, budget: &mut Budget) -> Positioned<Meta> {
     Ok(Meta::Map(entries))
 }
 
-/// Encode D: tags, sorted unique property-name map keys and exact framing.
+/// Why D refused to encode a metadata tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetadataRefusal {
+    /// The caller's allowance ran out; `Budget::cause` names the resource.
+    Limit,
+    /// A map key is not a property name.
+    KeyName,
+    /// A map names one key twice.
+    DuplicateKey,
+}
+
+impl MetadataRefusal {
+    /// The rule the tree broke, as `metadata.emit_map` words it; empty for a spent allowance.
+    pub fn rule(self) -> &'static str {
+        match self {
+            Self::Limit => "",
+            Self::KeyName => "metadata map key is not a property name",
+            Self::DuplicateKey => "duplicate metadata key",
+        }
+    }
+}
+
+impl From<Refused> for MetadataRefusal {
+    /// Encoding meets a category only when the allowance refuses a charge.
+    fn from(_: Refused) -> Self {
+        Self::Limit
+    }
+}
+
+impl From<MetadataRefusal> for Refused {
+    /// The row boundary's category for each refusal.
+    fn from(refusal: MetadataRefusal) -> Self {
+        match refusal {
+            MetadataRefusal::Limit => "limit_exceeded",
+            MetadataRefusal::KeyName | MetadataRefusal::DuplicateKey => "invalid_description",
+        }
+    }
+}
+
+/// Encode D under a row boundary, which reports a refusal by its category alone.
 pub fn encode_metadata(value: &Meta, output: &mut Vec<u8>, budget: &mut Budget) -> Result<(), Refused> {
+    write_metadata(value, output, budget).map_err(Refused::from)
+}
+
+/// Encode D: tags, sorted unique property-name map keys and exact framing.
+pub fn write_metadata(value: &Meta, output: &mut Vec<u8>, budget: &mut Budget) -> Result<(), MetadataRefusal> {
     budget.elements(1)?;
     budget.enter()?;
-    let result = encode_metadata_inner(value, output, budget);
+    let result = write_metadata_inner(value, output, budget);
     budget.leave();
     result
 }
 
 /// Encode one D node.
-fn encode_metadata_inner(value: &Meta, output: &mut Vec<u8>, budget: &mut Budget) -> Result<(), Refused> {
+fn write_metadata_inner(value: &Meta, output: &mut Vec<u8>, budget: &mut Budget) -> Result<(), MetadataRefusal> {
     match value {
         Meta::Null => hash_write(output, &[0], budget)?,
         Meta::Boolean(flag) => hash_write(output, &[1, u8::from(*flag)], budget)?,
         Meta::Integer(number) => {
             hash_write(output, &[2], budget)?;
-            hash_zigzag(output, number.unsigned_abs(), *number < 0, budget)?;
+            hash_encoded(output, &crate::crumb::encode_native_signed(*number), budget)?;
         }
         Meta::Text(text) => {
             hash_write(output, &[3], budget)?;
@@ -1188,25 +1261,33 @@ fn encode_metadata_inner(value: &Meta, output: &mut Vec<u8>, budget: &mut Budget
             hash_write(output, &[5], budget)?;
             hash_unsigned(output, items.len(), budget)?;
             for item in items {
-                encode_metadata(item, output, budget)?;
+                write_metadata(item, output, budget)?;
             }
         }
         Meta::Map(entries) => {
-            let mut keyed: Vec<&(String, Meta)> = entries.iter().collect();
-            for (key, _) in entries {
+            let mut seen = HashSet::new();
+            let mut keyed = Vec::with_capacity(entries.len());
+            for (key, item) in entries {
                 budget.elements(1)?;
                 budget.bytes(16)?;
-                budget.bytes(key.len().saturating_mul(12))?;
+                if !property_name(key) {
+                    return Err(MetadataRefusal::KeyName);
+                }
+                let characters = key.chars().count();
+                charge_repeated(characters, 12, budget)?;
+                // A single key cannot repeat.
+                if entries.len() > 1 && !seen.insert(key.as_str()) {
+                    return Err(MetadataRefusal::DuplicateKey);
+                }
+                keyed.push((key.as_bytes(), characters, item));
             }
-            keyed.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
-            if keyed.windows(2).any(|pair| pair[0].0 == pair[1].0) || !keyed.iter().all(|(key, _)| property_name(key)) {
-                return Err("invalid_description");
-            }
+            keyed.sort_unstable_by_key(|(key, ..)| *key);
             hash_write(output, &[6], budget)?;
             hash_unsigned(output, keyed.len(), budget)?;
-            for (key, item) in keyed {
-                hash_text(output, key, budget)?;
-                encode_metadata(item, output, budget)?;
+            for (key, characters, item) in keyed {
+                charge_repeated(characters, 4, budget)?;
+                hash_frame(output, key, budget)?;
+                write_metadata(item, output, budget)?;
             }
         }
     }
@@ -1222,10 +1303,19 @@ fn hash_write(output: &mut Vec<u8>, data: &[u8], budget: &mut Budget) -> Result<
 
 /// Encode a shortest unsigned value, charging its codec work and its output write.
 fn hash_unsigned(output: &mut Vec<u8>, value: usize, budget: &mut Budget) -> Result<(), Refused> {
-    let encoded = crate::crumb::encode_native_unsigned(wide_count(value));
-    budget.elements(encoded.element_charge)?;
+    hash_encoded(output, &crate::crumb::encode_native_unsigned(wide_count(value)), budget)
+}
+
+/// Charge one encoded integer's codec work, then its output write.
+fn hash_encoded(output: &mut Vec<u8>, encoded: &Encoded, budget: &mut Budget) -> Result<(), Refused> {
     budget.bytes(encoded.byte_charge)?;
+    budget.elements(encoded.element_charge)?;
     hash_write(output, &encoded.data, budget)
+}
+
+/// Charge a text's character count `times` over, one charge at a time, so a refusal leaves what the twin's leaves.
+fn charge_repeated(characters: usize, times: usize, budget: &mut Budget) -> Result<(), Refused> {
+    (0..times).try_for_each(|_| budget.bytes(characters))
 }
 
 /// Frame known bytes through the charged metadata output.
@@ -1236,17 +1326,8 @@ fn hash_frame(output: &mut Vec<u8>, data: &[u8], budget: &mut Budget) -> Result<
 
 /// Charge a UTF-8 upper bound before framing one metadata text value or map key.
 fn hash_text(output: &mut Vec<u8>, text: &str, budget: &mut Budget) -> Result<(), Refused> {
-    budget.bytes(text.len().saturating_mul(4))?;
+    charge_repeated(text.chars().count(), 4, budget)?;
     hash_frame(output, text.as_bytes(), budget)
-}
-
-/// Encode one signed metadata integer, charging its codec work and output write.
-fn hash_zigzag(output: &mut Vec<u8>, magnitude: u128, negative: bool, budget: &mut Budget) -> Result<(), Refused> {
-    let mut encoded = Vec::new();
-    hash::zigzag(&mut encoded, magnitude, negative);
-    budget.elements(encoded.len())?;
-    budget.bytes(encoded.len())?;
-    hash_write(output, &encoded, budget)
 }
 
 /// One identifier-shaped property name.
