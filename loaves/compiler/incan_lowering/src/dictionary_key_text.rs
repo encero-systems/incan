@@ -11,6 +11,7 @@ use incan_semantics_core::semantic_digest::semantic_digest;
 
 use crate::decls::has_derive;
 use crate::frame::{Builder, read_place, temporary, text_literal};
+use crate::hashed_lookups::{DICTIONARY_ENTRY, DICTIONARY_ENTRY_COPY, DICTIONARY_ENTRY_MUT};
 use crate::plan_indices::table_position;
 
 /// Identify formatter functions when adopting the compiler-generated helpers from a lifted frame.
@@ -30,11 +31,12 @@ struct DictionaryProbe<'a> {
 impl<'a> DictionaryProbe<'a> {
     /// Select only dictionary operations whose native signature explicitly requires a missing-key formatter.
     fn from_lookup(lookup: &'a ExternalFunction) -> Result<Option<Self>, String> {
-        let slot = match lookup.path.as_str() {
-            "incan_native_runtime::get_dict_with_key_text" | "incan_native_runtime::borrow_mut_dict_with_key_text" => 0,
-            "incan_std_primitives::collections::dict_get_with_key_text" => 1,
-            _ => return Ok(None),
-        };
+        if !matches!(
+            lookup.path.as_str(),
+            DICTIONARY_ENTRY | DICTIONARY_ENTRY_COPY | DICTIONARY_ENTRY_MUT
+        ) {
+            return Ok(None);
+        }
         let Some(PlanType::FunctionPointer(types)) = lookup.parameters.last() else {
             return Err("keyed dictionary operation has no formatter parameter".into());
         };
@@ -43,7 +45,7 @@ impl<'a> DictionaryProbe<'a> {
         };
         let key = lookup
             .type_arguments
-            .get(slot)
+            .get(1)
             .ok_or("keyed dictionary operation has no probe type")?;
         Ok(Some(Self { key, reference }))
     }

@@ -391,7 +391,7 @@ pub(crate) fn dictionary_element_declaration(
     } else if frozen {
         "incan_native_runtime::borrow_frozen_dict"
     } else {
-        "incan_std_primitives::collections::dict_get_with_key_text"
+        crate::hashed_lookups::DICTIONARY_ENTRY
     };
     let mut parameters = vec![receiver, probe.clone()];
     if !frozen {

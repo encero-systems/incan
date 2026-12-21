@@ -326,9 +326,11 @@ fn list_method_signature(
         ListMethodId::Swap => ("swap_list", true, PlanType::Unit, vec![PlanType::Int, PlanType::Int]),
         ListMethodId::Clone => ("clone_list", false, PlanType::List(leaf.clone(), depth), Vec::new()),
         ListMethodId::Count if arity == 1 => ("length_list", false, PlanType::Int, Vec::new()),
-        ListMethodId::Count => ("count_list", false, PlanType::Int, vec![element]),
-        ListMethodId::Index => ("index_list", false, PlanType::Int, vec![element]),
-        ListMethodId::Contains | ListMethodId::Reserve | ListMethodId::ReserveExact => {
+        ListMethodId::Count
+        | ListMethodId::Index
+        | ListMethodId::Contains
+        | ListMethodId::Reserve
+        | ListMethodId::ReserveExact => {
             return Err("unsupported Body IR duplicate typed list dispatch".into());
         }
     })
@@ -444,6 +446,20 @@ pub fn lower_list_method(
     }
     if let Some(receiver) = slice_argument(builder, arguments, 0, span)? {
         return lower_slice_method(builder, method, receiver, arguments, destination, span);
+    }
+    // A search only reads its value, so it borrows the value and reads the list through a slice.
+    if method == ListMethodId::Index || method == ListMethodId::Count && arguments.len() == 2 {
+        let receiver = shared_sequence_receiver(builder, arguments, span)?;
+        let (leaf, depth) = require_list_shape(
+            &place_type(&builder.locals, &receiver),
+            "unsupported Body IR list search on non-list",
+        )?;
+        let reference = list_borrow(builder, receiver, false, span)?;
+        let view = list_slice_view(builder, reference, &[list_element(&leaf, depth)], false, span)?;
+        let (OperandKind::Copy(view) | OperandKind::Move(view)) = view.kind else {
+            return Err("invalid Body IR list search view".into());
+        };
+        return lower_slice_method(builder, method, view, arguments, destination, span);
     }
     let receiver_type = argument_type(builder, arguments, 0, span)?;
     let description = format!(
