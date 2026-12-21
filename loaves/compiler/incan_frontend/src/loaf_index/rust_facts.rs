@@ -13,7 +13,7 @@ use incan_lang::interop::metadata::{
 use incan_lang::interop::{RustItemKind, RustItemMetadata, rust_thread_safety_key};
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -62,6 +62,8 @@ pub(super) struct ResolvedRustFact {
 pub(super) struct ResolvedRustItems {
     /// Direct lookups use the unit's provider order and project names for its native bindings.
     pub(super) projected: HashMap<String, ResolvedRustFact>,
+    /// The paths a direct lookup found in no provider. A provider added later releases them with every other answer.
+    absent: HashSet<String>,
     /// Implementation rows shared by the direct metadata projections of this unit.
     implementations: CheckedImplementations,
     /// An explicit re-export keeps its producer's spelling. The selected Loaf key and path jointly name the item.
@@ -516,6 +518,9 @@ impl LoafIndex {
         if let Some(resolved) = items.projected.get(path) {
             return Some(project(resolved));
         }
+        if items.absent.contains(path) {
+            return None;
+        }
         let lookup = self.resolve_rust_fact(
             path,
             |item| NativeLookup::from(item.clone()),
@@ -531,7 +536,14 @@ impl LoafIndex {
                 };
                 cache.get_with_type_projection(path, &select, view)
             },
-        )?;
+        );
+        // An absence after a refused trial read is not shared, as an answer isn't.
+        let Some(lookup) = lookup else {
+            if !self.demands.trial_refused() {
+                items.absent.insert(path.to_owned());
+            }
+            return None;
+        };
         let resolved = ResolvedRustFact {
             item: Arc::new(lookup.item),
             declaration: lookup.declaration.map(Arc::new),
