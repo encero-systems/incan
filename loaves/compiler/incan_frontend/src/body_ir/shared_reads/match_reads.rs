@@ -5,8 +5,8 @@ use std::sync::Arc;
 use super::call_proofs::{Checks, Proof};
 use super::read_rules::readonly_proof;
 use super::{
-    Candidate, CollectionTypeId, FieldTypes, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures, bir,
-    borrowed, retain_shared_temporaries, scalar_projection, uses, walk, walk_mut,
+    Candidate, FieldTypes, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures, bir, borrowed,
+    retain_shared_temporaries, scalar_projection, uses, walk, walk_mut,
 };
 use crate::body_ir::SemanticSourceTargetKind;
 use crate::body_ir::match_::visit_pattern_bindings;
@@ -252,7 +252,7 @@ fn lendable_arm_bindings(
                             && matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
                     }))
                 } else {
-                    lendable_payload(&local.ty, identities)
+                    lendable_value(&local.ty, identities)
                 }
             })
         {
@@ -262,25 +262,22 @@ fn lendable_arm_bindings(
     bindings
 }
 
-/// Text, a list, or a model or enum: a payload lowering lends in place. A native item keeps its checked payload
-/// transfer.
-fn lendable_payload(ty: &IncanType, identities: &bir::SharedIdentities) -> bool {
-    lendable_value(ty, identities) || ty.collection_arguments(CollectionTypeId::List).is_some()
-}
-
-/// Text, or a model or enum of this project or a library, selected by its retained identity rather than its spelling:
-/// a value lowering lends as a shared reference to it. A plain type parameter can be lent too, and each instance lends
-/// it where its argument is such a value (RFC 164).
+/// Whether lowering lends a loop item or a match payload of this type in place: text, bytes, a collection, a tuple, an
+/// Option or Result, or a model or enum of this project or a library, plain or instantiated. A nominal is selected by
+/// its retained identity rather than its spelling, so a native item keeps its checked transfer. A plain type parameter
+/// can be lent too, and each instance lends it where its argument is such a value (RFC 164).
 pub(super) fn lendable_value(ty: &IncanType, identities: &bir::SharedIdentities) -> bool {
     match ty {
-        IncanType::Primitive(IncanPrimitiveType::Str) | IncanType::TypeVar(_) => true,
-        IncanType::Named(name) => identities.get(name).is_some_and(|identity| {
-            matches!(
-                identity.kind,
-                SemanticSourceTargetKind::Model | SemanticSourceTargetKind::Enum
-            ) && matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
-        }),
-        _ => false,
+        IncanType::TypeVar(_) => true,
+        IncanType::Named(name) | IncanType::Generic { base: name, .. } if ty.collection().is_none() => {
+            identities.get(name).is_some_and(|identity| {
+                matches!(
+                    identity.kind,
+                    SemanticSourceTargetKind::Model | SemanticSourceTargetKind::Enum
+                ) && matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
+            })
+        }
+        _ => ty.lends_as_type_argument(),
     }
 }
 

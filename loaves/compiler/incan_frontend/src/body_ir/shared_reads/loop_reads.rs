@@ -8,11 +8,11 @@ use super::{
 };
 
 /// Bind a plain `for` item by reference to its element when the loop only reads it (#1605), instead of copying each
-/// element out of the list. The loop polls a builtin iterator that lends a list, its item has a checked shared nominal
-/// or text carrier or is a plain type parameter, and its body only reads both the item and the list's root local, so
-/// every element stays in place while its reference lives. The item's local becomes an inferred loan, which lowering
-/// binds through the list's checked element loan; for a type parameter item, each instance decides that by its argument
-/// (RFC 164). This runs on final signatures, so no callable's input changes.
+/// element out of the list. The loop polls a builtin iterator that lends a list, lowering can lend its item in place
+/// ([`lendable_value`]), and its body only reads both the item and the list's root local, so every element stays in
+/// place while its reference lives. The item's local becomes an inferred loan, which lowering binds through the list's
+/// checked element loan; for a type parameter item, each instance decides that by its argument (RFC 164). This runs on
+/// final signatures, so no callable's input changes.
 pub(super) fn retain_borrowed_loop_items(
     body: &mut bir::Body,
     signatures: &Signatures,
@@ -228,21 +228,12 @@ fn lent_list_iterators(body: &bir::Body, field_types: &FieldTypes) -> HashMap<bi
             && locals
                 .get(iterator.index())
                 .is_some_and(|local| local.origin == bir::LocalOrigin::Temporary)
-            && let Some(element) = place_type(&read.place, locals, field_types).and_then(|ty| {
-                // A whole explicit &list keeps its reference here. A field is already resolved on its owner
-                // by place_type, using its canonical field identity and checked instantiated layout.
-                let owner = match &ty {
-                    IncanType::Ref(inner) => inner.as_ref(),
-                    other => other,
-                };
-                let [element] = owner.collection_arguments(CollectionTypeId::List)? else {
-                    return None;
-                };
-                (!matches!(ty, IncanType::Ref(_)) || registered_item(element, body, field_types))
-                    .then(|| element.clone())
-            })
+            && let Some(ty) = place_type(&read.place, locals, field_types)
+            // A list reached through a reference keeps its elements in place as an owned one does.
+            && let owner = if let IncanType::Ref(inner) = &ty { inner.as_ref() } else { &ty }
+            && let Some([element]) = owner.collection_arguments(CollectionTypeId::List)
         {
-            iterators.insert(iterator, (root, element));
+            iterators.insert(iterator, (root, element.clone()));
         }
     });
     iterators

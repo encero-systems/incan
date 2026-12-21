@@ -278,6 +278,58 @@ const GENERIC_ELEMENT_COMPARISON: &str = concat!(
     "    return 0\n",
 );
 
+/// A generic model visits its items and payloads at every compound element type, handing each to a reader that names
+/// its own type parameter differently. A generic function loops over lists of lists and of generic models, and a plain
+/// one over rows and tables.
+const COMPOUND_READS: &str = concat!(
+    "model Bin[T]:\n",
+    "    pub items: T\n",
+    "    pub rank: int\n\n",
+    "def read[E](value: E) -> int:\n",
+    "    return 1\n\n",
+    "model Stock[K with Clone]:\n",
+    "    pub items: list[K]\n",
+    "    pub slots: list[Option[K]]\n\n",
+    "    def visit(self) -> int:\n",
+    "        mut found = 0\n",
+    "        for item in self.items:\n",
+    "            found += read(item)\n",
+    "        for index in range(len(self.slots)):\n",
+    "            match self.slots[index]:\n",
+    "                Some(stored) => found += read(stored)\n",
+    "                None => pass\n",
+    "        return found\n\n",
+    "def nested[T](rows: list[list[T]], bins: list[Bin[T]]) -> int:\n",
+    "    mut found = 0\n",
+    "    for row in rows:\n",
+    "        for cell in row:\n",
+    "            found += read(cell)\n",
+    "    for bin in bins:\n",
+    "        found += bin.rank + read(bin.items)\n",
+    "    return found\n\n",
+    "def plain(rows: list[list[int]], tables: list[dict[str, int]], slot: Option[list[int]]) -> int:\n",
+    "    mut found = 0\n",
+    "    for row in rows:\n",
+    "        found += len(row)\n",
+    "    for table in tables:\n",
+    "        found += len(table)\n",
+    "    match slot:\n",
+    "        Some(stored) => found += len(stored)\n",
+    "        None => pass\n",
+    "    return found\n\n",
+    "def main() -> int:\n",
+    "    assert plain([[1], [2, 3]], [{\"a\": 1}], Some([4, 5])) == 6\n",
+    "    assert Stock[list[int]](items=[[1], [2]], slots=[Some([3]), None]).visit() == 3\n",
+    "    assert Stock[dict[str, int]](items=[{\"a\": 1}, {\"b\": 2}], slots=[Some({\"c\": 3}), None]).visit() == 3\n",
+    "    assert Stock[set[int]](items=[{1}, {2}], slots=[Some({3}), None]).visit() == 3\n",
+    "    assert Stock[tuple[int, str]](items=[(1, \"a\"), (2, \"b\")], slots=[Some((3, \"c\")), None]).visit() == 3\n",
+    "    bins = [Bin(items=1, rank=1), Bin(items=2, rank=2)]\n",
+    "    assert Stock[Bin[int]](items=bins, slots=[Some(Bin(items=3, rank=3)), None]).visit() == 3\n",
+    "    assert nested([[\"a\"], [\"b\", \"c\"]], [Bin(items=\"d\", rank=2)]) == 6\n",
+    "    assert nested([[[1]], [[2], [3]]], [Bin(items=[4], rank=2)]) == 6\n",
+    "    return 0\n",
+);
+
 /// A generic lookup closed with integer keys compares a field of a lent list's elements with the key.
 const GENERIC_ENTRY_COMPARISON: &str = concat!(
     "model Entry[K with (Clone, Eq), V with Clone]:\n",
@@ -416,34 +468,58 @@ fn checked_c_spans_declare_their_buffer_operations() -> Result<(), Box<dyn std::
     verify_checked_program(C_SPANS, "c-spans")
 }
 
-/// A generic comparison of a lent list's element reaches the element through the declared roster. No instance of the
-/// generic method that loops over its items and matches its payloads holds a model or text element by value, so it
-/// copies none of them.
+/// A generic comparison of a lent list's element reaches the element through the declared roster, and no instance of
+/// the generic method that loops over its items and matches its payloads copies one.
 #[test]
 fn checked_generic_elements_compare_with_their_key() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(GENERIC_ELEMENT_COMPARISON, "generic-element-comparison")?;
+    instances_hold_no_element(GENERIC_ELEMENT_COMPARISON, "    def count(", 3)
+}
+
+/// A frame copies no list, dict, set, tuple or generic model it only reads as a loop item or a match payload, whether
+/// it is an instance of a generic callable or a plain function.
+#[test]
+fn checked_frames_lend_the_compound_elements_they_read() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(COMPOUND_READS, "generic-compound-reads")?;
+    instances_hold_no_element(COMPOUND_READS, "    def visit(", 5)?;
+    instances_hold_no_element(COMPOUND_READS, "def nested[", 2)?;
+    instances_hold_no_element(COMPOUND_READS, "def plain(", 1)
+}
+
+/// Lower every instance of the callable that `heading` starts and require that none holds a lendable element by value:
+/// text, a collection, a tuple, a model or an enum.
+fn instances_hold_no_element(source: &str, heading: &str, instances: usize) -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
-    let plan = super::eager_fixture_plan(directory.path(), GENERIC_ELEMENT_COMPARISON, "program", &[])?;
-    let above = GENERIC_ELEMENT_COMPARISON
+    let plan = super::eager_fixture_plan(directory.path(), source, "program", &[])?;
+    let above = source
         .lines()
-        .position(|line| line.starts_with("    def count("))
-        .ok_or("missing generic count method")?;
+        .position(|line| line.starts_with(heading))
+        .ok_or("missing generic callable")?;
     let line = i64::try_from(above + 1)?;
-    let counts = plan
+    let functions = plan
         .functions
         .iter()
         .filter(|function| function.span.line == line)
         .collect::<Vec<_>>();
-    assert_eq!(counts.len(), 3, "one count instance per element type");
-    for function in counts {
-        assert!(
-            !function
-                .locals
-                .iter()
-                .any(|local| matches!(local.ty, PlanType::Model(..) | PlanType::String)),
-            "{} holds an element by value",
-            function.name
-        );
+    assert_eq!(functions.len(), instances, "one instance per element type of {heading}");
+    for function in functions {
+        for (slot, local) in function.locals.iter().enumerate() {
+            assert!(
+                !matches!(
+                    local.ty,
+                    PlanType::Model(..)
+                        | PlanType::Enum(..)
+                        | PlanType::String
+                        | PlanType::List(..)
+                        | PlanType::Dict(..)
+                        | PlanType::Set(_)
+                        | PlanType::Tuple(_)
+                ),
+                "{} holds an element by value at slot {slot}: {:?}",
+                function.name,
+                local.ty
+            );
+        }
     }
     Ok(())
 }

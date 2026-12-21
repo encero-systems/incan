@@ -664,10 +664,10 @@ fn verify_projected_collection_reads(
             .ok_or_else(|| format!("fixture did not materialize {path} at its indexed Clone"))?;
         assert!(tables.externals.contains(expected));
     }
-    let active_payload = placed
+    let payload_copies = placed
         .externals
         .iter()
-        .find(|external| {
+        .filter(|external| {
             external.path == "incan_native_runtime::clone_dict"
                 && external.type_arguments
                     == [
@@ -675,7 +675,17 @@ fn verify_projected_collection_reads(
                         incan_mir_plan_native::PlanType::String,
                     ]
         })
-        .ok_or("fixture did not copy the matched Result dictionary")?;
+        .collect::<Vec<_>>();
+    // A stored payload is copied out of a Result that is read again; one that is only read is lent.
+    let [active_payload] = payload_copies.as_slice() else {
+        return Err(format!("fixture copied {} matched Result dictionaries", payload_copies.len()).into());
+    };
+    // The copy is declared at its match, on the line above the arm.
+    let match_line = COLLECTION_SOURCE
+        .lines()
+        .position(|line| line.contains("Ok(stored) => kept = stored"))
+        .ok_or("missing stored payload fixture")?;
+    assert_eq!(active_payload.span.line, i64::try_from(match_line)?);
     assert!(tables.externals.contains(active_payload));
     for (source, element) in [
         ("return Ok(flags)", incan_mir_plan_native::PlanType::Bool),

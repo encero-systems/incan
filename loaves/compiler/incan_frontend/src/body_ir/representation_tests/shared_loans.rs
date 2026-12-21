@@ -935,6 +935,36 @@ def handed_over[T](value: T) -> int:
 
 def named(name: str, count: int) -> int:
     return read(name) + read(count)
+
+model Pair[T]:
+    left: T
+    rank: int
+
+def rows[T](table: list[list[T]], pairs: list[Pair[T]], view: Borrowed[list[T]]) -> int:
+    mut count = 0
+    for row in table:
+        for cell in row:
+            count += read(cell)
+    for pair in pairs:
+        count += pair.rank
+    for seen in view:
+        count += read(seen)
+    return count
+
+def closed_rows(table: list[list[int]], entries: list[dict[str, int]], pairs: list[tuple[int, str]]) -> int:
+    mut count = 0
+    for row in table:
+        count += len(row)
+    for entry in entries:
+        count += entry["a"]
+    for pair in pairs:
+        count += pair.0
+    return count
+
+def closed_payload(slot: Option[dict[str, int]]) -> int:
+    match slot:
+        Some(stored) => return len(stored)
+        None => return 0
 "#;
 
 /// A plain input of a generic function or a generic model's method is lent when its body only reads it: compared,
@@ -991,5 +1021,47 @@ fn a_generic_frame_lends_the_plain_inputs_it_only_reads() -> Result<(), Box<dyn 
     assert_eq!(binding("widened", "given")?, (parameter, false));
     assert_eq!(access("handed_over")?, vec![shared]);
     assert_eq!(access("named")?, vec![shared, inferred]);
+    Ok(())
+}
+
+/// A loop item or a match payload that is a collection, a tuple or an instantiated generic model is lent where the body
+/// only reads it, in a generic frame and a closed one, and so is an item of a list reached through a written loan.
+#[test]
+fn a_frame_lends_the_compound_items_it_only_reads() -> Result<(), Box<dyn std::error::Error>> {
+    let (_, _, mut module) = super::seed::checked_callable_seed(GENERIC_READS_SOURCE)?;
+    super::shared_reads::retain_modules(
+        std::slice::from_mut(&mut module),
+        crate::body_ir::ContextModules::default(),
+    );
+    for (body, name) in [
+        ("rows", "row"),
+        ("rows", "pair"),
+        ("closed_rows", "row"),
+        ("closed_rows", "entry"),
+        ("closed_rows", "pair"),
+        ("closed_payload", "stored"),
+    ] {
+        let local = named_body(&module, body, "missing compound reader")?
+            .locals
+            .iter()
+            .find(|local| local.name.as_deref() == Some(name))
+            .ok_or("missing compound binding")?;
+        assert!(
+            local.inferred_loan && matches!(local.ty, super::IncanType::Ref(_)),
+            "{body}.{name}: {}",
+            local.ty
+        );
+    }
+    for name in ["cell", "seen"] {
+        let local = named_body(&module, "rows", "missing generic rows")?
+            .locals
+            .iter()
+            .find(|local| local.name.as_deref() == Some(name))
+            .ok_or("missing generic cell")?;
+        assert!(
+            local.inferred_loan && matches!(local.ty, super::IncanType::TypeVar(_)),
+            "{name}"
+        );
+    }
     Ok(())
 }
