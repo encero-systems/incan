@@ -18,11 +18,11 @@ This route is for TypeScript and JavaScript developers evaluating Incan for comm
 
 ## Build a service or typed data tool
 
-The [typed API](../language/tutorials/build_your_first_api.md) and [typed data processor](../language/tutorials/typed_data_processor.md) are executable 0.5 routes into web and serde authoring. They retain familiar module and model shapes while making errors, builds, and the native runtime explicit.
+The [typed API](../language/tutorials/build_your_first_api.md) and [typed data processor](../language/tutorials/typed_data_processor.md) are runnable introductions into web and serde authoring. They retain familiar module and model shapes while making errors, builds, and the native runtime explicit.
 
 ## Install once
 
-Follow [Getting Started](../tooling/tutorials/getting_started.md) for the current installer choices and canonical first-project commands. If you already use Node tooling, the npm option installs command shims plus a host-specific release package; it does not make Incan a JavaScript runtime or TypeScript transpiler.
+Follow [Getting Started](../tooling/tutorials/getting_started.md) to install the development toolchain and build your first project.
 
 ## What transfers
 
@@ -34,7 +34,7 @@ Follow [Getting Started](../tooling/tutorials/getting_started.md) for the curren
 
 - Types participate in source checking and native compilation rather than being erased before execution.
 - `Result`, `Option`, and `?` make ordinary failure paths explicit instead of relying on exceptions or rejected promises.
-- Manifests, lockfiles, build reports, and generated-code inspection are compiler-owned project surfaces.
+- Manifests, lockfiles, build reports, and codegraph and unit inspection are compiler-owned project surfaces.
 - The deployment artifact is native rather than a JavaScript bundle plus runtime.
 
 ## What not to expect

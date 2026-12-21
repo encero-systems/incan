@@ -1,4 +1,4 @@
-# Projects in dev.8
+# Projects and Loaves
 
 An Incan project combines authored source and a `loaf.toml` identity. Oven discovers the source's project, resolves active local dependencies and features, and describes one compilation unit. The compiler receives that description rather than independently interpreting the project manifest.
 

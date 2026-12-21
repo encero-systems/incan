@@ -107,7 +107,7 @@ incan inspect codegraph . --format jsonl > codegraph.jsonl
 jq 'select(.record == "registry")' codegraph.jsonl
 ```
 
-Read each record's registry and subject identities. Dev.8 does not expose a separate registry-selector command.
+Read each record's registry and subject identities. Use `incan inspect registry IDENTITY --project .` to select a registry by identity.
 
 Dependency inspection reads the checked registry projection embedded in the dependency's `.incnlib`; it does not load dependency source or run dependency initialization. Only public registries and public entries are visible to consumers. Local source inspection may include private registries owned by the selected package.
 

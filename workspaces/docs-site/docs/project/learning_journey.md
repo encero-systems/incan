@@ -43,7 +43,7 @@ This implementation walkthrough tests the published navigation as each audience 
 | Technical evaluator | What Incan is for | 1 | Representative executable project or an explicitly labeled packaging preview | 2 | Pass |
 | Contributor | Contributor documentation | Outside minimum onboarding | Contributor Book | Outside minimum onboarding | Intentionally separate |
 
-The walkthrough found no dead route or extra taxonomy decision before a recommended executable project. Web, typed-serde, async, library, and scoped crate-interoperability work is executable in the completed 0.5 envelope; hosted-delivery packaging remains explicitly labeled as a preview. The walkthrough did not test comprehension, terminology, or confidence with external readers; record those observations before adding further tutorial categories.
+The 0.5 walkthrough found no dead route or extra taxonomy decision before a recommended executable project. At that release, the local web, typed-serde, async, library, and scoped crate-interoperability projects were executable, and hosted delivery was labeled as a preview. The walkthrough did not test comprehension, terminology, or confidence with external readers.
 
 ## Manual test
 
@@ -69,7 +69,7 @@ Record the chosen route, clicks, wrong turns, unclear terms, and missing prerequ
 - single-source installer and first-project snippets;
 - metadata, completion, and next-step contracts on project tutorials;
 - executable-versus-preview status on every project tutorial and Learn card;
-- the prepared 0.5 release-envelope command in the development-toolchain source of truth;
+- the installed development-toolchain commands in the checkout-source verification snippet;
 - the Learn navigation label and this QA contract.
 
 The automated check protects structure. It cannot replace observation of real readers.

@@ -1,6 +1,6 @@
 # Build an asynchronous worker pipeline
 
-This tutorial runs several independent jobs, preserves their typed results, and places an explicit deadline around slow work. It requires the compiled dev.8 async standard package.
+This tutorial runs several independent jobs, preserves their typed results, and places an explicit deadline around slow work. It requires the compiled async standard package from the installed toolchain.
 
 <aside class="inc-tutorial-meta" aria-label="Tutorial details">
   <dl>

@@ -12,7 +12,7 @@ This route is for automation and data-tool builders who want typed boundaries, r
 <div class="inc-route-grid">
   <a class="inc-route-card" href="../tooling/tutorials/pipeline_mini_project/"><span class="inc-eyebrow">First project</span><strong>Build a staged workflow</strong><span>Compose an executable project with explicit inputs, steps, failures, outputs, and tests.</span></a>
   <a class="inc-route-card" href="../tooling/tutorials/diagnose_failed_build/"><span class="inc-eyebrow">Operate</span><strong>Diagnose a failed build</strong><span>Capture structured diagnostics, explain a stable code, repair the source, and inspect the backend.</span></a>
-  <a class="inc-route-card" href="../tooling/tutorials/project_to_ci_artifact/"><span class="inc-eyebrow">Preview · Delivery</span><strong>Prepare a CI artifact lane</strong><span>Use the verified local gate while hosted 0.5 toolchain installation remains a packaging preview.</span></a>
+  <a class="inc-route-card" href="../tooling/tutorials/project_to_ci_artifact/"><span class="inc-eyebrow">Preview · Delivery</span><strong>Prepare a CI artifact lane</strong><span>Run the project checks and retain a native executable on a prepared runner.</span></a>
   <a class="inc-route-card" href="../tooling/how-to/ci_and_automation/"><span class="inc-eyebrow">Operate</span><strong>Use the CI contracts</strong><span>Apply formatting, testing, locked/offline, exit-code, and report surfaces in automation.</span></a>
 </div>
 

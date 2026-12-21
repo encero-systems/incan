@@ -185,6 +185,7 @@ nav:
           - Glossary: language/reference/glossary.md
           - File I/O reference (Path/File APIs): language/reference/file_io.md
           - Imports and modules: language/reference/imports_and_modules.md
+          - Constants: language/reference/const_declarations.md
           - Static storage: language/reference/static_storage.md
           - Frozen collections: language/reference/frozen_collections.md
           - Numeric semantics: language/reference/numeric_semantics.md
@@ -228,6 +229,10 @@ nav:
               - std.traits.*: language/reference/stdlib/traits.md
               - std.testing: language/reference/stdlib/testing.md
               - std.math: language/reference/stdlib/math.md
+              - std.web: language/reference/stdlib/web.md
+              - std.serde: language/reference/stdlib/serde.md
+              - std.mcp: language/reference/stdlib/mcp.md
+              - std.data: language/reference/stdlib/data.md
           - Stdlib traits:
               - Overview: language/reference/stdlib_traits/index.md
               - Collection protocols: language/reference/stdlib_traits/collection_protocols.md

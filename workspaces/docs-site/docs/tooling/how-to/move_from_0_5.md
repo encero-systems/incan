@@ -429,3 +429,7 @@ Project commands that 0.6 runs through Oven take the `oven` name, and the releas
 | `incan build src/main.incn --release` | `incan build src/main.incn --profile release` | ``incan build: unknown option `--release`: select the release profile with `--profile release` `` |
 
 `incan run`, `check` and `build` without a path select the Loaf at or above the current directory. `incan test` without a path tests the current directory. See the [CLI reference](../reference/cli_reference.md).
+
+## Migrate workspace and tooling settings
+
+The `oven workspace inspect` report replaces the 0.5.1 semantic member graphs with the workspace's current dependency and lock summary. Move the C interop schema from `[oven.interop].schema` to `[interop.c].schema`. The interop stage command reads the artifact selection from `oven.lock`. A build prepares the C dependencies that interop bake prepared in 0.5.1.
