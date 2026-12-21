@@ -574,7 +574,10 @@ fn projected_bounds(
 
 /// Retain candidate impl templates once per nominal owner. Predicates remain explicit: a blanket impl is never
 /// unconditional trait evidence, and rustc verifies the selected closed trait reference before native emission.
-/// Primitive filtering considers the same owned and borrowed receivers used to collect candidates.
+///
+/// rustc's candidates for a borrowed receiver are every impl on any reference, so each is kept only when it can apply
+/// to the owner or a borrow of it, with the owner's own parameters left open. An impl for `&Owner`, a blanket impl
+/// over `&T` or `T` whose conditions may hold, and an impl for one instantiation of a generic owner stay.
 pub(super) fn trait_impls<'tcx>(
     tcx: TyCtxt<'tcx>,
     owner: Ty<'tcx>,
@@ -598,19 +601,19 @@ pub(super) fn trait_impls<'tcx>(
     }
     let mut implementations = implementations.into_iter().collect::<Vec<_>>();
     sort_trait_implementations(tcx, &mut implementations);
+    // The structural comparison rejects most impls on other references before any inference context is built.
+    let shapes = ty::fast_reject::DeepRejectCtxt::relate_infer_infer(tcx);
     implementations
         .into_iter()
         .filter_map(|implementation| {
             if tcx.impl_polarity(implementation) != ty::ImplPolarity::Positive {
                 return None;
             }
-            if matches!(
-                owner.kind(),
-                ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Str | ty::Slice(_)
-            ) && !receivers
-                .into_iter()
-                .any(|receiver| concrete_impl_may_apply(tcx, implementation, receiver))
-            {
+            let self_type = tcx.type_of(implementation).instantiate_identity().skip_normalization();
+            let applies = receivers.into_iter().any(|receiver| {
+                shapes.types_may_unify(receiver, self_type) && concrete_impl_may_apply(tcx, implementation, receiver)
+            });
+            if !applies {
                 return None;
             }
             trait_impl_template(tcx, implementation, named)
@@ -902,15 +905,37 @@ pub(super) fn sort_trait_implementations(tcx: TyCtxt<'_>, implementations: &mut 
         .sort_by_cached_key(|implementation| (tcx.def_path_str(*implementation), tcx.def_path_hash(*implementation)));
 }
 
-/// Eliminate impossible blanket candidates for scalar and unsized primitives. A slice element remains unconstrained
-/// during extraction, so applicable conditional templates survive for the checker to instantiate and rustc to verify.
-/// A reference retains its Sized carrier while its slice element remains an inference variable.
+/// Whether `implementation` can apply to `owner` for some instantiation of the owner's own parameters. A slice element
+/// remains unconstrained during extraction, so applicable conditional templates survive for the checker to instantiate
+/// and rustc to verify. A reference retains its Sized carrier while its slice element remains an inference variable.
 pub(super) fn concrete_impl_may_apply<'tcx>(tcx: TyCtxt<'tcx>, implementation: DefId, owner: Ty<'tcx>) -> bool {
     use rustc_infer::infer::TyCtxtInferExt;
     use rustc_trait_selection::traits::{ObligationCtxt, query::evaluate_obligation::InferCtxtExt};
     let (infcx, param_env) = tcx
         .infer_ctxt()
         .build_with_typing_env(ty::TypingEnv::fully_monomorphized());
+    // The owner's parameters can be any type, constant or lifetime, so each becomes one inference variable.
+    let mut types = HashMap::new();
+    let mut constants = HashMap::new();
+    let owner = owner.fold_with(&mut ty::BottomUpFolder {
+        tcx,
+        ty_op: |value: Ty<'tcx>| match value.kind() {
+            ty::Param(parameter) => *types
+                .entry(parameter.index)
+                .or_insert_with(|| infcx.next_ty_var(rustc_span::DUMMY_SP)),
+            _ => value,
+        },
+        lt_op: |region: ty::Region<'tcx>| match region.kind() {
+            ty::ReEarlyParam(_) => tcx.lifetimes.re_erased,
+            _ => region,
+        },
+        ct_op: |value: ty::Const<'tcx>| match value.kind() {
+            ty::ConstKind::Param(parameter) => *constants
+                .entry(parameter.index)
+                .or_insert_with(|| infcx.next_const_var(rustc_span::DUMMY_SP)),
+            _ => value,
+        },
+    });
     // A slice template's element is not constrained yet. Retain impls that can apply to some element while still
     // rejecting impossible Sized blanket implementations on the unsized slice itself.
     let owner = match owner.kind() {
@@ -933,13 +958,18 @@ pub(super) fn concrete_impl_may_apply<'tcx>(tcx: TyCtxt<'tcx>, implementation: D
     if ocx.eq(&cause, param_env, reference.self_ty(), owner).is_err() {
         return false;
     }
+    // A condition whose evaluation overflows, as recursive type-level numbers can, may still hold. It is kept for the
+    // checker, and no overflow error is reported for a crate that rustc itself accepted.
     tcx.predicates_of(implementation)
         .instantiate(tcx, arguments)
         .into_iter()
         .all(|(clause, _)| {
             let obligation =
                 rustc_infer::traits::Obligation::new(tcx, cause.clone(), param_env, clause.skip_normalization());
-            infcx.predicate_may_hold(&obligation)
+            infcx
+                .evaluate_obligation(&obligation)
+                .ok()
+                .is_none_or(|result| result.may_apply())
         })
 }
 

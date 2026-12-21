@@ -21,13 +21,13 @@ use sha2::{Digest, Sha256};
 
 use super::{RustFactsRequest, RustFactsScope, extract};
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const PATH: &str = "provider_native::native_len";
 const OWN: &str = "#[inline(never)] pub fn native_len(input: &str) -> i64 { input.len() as i64 }";
 const REEXPORT: &str = "pub use other_native::native_len;";
 
 /// Compile the fixture against the same pinned compiler and sysroot that will read its metadata.
-fn compile(
+pub(super) fn compile(
     sysroot: &Path,
     directory: &Path,
     name: &str,

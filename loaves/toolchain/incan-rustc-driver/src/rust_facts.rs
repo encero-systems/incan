@@ -30,6 +30,8 @@ mod crate_discovery;
 mod declaration_tests;
 mod declarations;
 mod headers;
+#[cfg(test)]
+mod implementation_tests;
 mod item_descriptions;
 mod public_paths;
 mod thread_safety;
