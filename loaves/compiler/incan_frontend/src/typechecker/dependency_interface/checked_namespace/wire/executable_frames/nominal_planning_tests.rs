@@ -468,8 +468,11 @@ fn check_native_operands(frame: &mut NominalFrameFacts) -> Result<(), String> {
     frame.demands.native_calls[0].result = Some(frame.local_count);
     let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert_eq!(
-        decode_nominal_frames(&encoded).err().as_deref(),
-        Some("namespace demand names a local outside its authored frame")
+        decode_nominal_frames(&encoded).err(),
+        Some(format!(
+            "namespace demand names a local outside its authored frame: native call in `{}`",
+            frame.owner
+        ))
     );
     frame.demands.native_calls[0].result = Some(1);
     frame.demands.native_calls.push(super::NativeCallFacts {
@@ -557,8 +560,11 @@ fn check_collection_and_clone_fields(frame: &mut NominalFrameFacts) -> Result<()
     frame.demands.collection_calls[0].local = frame.local_count;
     let encoded = encode_nominal_frames(std::slice::from_ref(frame))?;
     assert_eq!(
-        decode_nominal_frames(&encoded).err().as_deref(),
-        Some("namespace demand names a local outside its authored frame")
+        decode_nominal_frames(&encoded).err(),
+        Some(format!(
+            "namespace demand names a local outside its authored frame: collection call in `{}`",
+            frame.owner
+        ))
     );
     frame.demands.collection_calls[0].local = 1;
     frame.demands.clone_calls.push(super::CloneCallFacts {
