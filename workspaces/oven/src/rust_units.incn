@@ -266,7 +266,7 @@ def settle_rust_dependencies(
     callers: CallerPlan,
 ) -> Result[Dict[str, bool], str]:
     """Settle the admitted graph and return completed units' reuse status in graph order."""
-    mut schedule = RustUnitSchedule.start(dependencies)?
+    mut schedule = RustUnitSchedule.start(dependencies)
     mut built: Dict[str, BuiltUnit] = {}
     mut failed: Dict[str, str] = {}
     mut reasons: Dict[str, str] = {}
