@@ -23,6 +23,29 @@ Primitive type-argument names such as `T.__class_name__()` for `T=int`, `T=float
 
 ## Types
 
+### `SignatureInfo`
+
+`value.__signature__()` returns this read-only record. The reflection types are available from `std.reflection` by explicit import.
+
+| Field | Type | Contract |
+| --- | --- | --- |
+| `parameters` | `ParameterListInfo` | A read-only sequence of `ParameterInfo` entries in caller-facing order |
+| `returns` | `TypeInfo` | Declared result type |
+| `receiver` | `Option[ReceiverInfo]` | Bound receiver and invocation access, when present |
+| `type_parameters` | `SignatureList[TypeInfo]` | The signature's type parameters in declaration order |
+| `name` | `Option[str]` | Declared name, when the signature identifies a declaration |
+| `identity` | `Option[str]` | Canonical declaration identity, when present |
+| `contract` | `Option[ContractInfo]` | Declared invocation contract, when present |
+| `doc` | `Option[DocInfo]` | Parsed declaration docstring, when present |
+
+`TypeInfo.name: FrozenStr` gives the type's display name. Each `ParameterInfo` has `name: Option[str]`, `value_type: TypeInfo`, `type_name: FrozenStr`, `kind: str`, `required: bool`, `is_mut: bool`, and `parent: Option[str]`. `kind` is one of `positional_only`, `positional_or_keyword`, `keyword_only`, `variadic_positional`, or `variadic_keyword`. A fixed parameter is required unless its declaration supports omission. A variadic parameter describes the element type. `parent` carries the signature's declaration identity when present.
+
+`ReceiverInfo` has `source: str` and `access: str`. The source is `bound` for a bound method and `value` for a callable object. The access is `read`, `mutate`, or `consume`. `ContractInfo` has `requires: FrozenList[str]` and `ensures: FrozenList[str]`.
+
+`ParameterListInfo` is `SignatureList[ParameterInfo]`. A `SignatureList[T]` supports `len(entries)`, signed integer indexing, and iteration from the first entry to the last.
+
+`DocInfo` has `summary: Option[str]` for the first paragraph, `description: Option[str]` for the remaining prose, `parameters: SignatureList[DocParameterInfo]`, and `returns: Option[DocReturnInfo]`. Each documented parameter has `name: str` and `description: str`. Documented returns have `type_name: Option[str]` and `description: str`.
+
 ### `FieldInfo`
 
 An Incan model returned in the frozen list from `__fields__()`. `std.primitives.reflection.FieldInfo` and `std.reflection.FieldInfo` name the same type. Explicit construction supplies every field below; `==` and `!=` compare all stored fields.

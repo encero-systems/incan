@@ -1,5 +1,6 @@
 //! Generic function call validation, type binding seeds, and checked function call completion.
 
+use super::super::args::CallParameterSlots;
 use super::{
     CallArg, CanonicalSymbolId, CompileError, FunctionCallCompletion, FunctionInfo, HashMap, MethodInfo,
     OpenTypeParamCall, ResolvedType, Span, Spanned, Type, TypeChecker, errors, first_open_type_param,
@@ -206,16 +207,16 @@ impl TypeChecker {
             &info.type_param_bound_details,
             &seeded_type_bindings,
         );
-        let arg_types =
-            self.check_call_arg_types_binding_closures_last(args, &contextual_params, &seeded_type_bindings);
+        let slots = CallParameterSlots::new(&contextual_params);
+        let arg_types = self.check_call_arg_types_binding_closures_last(args, &slots, &seeded_type_bindings);
         let arg_types = self
             .view_argument_types(callee_identity.as_ref(), &contextual_params, args, &arg_types)
             .unwrap_or(arg_types);
         let mut type_bindings = seeded_type_bindings;
         self.seed_contextual_callable_type_param_bindings(&params_with_explicit, args, &arg_types, &mut type_bindings);
-        self.validate_callable_arg_bindings(
-            func_name,
-            &contextual_params,
+        self.validate_declared_callable_arg_bindings(
+            (func_name, callee_identity.as_ref()),
+            &slots,
             args,
             &arg_types,
             &mut type_bindings,
@@ -309,6 +310,7 @@ impl TypeChecker {
         Ok(match (params?, return_type?) {
             (None, None) => None,
             (params, return_type) => Some(FunctionInfo {
+                result_dependency: Default::default(),
                 params: params.unwrap_or_else(|| info.params.clone()),
                 return_type: return_type.unwrap_or_else(|| info.return_type.clone()),
                 ..info.clone()

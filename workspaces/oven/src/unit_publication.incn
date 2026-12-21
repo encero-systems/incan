@@ -9,6 +9,7 @@ from std.json import JsonValue
 from observation import Observation, file_digest, matches_recorded_digest, observe, verify_watched_payload
 from publication import publish, publish_binary
 from pub::internal_models_bindings.unit_admission import encode_unit_admission, decode_unit_admission
+from pub::internal_models.library_fact_archive import published_archive_semantic_facts
 from home_paths import home
 from payload_types import PayloadAdmission
 from frozen_inputs import payload as frozen_payload
@@ -453,10 +454,7 @@ def manifest_facts(path: Path, payload: str) -> Result[Option[str], str]:
     published = facts_path(path)
     if not published.is_file():
         return Ok(None)
-    document = read_json(published)?
-    if required_text(document, "schema")? != LOAF_FACTS_SCHEMA or required_text(document, "manifest_digest")? != payload:
-        return Ok(None)
-    return Ok(Some(required_text(document, "semantic_facts")?))
+    return published_archive_semantic_facts(published.0, payload)
 
 
 pub def published_facts(path: Path) -> Result[Option[str], str]:
@@ -501,10 +499,6 @@ pub def source_provenance(document: JsonValue) -> Result[list[str], str]:
             for origin in array_value(value)?:
                 origins.append(string_value(origin)?)
     return Ok(origins)
-
-
-# The schema of the semantic facts a library's compiler publishes beside its manifest (RFC 179).
-pub const LOAF_FACTS_SCHEMA: str = "incan.loaf-facts/1"
 
 
 pub def facts_path(manifest: Path) -> Path:

@@ -1,18 +1,19 @@
 //! Resolve complete checked carrier and collection types against one retained native layout context.
 
-use incan_lang::lang::derives::DeriveId;
 use incan_lang::lang::types::collections::{CollectionTypeId, as_str as collection_name, from_str as collection_type};
 use incan_lang::lang::types::ownership::{OwnershipMode, from_str as ownership_mode};
+use incan_lang::lang::{callables, derives::DeriveId};
 use incan_mir_plan_native::{
     Carrier, EnumDeclaration, ListLeaf, PlanType, TupleElement, carrier_index, carrier_position, is_carrier_index,
     tuple_element_type,
 };
 use incan_semantics_core::body_ir::{EnumDeclaration as SourceEnumDeclaration, NominalDeclaration};
 use incan_semantics_core::{
-    IncanCallableParam, IncanCallableParamKind, IncanPrimitiveType, IncanType, RuntimeBuiltinType,
-    SemanticSourceTargetKind,
+    IncanCallableParam, IncanCallableParamKind, IncanPrimitiveType, IncanType, MUTABLE_CALLABLE_STORAGE,
+    OPTIONAL_CALLABLE_INPUT, RuntimeBuiltinType, SemanticSourceTargetKind,
 };
 
+use crate::callable_optionals::optional_input;
 use crate::closures::semantic_input;
 use crate::compiler_record_adapters::{authored_plan_symbol_id, semantic_key_matches_native};
 use crate::decls::{has_derive, library_enum_item, library_item};
@@ -170,7 +171,8 @@ pub fn native_source_type(
     model_type(constructors, nominals, ty, "")
 }
 
-/// The generic constructors with a native layout of their own; anything else is a nominal or a refusal.
+/// The generic constructors with a native layout of their own. An erased callable packs each omittable input with
+/// its own presence bit, while the implementation's direct function signature uses its ordinary parameter types.
 fn generic_source_type(
     constructors: &ConstructorIndex,
     nominals: &[NominalDeclaration],
@@ -184,11 +186,33 @@ fn generic_source_type(
     if let Some(value) = explicit_ownership_type(constructors, nominals, enums, unions, base, arguments, intrinsics)? {
         return Ok(Some(value));
     }
-    if base == OWNED_CALLABLE_STORAGE && arguments.len() == 1 {
-        return match resolve(&arguments[0])? {
-            PlanType::FunctionPointer(signature) => Ok(Some(PlanType::Closure(signature))),
-            _ => Err("invalid owned callable storage signature".into()),
+    if matches!(
+        base,
+        OWNED_CALLABLE_STORAGE | MUTABLE_CALLABLE_STORAGE | incan_semantics_core::BORROWING_CALLABLE_STORAGE
+    ) && let [contract] = arguments
+    {
+        let IncanType::Function { params, .. } = contract else {
+            return Err("invalid owned callable storage signature".into());
         };
+        let PlanType::FunctionPointer(mut signature) = resolve(contract)? else {
+            return Err("invalid native owned callable storage signature".into());
+        };
+        for (physical, parameter) in signature.iter_mut().zip(params) {
+            if parameter.has_default {
+                *physical = resolve(&optional_input(parameter.ty.clone()))?;
+            }
+        }
+        let callable = match base {
+            MUTABLE_CALLABLE_STORAGE => PlanType::ExclusiveClosure(signature),
+            incan_semantics_core::BORROWING_CALLABLE_STORAGE => PlanType::BorrowingClosure(signature),
+            _ => PlanType::Closure(signature),
+        };
+        return Ok(Some(callable));
+    }
+    if base == callables::RESULT_PROJECTION
+        && let [receiver] = arguments
+    {
+        return resolve(&callable_result(constructors, nominals, receiver)?).map(Some);
     }
     if base == "[]" && arguments.len() == 1 {
         return Ok(Some(PlanType::NativeSlice(vec![resolve(&arguments[0])?])));
@@ -245,6 +269,38 @@ fn generic_source_type(
         return layout_tuple_type(constructors, nominals, enums, unions, arguments, intrinsics).map(Some);
     }
     Ok(None)
+}
+
+/// Read a closed marker's result from the actual callable signature or its one authenticated nominal adoption.
+fn callable_result(
+    constructors: &ConstructorIndex,
+    declarations: &[NominalDeclaration],
+    receiver: &IncanType,
+) -> Result<IncanType, String> {
+    let (name, arguments) = match receiver.callable_view_signature() {
+        IncanType::Function { return_type, .. } => return Ok(return_type.as_ref().clone()),
+        IncanType::Ref(inner) | IncanType::RefMut(inner) => return callable_result(constructors, declarations, inner),
+        IncanType::Named(name) => (name, &[][..]),
+        IncanType::Generic { base, args } => (base, args.as_slice()),
+        _ => return Err(format!("invalid Body IR callable result receiver {receiver}")),
+    };
+    let declaration = constructors
+        .owners
+        .get(name)
+        .and_then(|position| declarations.get(*position))
+        .ok_or_else(|| format!("unsupported Body IR unretained callable result receiver {receiver}"))?;
+    let result = declaration
+        .trait_adoptions
+        .iter()
+        .find_map(|adoption| {
+            let [IncanType::Function { return_type, .. }] = adoption.arguments.as_slice() else {
+                return None;
+            };
+            incan_semantics_core::body_ir::is_callable_trait_identity(&adoption.trait_identity)
+                .then_some(return_type.as_ref())
+        })
+        .ok_or_else(|| format!("unsupported Body IR callable result without checked adoption on {receiver}"))?;
+    crate::type_parameters::substitute(result, &declaration.type_parameters, arguments)
 }
 
 /// Lower one complete callable signature through the same retained nominal and input-access context.
@@ -456,7 +512,10 @@ pub fn shared_receiver_type(ty: PlanType) -> Result<PlanType, String> {
         PlanType::SliceRef(_) => return Ok(PlanType::ScalarRef(vec![ty])),
         PlanType::StrArray(count) => return Ok(PlanType::StrArrayRef(*count)),
         PlanType::NativeSlice(elements) => return Ok(PlanType::SliceRef(elements.clone())),
-        PlanType::FunctionPointer(_) | PlanType::NativeTraitObject(..) | PlanType::TypeToken(_) => {
+        PlanType::FunctionPointer(_)
+        | PlanType::Closure(_)
+        | PlanType::NativeTraitObject(..)
+        | PlanType::TypeToken(_) => {
             return Ok(PlanType::ScalarRef(vec![ty]));
         }
         PlanType::Model(index, name) => return Ok(PlanType::ModelRef(*index, name.clone())),
@@ -621,10 +680,10 @@ fn hashed_leaf(
     hashed_element(constructors, nominals, ty)
 }
 
-/// Only Option, Result and Union can name a retained intrinsic carrier.
+/// Only Option, Result, Union and callable input presence can name a retained intrinsic carrier.
 fn intrinsic_carrier(ty: &IncanType) -> bool {
     match ty {
-        IncanType::Generic { base, .. } => standard_carrier(base) || ty.is_union(),
+        IncanType::Generic { base, .. } => standard_carrier(base) || ty.is_union() || base == OPTIONAL_CALLABLE_INPUT,
         _ => false,
     }
 }
@@ -737,6 +796,8 @@ pub fn collection_leaf(ty: &PlanType) -> Result<ListLeaf, String> {
         | PlanType::ModelRef(..)
         | PlanType::ModelMutRef(..) => ListLeaf::Reference(vec![ty.clone()]),
         PlanType::FunctionPointer(signature) => ListLeaf::FunctionPointer(signature.clone()),
+        PlanType::Closure(signature) => ListLeaf::Closure(signature.clone()),
+        PlanType::ExclusiveClosure(signature) => ListLeaf::ExclusiveClosure(signature.clone()),
         PlanType::TypeToken(represented) => ListLeaf::TypeToken(represented.clone()),
         PlanType::List(leaf, depth) => ListLeaf::List(vec![leaf.clone()], *depth),
         PlanType::Dict(key, value) => ListLeaf::Dict(vec![key.clone(), value.clone()]),

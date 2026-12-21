@@ -1,0 +1,13 @@
+# behavior: a consuming callable marker transfers its receiver and refuses a later invocation
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   INCAN-T0126
+
+from std.rust import FnOnce
+
+
+def invoke[F with FnOnce[int, int, int]](callback: F) -> None:
+    callback(1, 2, 3)
+    callback(4, 5, 6)

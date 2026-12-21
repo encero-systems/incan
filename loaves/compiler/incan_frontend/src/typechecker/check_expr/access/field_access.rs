@@ -591,12 +591,16 @@ impl TypeChecker {
             ResolvedNamespaceMemberKind::Symbol(SymbolKind::Function(info)) => {
                 if self.decorator_callable_span == Some(span) {
                     self.decorator_callable_type_params = info.type_params.clone();
+                    self.decorator_callable_result_dependency = info.result_dependency;
                 }
                 if let Some(source) = resolved.source_module_path {
                     self.record_source_target(span, source, resolved.source_name, "function");
                 }
                 if !info.type_params.is_empty() {
-                    if !self.is_generic_partial_target_span(span) && self.decorator_callable_span != Some(span) {
+                    if !self.is_generic_partial_target_span(span)
+                        && self.decorator_callable_span != Some(span)
+                        && self.signature_query_receiver != Some(span)
+                    {
                         self.errors
                             .push(errors::generic_function_reference(callable.as_str(), span));
                         return Some(ResolvedType::Unknown);
@@ -994,6 +998,9 @@ impl TypeChecker {
                 if let Some(property_ty) = checker.resolve_nominal_property_type(type_name, None, field, span) {
                     return property_ty;
                 }
+                if let Some(method) = checker.check_bound_method_value(base, ty, field, span) {
+                    return method;
+                }
                 if let Some(refusal) = checker.uninvoked_nominal_method(base, type_name, field, span) {
                     checker.errors.push(refusal);
                     return ResolvedType::Unknown;
@@ -1015,6 +1022,9 @@ impl TypeChecker {
                     checker.resolve_nominal_property_type(type_name, Some(type_args.as_slice()), field, span)
                 {
                     return property_ty;
+                }
+                if let Some(method) = checker.check_bound_method_value(base, ty, field, span) {
+                    return method;
                 }
                 checker.errors.push(errors::missing_field(
                     checker.diagnostic_nominal_name(type_name),

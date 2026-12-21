@@ -1,0 +1,32 @@
+# behavior: a returned callable cannot retain a writable borrow of a local field
+# expect-exit: 1
+# expect-stderr-contains:
+#   Cannot return a closure that borrows local storage 'state'
+#   this storage ends when the function returns
+
+from std.traits.callable import Callable
+
+
+model Counter:
+    total: int
+
+    def add(mut self, amount: int) -> int:
+        self.total += amount
+        return self.total
+
+
+model State:
+    counter: Counter
+
+
+def mixed(use_counter: bool) -> Callable[(int) -> int]:
+    mut state = State(counter=Counter(total=0))
+    mut counter: BorrowedMut[Counter] = state.counter
+    if use_counter:
+        return (amount) => counter.add(amount)
+    return (amount) => amount
+
+
+def main() -> None:
+    mut callback = mixed(True)
+    println(callback(1))

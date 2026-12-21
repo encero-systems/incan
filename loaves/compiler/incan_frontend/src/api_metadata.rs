@@ -41,9 +41,11 @@ mod checked_collection;
 mod declaration_builders;
 mod decorator_metadata;
 mod docstrings;
+pub(crate) use docstrings::parse_docstring;
 mod documentation;
 mod export_conversion;
 mod member_metadata;
+mod native_source_docs;
 mod partial_defaults;
 mod public_namespaces;
 mod type_names;
@@ -54,11 +56,10 @@ use declaration_builders::{
     api_class, api_const, api_enum, api_function, api_model, api_newtype, api_partial, api_trait, api_type_alias,
     checked_api_aliases_for_declaration, checked_api_ownership,
 };
-use decorator_metadata::{decorators_metadata, function_docstring, safe_value_from_const};
+pub(crate) use decorator_metadata::function_docstring;
+use decorator_metadata::{decorators_metadata, safe_value_from_const};
 pub use docstrings::validate_checked_api_docstrings;
-use docstrings::{
-    anchor, joined_non_empty, parse_docstring, parse_return_section, push_entry_line, push_prose_line, source_span,
-};
+use docstrings::{anchor, joined_non_empty, parse_return_section, push_entry_line, push_prose_line, source_span};
 pub use documentation::{ApiDocumentation, ApiDocumentationError};
 pub use export_conversion::{
     class_export_from_api, enum_export_from_api, function_export_from_api, function_export_from_api_projected,
@@ -68,6 +69,7 @@ pub use export_conversion::{
 use member_metadata::{
     canonical_identity_export, field, fields_in_source_order, methods, properties, type_bound, type_params,
 };
+pub use native_source_docs::native_documentation_spans;
 pub use partial_defaults::{manifest_partial_with_target_defaults, partial_export_with_target_defaults};
 pub use public_namespaces::{
     api_declaration_public_name, checked_api_declaration_is_public_namespace_member,
@@ -207,6 +209,12 @@ impl ApiDeclaration {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiFunction {
+    /// Checked input dependency of a returned callable.
+    #[serde(
+        default,
+        skip_serializing_if = "incan_semantics_core::body_ir::CallableResultDependency::is_unknown"
+    )]
+    pub result_dependency: incan_semantics_core::body_ir::CallableResultDependency,
     /// Explicit checked ownership and result-source metadata, retained through API projections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ownership: Option<crate::library_manifest::ownership::OwnershipExport>,
@@ -412,6 +420,9 @@ pub struct ApiPartial {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiMethod {
+    /// Checked read-time applications, using identities from the provider's source scope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_decorators: Vec<crate::library_manifest::MethodReadDecoratorExport>,
     /// Explicit checked ownership and result-source metadata, retained through API projections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ownership: Option<crate::library_manifest::ownership::OwnershipExport>,
@@ -464,6 +475,12 @@ pub struct ApiProjectedFunction {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiCallableMetadata {
+    /// Checked input dependency of a returned callable.
+    #[serde(
+        default,
+        skip_serializing_if = "incan_semantics_core::body_ir::CallableResultDependency::is_unknown"
+    )]
+    pub result_dependency: incan_semantics_core::body_ir::CallableResultDependency,
     /// Explicit checked ownership and result-source metadata, retained through API projections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ownership: Option<crate::library_manifest::ownership::OwnershipExport>,

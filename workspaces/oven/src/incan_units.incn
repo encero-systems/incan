@@ -35,7 +35,6 @@ from bakery import (
     bind_library_fact,
     find_executable_payload,
     find_launch_executable_payload,
-    find_sole,
     view_directory,
     reached,
     seal,
@@ -62,6 +61,9 @@ from core_process import wait_for_command
 from exit_status import waited_status
 from engine_overlay import EDITOR_DOCUMENT_SCHEMA
 from engine_program_records import NativeUnit
+from compiler_signature_documentation import (
+    SIGNATURE_DOCUMENTATION_FILE, SignatureDocSelection, read_signature_documentation,
+)
 from observation import file_digest, trace, trace_launch
 from project_library import library_loaf, library_output, shared_library
 from provider_body_work import ProviderBodyWork
@@ -368,6 +370,7 @@ pub def obtain_executable(
     plan_reads: PlanReads = PlanReads(),
     for_execution: bool = false,
     launch_identity: str = "",
+    documentation: SignatureDocSelection = SignatureDocSelection(),
 ) -> Result[Made, str]:
     """
     Obtain the executable of `key` from the home bakery and make `output` a view of it.
@@ -423,7 +426,7 @@ pub def obtain_executable(
     mut made = obtain_registered_executable(
         store, identity, output, unit, toolchain, key, warnings, shared, defer_publication,
         ranked, graph_body_records, records_directory, report_directory, retry, checker_page_count,
-        recheck_provider_callers, recompile, plan_reads, for_execution,
+        recheck_provider_callers, recompile, plan_reads, for_execution, documentation,
     )?
     if made.code == 0:
         if defer_publication:
@@ -439,13 +442,16 @@ def obtain_registered_executable(
     graph_body_records: Option[list[SelectedBodyPage]], records_directory: Option[Path],
     report_directory: Option[Path], retry: Option[NativeUnit], checker_page_count: int,
     recheck_provider_callers: bool, recompile: bool, plan_reads: PlanReads, for_execution: bool,
+    documentation: SignatureDocSelection,
 ) -> Result[Made, str]:
     """Reuse or bake the executable while its pending registration leases it and its closure."""
     label = f"unit {crate_name(unit)} {unit.kind}"
     # 1. An admitted retry keeps its payload only for this exact executable identity.
     payload = retry_payload(retry, identity, output.name())?
-    pinned = retry is not None
-    if let Some(fact) = reusable_executable(store, identity, output, payload, recompile, pinned)?:
+    foreign_retry = retry is not None and payload is None
+    if let Some(fact) = reusable_executable(
+        store, identity, output, payload, recompile, foreign_retry, unit, documentation,
+    )?:
         made = reuse_executable(store, fact, output, unit, toolchain, key, warnings, shared, defer_publication,
             graph_body_records, records_directory, checker_page_count, recheck_provider_callers, for_execution)?
         trace(f"{label}: reused")
@@ -453,13 +459,15 @@ def obtain_registered_executable(
     # 2. A concurrent build waits here, and then finds the fact it needs. The claim is held until this returns.
     held = claim(store, identity)?
     # 3. A bake another command finished while this one waited is used, not repeated.
-    if let Some(fact) = reusable_executable(store, identity, output, payload, recompile, pinned)?:
+    if let Some(fact) = reusable_executable(
+        store, identity, output, payload, recompile, foreign_retry, unit, documentation,
+    )?:
         made = reuse_executable(store, fact, output, unit, toolchain, key, warnings, shared, defer_publication,
             graph_body_records, records_directory, checker_page_count, recheck_provider_callers, for_execution)?
         trace(f"{label}: reused (built meanwhile by another command)")
         return Ok(made)
     return bake_executable(store, identity, output, unit, toolchain, key, warnings, shared, defer_publication,
-        ranked, graph_body_records, records_directory, report_directory, held, plan_reads, for_execution)
+        ranked, graph_body_records, records_directory, report_directory, held, plan_reads, for_execution, documentation)
 
 
 def private_executable_directory(output: Path) -> Result[TemporaryDirectory, str]:
@@ -477,6 +485,7 @@ def bake_executable(
     warnings: str, shared: bool, defer_publication: bool, ranked: Option[RankedBuildInputs],
     graph_body_records: Option[list[SelectedBodyPage]], records_directory: Option[Path],
     report_directory: Option[Path], held: LockGuard, plan_reads: PlanReads, for_execution: bool,
+    documentation: SignatureDocSelection = SignatureDocSelection(),
 ) -> Result[Made, str]:
     """Compile a missing executable and preserve its producer claim through publication."""
     # 4. A failed bake publishes nothing; its staging directory goes with it.
@@ -510,6 +519,10 @@ def bake_executable(
     if key.compiler != "" and not executable_inputs_match(unit, toolchain, key, warnings != "")?:
         _ = staged.remove_tree()
         return Err("unit inputs changed while the native producer ran; no unit record was published")
+    proof = read_signature_documentation(staged.joinpath(SIGNATURE_DOCUMENTATION_FILE))?
+    if not documentation.matches(unit, proof)?:
+        _ = staged.remove_tree()
+        return Err("published signature documentation changed while the native producer ran")
     prepared_warnings = retain_checked_warnings(store, warnings, unit, warning_file, defer_publication)?
     # 5. A request may group the record with capture and selection while retaining the producer claim.
 
@@ -628,41 +641,33 @@ def retry_payload(retry: Option[NativeUnit], identity: str, name: str) -> Result
     return Ok(None)
 
 
-def current_executable(
-    store: Path, identity: str, output: Path, payload: Option[str], pinned: bool,
+def reusable_executable(
+    store: Path, identity: str, output: Path, payload: Option[str], recompile: bool, foreign_retry: bool,
+    unit: Borrowed[UnitDescription], documentation: SignatureDocSelection,
 ) -> Result[Option[Fact], str]:
     """
-    The sealed fact of `identity`, while its executable can still start. Its linkage key already binds the loader
-    generations admitted at link time; a shared carrier the executable loads that is gone since means linking again.
-
-    Without a `payload` the identity alone selects. A request that pins nothing builds its own output when the
-    identity holds several (`find_sole`); one that pins a payload of another identity is refused while they are
-    present, as RFC 124 refuses a lookup by unit identity alone.
+    Reuse a native payload only while its documentation answers the current queries and its carriers exist.
+    A foreign retry has no usable pin, so its unit-only lookup must refuse ambiguity under RFC 124.
+    An unpinned build can select by documentation or produce its own payload.
     """
+    if recompile:
+        return Ok(None)
     mut selected: Option[Fact] = None
     match payload:
         Some(digest) => selected = find_executable_payload(store, identity, output.name(), digest)?
         None =>
-            if pinned:
+            if foreign_retry:
                 selected = find(store, identity)?
             else:
-                selected = find_sole(store, identity)?
-    match selected:
-        None => return Ok(None)
-        Some(fact) =>
-            if not carriers_present(store, fact, output)?:
-                trace(f"bakery {identity[:12]}: a shared carrier its executable loads is gone; linking it again")
-                return Ok(None)
-            return Ok(Some(fact))
-
-
-def reusable_executable(
-    store: Path, identity: str, output: Path, payload: Option[str], recompile: bool, pinned: bool,
-) -> Result[Option[Fact], str]:
-    """The current executable of `identity`, unless the capture changed what the retained plans were made from."""
-    if recompile:
-        return Ok(None)
-    return current_executable(store, identity, output, payload, pinned)
+                selected = documentation.sole_matching_fact(unit, store, identity)?
+    if let Some(fact) = selected:
+        if not carriers_present(store, fact, output)?:
+            trace(f"bakery {identity[:12]}: a shared carrier its executable loads is gone; linking it again")
+            return Ok(None)
+        if (payload is not None or foreign_retry) and not documentation.matches_fact(unit, store, fact)?:
+            return Ok(None)
+        return Ok(Some(fact))
+    return Ok(None)
 
 
 def compile_staged(

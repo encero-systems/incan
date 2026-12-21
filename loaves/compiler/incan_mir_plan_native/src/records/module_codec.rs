@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use super::function::{project_positioned_function, restore_positioned_function};
 use super::module_bytes::{Input, put_count, put_signed, put_unsigned};
-use super::module_schema::{Body, Cell, Field, Profile, Table};
+use super::module_schema::{Body, Cell, Field, Profile, Revision, Table};
 use crate::nominal::{NominalKind, NominalReference, bind_module_remap, capture_module_remap};
 use crate::plan::FunctionSlot;
 use crate::positions::WirePositions;
@@ -34,11 +34,7 @@ pub(super) fn encode(members: &[(usize, &FunctionSlot)]) -> Result<Vec<u8>, Stri
 
     let mut nominals = writer.write_nominals(remap.references);
     let mut output = Vec::new();
-    output.extend_from_slice(if writer.stored_protocol {
-        &profile.digest
-    } else {
-        &profile.legacy_digest
-    });
+    output.extend_from_slice(profile.digest(writer.revision));
     write_dictionary(writer.text, &mut output, String::as_bytes);
     output.append(&mut nominals);
     for table in writer.tables {
@@ -52,12 +48,8 @@ pub(super) fn encode(members: &[(usize, &FunctionSlot)]) -> Result<Vec<u8>, Stri
 pub(super) fn decode(row: &[u8]) -> Result<Vec<FunctionSlot>, String> {
     let profile = Profile::get()?;
     let mut input = Input::new(row, MODULE_CELLS, MODULE_TEXT_BYTES);
-    let digest = input.take(profile.digest.len())?;
-    let stored_protocol = digest == profile.digest;
-    if !stored_protocol && digest != profile.legacy_digest {
-        return Err("unrecognized positioned module schema".into());
-    }
-    let mut reader = Reader::new(profile, stored_protocol);
+    let revision = profile.revision(input.take(profile.digest(Revision::Original).len())?)?;
+    let mut reader = Reader::new(profile, revision);
     reader.read_text(&mut input)?;
     let mut remap = bind_module_remap(reader.read_nominals(&mut input)?, MODULE_TEXT_BYTES);
     for table in Table::ALL {
@@ -91,7 +83,7 @@ fn write_dictionary<T>(values: HashMap<T, usize>, output: &mut Vec<u8>, bytes: i
 /// The writer owns each distinct string or encoded dictionary entry once, keyed by its complete stored value.
 struct Writer<'a> {
     profile: &'a Profile,
-    stored_protocol: bool,
+    revision: Revision,
     text: HashMap<String, usize>,
     tables: [HashMap<Vec<u8>, usize>; 3],
 }
@@ -101,7 +93,7 @@ impl<'a> Writer<'a> {
     fn new(profile: &'a Profile) -> Self {
         Self {
             profile,
-            stored_protocol: false,
+            revision: Revision::Original,
             text: HashMap::new(),
             tables: std::array::from_fn(|_| HashMap::new()),
         }
@@ -179,7 +171,7 @@ impl<'a> Writer<'a> {
             .enumerate()
             .find(|(_, variant)| variant.identity == identity)
             .ok_or("undeclared positioned module alternative")?;
-        self.stored_protocol |= variant.stored_protocol;
+        self.revision = self.revision.max(variant.revision);
         put_count(index, output);
         self.fields(&variant.fields, values, output)
     }
@@ -248,17 +240,17 @@ struct Entry {
 /// One module's shared projection tables. Dropping the reader frees the transient projections.
 struct Reader<'a> {
     profile: &'a Profile,
-    stored_protocol: bool,
+    revision: Revision,
     text: Vec<(Rc<Wire>, usize)>,
     tables: [Vec<Entry>; 3],
 }
 
 impl<'a> Reader<'a> {
     /// Prepare a reader whose lookup tables will be filled in dependency order.
-    fn new(profile: &'a Profile, stored_protocol: bool) -> Self {
+    fn new(profile: &'a Profile, revision: Revision) -> Self {
         Self {
             profile,
-            stored_protocol,
+            revision,
             text: Vec::new(),
             tables: std::array::from_fn(|_| Vec::new()),
         }
@@ -367,7 +359,7 @@ impl<'a> Reader<'a> {
             Body::Enum(variants) => {
                 let variant = variants
                     .get(input.index()?)
-                    .filter(|variant| self.stored_protocol || !variant.stored_protocol)
+                    .filter(|variant| variant.revision <= self.revision)
                     .ok_or("unknown positioned module alternative")?;
                 Ok(Wire::Enum(
                     variant.identity.to_vec(),

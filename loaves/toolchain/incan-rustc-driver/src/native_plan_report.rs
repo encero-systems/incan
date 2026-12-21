@@ -57,6 +57,46 @@ fn whole_plan_digest(plan: &Plan) -> Result<(usize, [u8; 32]), String> {
     Ok(digest.finish())
 }
 
+/// A library's native symbol namespace follows the lowered code, target and compiler options. Remap sources are
+/// placement details and the existing metadata argument includes the raw documentation being projected away.
+pub(crate) fn library_metadata(
+    plan: &Plan,
+    root: &std::path::Path,
+    target: &str,
+    args: &mut [String],
+) -> Result<(), String> {
+    let Some(metadata) = args.iter().position(|arg| arg.starts_with("-Cmetadata=incan-unit-")) else {
+        return Ok(());
+    };
+    let (_, plan_digest) = incan_mir_plan_native::with_logical_span_paths(root, || whole_plan_digest(plan))?;
+    let options = args.iter().enumerate().filter_map(|(index, arg)| {
+        if index == metadata || arg == "--remap-path-prefix" {
+            None
+        } else {
+            let follows_remap = index > 0 && args[index - 1] == "--remap-path-prefix";
+            let remap = if follows_remap {
+                Some(arg.as_str())
+            } else {
+                arg.strip_prefix("--remap-path-prefix=")
+            };
+            Some(
+                remap
+                    .and_then(|mapping| mapping.rsplit_once('='))
+                    .map_or(arg.as_str(), |(_, dest)| dest),
+            )
+        }
+    });
+    let mut digest = Sha256::new();
+    digest.update(plan_digest);
+    for input in std::iter::once(target).chain(options) {
+        digest.update(input.len().to_string());
+        digest.update(b":");
+        digest.update(input);
+    }
+    args[metadata] = format!("-Cmetadata=incan-library-plan-{}", hex::encode(digest.finalize()));
+    Ok(())
+}
+
 /// Count and fingerprint the bytes an existing serialization feeds to its writer.
 pub(crate) struct PlanDigest<W> {
     writer: W,
@@ -97,8 +137,36 @@ impl<W: io::Write> io::Write for PlanDigest<W> {
 
 #[cfg(test)]
 mod digest_tests {
-    use super::{Digest, Plan, PlanDigest, Sha256, whole_plan_digest};
+    use super::{Digest, Plan, PlanDigest, Sha256, library_metadata, whole_plan_digest};
     use std::io::Write;
+    use std::path::Path;
+
+    /// Path Loaf admission changes the remap source while code and the logical destination stay the same.
+    #[test]
+    fn library_metadata_uses_logical_remap_destinations() -> Result<(), String> {
+        let target = "aarch64-apple-darwin";
+        let mut metadata = Vec::new();
+        for (root, mapping) in [
+            ("/admitted/first", "/admitted/first=source"),
+            ("/admitted/second", "/admitted/second=source"),
+            ("/admitted/second", "/admitted/second=other"),
+        ] {
+            let file = format!("{root}/src/lib.incn");
+            let span = incan_mir_plan_native::source_span(&file, 1, 1);
+            let plan = Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), span);
+            let mut args = vec![
+                "-Cmetadata=incan-unit-input".to_owned(),
+                "--remap-path-prefix".to_owned(),
+                mapping.to_owned(),
+            ];
+            library_metadata(&plan, Path::new(root), target, &mut args)?;
+            metadata.push(args.remove(0));
+        }
+        assert_ne!(metadata[0], "-Cmetadata=incan-unit-input");
+        assert_eq!(metadata[0], metadata[1]);
+        assert_ne!(metadata[1], metadata[2]);
+        Ok(())
+    }
 
     /// The report covers the exact serialized plan, including the buffered tail and entry order.
     #[test]

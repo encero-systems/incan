@@ -1,3 +1,4 @@
+use super::diagnostic_test_support::callable_prelude;
 use super::{PublicLibraryTypeIdentity, TypeChecker};
 use crate::ast::{Program, Span};
 use crate::symbols::{ResolvedType, ScopeKind, Symbol, SymbolKind, VariableInfo};
@@ -295,21 +296,28 @@ fn static_value_copy_checks_the_read_boundary() -> Result<(), Box<dyn std::error
 #[test]
 fn dependency_interfaces_preserve_imported_static_decorator_bindings() -> Result<(), Box<dyn std::error::Error>> {
     let registry = program(
-        "@derive(Clone)\npub class ProbeRegistry:\n    @staticmethod\n    pub def new() -> Self:\n        return ProbeRegistry()\n\n    pub def add[F](mut self, name: str, value: int) -> (F) -> F:\n        return (func) => func\n\npub static PROBE_REGISTRY: ProbeRegistry = ProbeRegistry.new()\n",
+        "@derive(Clone)\npub class ProbeRegistry:\n    @staticmethod\n    pub def new() -> Self:\n        return ProbeRegistry()\n\n    pub def add[F](mut self, name: str, value: int) -> Callable[(F) -> F]:\n        return (func) => func\n\npub static PROBE_REGISTRY: ProbeRegistry = ProbeRegistry.new()\n",
     )?;
     let decorated = program(
         "from probe_registry import PROBE_REGISTRY\n\n@PROBE_REGISTRY.add(\"decorated\", 1)\npub def decorated(value: int) -> int:\n    return value\n",
     )?;
     let consumer =
         program("from probe_decorated import decorated\n\ndef main() -> None:\n    println(decorated(7))\n")?;
+    let directory = tempfile::tempdir()?;
+    let prelude = callable_prelude(directory.path())?;
+    let checker_with_prelude = || {
+        let mut checker = TypeChecker::default();
+        checker.set_loaves(Arc::clone(&prelude));
+        checker
+    };
 
     let registry_exports = Arc::from(crate::module::exported_symbols(&registry));
-    let mut registry_checker = TypeChecker::default();
+    let mut registry_checker = checker_with_prelude();
     registry_checker.set_current_module_path(Some(vec!["probe_registry".to_string()]));
     registry_checker
         .check_test_program(&registry)
         .map_err(|errors| format!("{errors:?}"))?;
-    let mut registry_builder = TypeChecker::default();
+    let mut registry_builder = checker_with_prelude();
     registry_builder.set_current_module_path(Some(vec!["probe_registry".to_string()]));
     registry_builder.register_dependency_module_path_segments("probe_registry", vec!["probe_registry".to_string()]);
     let registry_interface = registry_builder
@@ -319,7 +327,7 @@ fn dependency_interfaces_preserve_imported_static_decorator_bindings() -> Result
 
     let decorated_exports = Arc::from(crate::module::exported_symbols(&decorated));
     let decorated_dependencies = [("probe_registry", &registry)];
-    let mut legacy_decorated_checker = TypeChecker::default();
+    let mut legacy_decorated_checker = checker_with_prelude();
     legacy_decorated_checker.set_current_module_path(Some(vec!["probe_decorated".to_string()]));
     legacy_decorated_checker
         .register_dependency_module_path_segments("probe_registry", vec!["probe_registry".to_string()]);
@@ -327,7 +335,7 @@ fn dependency_interfaces_preserve_imported_static_decorator_bindings() -> Result
         .check_test_program_with_imports(&decorated, &decorated_dependencies)
         .map_err(|errors| format!("{errors:?}"))?;
     let legacy_decorated_snapshot = legacy_decorated_checker.dependency_interface_snapshot();
-    let mut decorated_checker = TypeChecker::default();
+    let mut decorated_checker = checker_with_prelude();
     decorated_checker.set_current_module_path(Some(vec!["probe_decorated".to_string()]));
     decorated_checker.register_dependency_module_path_segments("probe_registry", vec!["probe_registry".to_string()]);
     decorated_checker.select_dependency_interfaces(vec![Arc::clone(&registry_interface)]);
@@ -338,7 +346,7 @@ fn dependency_interfaces_preserve_imported_static_decorator_bindings() -> Result
         &legacy_decorated_snapshot,
         &decorated_checker.dependency_interface_snapshot(),
     );
-    let mut decorated_builder = TypeChecker::default();
+    let mut decorated_builder = checker_with_prelude();
     decorated_builder.set_current_module_path(Some(vec!["probe_decorated".to_string()]));
     decorated_builder.register_dependency_module_path_segments("probe_registry", vec!["probe_registry".to_string()]);
     decorated_builder.register_dependency_module_path_segments("probe_decorated", vec!["probe_decorated".to_string()]);
@@ -352,13 +360,13 @@ fn dependency_interfaces_preserve_imported_static_decorator_bindings() -> Result
         .pop()
         .ok_or("missing decorated interface")?;
 
-    let mut consumer_checker = TypeChecker::default();
+    let mut consumer_checker = checker_with_prelude();
     consumer_checker.set_current_module_path(Some(vec!["main".to_string()]));
     consumer_checker.register_dependency_module_path_segments("probe_registry", vec!["probe_registry".to_string()]);
     consumer_checker.register_dependency_module_path_segments("probe_decorated", vec!["probe_decorated".to_string()]);
     consumer_checker.select_dependency_interfaces(vec![registry_interface, decorated_interface]);
     let consumer_dependencies = [("probe_registry", &registry), ("probe_decorated", &decorated)];
-    let mut legacy_consumer_checker = TypeChecker::default();
+    let mut legacy_consumer_checker = checker_with_prelude();
     legacy_consumer_checker.set_current_module_path(Some(vec!["main".to_string()]));
     legacy_consumer_checker
         .register_dependency_module_path_segments("probe_registry", vec!["probe_registry".to_string()]);
@@ -383,18 +391,25 @@ fn dependency_interfaces_preserve_imported_static_decorator_bindings() -> Result
 #[test]
 fn dependency_interfaces_preserve_decorated_generic_calls() -> Result<(), Box<dyn std::error::Error>> {
     let provider = program(
-        "def register[F]() -> (F) -> F:\n    return (func) => func\n\n@register()\npub def from_csv[T]() -> str:\n    return T.__class_name__()\n",
+        "def register[F]() -> Callable[(F) -> F]:\n    return (func) => func\n\n@register()\npub def from_csv[T]() -> str:\n    return T.__class_name__()\n",
     )?;
     let consumer = program(
         "from provider import from_csv\n\n@derive(Clone)\nmodel Row:\n    value: int\n\ndef main() -> None:\n    println(from_csv[Row]())\n",
     )?;
+    let directory = tempfile::tempdir()?;
+    let prelude = callable_prelude(directory.path())?;
+    let checker_with_prelude = || {
+        let mut checker = TypeChecker::default();
+        checker.set_loaves(Arc::clone(&prelude));
+        checker
+    };
     let exports = Arc::from(crate::module::exported_symbols(&provider));
-    let mut provider_checker = TypeChecker::default();
+    let mut provider_checker = checker_with_prelude();
     provider_checker.set_current_module_path(Some(vec!["provider".to_string()]));
     provider_checker
         .check_test_program(&provider)
         .map_err(|errors| format!("{errors:?}"))?;
-    let mut provider_builder = TypeChecker::default();
+    let mut provider_builder = checker_with_prelude();
     provider_builder.set_current_module_path(Some(vec!["provider".to_string()]));
     provider_builder.register_dependency_module_path_segments("provider", vec!["provider".to_string()]);
     let provider_interface = provider_builder
@@ -403,13 +418,13 @@ fn dependency_interfaces_preserve_decorated_generic_calls() -> Result<(), Box<dy
         .ok_or("missing provider interface")?;
 
     let dependencies = [("provider", &provider)];
-    let mut legacy = TypeChecker::default();
+    let mut legacy = checker_with_prelude();
     legacy.register_dependency_module_path_segments("provider", vec!["provider".to_string()]);
     legacy
         .check_test_program_with_imports(&consumer, &dependencies)
         .map_err(|errors| format!("legacy: {errors:?}"))?;
 
-    let mut shared = TypeChecker::default();
+    let mut shared = checker_with_prelude();
     shared.register_dependency_module_path_segments("provider", vec!["provider".to_string()]);
     shared.select_dependency_interfaces(vec![provider_interface]);
     shared

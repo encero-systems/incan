@@ -297,9 +297,9 @@ pub(in crate::typechecker) struct RecordedMutation {
     pub(in crate::typechecker) reassigned: BTreeSet<Span>,
 }
 
-/// Return the parameters of a function type.
+/// Return the caller-facing parameters of a function or its stored callable view.
 fn function_type_params(ty: &ResolvedType) -> Option<&[CallableParam]> {
-    match ty {
+    match ty.stored_callable_signature().unwrap_or(ty) {
         ResolvedType::Function(params, _) => Some(params.as_slice()),
         _ => None,
     }

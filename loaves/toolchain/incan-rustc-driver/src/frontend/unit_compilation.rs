@@ -192,6 +192,7 @@ impl<'a> UnitIntake<'a> {
         let declarations = MixedDeclarations {
             written: crate::rust_imports::mixed_declarations(
                 sources.modules(),
+                sources.loaves(),
                 &native_name,
                 (self.unit.kind == UnitKind::Library).then_some(self.unit.package.as_str()),
             )?,
@@ -439,6 +440,10 @@ impl CheckedUnit<'_> {
             self.mixed_name.as_deref(),
         )?;
         drop(self.loaves);
+        if let Some(documentation) = self.program.signature_documentation.as_deref() {
+            let directory = self.output.parent().ok_or("native output has no staging directory")?;
+            super::signature_documentation::write(directory, Some(documentation))?;
+        }
         let body_evaluations = self.program.body_evaluations;
         let capabilities = std::mem::take(&mut self.program.capabilities);
         let captured_texts = if self.mixed_name.is_some() {
@@ -452,6 +457,7 @@ impl CheckedUnit<'_> {
         } else {
             checked_program::take_captured_texts(&mut self.program)
         };
+        let native_documentation = Arc::new(std::mem::take(&mut self.program.native_documentation));
         // A capture can contain only the edited files. Native spans also refer to the unchanged authored modules
         // selected by the checker, so their exact filenames remain inputs to the detached compiler.
         let mut source_paths = std::mem::take(&mut self.program.files);
@@ -502,6 +508,14 @@ impl CheckedUnit<'_> {
 
         // Clove archives a checked binding links are found in the directories Oven compiled them into (RFC 159).
         let mut rustc_args = dependencies.rustc_args;
+        if self.kind == UnitKind::Library && self.mixed_name.is_none() {
+            crate::native_plan_report::library_metadata(
+                &plan,
+                &self.project_root,
+                &self.identity.target,
+                &mut rustc_args,
+            )?;
+        }
         rustc_args.extend(
             crate::foreign::clove_link_arguments(&plan, &self.cloves).map_err(|error| {
                 self.receipt.deterministic();
@@ -537,6 +551,7 @@ impl CheckedUnit<'_> {
             checked_sources: Vec::new(),
             captured_sources: self.captured_sources,
             captured_texts,
+            native_documentation,
             compact_definitions,
             macro_reach: None,
             admitted_carriers: None,

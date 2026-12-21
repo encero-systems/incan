@@ -6,14 +6,40 @@ use super::{
     is_direct_replacement_checked_newtype,
 };
 
-/// Collect the source expressions a synthesized partial needs to retain target defaults in Body IR: a function's
-/// parameter defaults, a model's or class's field defaults, or a plain newtype's required value parameter, in
-/// declaration order.
+/// The key under which a method's parameter defaults are recorded beside the function and constructor ones. A type
+/// name never contains a dot, so a method key cannot collide with a function or constructor key.
+pub(in crate::body_ir) fn method_default_key(owner: &str, method: &str) -> String {
+    format!("{}.{method}", declared_owner_name(owner))
+}
+
+/// The declared name of a nominal owner, which a checked type may spell as its encoded carrier key
+/// (`__incan_carrier_<kind>_<module length>_<module hex>_<name length>_<name hex>`).
+fn declared_owner_name(owner: &str) -> String {
+    let Some(rest) = owner.strip_prefix(incan_semantics_core::body_ir::NOMINAL_CARRIER_KEY_PREFIX) else {
+        return owner.to_owned();
+    };
+    let mut parts = rest.split('_');
+    let decoded = parts.nth(4).and_then(|hex| {
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|index| {
+                hex.get(index..index + 2)
+                    .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+            })
+            .collect::<Option<Vec<u8>>>()?;
+        String::from_utf8(bytes).ok()
+    });
+    decoded.unwrap_or_else(|| owner.to_owned())
+}
+
+/// Collect the source expressions a synthesized partial or bound method needs to retain target defaults in Body IR: a
+/// function's parameter defaults, a model's or class's field defaults, a plain newtype's required value parameter,
+/// and each method's parameter defaults, in declaration order.
 pub(in crate::body_ir) fn collect_function_default_sources(
     program: &ast::Program,
     type_info: &TypeCheckInfo,
 ) -> FunctionDefaultSources {
-    program
+    let mut sources: FunctionDefaultSources = program
         .declarations
         .iter()
         .filter_map(|decl| match &decl.node {
@@ -49,7 +75,28 @@ pub(in crate::body_ir) fn collect_function_default_sources(
             }
             _ => None,
         })
-        .collect()
+        .collect();
+    for declaration in &program.declarations {
+        let (owner, methods) = match &declaration.node {
+            ast::Declaration::Model(model) => (&model.name, &model.methods),
+            ast::Declaration::Class(class) => (&class.name, &class.methods),
+            ast::Declaration::Newtype(newtype) => (&newtype.name, &newtype.methods),
+            _ => continue,
+        };
+        for method in methods {
+            let parameters = method
+                .node
+                .params
+                .iter()
+                .map(|param| FunctionDefaultSource {
+                    param_span: param.span,
+                    default: param.node.default.clone(),
+                })
+                .collect();
+            sources.insert(method_default_key(owner, &method.node.name), parameters);
+        }
+    }
+    sources
 }
 
 /// Retain each declared field's default expression in declaration order, as a constructor's parameter defaults.

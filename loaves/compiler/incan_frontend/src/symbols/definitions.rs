@@ -166,6 +166,21 @@ impl SymbolTable {
         )
     }
 
+    /// Replay one dependency row in source collection order. A nested symbol keeps its provider scope as
+    /// historical metadata. Its ended lexical scope is not available for lookup in the consumer.
+    pub(crate) fn replay_dependency_symbol(&mut self, symbol: Symbol, identity: Option<CanonicalSymbolId>) {
+        if symbol.scope == 0 {
+            self.define_import_binding(symbol, identity);
+            return;
+        }
+        let id = self.symbols.len();
+        self.symbols.push(symbol);
+        if let Some(identity) = identity {
+            self.identities.insert(id, identity);
+        }
+        self.dependency_interface_symbol_ids.insert(id);
+    }
+
     /// Define a source alias carrying its target's identity without classifying the binding as an import.
     ///
     /// Aliases and imports both preserve a resolved declaration identity, but only syntactic imports participate in
@@ -370,17 +385,17 @@ impl SymbolTable {
             return id;
         }
         if let Some(bindings) = &mut self.dependency_interface_bindings {
-            // The dependency view has no collision keys, so it must apply the member-binding rule by mode: a variant's
-            // bare spelling defers to a lexical binding of the same name exactly as it does in a consumer scope.
-            // Letting the variant overwrite the binding hid a dependency's derivable trait behind its own exported
-            // enum variant, so the trait bound and the module derive resolved to nothing (#1429).
-            if mode == BindingDefinitionMode::PreserveExistingLookup {
-                bindings.entry(name).or_insert(id);
-            } else {
-                bindings.insert(name, id);
-            }
             self.dependency_interface_symbol_ids.insert(id);
-            return id;
+            // Signature binders still belong to their lexical scope. Only module bindings enter the dependency view.
+            if self.current_scope == 0 {
+                // The view has no collision keys. A variant's bare spelling still defers to existing lookup (#1429).
+                if mode == BindingDefinitionMode::PreserveExistingLookup {
+                    bindings.entry(name).or_insert(id);
+                } else {
+                    bindings.insert(name, id);
+                }
+                return id;
+            }
         }
 
         let key = self.binding_key(id);

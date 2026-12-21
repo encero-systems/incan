@@ -82,6 +82,7 @@ struct PendingNamespaceValue {
     semantic_interface: Vec<u8>,
     identity_proof: Vec<u8>,
     warnings: Arc<[incan_frontend::diagnostics::CompileError]>,
+    stored_callable_evidence: Arc<incan_frontend::typechecker::StoredCallableEvidence>,
     package_roots: Vec<CanonicalSymbolId>,
     interface_owner: Arc<dyn GraphNamespaceInterface>,
     settled_inputs: Vec<(CompilerNodeId, String)>,
@@ -363,6 +364,7 @@ impl GraphBodyOutput {
                 module: module_path.clone(),
                 identity_proof,
                 warnings: checker.warnings().into(),
+                stored_callable_evidence: Arc::new(checker.type_info().stored_callable_evidence().clone()),
                 interface: published.interface,
                 semantic_interface: published.semantic_interface,
                 member_owners,
@@ -666,6 +668,7 @@ impl GraphBodyOutput {
     pub(super) fn publish(
         mut self,
         selected: &incan_frontend::checker_records::GraphBodyRecords,
+        signature_documentation: Option<&[u8]>,
     ) -> Result<(), String> {
         let Some(path) = self.path.take() else {
             return Ok(());
@@ -708,6 +711,7 @@ impl GraphBodyOutput {
             self.scope_values,
             self.project_source_modules,
             |directory| {
+                super::signature_documentation::write(directory, signature_documentation)?;
                 if !self.rust_witnesses.is_empty() {
                     crate::rust_record_export::write_witnesses(
                         &directory.join(crate::rust_record_export::RUST_READ_WITNESSES),
@@ -805,6 +809,12 @@ impl PendingNamespaceValue {
         let mut published_record = Vec::new();
         let mut retained = None;
         if self.call_contracts.is_some() {
+            let stored_callable_evidence = if self.stored_callable_evidence.is_empty() || self.identity_proof.is_empty()
+            {
+                Vec::new()
+            } else {
+                serde_json::to_vec(self.stored_callable_evidence.as_ref()).map_err(|error| error.to_string())?
+            };
             let value = internal_models::GraphNamespaceValue {
                 module: self.module.clone(),
                 interface: std::mem::take(&mut self.interface),
@@ -814,6 +824,7 @@ impl PendingNamespaceValue {
                 package_roots: std::mem::take(&mut package_roots),
                 call_reads: self.call_reads.clone(),
                 call_reads_known: true,
+                stored_callable_evidence,
             };
             let warnings = if value.identity_proof.is_empty() {
                 Vec::new()
@@ -838,6 +849,7 @@ impl PendingNamespaceValue {
                 package_roots: self.package_roots.into(),
                 call_reads,
                 warnings: self.warnings,
+                stored_callable_evidence: self.stored_callable_evidence,
                 lowering_inputs: self.settled_inputs.into(),
                 planning: None,
             });

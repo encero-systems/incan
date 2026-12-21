@@ -12,8 +12,8 @@ use super::{
     is_direct_native_rusttype_alias, lower_function_body, lower_owner_member_bodies, lower_owner_method_bodies,
     model_constants, newtype_string_conversion, nominal_carriers, opaque_returns, owner_self_type, parameter_types,
     partials, primitive_adapters, published_callables, published_methods, refusals, registry_effects,
-    representation_facts, runtime_nominals, rust_calls, rust_values, selected_body_identities, source_comparison,
-    trait_partials, trait_returns, trait_values, union_layouts, work,
+    representation_facts, runtime_nominals, rust_calls, rust_values, selected_body_identities, signature_reflection,
+    source_comparison, trait_partials, trait_returns, trait_values, union_layouts, work,
 };
 
 /// Construct the compatibility module before representation refinement. This remains the whole-module route;
@@ -49,6 +49,7 @@ pub(super) fn build_module_seed_observed(
         None => body_ir_module_identity(module_path),
     };
     let retain_nominal_carriers = true;
+    let stored_callable_contracts = context.stored_callable_contracts;
     let context = context.modules;
     let module_id = CompilerNodeId::module(module_identity.clone());
     let function_default_sources = collect_function_default_sources(program, type_info);
@@ -60,6 +61,9 @@ pub(super) fn build_module_seed_observed(
         fieldless_enum_declarations,
         value_enum_declarations,
     } = collect_declaration_skeletons(program, &module_identity, type_info);
+    if let Some(contracts) = stored_callable_contracts {
+        contracts.retain_field_storage(&mut nominal_declarations);
+    }
     super::class_inheritance::include_provider_members(&mut nominal_declarations, context);
     let local_enum_declarations = collect_visible_enum_declarations(&enum_declarations, context);
     let local_receiver_methods = collect_local_receiver_methods(program, type_info);
@@ -87,8 +91,11 @@ pub(super) fn build_module_seed_observed(
     let published_methods = published_methods::collect(context);
     let runtime_type_conflicts = parameter_types::runtime_name_conflicts(context);
     let model_constants = model_constants::collect(program, type_info, &local_nominal_declarations);
+    let signature_docstrings = signature_reflection::source_docstrings(program, type_info);
     let lowering_facts = BodyIrLoweringFacts {
+        stored_callable_contracts,
         model_constants: &model_constants,
+        signature_docstrings: &signature_docstrings,
         local_enum_declarations: &local_enum_declarations,
         published_methods: &published_methods,
         published_callables: &published_callables,

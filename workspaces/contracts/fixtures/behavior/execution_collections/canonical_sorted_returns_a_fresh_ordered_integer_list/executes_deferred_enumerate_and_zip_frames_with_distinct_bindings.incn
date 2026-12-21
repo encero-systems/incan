@@ -12,7 +12,7 @@ def generated_zip_values() -> Generator[int]:
 
 def deferred_enumerate_zip() -> int:
   """Combine enumeration defaults, closure capture, and a collected generator."""
-  closure_values: () -> list[int] = () => (closure_left + closure_right for closure_left, closure_right in zip([2], [3])).collect()
+  closure_values: Callable[() -> list[int]] = () => (closure_left + closure_right for closure_left, closure_right in zip([2], [3])).collect()
   closure_result = closure_values()
   generated_values = generated_zip_values().collect()
   generated_first = generated_values[0]
@@ -22,7 +22,7 @@ def deferred_enumerate_zip() -> int:
 def captured_zip_closure() -> int:
     """Capture an existing zip value in a closure expression."""
     outer_pairs = zip([4], [5])
-    closure_values: () -> list[int] = () => (captured_left + captured_right for captured_left, captured_right in outer_pairs).collect()
+    closure_values: Callable[() -> list[int]] = () => (captured_left + captured_right for captured_left, captured_right in outer_pairs).collect()
     captured_values = closure_values()
     captured_first = captured_values[0]
     return captured_first

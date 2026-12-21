@@ -142,6 +142,10 @@ fn tuple_value(
             return Err("unsupported Body IR spread tuple element".into());
         };
         let declared = element_types.get(slot);
+        if let Some(field @ (TupleElement::Closure(_) | TupleElement::ExclusiveClosure(_))) = declared {
+            operands.push(carrier_payload(builder, value, &tuple_element_type(field), span)?);
+            continue;
+        }
         // A tuple carrying a view holds the view's loan in its reference element.
         if let Some(field) = declared
             && builder.carries_view

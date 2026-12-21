@@ -1,2 +1,2 @@
-pub def logged[S](name: str) -> ((S, int) -> str) -> (S, int) -> str:
+pub def logged[S](name: str) -> Callable[(Callable[(S, int) -> str]) -> Callable[(S, int) -> str]]:
     return (func) => func

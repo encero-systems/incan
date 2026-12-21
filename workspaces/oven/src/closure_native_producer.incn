@@ -31,7 +31,9 @@ model PreparedNativeFacet:
 
 pub def compile_native_units(
     context: NativeClosureContext, units: list[PreparedUnit],
-    prepare_archives: (PreparedUnit, Option[PreparedOut], Path, TargetConfiguration) -> Result[list[PublisherArchive], str],
+    prepare_archives: Callable[
+        (PreparedUnit, Option[PreparedOut], Path, TargetConfiguration) -> Result[list[PublisherArchive], str]
+    ],
 ) -> Result[list[RealizedUnit], str]:
     """Prepare all admitted Rust inputs before using the selected publisher or ordinary Rust compiler."""
     if len(units) == 0:
@@ -98,7 +100,9 @@ def prepare_facet(unit: PreparedUnit, work: Path) -> Result[PreparedNativeFacet,
 
 def compile_facet(
     selected: PreparedNativeFacet, output: Path, base: RustBuild, built: Dict[str, BuiltUnit], configuration: TargetConfiguration,
-    prepare_archives: (PreparedUnit, Option[PreparedOut], Path, TargetConfiguration) -> Result[list[PublisherArchive], str],
+    prepare_archives: Callable[
+        (PreparedUnit, Option[PreparedOut], Path, TargetConfiguration) -> Result[list[PublisherArchive], str]
+    ],
 ) -> Result[CompiledRustFacet, str]:
     """Bind verified published archives and return exactly the direct externs the producer received."""
     inputs = selected.inputs

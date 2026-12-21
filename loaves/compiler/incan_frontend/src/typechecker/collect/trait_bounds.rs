@@ -247,8 +247,8 @@ impl TypeChecker {
     }
 
     /// Project a checked trait identity into the source-owner form consumed by existing adoption and native-derive
-    /// relations. Standard namespace ownership is checked against the admitted provider; other packages keep their
-    /// explicit public package root. Equal-spelled user modules cannot acquire standard trait semantics.
+    /// relations. Standard namespace ownership comes from an admitted provider or the compiler's grant for the
+    /// standard package being built. Other packages keep their explicit public package root.
     pub(in crate::typechecker) fn canonical_trait_source_target(
         &self,
         identity: &CanonicalSymbolId,
@@ -257,15 +257,22 @@ impl TypeChecker {
             return None;
         }
         let path = match &identity.origin {
-            incan_semantics_core::SymbolOrigin::Module(path) => path.clone(),
+            incan_semantics_core::SymbolOrigin::Module(path) => self
+                .standard_declaring_module(identity)
+                .filter(|standard| self.owns_standard_module(standard))
+                .unwrap_or_else(|| path.clone()),
             incan_semantics_core::SymbolOrigin::Package { library, module_path } => {
-                let standard = std::iter::once("std".to_owned())
+                let standard = std::iter::once(STDLIB_ROOT.to_owned())
                     .chain(module_path.iter().cloned())
                     .collect::<Vec<_>>();
-                if self
-                    .loaves
-                    .owner_of(&standard)
-                    .is_some_and(|owner| owner.artifact.manifest.name == *library)
+                let local_standard_owner = self
+                    .own_standard_package
+                    .is_some_and(|policy| policy.package_name == library && self.owns_standard_module(&standard));
+                if local_standard_owner
+                    || self
+                        .loaves
+                        .owner_of(&standard)
+                        .is_some_and(|owner| owner.artifact.manifest.name == *library)
                 {
                     standard
                 } else {

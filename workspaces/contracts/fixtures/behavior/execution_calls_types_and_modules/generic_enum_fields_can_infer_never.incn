@@ -10,7 +10,7 @@ enum Record[T]:
     """A variant with a payload of the witness type."""
     Item(T)
 
-def build[T](witness: () -> T) -> Record[T]:
+def build[T](witness: Callable[() -> T]) -> Record[T]:
     """Call the witness to produce the specialized payload."""
     return Record.Item(witness())
 

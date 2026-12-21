@@ -186,6 +186,7 @@ model! { CallableRepresentation {
     closure_holding_locals: 0xcd2fc30d93e4,
     closure_holding_parameters: 0x6febe5519866,
     closure_holding_return: 0xc10aac4db07f,
+    callable_result_dependency: 0x82dc9b07a663,
 } }
 
 sum! { CallableTarget {
@@ -753,15 +754,15 @@ sum! { NewtypeDeserialize {
     Checked = 0x0efd92a33590 (arg0: 0xcc1d0de5a773),
 } }
 
-sum! { NewtypeStringConversion {
-    Unselected = 0x26118cfc7e5b,
-    Automatic = 0xd461a493a375,
-} }
-
 model! { NewtypePredicate {
     operation: 0x9bf5a24e4aa7,
     limit: 0x55ea09e5715d,
     description: 0xc9046f7a37ad,
+} }
+
+sum! { NewtypeStringConversion {
+    Unselected = 0x26118cfc7e5b,
+    Automatic = 0xd461a493a375,
 } }
 
 model_with_omissions! { NominalDeclaration {
@@ -1144,6 +1145,7 @@ sum! { TypeMetadataOperation {
     ClassName = 0x44f64edac626,
     FieldCount = 0xa78acb8eebb4,
     Fields = 0x616f48c1db19,
+    SignatureTypeDisplay = 0x42b06f7cc6d5,
 } }
 
 model! { TypeMetadataTarget {

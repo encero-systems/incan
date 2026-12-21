@@ -41,6 +41,7 @@ use crate::library_manifest::fact_set::PublishedFactSet;
 use declaration_records::NAMED_FAMILIES;
 pub(super) use declaration_records::{names_record, read_declaration, read_scoped};
 use internal_models_native::library_documentation::decode_library_documentation;
+use internal_models_native::library_fact_archive::decode_documentation_sections;
 use internal_models_native::library_metadata::decode_library_metadata;
 use inventory::{Metadata, read_summary};
 pub(super) use inventory::{admit_capabilities, summary};
@@ -305,6 +306,36 @@ pub(super) fn read_documented(
     name: &str,
 ) -> Result<Option<(Arc<LibraryManifest>, String)>, LoafIndexError> {
     read_selected(dir, name, Projection::Documented)
+}
+
+/// Read a reflected declaration's documentation without decoding other installed Loaf facts.
+pub(super) fn installed_docstring(dir: &Path, name: &str, anchor: &str) -> Result<Option<String>, LoafIndexError> {
+    let Some(set) = installed().map_err(|reason| unreadable(dir, name, reason))? else {
+        return Ok(None);
+    };
+    let profile = dir
+        .file_name()
+        .and_then(|part| part.to_str())
+        .ok_or_else(|| unreadable(dir, name, "Loaf profile is not UTF-8".into()))?;
+    let prefix = format!("loaf/{profile}/{name}/{DOCUMENTATION}/");
+    let hash = format!("{:x}", Sha256::digest(anchor.as_bytes()));
+    let entries = set
+        .members(&prefix, Some(&hash), 2)
+        .map_err(|reason| unreadable(dir, name, reason))?;
+    let entry = match entries.as_slice() {
+        [] => return Ok(None),
+        [entry] if entry.revision == entry.value => entry,
+        _ => {
+            return Err(unreadable(
+                dir,
+                name,
+                format!("invalid documentation record for '{anchor}'"),
+            ));
+        }
+    };
+    validate_payload_directory(&set.root).map_err(|reason| unreadable(dir, name, reason))?;
+    let bytes = set.read_record(entry).map_err(|reason| unreadable(dir, name, reason))?;
+    decode_documentation_sections(&bytes, anchor).map_err(|reason| unreadable(dir, name, reason))
 }
 
 /// Read what executable resolution needs of one installed Loaf: its name, version, descriptor and public identities.

@@ -1,0 +1,51 @@
+# behavior: an implementation must accept every keyword and omission the callable bound promises
+# expect-diagnostic: INCAN-T0001
+
+def accept[F with Callable[(text: str, limit: int = ...) -> str]](callback: F) -> None:
+    pass
+
+
+def wrong_keyword(value: str, limit: int = 4) -> str:
+    return value
+
+
+def requires_limit(text: str, limit: int) -> str:
+    return text
+
+
+def requires_extra(text: str, limit: int = 4, suffix: str) -> str:
+    return text + suffix
+
+
+def positional_text(text: str, /, limit: int = 4) -> str:
+    return text[:limit]
+
+
+def no_keyword_rest(*values: int) -> int:
+    return len(values)
+
+
+def accept_rest[F with Callable[(*values: int, **options: str) -> int]](callback: F) -> None:
+    pass
+
+
+model Holder:
+    render: Callable[(text: str, limit: int = ...) -> str]
+
+
+model RestHolder:
+    count: Callable[(*values: int, **options: str) -> int]
+
+
+def check() -> None:
+    accept(wrong_keyword)
+    accept(requires_limit)
+    accept(requires_extra)
+    accept(positional_text)
+    accept_rest(no_keyword_rest)
+    Holder(render=wrong_keyword)
+    Holder(render=requires_limit)
+    Holder(render=requires_extra)
+    Holder(render=positional_text)
+    RestHolder(count=no_keyword_rest)
+    held: Callable[(text: str, limit: int = ...) -> str] = wrong_keyword
