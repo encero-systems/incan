@@ -1,0 +1,222 @@
+"""A relink's compiler home names each registry artifact where its builds read it, so its admission finds them all."""
+
+from std.encoding.hex import hexlify
+from std.environ import get_or
+from std.fs import Path
+from std.hash import sha256
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from pub::internal_models_bindings.unit_admission import decode_unit_admission, encode_unit_admission
+from relink import prepare_compiler_home, readmit, release_seed_manifest
+from relink_test_fixture import MANIFEST_HEAD, executable, manifest_path, write_manifest
+from relink_test_rust import handoff_builder
+from release_support import TOOLCHAIN_DIRECTORY
+from check_support import io_result, json_result, make_directory, read, required_items, required_text
+
+# Where the entry directory sits in an installed registry path `registry/entries/sha256-DIGEST/...`.
+const ENTRY_COMPONENT: int = 2
+
+
+def test_the_compiler_home_reads_an_installed_registry_through_its_own_link() -> Result[None, str]:
+    """
+    An installed toolchain keeps its registry closure and its producer selection inside its own `registry` tree. The
+    compiler home names both through its own `registry` link, the spelling a packed Loaf's native closure names
+    registry artifacts by, so its re-admission admits each artifact where its builds read it.
+
+    1. The closure, lock, direct extern and search root inside `registry/` resolve under the compiler home's link.
+    2. Non-registry providers remain absolute to the installed home, and the closure read through the link is the
+       installed one.
+    3. A registry the installation names by an absolute path elsewhere stays as written.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    installed = temporary.path().joinpath("home")
+    compiler = installed.joinpath("compiler-build")
+    toolchain = installed.joinpath(TOOLCHAIN_DIRECTORY)
+    make_directory(toolchain.joinpath("registry"))?
+    io_result(toolchain.joinpath("registry/closure.json").write_bytes(b"installed closure"))?
+    registry_extern = "{\"name\":\"serde\",\"path\":\"registry/entries/sha256-a/artifacts/libserde.rlib\"}"
+    native_extern = "{\"name\":\"native\",\"path\":\"native/final/libnative.rlib\"}"
+    providers = f"\"externs\":[{registry_extern},{native_extern}],\"search\":[\"registry\",\"registry/entries/sha256-a/artifacts\",\"registry/../native\",\"registry-other\",\"native/final\"],"
+    registry = "\"registry_units\":\"registry/closure.json\",\"registry_lock\":\"registry/selected.json\"}"
+    write_manifest(toolchain, MANIFEST_HEAD.replace("\"externs\":[],", providers) + registry)?
+    _ = prepare_compiler_home(installed, compiler)?
+    # 1. Both resolve against the compiler home's own toolchain directory, inside its `registry` link.
+    selected = io_result(compiler.resolve())?.joinpath(TOOLCHAIN_DIRECTORY)
+    units = manifest_path(selected, "registry_units")?
+    assert units == selected.joinpath("registry/closure.json").0, units
+    lock = manifest_path(selected, "registry_lock")?
+    assert lock == selected.joinpath("registry/selected.json").0, lock
+    compiler_text = read(selected.joinpath("toolchain.json"))?
+    compiler_manifest = json_result(JsonValue.parse(compiler_text))?
+    externs = required_items(compiler_manifest, "externs")?
+    serde = required_text(externs[0], "path")?
+    assert serde == "registry/entries/sha256-a/artifacts/libserde.rlib", serde
+    search = required_items(compiler_manifest, "search")?
+    registry_root = json_result(search[0].expect_str())?
+    assert registry_root == "registry", registry_root
+    registry_search = json_result(search[1].expect_str())?
+    assert registry_search == "registry/entries/sha256-a/artifacts", registry_search
+    # 2. The link selects the installed tree, while providers outside it stay anchored to the installed home.
+    assert io_result(Path(units).read_bytes())? == b"installed closure"
+    installed_toolchain = io_result(toolchain.resolve())?
+    native = required_text(externs[1], "path")?
+    assert native == installed_toolchain.joinpath("native/final/libnative.rlib").0, native
+    escaped_search = json_result(search[2].expect_str())?
+    assert escaped_search == installed_toolchain.joinpath("registry/../native").0, escaped_search
+    adjacent_search = json_result(search[3].expect_str())?
+    assert adjacent_search == installed_toolchain.joinpath("registry-other").0, adjacent_search
+    native_search = json_result(search[4].expect_str())?
+    assert native_search == installed_toolchain.joinpath("native/final").0, native_search
+    # 3. An absolute registry outside the installation is not the compiler home's to rename.
+    write_manifest(toolchain, MANIFEST_HEAD + "\"registry_units\":\"/elsewhere/closure.json\"}")?
+    _ = prepare_compiler_home(installed, compiler)?
+    elsewhere = manifest_path(selected, "registry_units")?
+    assert elsewhere == "/elsewhere/closure.json", elsewhere
+    return Ok(None)
+
+
+def test_the_compiler_home_readmits_a_direct_registry_extern_by_its_link_spelling() -> Result[None, str]:
+    """
+    A prepared compiler home is re-admitted through the real installed builder, and its direct registry extern receives
+    the exact entry identity at the path spelling its builds use.
+
+    1. Prepare a temporary compiler home from the installed home running this test.
+    2. Re-admit it through the installed builder's `--internal-readmit` entry.
+    3. Require the compiler-spelled registry artifact's admission record to name its declared entry identity.
+    """
+    installed_text = get_or("INCAN_HOME", "")
+    if installed_text == "":
+        return Err("INCAN_HOME is required for the real compiler-home readmission regression")
+    installed = io_result(Path(installed_text).resolve())?
+    builder = installed.joinpath("bin/incan")
+    if not builder.is_file():
+        return Err(f"installed builder is missing: {builder.0}")
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    io_result(root.joinpath("oven").symlink_to(builder))?
+    private_builder = root.joinpath("builder")
+    executable(private_builder, handoff_builder())?
+    compiler = root.joinpath("compiler-build")
+    _ = prepare_compiler_home(installed, compiler)?
+    toolchain = io_result(compiler.resolve())?.joinpath(TOOLCHAIN_DIRECTORY)
+    text = read(toolchain.joinpath("toolchain.json"))?
+    manifest = json_result(JsonValue.parse(text))?
+    mut selected = ""
+    for entry in (
+        required_items(manifest, "externs")?
+    ):
+        path = required_text(entry, "path")?
+        if path.startswith("registry/entries/sha256-"):
+            selected = path
+    if selected == "":
+        return Err("installed toolchain has no direct registry extern for the real readmission regression")
+    artifact = toolchain.joinpath(selected)
+    components = selected.split("/")
+    if len(components) < 3 or not components[ENTRY_COMPONENT].startswith("sha256-"):
+        return Err(f"registry extern has no entry identity: {selected}")
+    identity = "sha256:" + components[ENTRY_COMPONENT][len("sha256-"):]
+    # 2. The production reader authenticates the sibling alias as part of the compiler home's admission.
+    installed_toolchain = installed.joinpath(TOOLCHAIN_DIRECTORY)
+    installed_sysroot = installed_toolchain.joinpath("sysroot")
+    if installed_sysroot.is_symlink() and manifest_path(installed_toolchain, "sysroot")? == installed_sysroot.0:
+        sysroot = manifest_path(toolchain, "sysroot")?
+        assert sysroot == toolchain.joinpath("sysroot").0
+        original = io_result(installed_sysroot.resolve())?
+        assert io_result(Path(sysroot).resolve())?.0 == original.0
+    readmit(private_builder.0, compiler, [])?
+    physical = io_result(artifact.resolve())?
+    assert physical.0 != artifact.0
+    directory = compiler.joinpath("cache/unit-admissions")
+    for spelling in [artifact, physical]:
+        located = hexlify(sha256.digest(spelling.0.encode("utf-8")))
+        current = directory.joinpath(f"{located}.crumb")
+        raw = io_result(current.read_bytes())?
+        proof = decode_unit_admission(raw, spelling.0)?
+        assert proof.refusal == ""
+        assert encode_unit_admission(spelling.0, proof)? == raw
+        assert proof.identity == identity, f"{spelling.0}: expected {identity}, admitted {proof.identity}"
+    return Ok(None)
+
+
+def test_the_compiler_home_reads_a_release_candidates_registry_where_the_candidate_names_it() -> Result[None, str]:
+    """
+    A release's candidate home writes its own registry closure over another producer's entries, and names that
+    producer's selection outside `registry/`, under `registry-producer/`. Its Loaves are built in the candidate home,
+    so they name registry artifacts under the candidate's own toolchain directory. The compiler home names the closure
+    and the selection there too, by absolute path, so its builds find each artifact admitted where they read it.
+
+    1. The closure resolves in the candidate's toolchain directory, not under the compiler home's link.
+    2. The producer's selection resolves in the candidate's toolchain directory too.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    producer = temporary.path().joinpath("seed/registry")
+    make_directory(producer.joinpath("entries"))?
+    candidate = temporary.path().joinpath("build-home")
+    compiler = candidate.joinpath("compiler-build")
+    toolchain = candidate.joinpath(TOOLCHAIN_DIRECTORY)
+    make_directory(toolchain.joinpath("registry"))?
+    io_result(toolchain.joinpath("registry/closure.json").write_bytes(b"candidate closure"))?
+    io_result(toolchain.joinpath("registry/entries").symlink_to(producer.joinpath("entries")))?
+    io_result(toolchain.joinpath("registry-producer").symlink_to(producer))?
+    registry_extern = "{\"name\":\"serde\",\"path\":\"registry/entries/sha256-a/artifacts/libserde.rlib\"}"
+    providers = f"\"externs\":[{registry_extern}],\"search\":[\"registry/entries/sha256-a/artifacts\"],"
+    registry = "\"registry_units\":\"registry/closure.json\",\"registry_lock\":\"registry-producer/selected.json\"}"
+    write_manifest(toolchain, MANIFEST_HEAD.replace("\"externs\":[],", providers) + registry)?
+    _ = prepare_compiler_home(candidate, compiler)?
+    selected = io_result(compiler.resolve())?.joinpath(TOOLCHAIN_DIRECTORY)
+    named = io_result(candidate.resolve())?.joinpath(TOOLCHAIN_DIRECTORY)
+    # 1. The candidate's own closure, where the candidate's Loaves name its units.
+    units = manifest_path(selected, "registry_units")?
+    assert units == named.joinpath("registry/closure.json").0, units
+    # 2. The producer's selection, as the candidate names it.
+    lock = manifest_path(selected, "registry_lock")?
+    assert lock == named.joinpath("registry-producer/selected.json").0, lock
+    text = read(selected.joinpath("toolchain.json"))?
+    manifest = json_result(JsonValue.parse(text))?
+    externs = required_items(manifest, "externs")?
+    serde = required_text(externs[0], "path")?
+    assert serde == named.joinpath("registry/entries/sha256-a/artifacts/libserde.rlib").0, serde
+    search = required_items(manifest, "search")?
+    registry_search = json_result(search[0].expect_str())?
+    assert registry_search == named.joinpath("registry/entries/sha256-a/artifacts").0, registry_search
+    require_release_seed_runtime(io_result(temporary.path().resolve())?)?
+    return Ok(None)
+
+
+def require_release_seed_runtime(scratch: Path) -> Result[None, str]:
+    """Preserve the source runtime while a release and its compiler home bind their own aliases."""
+    root = scratch.joinpath("cache/release-rust")
+        .joinpath("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/toolchains/runtime")
+    make_directory(root)?
+    seed = scratch.joinpath("retained-seed").joinpath(TOOLCHAIN_DIRECTORY)
+    make_directory(seed)?
+    io_result(seed.joinpath("sysroot").symlink_to(root))?
+    raw = MANIFEST_HEAD + "\"search\":[]}"
+    manifest = json_result(JsonValue.parse(raw))?
+    candidate_home = scratch.joinpath("retained-candidate")
+    candidate = candidate_home.joinpath(TOOLCHAIN_DIRECTORY)
+    make_directory(candidate)?
+    write_manifest(candidate, release_seed_manifest(manifest, seed, candidate)?)?
+    candidate_alias = candidate.joinpath("sysroot")
+    assert manifest_path(candidate, "sysroot")? == candidate_alias.0
+    assert io_result(candidate_alias.resolve())?.0 == root.0
+    assert manifest_path(candidate, "driver")? == seed.joinpath("bin/incan-rustc-driver-a").0
+
+    compiler = candidate_home.joinpath("compiler-build")
+    assert prepare_compiler_home(candidate_home, compiler)?
+    compiler_toolchain = compiler.joinpath(TOOLCHAIN_DIRECTORY)
+    compiler_alias = compiler_toolchain.joinpath("sysroot")
+    assert manifest_path(compiler_toolchain, "sysroot")? == compiler_alias.0
+    assert io_result(compiler_alias.resolve())?.0 == root.0
+    assert io_result(seed.joinpath("sysroot").resolve())?.0 == root.0
+
+    configured = scratch.joinpath("configured-runtime")
+    make_directory(configured)?
+    mut fields = json_result(JsonValue.parse(raw).and_then((value) => value.expect_object()))?
+    fields["sysroot"] = JsonValue.string(configured.0)
+    other_candidate = scratch.joinpath("configured-candidate").joinpath(TOOLCHAIN_DIRECTORY)
+    make_directory(other_candidate)?
+    write_manifest(other_candidate, release_seed_manifest(JsonValue.object(fields), seed, other_candidate)?)?
+    assert manifest_path(other_candidate, "sysroot")? == configured.0
+    assert io_result(other_candidate.joinpath("sysroot").resolve())?.0 == configured.0
+    return Ok(None)

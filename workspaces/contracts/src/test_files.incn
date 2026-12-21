@@ -2,8 +2,9 @@
 
 from std.fs import Path
 from std.json import JsonValue
+from std.hash import file_digest
 from std.testing import fail
-from files import io_result, json_result, parse_json, read, remove, required_text
+from files import hash_result, io_result, json_result, parse_json, read, remove, required_text
 
 
 def test_converters_carry_exactly_the_failure_message() -> Result[None, str]:
@@ -15,6 +16,9 @@ def test_converters_carry_exactly_the_failure_message() -> Result[None, str]:
     match JsonValue.int(1).expect_str():
         Ok(_) => fail("an integer read as a string")
         Err(error) => assert refusal(json_result(JsonValue.int(1).expect_str())) == error.message()
+    match file_digest(missing, "sha256"):
+        Ok(_) => fail("a missing file was hashed")
+        Err(error) => assert refusal(hash_result(file_digest(missing, "sha256"))) == error.message()
     return Ok(None)
 
 

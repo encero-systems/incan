@@ -1,7 +1,7 @@
 # Installs the immutable release bundle pinned in build-toolchain.comic and exports its commands, and the checkout's
 # standard library, for later steps.
 name: Install the build toolchain
-description: Pulls and installs the checked-in host pin with Rust 1.98.0, then optionally runs Incan verification.
+description: Pulls and installs the checked-in host and Rust pins, then optionally runs Incan verification.
 inputs:
   target:
     description: Rust host target triple whose checked-in bundle should be installed.
@@ -60,10 +60,24 @@ runs:
         GHCR_TOKEN: ${{ inputs.token }}
       run: printf '%s' "$GHCR_TOKEN" | oras login ghcr.io --username "$GHCR_USER" --password-stdin
     - name: Install pinned Rust
+      id: rust
       shell: bash
       # `incan toolchain install` copies this Rust into the home, so every component its commands use must be here
-      # first: rustc-dev for the compiler driver, clippy for `incan lint`.
-      run: rustup toolchain install 1.98.0 --profile minimal --component rustc-dev --component clippy
+      # first. Match the typed declarations before any Incan command exists on the runner.
+      run: |
+        pin=workspaces/oven/src/rust_release_pin.incn
+        read_pin() {
+          sed -n 's/^pub const '"$1"': str = "\([a-z0-9.-]*\)"$/\1/p' "$pin"
+        }
+        release="$(read_pin RUST_RELEASE)"
+        driver="$(read_pin RUST_DRIVER_COMPONENT)"
+        lint="$(read_pin RUST_LINT_COMPONENT)"
+        if ! [[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$driver" =~ ^[a-z0-9-]+$ && "$lint" =~ ^[a-z0-9-]+$ ]]; then
+          echo "::error::$pin must declare one canonical Rust release and each required component"
+          exit 1
+        fi
+        rustup toolchain install "$release" --profile minimal --component "$driver" --component "$lint"
+        printf 'release=%s\n' "$release" >> "$GITHUB_OUTPUT"
     - name: Pull the pinned bundle
       id: pull
       shell: bash
@@ -74,6 +88,8 @@ runs:
         printf 'bundle=%s\n' "$RUNNER_TEMP/build-toolchain-bundle" >> "$GITHUB_OUTPUT"
     - name: Install the build toolchain
       shell: bash
+      env:
+        RUSTUP_TOOLCHAIN: ${{ steps.rust.outputs.release }}
       run: |
         mkdir -p "$RUNNER_TEMP/incan-build-toolchain/bin"
         cp "$RUNNER_TEMP/build-toolchain-bundle/incan" "$RUNNER_TEMP/incan-build-toolchain/bin/incan"
@@ -91,11 +107,9 @@ runs:
           printf 'INCAN_STDLIB=%s\n' "$GITHUB_WORKSPACE/loaves/stdlib"
           printf 'INCAN_HOME=%s\n' "$RUNNER_TEMP/incan-build-toolchain"
           printf 'INCAN_LSP=%s\n' "$RUNNER_TEMP/incan-build-toolchain/bin/incan-lsp"
-          printf 'INCAN_SYSROOT=%s\n' "$(rustup run 1.98.0 rustc --print sysroot)"
-          printf 'RUSTUP_TOOLCHAIN=1.98.0\n'
+          printf 'INCAN_SYSROOT=%s\n' "$(rustup run "$RUSTUP_TOOLCHAIN" rustc --print sysroot)"
+          printf 'RUSTUP_TOOLCHAIN=%s\n' "$RUSTUP_TOOLCHAIN"
           printf 'INCAN_NO_BANNER=1\n'
-          # The pinned build toolchain predates 0.6.0-dev.10 and still starts resident owners unless told not to.
-          printf 'OVEN_OWNER=off\n'
         } >> "$GITHUB_ENV"
         printf '%s\n' "$RUNNER_TEMP/incan-build-toolchain/bin" >> "$GITHUB_PATH"
     - name: Verify the installed toolchain
@@ -105,9 +119,7 @@ runs:
         INCAN_HOME: ${{ runner.temp }}/incan-build-toolchain
         INCAN_LSP: ${{ runner.temp }}/incan-build-toolchain/bin/incan-lsp
         INCAN_RELEASE_ARCHIVE: ${{ runner.temp }}/build-toolchain-bundle/toolchain.tar.zst
-        RUSTUP_TOOLCHAIN: 1.98.0
-        # The pinned build toolchain still starts resident owners unless told not to.
-        OVEN_OWNER: off
+        RUSTUP_TOOLCHAIN: ${{ steps.rust.outputs.release }}
       run: >-
         "$INCAN_HOME/bin/incan" run scripts/verify_installation.incn --
         "$RUNNER_TEMP/release-verification" --jobs 2 --timeout 120

@@ -1,6 +1,8 @@
 """Check or rewrite tracked text using the repository's explicit US English spelling contract."""
 
 from rust::std::env import args
+from rust::std::fs import File
+from rust::std::io import Read
 from rust::std::process import exit
 from rust::std::string import String as RustString
 from std.fs import Path
@@ -82,18 +84,23 @@ def run() -> Result[int, str]:
     if options.allow != "":
         allow_path = Path(options.allow)
     allowed = read_allowlist(allow_path)?
-    files = tracked_text_files(root, options.paths)?
+    files = tracked_files(root, options.paths)?
     table = spellings()
     letters = letter_pattern()?
     mut findings: list[str] = []
     mut rewritten = 0
+    mut scanned = 0
 
     # 2. Scan each file and apply replacements at original source positions.
     for relative in files:
         if exempt_file(relative, allowed):
             continue
         path = root.joinpath(relative)
-        mut lines = read_verbatim(path)?.split("\n")
+        content = match read_text_file(path)?:
+            Some(text) => text
+            None => continue
+        scanned += 1
+        mut lines = content.split("\n")
         mut changed = 0
         for index in range(len(lines)):
             line = lines[index]
@@ -117,7 +124,7 @@ def run() -> Result[int, str]:
         for finding in findings:
             println(finding)
         return Ok(1)
-    println(f"us-english audit passed: {len(files)} files scanned")
+    println(f"us-english audit passed: {scanned} files scanned")
     return Ok(0)
 
 
@@ -181,21 +188,22 @@ def read_allowlist(path: Path) -> Result[list[ExceptionRule], str]:
     return Ok(result)
 
 
-def tracked_text_files(root: Path, requested: list[str]) -> Result[list[str], str]:
-    """Select tracked nonbinary files with the original suffix and tree exclusions."""
+def tracked_files(root: Path, requested: list[str]) -> Result[list[str], str]:
+    """Select requested tracked paths before checking their host file type."""
     nul = RustString.from_utf8(b"\x00").map_err((error) => error.to_string())?
-    mut wanted: list[str] = []
+    mut wanted: set[str] = set()
     for name in requested:
         resolved = Path(name).resolve().map_err(filesystem_error)?
-        wanted.append(resolved.0)
+        wanted.add(resolved.0)
     mut result: list[str] = []
     for name in git(root, ["ls-files", "-z"])?.split(nul):
         if skipped(name):
             continue
         path = root.joinpath(name)
-        if path.is_file() and not binary(path)?:
-            if len(requested) == 0 or path.0 in wanted:
-                result.append(name)
+        if len(wanted) > 0 and path.0 not in wanted:
+            continue
+        if path.is_file():
+            result.append(name)
     return Ok(result)
 
 
@@ -204,7 +212,7 @@ def skipped(name: str) -> bool:
     if name == "" or name.startswith("workspaces/docs-site/docs/shared/"):
         return true
     if name in [
-        "scripts/check_us_english.py", "scripts/test_check_us_english.py", "scripts/check_us_english.allow",
+        "scripts/check_us_english.allow",
         "scripts/check_us_english.incn", "scripts/test_check_us_english.incn", "scripts/english_spellings.incn",
     ]:
         return true
@@ -212,15 +220,6 @@ def skipped(name: str) -> bool:
         if name.endswith(suffix):
             return true
     return false
-
-
-def binary(path: Path) -> Result[bool, str]:
-    """Recognize binary inputs by a zero byte in the original 8192-byte prefix."""
-    content = path.read_bytes().map_err(filesystem_error)?
-    for byte in content[:8192]:
-        if byte == 0:
-            return Ok(true)
-    return Ok(false)
 
 
 pub def hits(line: str, table: Dict[str, str]) -> Result[list[Hit], str]:
@@ -329,10 +328,19 @@ def exempt_hit(path: str, line: str, hit: Hit, rules: list[ExceptionRule]) -> bo
     return false
 
 
-def read_verbatim(path: Path) -> Result[str, str]:
-    """Decode strict UTF-8 without translating CRLF before byte-preserving spelling replacements."""
-    data = path.read_bytes().map_err(filesystem_error)?
-    return RustString.from_utf8(data).map_err((error) => f"cannot decode {path.0} as UTF-8: {error.to_string()}")
+def read_text_file(path: Path) -> Result[Option[str], str]:
+    """Read the binary probe and strict UTF-8 from one open file, preserving source line endings."""
+    mut file = File.open(path.0).map_err((error) => f"cannot read {path.0}: {error}")?
+    mut content: bytes = b""
+    _ = Read.by_ref(file).take(8192u64).read_to_end(content).map_err((error) => f"cannot read {path.0}: {error}")?
+    for byte in content:
+        if byte == 0:
+            return Ok(None)
+    if len(content) == 8192:
+        _ = file.read_to_end(content).map_err((error) => f"cannot read {path.0}: {error}")?
+    match RustString.from_utf8(content):
+        Ok(text) => return Ok(Some(str(text)))
+        Err(error) => return Err(f"cannot decode {path.0} as UTF-8: {error.to_string()}")
 
 
 def replaced_line(line: str, found: list[Hit]) -> str:

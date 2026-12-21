@@ -1,3 +1,4 @@
+from std.fs import IoError
 from std import db
 from std.datetime.runtime import Duration
 from std.fs import Path
@@ -12,7 +13,7 @@ model Note:
 
 def main() -> Result[None, str]:
     """Publish a row, reopen the database, and read and release its history."""
-    directory = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    directory = io_result(TemporaryDirectory.try_new())?
     path = directory.path().joinpath("notes")
     identity = publish_note(path).map_err(db_error)?
     return reopen_note(path, identity).map_err(db_error)
@@ -86,3 +87,10 @@ def db_error(error: db.DbError) -> str:
     return match error.cause:
         Some(cause) => operation + ": " + cause.message()
         None => operation
+
+
+def io_result[T](result: Result[T, IoError]) -> Result[T, str]:
+    """Keep the host operation and path when temporary directory creation fails."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

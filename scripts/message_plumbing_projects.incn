@@ -3,6 +3,8 @@
 from std.json import JsonValue
 
 pub const ANY: str = "*"
+# The platform module that renders filesystem and store failures for every project that reaches the store.
+const PLATFORM_ERROR_TEXT: str = "pub::incan_platform.error_text"
 
 
 pub enum Form:
@@ -233,14 +235,16 @@ def scripts() -> Project:
     """
     The repository scripts: the shared filesystem and JSON helpers of `check_support`.
 
-    Checker tests copy `check_support` beside a checker into a scratch repository, so the scripts take no converter
-    from the platform.
+    Checker tests copy `check_support` beside a checker into a scratch repository, so `check_support` takes no
+    platform dependency. A script that opens a platform store already imports the platform, and takes the store's
+    converters from it.
     """
     return Project(
         name="scripts",
         directories=["scripts"],
         helper_files=["scripts/check_support.incn"],
         converter="check_support",
+        shared=store_converters(),
         operations=file_operations("check_support") + [
             Operation(form=Form.Function, name="Regex", owner="std.regex", arguments=[ANY], helper="compile_pattern",
                 module="check_support"),
@@ -304,8 +308,11 @@ pub def member_helpers(module: str) -> list[Member]:
 
 pub def platform_converters() -> dict[str, str]:
     """The converters the platform holds for the store's consumers: filesystem, store and store placement failures."""
-    return {
-        "IoError": "pub::incan_platform.error_text",
-        "StoreError": "pub::incan_platform.error_text",
-        "StoreIoError": "pub::incan_platform.error_text",
-    }
+    mut shared = store_converters()
+    shared["IoError"] = PLATFORM_ERROR_TEXT
+    return shared
+
+
+pub def store_converters() -> dict[str, str]:
+    """The platform's converters for store and store placement failures, which only the platform's types reach."""
+    return {"StoreError": PLATFORM_ERROR_TEXT, "StoreIoError": PLATFORM_ERROR_TEXT}

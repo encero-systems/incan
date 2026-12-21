@@ -6,7 +6,7 @@ from std.toml import TomlValue
 from archive_registry_generation import (
     RegistryProducerSelection, prepare_registry_generation, select_registry_generation,
 )
-from check_support import make_directory, read, required_items, required_text, write
+from check_support import make_directory, read, required_items, required_text, toml_result, write
 from native_build import NativeContext, common_environment, require_native_step, step
 from registry_checksums import PreparedRegistrySupply
 from registry_pin_transition import prepare_registry_transition, registry_pin_transition
@@ -76,9 +76,9 @@ pub def assert_stage_registry_pin_transition(root: Path) -> Result[None, str]:
     for profile in ["debug", "release"]:
         carriers = refresh_carriers(transition.roots, profile)?
         assert len(carriers) == 1
-        carrier = TomlValue.parse(carriers[0]).map_err((error) => error.message())?
-        assert carrier.get[str]("dependencies.published_0.loaf").map_err((error) => error.message())? == LINKED
-        assert carrier.get[str]("dependencies.published_1.loaf").map_err((error) => error.message())? == MOVED
+        carrier = toml_result(TomlValue.parse(carriers[0]))?
+        assert toml_result(carrier.get[str]("dependencies.published_0.loaf"))? == LINKED
+        assert toml_result(carrier.get[str]("dependencies.published_1.loaf"))? == MOVED
         output = root.joinpath(profile)
         rows = registry_rows(profile, NEW_ARCHIVE, "candidate", reused_entry)?
         write_registry(output, rows, profile)?
@@ -105,6 +105,27 @@ pub def assert_stage_registry_pin_transition(root: Path) -> Result[None, str]:
         assert not installed.joinpath(f"sha256-{entry[7:]}").exists(), entry
     assert read(stage_closure)? == stage_bytes
     assert read(stage_selection)? == stage_selection_bytes
+    return assert_registry_refresh(root, candidate, candidate_pins, reused_entry)
+
+
+def assert_registry_refresh(
+    root: Path, candidate: Path, pins: JsonValue, reused_entry: str,
+) -> Result[None, str]:
+    """Replace matching compiled bindings without a pin transition and keep the unrelated selection."""
+    output = root.joinpath("refresh")
+    rows = registry_rows("release", NEW_ARCHIVE, "refresh", reused_entry)?
+    write_registry(output, rows, "release")?
+    producer = RegistryProducerSelection(
+        closure=output.joinpath("closure.json"), lock_sha256=[UPSTREAM[7:]],
+        compiler="fixture", rustc="fixture", target=TARGET, profile="release",
+    )
+    generation = "refreshed-registry"
+    prepared = prepare_registry_generation(candidate, generation, [producer], pins)?
+    select_registry_generation(candidate, generation, prepared)?
+    selected = read_json(candidate.joinpath(generation).joinpath("selected.json"))?
+    entries = [required_text(row, "entry")? for row in required_items(selected, "units")?]
+    expected = [reused_entry] + [required_text(row, "entry")? for row in rows]
+    assert sorted(entries) == sorted(expected)
     return Ok(None)
 
 
@@ -158,7 +179,7 @@ def fixture_entry(label: str, profile: str, source: str) -> str:
     """Assign one complete entry identity to each package, profile and fixture generation."""
     digits = {"typenum": "1", "sha2": "2", "hex": "3"}
     profiles = {"debug": "a", "release": "b"}
-    generations = {"stage": "c", "candidate": "d"}
+    generations = {"stage": "c", "candidate": "d", "refresh": "e"}
     return "sha256:" + "".join(["0" for _ in range(61)]) + digits[label] + profiles[profile] + generations[source]
 
 

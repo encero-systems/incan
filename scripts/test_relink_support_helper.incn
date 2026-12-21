@@ -1,4 +1,4 @@
-"""Check the source and build home of the reader a relink hands to its candidate."""
+"""Check the source, project and build home of the reader a relink hands to its candidate."""
 
 from rust::std::process import Command
 from rust::std::string import String as RustString
@@ -8,13 +8,25 @@ from std.tempfile import TemporaryDirectory
 from check_support import io_result, make_directory, read, repository_from_working_directory, write
 from native_build import NativeContext, PROJECT_RESERVATION_BYTES
 from relink import prepare_candidate_support
+from relink_home import build_relink_tools
 from release_helpers import command_text
 
-const SUPPORT_OBSERVER: str = """#!/usr/bin/ruby
-require "fileutils"
-abort "expected a support build" unless ARGV[0] == "build" && ARGV[1].end_with?("/src/toolchain_native.incn")
-FileUtils.mkdir_p("target/incan/release/bin")
-File.binwrite("target/incan/release/bin/oven", File.binread(ARGV[1]) + ENV.fetch("INCAN_HOME"))
+const SUPPORT_OBSERVER: str = """#!/bin/sh
+set -e
+
+refuse() { echo 'expected a support build' >&2; exit 1; }
+
+[ "$1" = build ] || refuse
+case "$2" in
+  */src/toolchain_native.incn) ;;
+  *) refuse ;;
+esac
+
+mkdir -p target/incan/release/bin
+{
+  cat "$2"
+  printf '%s' "${INCAN_HOME:?}"
+} > target/incan/release/bin/oven
 """
 
 
@@ -46,6 +58,108 @@ def test_candidate_support_reads_candidate_sources_and_native_home() -> Result[N
     assert read(helper)? == source + home.0
     return Ok(None)
 
+
+# A builder that names the support helper's executable after its declaration (`declaration`) or, like a builder that
+# predates per-declaration names, after the package (`package`). It answers `describe-unit --executable` only when it
+# names apart, records each build's start with its project, home and Bakery, and its end. A declaration-naming build
+# waits until the other has started, so the two builds must run side by side. Like an installed home, it is `incan`
+# with an `oven` beside it, and only `oven` knows `describe-unit`.
+const PROJECT_BUILDER: str = """#!/bin/sh
+set -e
+log="$(dirname "$0")/../requests"
+naming=NAMING
+entry=$2
+if [ "$1" = describe-unit ]; then
+  [ "$(basename "$0")" = oven ] || { echo 'unknown command `describe-unit`' >&2; exit 2; }
+  [ "$naming" = declaration ] && [ "$3" = --executable ] || exit 2
+else
+  [ "$1" = build ] && [ "$3" = --profile ] && [ "$4" = release ] || { echo "unexpected build: $*" >&2; exit 1; }
+fi
+project=$(dirname "$(dirname "$entry")")
+case "$entry" in
+  */src/main.incn) program=oven ;;
+  */src/toolchain_native.incn) program=toolchain-native ;;
+  *) echo "unexpected entry: $entry" >&2; exit 1 ;;
+esac
+executable=oven
+[ "$naming" = declaration ] && executable=$program
+bin="$project/target/incan/release/bin"
+if [ "$1" = describe-unit ]; then
+  echo "$bin/$executable"
+  exit 0
+fi
+printf 'start %s %s %s %s\\n' "$program" "$project" "$INCAN_HOME" "${INCAN_BAKERY-}" >> "$log"
+tries=0
+while [ "$naming" = declaration ] && [ "$(grep -c '^start ' "$log")" -lt 2 ]; do
+  tries=$((tries + 1))
+  [ "$tries" -lt 200 ] || { echo "built alone" >&2; exit 1; }
+  sleep 0.05
+done
+mkdir -p "$bin"
+printf '%s' "$program" > "$bin/$executable"
+printf 'end %s\\n' "$program" >> "$log"
+"""
+
+
+def test_the_oven_and_its_support_reader_build_side_by_side_in_one_project() -> Result[None, str]:
+    """
+    A relink that needs this tree's Oven and the candidate's support reader builds both programs in the tree's own
+    Oven project, with one home and Bakery, so the project's shared library is compiled once for both. A builder that
+    names their executables apart builds them side by side, and no private copy of the project is staged.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    built = build_both(scratch.path(), "declaration")?
+    oven = scratch.path().joinpath("source/workspaces/oven")
+    home = scratch.path().joinpath("bootstrap-home")
+    starts = sorted([line for line in built if line.startswith("start ")])
+    assert starts == [f"start oven {oven.0} {home.0} ", f"start toolchain-native {oven.0} {home.0} "], f"{built}"
+    assert built[0].startswith("start ") and built[1].startswith("start "), f"one build ran alone: {built}"
+    assert not scratch.path().joinpath("lane/candidate-tools/support-build").exists(), "the relink staged a copy"
+    return Ok(None)
+
+
+def test_a_builder_that_names_both_programs_after_the_package_builds_the_reader_after_the_oven() -> Result[None, str]:
+    """
+    A builder older than per-declaration names would write both programs to one executable, so it builds the support
+    reader only after this tree's Oven is built and installed: still one project, one home and one shared library.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    built = build_both(scratch.path(), "package")?
+    oven = scratch.path().joinpath("source/workspaces/oven")
+    home = scratch.path().joinpath("bootstrap-home")
+    assert built == [
+        f"start oven {oven.0} {home.0} ",
+        "end oven",
+        f"start toolchain-native {oven.0} {home.0} ",
+        "end toolchain-native",
+    ], f"{built}"
+    return Ok(None)
+
+
+def build_both(root: Path, naming: str) -> Result[list[str], str]:
+    """Build this tree's Oven and the support reader with a `naming` builder; return its build records in order."""
+    repo = root.joinpath("source")
+    oven = repo.joinpath("workspaces/oven")
+    make_directory(oven.joinpath("src"))?
+    scripts = "[project.scripts]\nmain = \"src/main.incn\"\ntoolchain-native = \"src/toolchain_native.incn\"\n"
+    write(oven.joinpath("loaf.toml"), "[project]\nname = \"oven\"\n" + scripts)?
+    builder = root.joinpath("bin/incan")
+    make_directory(builder.parent())?
+    write(builder, PROJECT_BUILDER.replace("naming=NAMING", f"naming={naming}"))?
+    _ = command_text("chmod", ["755", builder.0])?
+    io_result(root.joinpath("bin/oven").symlink_to(Path("incan")))?
+    lane = root.joinpath("lane")
+    context = NativeContext(
+        repo=repo, home=root.joinpath("bootstrap-home"), builder=builder.0, stdlib=repo.joinpath("loaves/stdlib").0,
+        lane=lane, evidence=root.joinpath("logs"), timings=root.joinpath("timings.tsv"), jobs=2,
+        memory=2 * PROJECT_RESERVATION_BYTES, timeout_seconds=30,
+    )
+    tools = build_relink_tools(context, true)?
+    assert tools.conductor == Some(lane.joinpath("oven-bin/incan"))
+    assert tools.support == Some(lane.joinpath("candidate-tools/out/native-builds/toolchain-native"))
+    assert read(lane.joinpath("oven-bin/incan"))? == "oven"
+    assert read(lane.joinpath("candidate-tools/out/native-builds/toolchain-native"))? == "toolchain-native"
+    return Ok(read(root.joinpath("requests"))?.strip().split("\n"))
 
 
 def require_shared_seed_source(repository: Path) -> Result[None, str]:

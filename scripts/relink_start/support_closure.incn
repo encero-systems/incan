@@ -1,5 +1,6 @@
 """Discover the native support helper's local build dependencies in one selected source tree."""
 
+from bootstrap_io import toml_result
 from rust::std::fs import read_to_string
 from std.fs import Path
 from std.toml import TomlErrorKind, TomlKind, TomlValue
@@ -60,9 +61,9 @@ def read_manifest(path: Path) -> Result[str, str]:
 
 def local_dependencies(source: str) -> Result[list[str], str]:
     """Read declared project dependencies of the release build, including the native facet's bindings."""
-    manifest = TomlValue.parse(source).map_err((error) => error.message())?
+    manifest = toml_result(TomlValue.parse(source))?
     dependencies = match manifest.get_value("dependencies"):
-        Ok(table) => table.as_table().map_err((error) => error.message())?
+        Ok(table) => toml_result(table.as_table())?
         Err(error) =>
             if error.kind == TomlErrorKind.Missing:
                 return Ok([])
@@ -70,7 +71,7 @@ def local_dependencies(source: str) -> Result[list[str], str]:
     mut paths: list[str] = []
     for offer in dependencies.values():
         if offer.kind() == TomlKind.Table:
-            if let Some(path) = offer.get_optional[str]("path").map_err((error) => error.message())?:
+            if let Some(path) = toml_result(offer.get_optional[str]("path"))?:
                 paths.append(path)
     return Ok(paths)
 

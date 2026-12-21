@@ -1,5 +1,8 @@
 """Read and write the release launcher's small filesystem and JSON inputs."""
 
+from std.primitives.crumb.text_types import TextError
+from std.primitives.crumb.errors import CrumbError
+from std.toml import TomlError
 from rust::std::io import Write, stderr
 from rust::std::string import String as RustString
 from std.fs import IoError, Path
@@ -54,3 +57,24 @@ pub def write_stderr(message: str) -> None:
     """Write a complete diagnostic, ignoring a closed diagnostic stream."""
     mut err = stderr()
     _ = err.write_all(RustString.from(message).into_bytes())
+
+
+pub def toml_result[T](result: Result[T, TomlError]) -> Result[T, str]:
+    """Preserve a TomlError refusal as its exact message during bootstrap."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def crumb_result[T](result: Result[T, CrumbError]) -> Result[T, str]:
+    """Preserve a CrumbError refusal as its exact message during bootstrap."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def comic_text_result[T](result: Result[T, TextError]) -> Result[T, str]:
+    """Preserve a TextError refusal as its exact message during bootstrap."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

@@ -16,52 +16,120 @@ from native_build import (
     tool_build_plan,
 )
 
-from release_support import STANDARD_PACKAGES, TOOLCHAIN_DIRECTORY, ReleaseTrace
+from release_support import (
+    STANDARD_PACKAGES, TOOLCHAIN_DIRECTORY, ReleaseTrace, ReservedStep, Step, run_reserved_steps,
+)
 from check_support import io_result, json_result, make_directory, read, required_text, write
 
 const GIB: int = 1073741824
 
 # One stand-in for the native description helper and driver. Each output records the package the driver received.
-const RECORDING_NATIVE: str = """#!/usr/bin/env ruby
-case ARGV.first
-when "--unit"
-  package = ARGV.fetch(2)
-  if package == "compression" && File.file?(File.join(ENV.fetch("DEV8_LANE"), "refuse-compile"))
-    abort "recording driver refused compression"
-  end
-  output = ARGV.fetch(3)
-  if %w[codecs data].include?(package) && File.file?(File.join(ENV.fetch("DEV8_LANE"), "defer-native"))
-    File.write(output.delete_suffix(".rlib") + ".rustc-handoff", package)
-  else
-    File.write(output, package)
-  end
-when "--readmit"
-  exit 0
-else
-  case ARGV.fetch(1)
-  when "identify"
-    File.write(ARGV.fetch(2) + ".arguments", "")
-  when "publish"
-    unit = File.basename(ARGV.fetch(2), ".unit.json")
-    refuse = File.join(ENV.fetch("DEV8_LANE"), "refuse-publish")
-    if unit == "compression" && File.file?(refuse)
-      abort "recording helper refused compression publication"
-    end
-    packet = File.join(ARGV.fetch(3), "lib#{unit}.rustc-handoff")
-    if File.file?(packet)
-      File.rename(packet, File.join(ARGV.fetch(3), "lib#{unit}.rlib"))
-    end
+const RECORDING_NATIVE: str = """#!/bin/sh
+set -e
+
+case "$1" in
+  --unit)
+    package=$3
+    output=$4
+    if [ "$package" = compression ] && [ -f "$DEV8_LANE/refuse-compile" ]; then
+      echo 'recording driver refused compression' >&2
+      exit 1
+    fi
+    case "$package" in
+      codecs|data)
+        if [ -f "$DEV8_LANE/defer-native" ]; then
+          output=${output%.rlib}.rustc-handoff
+        fi
+        ;;
+    esac
+    printf '%s' "$package" > "$output"
     exit 0
-  else
-    if ARGV.fetch(1) == "vocab"
-      admitted = File.readlines(ENV.fetch("SELFBUILD_ADMITTED_STDLIB"), chomp: true)
-      abort "vocab was offered an incomplete or reordered wave" unless admitted.last(4) == %w[codecs compression data incan_platform]
-    end
-    generation = File.basename(File.dirname(ENV.fetch("SELFBUILD_ADMITTED_STDLIB")))
-    puts %({"generation":"#{generation}"})
-  end
-end
+    ;;
+  --readmit) exit 0 ;;
+  --internal-standard-caller)
+    case "$2" in
+      debug|release) exit 0 ;;
+      *) echo 'recording builder expected a standard caller profile' >&2; exit 1 ;;
+    esac
+    ;;
+esac
+
+case "$2" in
+  identify)
+    : > "$3.arguments"
+    ;;
+  publish)
+    unit=${3##*/}
+    unit=${unit%.unit.json}
+    if [ "$unit" = compression ] && [ -f "$DEV8_LANE/refuse-publish" ]; then
+      echo 'recording helper refused compression publication' >&2
+      exit 1
+    fi
+    packet="$4/lib$unit.rustc-handoff"
+    if [ -f "$packet" ]; then
+      mv "$packet" "$4/lib$unit.rlib"
+    fi
+    ;;
+  *)
+    admitted=${SELFBUILD_ADMITTED_STDLIB:?}
+    if [ "$2" = vocab ] && ! awk '
+      { sub(/\\r$/, ""); first = second; second = third; third = fourth; fourth = $0 }
+      END { exit !(first == "codecs" && second == "compression" && third == "data" && fourth == "incan_platform") }
+    ' "$admitted"; then
+      echo 'vocab was offered an incomplete or reordered wave' >&2
+      exit 1
+    fi
+    generation=${admitted%/*}
+    printf '{"generation":"%s"}\\n' "${generation##*/}"
+    ;;
+esac
 """
+
+
+def test_reserved_release_steps_report_deadlines_and_exit_statuses() -> Result[None, str]:
+    """Keep a silent child's deadline distinct from an ordinary failure, in plan order (#3751)."""
+    directory = io_result(TemporaryDirectory.try_new())?
+    root = directory.path()
+    timeout_log = root.joinpath("timeout.log")
+    exit_log = root.joinpath("exit.log")
+    timed_out = Step(
+        name="support-tool-build", executable="/bin/sleep", arguments=["5"], environment={},
+        remove_environment=[], directory=None, log=timeout_log, timeout_seconds=1,
+    )
+    exited = Step(
+        name="other-build", executable="/bin/sh",
+        arguments=["-c", "printf 'early-log-content\n%070000d\ndiagnostic\n' 0 >&2; exit 7"], environment={},
+        remove_environment=[], directory=None, log=exit_log, timeout_seconds=30,
+    )
+    failures = run_reserved_steps(
+        [ReservedStep(child=timed_out, reservation=1), ReservedStep(child=exited, reservation=1)],
+        2, 0, root.joinpath("timings.tsv"),
+    )?
+    details = "\n".join(failures)
+    assert len(failures) == 2, details
+    assert failures[0] == f"support-tool-build timed out after 1s; log: {timeout_log.0}", details
+    assert failures[1].startswith(f"other-build failed with status 7; log: {exit_log.0}"), details
+    assert "diagnostic" in failures[1], details
+    assert "early-log-content" not in failures[1] and len(failures[1]) < 66000
+    assert "early-log-content" in read(exit_log)?
+
+    started = Step(
+        name="already-admitted", executable="/bin/sh", arguments=["-c", "/bin/sleep 1; printf 'settled\n'"],
+        environment={}, remove_environment=[], directory=None, log=root.joinpath("sibling.log"), timeout_seconds=30,
+    )
+    missing = Step(
+        name="unstartable", executable=root.joinpath("missing-compiler").0, arguments=[], environment={},
+        remove_environment=[], directory=None, log=root.joinpath("startup.log"), timeout_seconds=30,
+    )
+    startup = run_reserved_steps(
+        [ReservedStep(child=started, reservation=1), ReservedStep(child=missing, reservation=1)],
+        2, 0, root.joinpath("timings.tsv"),
+    )?
+    assert len(startup) == 1, "\n".join(startup)
+    assert startup[0].startswith("cannot start unstartable:"), startup[0]
+    assert read(started.log)? == "settled\n"
+    return Ok(None)
+
 
 
 def test_oven_starts_first_and_never_waits_for_the_debug_providers_it_does_not_read() -> Result[None, str]:

@@ -9,7 +9,7 @@ from check_support import json_result, required_text
 from portable_driver_pair import DriverReceipts
 from release_helpers import read_json
 from release_run import ReleaseRun
-from release_support import Counts, counts_json, digest, record_tree_sample, write_json
+from release_support import TREE_PEAK, TREE_SAMPLES, Counts, counts_json, record_tree_sample, write_json
 
 # The origin of a reused reference census, kept beside the release evidence and named in the receipt.
 pub const REFERENCE_ORIGIN: str = "reference-origin.json"
@@ -54,6 +54,20 @@ pub def release_receipt(
             "exit_code": code,
             "elapsed_seconds": JsonValue.int(elapsed_seconds),
             "tree_bytes": tree_bytes,
+            "tree_peak": JsonValue.object(
+                {
+                    "value_file": JsonValue.string(TREE_PEAK),
+                    "samples": JsonValue.string(TREE_SAMPLES),
+                    "measure": JsonValue.string(
+                        "maximum sampled logical bytes in regular files under the release output",
+                    ),
+                    "checkpoints": JsonValue.array([
+                        JsonValue.string("phase entry"),
+                        JsonValue.string("after scratch reclaim"),
+                        JsonValue.string("installed verification completion"),
+                    ]),
+                },
+            ),
             "sha256": JsonValue.object(artifacts),
             "compiler_build": JsonValue.string(compiler_build),
             "contracts": contracts,
@@ -116,21 +130,17 @@ pub def write_receipt(
     verification: JsonValue = JsonValue.null(),
     driver_evidence: Option[DriverReceipts] = None,
 ) -> Result[None, str]:
-    """Write the stable release rehearsal receipt, retaining partial artifact evidence on refusal."""
-    mut artifacts: Dict[str, JsonValue] = {}
-    for name in ["toolchain.tar.zst", "incan", "incan-lsp"]:
-        path = run.paths.bundle.joinpath(name)
-        if path.is_file():
-            artifacts[name] = JsonValue.string(digest(path)?)
+    """Write the release receipt. Counts are available only after the installed census comparison passes."""
+    artifacts = run.bundle_digests()?
     mut contracts = JsonValue.null()
+    mut parity = JsonValue.null()
     if let Some(observed) = counts:
         contracts = counts_json(observed)
+        if outcome == "passed":
+            parity = JsonValue.bool(true)
     mut compiler_build = "native"
     if run.options.prove_fixed_point:
         compiler_build = "native-fixed-point"
-    mut parity = JsonValue.null()
-    if outcome == "passed":
-        parity = JsonValue.bool(true)
     mut reference = JsonValue.null()
     origin = run.paths.output.joinpath(REFERENCE_ORIGIN)
     if origin.is_file():
@@ -158,7 +168,10 @@ pub def write_receipt(
         )
         json_result(value.set("stage_seed", stage))?
     if not verification.is_null():
-        json_result(value.set("verification", verification))?
+        field = match run.options.build_stage:
+            true => "stage_installation"
+            false => "verification"
+        json_result(value.set(field, verification))?
     if let Some(evidence) = driver_evidence:
         evidence.attach(value)?
     return write_json(run.paths.output.joinpath(RELEASE_RECEIPT), value)

@@ -1,7 +1,7 @@
 """Verify one installed release toolchain against this checkout's complete contract and native-test surface."""
 
+from rust_release_pin import RUST_RELEASE
 from rust::std::env import current_exe, temp_dir
-from rust::std::mem import drop
 from rust::std::process import Command, exit
 from rust::std::string import String as RustString
 from rust::std::time import Instant
@@ -32,6 +32,7 @@ from oven_test_program import (
 )
 from release_helpers import command_text
 from release_memory import guarded_release_memory
+from release_relocation import audit_relocation, require_pristine_relocation_inputs
 from release_residents import ReleaseResidents
 from release_script_tests import GATE as RELEASE_SCRIPT_TESTS, ScriptTests
 from release_support import (
@@ -58,9 +59,16 @@ from release_support import (
     write_json,
 )
 from shared_residents import shared_places
-from verification_bakery_storage import collect_verification_phase, verification_bakery_barrier
+from verification_bakery_storage import (
+    collect_retained_verification_bakery, owned_verification_builder, retire_used_builder_bakery,
+)
 from verification_options import (
-    RECLAIM_VERIFICATION_WORK, TEST_DEPENDENCY_VIEW_PROJECT, disposable_verification_views, parse_verification_options,
+    RECLAIM_VERIFICATION_WORK,
+    RETAIN_VERIFICATION_BAKERY,
+    RETIRE_BUILDER_BAKERY,
+    TEST_DEPENDENCY_VIEW_PROJECT,
+    disposable_verification_views,
+    parse_verification_options,
 )
 from rust_std_dispatch import require_rust_std_dispatch
 
@@ -162,6 +170,8 @@ pub def verify(output: Path, jobs: int, timeout_seconds: int) -> Result[Path, st
     phase_started = Instant.now()
     report, suites = run_concurrent_gates(installation)?
     retain_phase_timing(installation, "concurrent-gates", phase_started)?
+    if disposable_verification_views() and get_or(str(RETAIN_VERIFICATION_BAKERY), "") == "1":
+        collect_retained_verification_bakery(installation.home, installation.run, timeout_seconds)?
 
     # 3. The caller receives one durable evidence directory even on hosts with shared temporary storage.
     summary = baseline_summary(report) + f"; {suites} Rust facet suites\n"
@@ -207,7 +217,10 @@ def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineRep
     plans = verification_phase_plans(jobs)
     executable = current_exe().map_err((error) => error.to_string())?
     verifier = pin_phase_verifier(Path(executable.to_string_lossy().into_owned()), Path(installation.test_state))?
-    ordinary = [plan for plan in plans if plan.phase != VerificationPhase.Memory]
+    disposable = get_or(str(RETIRE_BUILDER_BAKERY), "") == "1"
+    owned_bakery = owned_verification_builder(installation.home, release_builder_bakery(), disposable)
+    split_census = guarded_release_memory(physical) > 0 and owned_bakery is not None
+    ordinary = verification_reader_plans(plans, split_census)
     exclusive = [plan for plan in plans if plan.phase == VerificationPhase.Memory]
     invocations = verification_invocations(installation, ordinary, jobs)?
     isolated = verification_invocations(installation, exclusive, jobs)?
@@ -222,6 +235,14 @@ def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineRep
     )
     failed = run_all_failures(verifier.0, invocations, width, memory, len(ordinary), Some(between))?
     mut names = [verification_phase_name(ordinary[index].phase) for index in failed]
+    if len(failed) == 0:
+        if let Some(bakery) = owned_bakery:
+            retire_used_builder_bakery(bakery, installation.oven)?
+    if split_census:
+        census = [plan for plan in plans if plan.phase == VerificationPhase.Census]
+        invocation = verification_invocations(installation, census, jobs)?
+        if len(run_all_failures(verifier.0, invocation, 1, memory, 1)?) != 0:
+            names.append(verification_phase_name(VerificationPhase.Census))
     between.retire()?
     if len(run_all_failures(verifier.0, isolated, 1, memory, 1)?) != 0:
         names.append(verification_phase_name(VerificationPhase.Memory))
@@ -238,6 +259,20 @@ def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineRep
         read(installation.run.joinpath("rust-facet-count.txt"))?.strip(),
     )
     return Ok((report, suites))
+
+
+pub def verification_reader_plans(
+    plans: list[VerificationPhasePlan], split_census: bool,
+) -> list[VerificationPhasePlan]:
+    """On a constrained host, let the final build-Bakery reader hand off to the separate Census Bakery."""
+    ordinary = [plan for plan in plans if plan.phase != VerificationPhase.Memory]
+    if not split_census:
+        return ordinary
+    readers = [
+        plan for plan in ordinary if plan.phase not in [VerificationPhase.Census, VerificationPhase.DriverIntegration]
+    ]
+    return readers + [plan for plan in ordinary if plan.phase == VerificationPhase.DriverIntegration]
+
 
 
 pub def verification_invocations(
@@ -434,9 +469,6 @@ def run_phase(arguments: list[str]) -> Result[None, str]:
     timeout_seconds = phase_positive(arguments[PHASE_TIMEOUT_ARGUMENT], "timeout")?
     installation = phase_installation(run, jobs, timeout_seconds, phase != VerificationPhase.ReleaseScripts)?
     reclaim = disposable_verification_views()
-    held = match reclaim:
-        true => Some(io_result(verification_bakery_barrier(installation.home).lock_shared())?)
-        false => None
     started = Instant.now()
     trace = verification_release_trace()?
     name = verification_phase_name(phase)
@@ -452,29 +484,9 @@ def run_phase(arguments: list[str]) -> Result[None, str]:
         (Some(selected), Some(opened)) => selected.finish(opened)
         (Some(selected), None) => selected.complete()
         _ => Ok(None)
-    recorded = outcome.and_then((_) => finished).and_then(
+    return outcome.and_then((_) => finished).and_then(
         (_) => record_verification_phase(installation, phase, started.elapsed().as_secs_f64(), reclaim),
     )
-    drop(held)
-    if reclaim and phase != VerificationPhase.Relocation:
-        collected = collect_verification_phase(
-            installation.home, installation.run, name, installation.timeout_seconds,
-            may_retire_phase_residents(run, phase),
-        )
-        if let Err(reason) = collected:
-            if let Err(failure) = recorded:
-                return Err(f"{failure}\n{reason}")
-            return Err(reason)
-    return recorded
-
-
-def may_retire_phase_residents(run: Path, phase: VerificationPhase) -> bool:
-    """Keep the direct-driver workers until the Census that can reuse their work has finished."""
-    match phase:
-        VerificationPhase.DriverIntegration => return false
-        VerificationPhase.Census | VerificationPhase.Memory => return true
-        _ =>
-            return not run.joinpath("driver-integration").is_dir() or phase_timing(run, VerificationPhase.Census).is_file()
 
 
 pub def record_verification_phase(
@@ -646,77 +658,6 @@ def installed_contract_report(installation: Installation) -> Result[BaselineRepo
     )
 
 
-pub def audit_relocation(home: Path, builder_paths: list[str]) -> Result[None, str]:
-    """Refuse stale generations and nonlocal paths in portable installed content after local observations may exist."""
-    installation = io_result(home.resolve())?
-    toolchain = installed_toolchain(installation)?
-    if not toolchain.is_dir():
-        return Err(f"missing installed toolchain: {toolchain.0}")
-    if len(io_result(toolchain.rglob("*.previous.*"))?) > 0:
-        return Err("stale toolchain generation")
-    for document in release_json_documents(toolchain)?:
-        value = JsonValue
-            .parse(read(document)?)
-            .map_err((error) => f"{document.0}: {error.message()}")?
-        for observed in strings_and_keys(value)?:
-            path = audited_path(observed)
-            if path.startswith("/") and path != installation.0 and not path.startswith(installation.0 + "/"):
-                return Err(f"nonportable toolchain JSON {document.0}: {observed}")
-    # One walk and one read of each installed file serve every builder path.
-    builders = [builder for builder in builder_paths if builder != ""]
-    if len(builders) == 0:
-        return Ok(None)
-    for document in io_result(toolchain.rglob("*"))?:
-        if document.is_file() and not is_relocation_observation_cache(document):
-            match document.read_text("utf-8", "strict"):
-                Ok(text) =>
-                    for builder in builders:
-                        if f"{builder}/" in text:
-                            return Err(f"installed records name the builder: {builder}")
-                # Content that is not UTF-8 text, such as an executable, holds no records; a file that cannot be read
-                # leaves the audit unfinished.
-                Err(error) =>
-                    if error.operation != "decode":
-                        return Err(f"cannot audit installed file: {error.message()}")
-    return Ok(None)
-
-
-pub def require_pristine_relocation_inputs(home: Path) -> Result[None, str]:
-    """Require the archive to contain no path-keyed observation cache before installed commands regenerate them."""
-    toolchain = installed_toolchain(io_result(home.resolve())?)?
-    if not toolchain.is_dir():
-        return Err(f"missing installed toolchain: {toolchain.0}")
-    for name in ["native", "loaves"]:
-        directory = toolchain.joinpath(name)
-        if not directory.is_dir():
-            continue
-        for pattern in ["*observations.crumb", "*observations.json"]:
-            caches = io_result(directory.rglob(pattern))?
-            if len(caches) > 0:
-                return Err(f"installed archive retained path-keyed observations: {caches[0].0}")
-    return Ok(None)
-
-
-def release_json_documents(toolchain: Path) -> Result[list[Path], str]:
-    """Select release-owned metadata, excluding vendored registry sources and the Rust sysroot."""
-    mut documents = [toolchain.joinpath("toolchain.json")]
-    for name in ["native", "loaves"]:
-        directory = toolchain.joinpath(name)
-        if directory.is_dir():
-            documents += [path for path in io_result(directory.rglob("*.json"))? if not is_relocation_observation_cache(
-                path,
-            )]
-    for name in ["closure.json", "selected.json"]:
-        document = toolchain.joinpath("registry").joinpath(name)
-        if document.is_file():
-            documents.append(document)
-    return Ok(documents)
-
-
-def is_relocation_observation_cache(path: Path) -> bool:
-    """Recognize the path-keyed caches archive packing excludes and installed use recreates locally."""
-    return path.name().ends_with("observations.crumb") or path.name().ends_with("observations.json")
-
 
 def prepare(output: Path, jobs: int, timeout_seconds: int) -> Result[Installation, str]:
     """Resolve installed commands and create one retained `run.*` evidence directory."""
@@ -830,7 +771,6 @@ def run_rust_facets(installation: Installation) -> Result[int, str]:
     output = installation.run.joinpath("rust-tests")
     make_directory(output)?
     mut planned: list[ReservedStep] = []
-    mut projects: list[str] = []
     environment = builder_environment(installation, release_builder_bakery())
     private_dependencies = disposable_verification_views()
     manifests = sorted(
@@ -844,7 +784,6 @@ def run_rust_facets(installation: Installation) -> Result[int, str]:
         project = manifest.parent()
         relative = project.0[len(installation.root.0) + 1:]
         label = relative.replace("/", "-")
-        projects.append(relative)
         mut environment_for_project = environment.clone()
         if private_dependencies:
             environment_for_project[str(TEST_DEPENDENCY_VIEW_PROJECT)] = project.0
@@ -872,9 +811,10 @@ def run_rust_facets(installation: Installation) -> Result[int, str]:
         installation.run.joinpath("rust-facet-timings.tsv"),
     )?
     if len(failed) > 0:
-        return Err("Rust facet test failures: " + ", ".join([projects[index] for index in failed]))
+        return Err("Rust facet test failures:\n" + "\n".join(failed))
+    projects = [reserved.child.name for reserved in planned]
     write(installation.run.joinpath(RUST_FACET_PROJECTS), "\n".join(projects) + "\n")?
-    return Ok(len(projects))
+    return Ok(len(planned))
 
 
 def run_driver_integration(installation: Installation) -> Result[None, str]:
@@ -1003,7 +943,7 @@ def describe_unit(installation: Installation, oven: Path, source: Path, output: 
         .env("INCAN_HOME", installation.home.0)
         .env("INCAN_STDLIB", "")
         .env("INCAN_NO_BANNER", "1")
-        .env("RUSTUP_TOOLCHAIN", "1.98.0")
+        .env("RUSTUP_TOOLCHAIN", RUST_RELEASE)
         .env_remove("RUSTC_BOOTSTRAP")
         .arg("describe-unit")
         .arg(source.0)
@@ -1189,7 +1129,7 @@ def command_environment(installation: Installation) -> Dict[str, str]:
         "INCAN_STDLIB": "",
         "INCAN_NO_BANNER": "1",
         "OVEN_ENGINE_BINARY": installation.oven.0,
-        "RUSTUP_TOOLCHAIN": "1.98.0",
+        "RUSTUP_TOOLCHAIN": RUST_RELEASE,
     }
     if installation.test_state != "":
         environment[str(TEST_EXECUTION_ROOT)] = installation.test_state
@@ -1204,33 +1144,6 @@ def owns_rust_facet(manifest: str) -> bool:
         if selected == "[rust]" or selected == "[[rust.bin]]":
             return true
     return false
-
-
-def audited_path(observed: str) -> str:
-    """
-    The path one JSON string names for the relocation audit. An `absolute:` native-closure reference names the path
-    after its anchor; `sibling:`, `toolchain:` and `bakery:` references resolve inside a home and stay as written.
-    """
-    parts = observed.split(":")
-    if len(parts) > 1 and parts[0] == "absolute":
-        return ":".join(parts[1:])
-    return observed
-
-
-def strings_and_keys(value: JsonValue) -> Result[list[str], str]:
-    """Collect every JSON string and object key for the relocation audit."""
-    mut values: list[str] = []
-    if value.is_str():
-        values.append(json_result(value.expect_str())?)
-    elif value.is_array():
-        for entry in json_result(value.expect_array())?:
-            values += strings_and_keys(entry)?
-    elif value.is_object():
-        fields = json_result(value.expect_object())?
-        for key in fields.keys():
-            values.append(key)
-            values += strings_and_keys(fields[key])?
-    return Ok(values)
 
 
 def retain_input_digests(run: Path, oven: Path, lsp: Path) -> Result[None, str]:

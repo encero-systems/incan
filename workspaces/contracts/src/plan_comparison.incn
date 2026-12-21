@@ -3,10 +3,10 @@
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
-from std.json import JsonValue, parse
+from std.json import JsonValue
 from compare import expected_prerequisite_refusal
 from families import command, read_program
-from files import io_result, read_bytes, string_of, write_bytes
+from files import io_result, parse_json, read_bytes, string_of, write_bytes
 from fixture import Fixture, fresh_run, materialize_copy
 from graph_native_commands import native_graph_commands
 from header import Header
@@ -96,7 +96,7 @@ def compare_command(
     if outcome.code != Some(0):
         evidence = single_line(outcome.stdout + "\n" + outcome.stderr)
         return Err(f"plan producer {outcome.exit_text()}: {evidence}")
-    document = parse(outcome.stdout.strip()).map_err((error) => error.message())?
+    document = parse_json(outcome.stdout.strip())?
     match document.as_array():
         None => return Err("plan producer did not report a list of selected unit outcomes")
         Some(selected) =>
