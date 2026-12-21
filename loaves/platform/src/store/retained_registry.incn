@@ -1,0 +1,82 @@
+"""Read the collection boundary and probe older exact lease tokens in its sorted tail."""
+
+from std.primitives.views import MappedFile
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, decode_text, failure, io_failure, natural
+from loaf.store.path import StorePath as Path
+
+# An 18-digit generation, two separators, two SHA-256 digests, and a line feed.
+const LEASE_LINE_BYTES: int = 18 + 2 + 64 + 64 + 1
+const BOUNDARY_LINE_BYTES: int = 19
+const NEWLINE: u8 = 10
+
+
+pub model RetainedRegistry:
+    """One immutable registry mapped just for the current admission."""
+
+    pub through: int
+    path: Path
+    mapped: MappedFile
+    start: int
+
+    @staticmethod
+    pub def open(path: Path) -> Result[RetainedRegistry, StoreError]:
+        """Read the fixed-size generation header independently of the token inventory."""
+        mapped = path.store_map_read().map_err((error) => io_failure(path, error))?
+        text, start = line_at(mapped, path, 0, BOUNDARY_LINE_BYTES)?
+        match natural(text):
+            Some(through) => return Ok(RetainedRegistry(through=through, path=path, mapped=mapped, start=start))
+            None => return Err(invalid(path, "malformed retention generation"))
+
+    pub def contains(self, token: str) -> Result[bool, StoreError]:
+        """Binary-search the sorted complete token lines without decoding their neighbors."""
+        mut lower = self.start.clone()
+        mut upper = self.mapped.len()
+        while lower < upper:
+            middle = lower + (upper - lower) // 2
+            start = line_start(self.mapped, self.path, lower, middle)?
+            name, following = line_at(self.mapped, self.path, start, LEASE_LINE_BYTES)?
+            if name == token:
+                return Ok(true)
+            if name < token:
+                lower = following
+            else:
+                upper = start
+        return Ok(false)
+
+
+def line_start(mapped: MappedFile, path: Path, lower: int, position: int) -> Result[int, StoreError]:
+    """Find the preceding line boundary without traversing beyond one canonical row."""
+    if lower == position:
+        return Ok(lower)
+    window = max([lower, position - LEASE_LINE_BYTES])
+    match mapped.view(window, position - window):
+        None => return Err(invalid(path, "retention row lies outside the registry"))
+        Some(view) =>
+            mut offset = view.len()
+            while offset > 0:
+                offset -= 1
+                if view.read_u8(offset) == Some(NEWLINE):
+                    return Ok(window + offset + 1)
+    if window == lower:
+        return Ok(lower)
+    return Err(invalid(path, "retention row is too long"))
+
+
+def line_at(mapped: MappedFile, path: Path, start: int, limit: int) -> Result[tuple[str, int], StoreError]:
+    """Decode only the selected bounded line and return the position of its successor."""
+    match mapped.view(start, min([limit, mapped.len() - start])):
+        None => return Err(invalid(path, "retention row lies outside the registry"))
+        Some(view) =>
+            for offset in range(view.len()):
+                if view.read_u8(offset) == Some(NEWLINE):
+                    if let Some(line) = view.slice(0, offset):
+                        if let Some(text) = decode_text(line.to_bytes()):
+                            return Ok((text, start + offset + 1))
+                    return Err(failure(StoreFailure.Format, path.value, "retention row is not text"))
+    return Err(invalid(path, "retention row has no bounded terminator"))
+
+
+def invalid(path: Path, detail: str) -> StoreError:
+    """Qualify a damaged retention boundary or token row with its registry path."""
+    return failure(StoreFailure.Integrity, path.value, detail)

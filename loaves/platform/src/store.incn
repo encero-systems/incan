@@ -18,7 +18,9 @@ format bytes without naming host paths:
 - `indexes/<sha256>.pack`: each commit's new copy-on-write B+tree pages from full keys to frame locations, one pack
   per commit (`crate.store.index`); a store written before packs also holds `indexes/<sha256>.page` files.
 - `payloads/<aa>/<sha256>`: content-named objects, exposed as files by the disk placement.
-- `staging/<transaction>/`, `leases/<lease>`, `locks/publication`, `claims/<key>`.
+- `publication-staging/<transaction>/`, `locks/publication`, and `claims/<key>`.
+- `root-readers/<backing>/<lease>` and `manifest-readers/<digest>/<lease>` group exact managed leases.
+  Unmanaged and legacy selections use `leases/<lease>`.
 
 Views: each generation names an index root per view. A fork shares its parent's root and pages. Its first write
 copies only the changed path. Reads use the view's root directly. Later parent writes never reach its forks.
@@ -47,10 +49,11 @@ from std.primitives.views import MappedFile, MappedView
 from loaf.trace.schema import Clock, Operation
 from loaf.ipc import session_id
 from loaf.store.files import file_digest
-from loaf.store.index import Location, entries as index_entries
+from loaf.store.index import Location
 from loaf.store.index import read_page as index_page, search as index_search
 from loaf.store.index import copied_index_bytes, page_directory, page_path, page_checked_bytes, page_reads, pages_checked, view_digest
-from loaf.store.index import PageWriter, install_pack, installed_reference
+from loaf.store.index import installed_reference
+from loaf.store.index_packs import PageWriter, install_pack
 from loaf.store.files import (
     StoreError,
     begin_work,
@@ -63,6 +66,7 @@ from loaf.store.files import (
     place_segment,
     place_synced,
     publication_boundary,
+    publication_staging,
     read_text,
     record_work,
     remove_tree,
@@ -75,19 +79,25 @@ pub from loaf.store.codec import EXPECT_ABSENT, EXPECT_ABSENT_OR_DAMAGED, EXPECT
 from loaf.store.history import current_revision
 from loaf.store.history_manifest import manifest_layout_protocol, persist_history_roots
 from loaf.store.history_policy import HistoryPolicy, ViewHistory
-from loaf.store.history_state import with_commits
-from loaf.store.manifest import MANAGED_MANIFEST_SCHEMA, MANIFEST_SCHEMA, check_view_key, checked_manifest
+from loaf.store.history_state import with_commits, with_installed_roots
+from loaf.store.manifest import (
+    ManifestProof, check_view_key, checked_manifest, manifest_document,
+)
 pub from loaf.store.manifest import manifest_path
 from loaf.store.path import StorePath as Path
-from loaf.store.payloads import store_ordered_payloads
-from loaf.store.pending import pending_writes
+from loaf.store.payloads import PayloadInput, store_ordered_payloads
+from loaf.store.pending import PendingWrites, ViewComparison, pending_writes
+from loaf.store.record_journal import RecordObservation, RecordObservations
 from loaf.store.repair import readmit_ordered_payload
 from loaf.store.relocated_frames import open_frame
 from loaf.store.request_reads import frame_address, observed_frame, requested_frame, retain_frame
-pub from loaf.store.segment_reads import SegmentValue
+from loaf.store.retained_registry import RetainedRegistry
+pub from loaf.store.page_request import begin_page_request, end_page_request
+from loaf.store.segment_reads import SegmentValue
 from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
+pub from loaf.store.segment_verification import segments, verify_segments
 from loaf.store.view_layers import (
-    first_visible_key, inherited_index, revision, validate_layer_writes, visible_entries, visible_location,
+    VisibleRange, first_visible_key, inherited_index, revision, validate_layer_writes, visible_entries, visible_location,
     visible_prefix_entries,
 )
 pub from loaf.store.request_reads import (
@@ -95,6 +105,7 @@ pub from loaf.store.request_reads import (
 )
 from loaf.store.segment_data import SegmentData
 from loaf.store.stage import stage_view
+from loaf.store.replay_control import retire_replay
 from loaf.store.releases import check_selection
 from loaf.store.release_readers import exact_reader_path
 from loaf.store.publication_receipt import pinned_publication
@@ -178,7 +189,88 @@ pub model Snapshot:
     pub index: str
     pub views: Rc[list[ViewRoot]]
     pub histories: Rc[dict[str, ViewHistory]] = Rc.new({})
+    pub layout_protocol: int = 0
     pub pin: Option[ReaderLease] = None
+    proof: Option[ManifestProof] = None
+
+
+    @staticmethod
+    pub def read_checked(root: Path, generation: int, digest: str, view: str) -> Result[Snapshot, StoreError]:
+        """Authenticate a manifest and retain its immutable root inventory."""
+        clock = begin_work()
+        selected = checked_manifest(root, generation, digest, view)
+        record_work(Operation.StoreManifestRead, manifest_path(root, generation, digest).value, clock)
+        return Ok(selected?.proven())
+
+    pub def scope_to(self, name: str, index: str) -> Snapshot:
+        """Share this manifest's evidence without borrowing the selected view's lease."""
+        return Snapshot(
+            root=self.root, generation=self.generation, digest=self.digest, view=name, index=index,
+            views=self.views, histories=self.histories, layout_protocol=self.layout_protocol, proof=self.proof,
+        )
+
+    pub def proves_root(self) -> bool:
+        """Whether the attached evidence authenticates this snapshot's complete root coordinate."""
+        match self.proof:
+            Some(proof) => return proof.names(self)
+            None => return false
+
+    def proven(mut self) -> Snapshot:
+        """Seal the root inventory checked by a manifest read or just installed by the writer."""
+        self.proof = Some(ManifestProof.for_selected(self))
+        return self
+
+    pub def publish_views(
+        self, views: list[ViewRoot], transaction: str, execution_view: str,
+        histories: Rc[dict[str, ViewHistory]],
+    ) -> Result[Publication, StoreError]:
+        """Write and sync the next manifest, then replace `CURRENT`; the caller holds the publication lock."""
+        root = self.root
+        remembered = persist_history_roots(root, histories)?
+        selected_views = retire_replay(self, views, remembered.as_ref(), transaction)?
+        writing = begin_work()
+        following = self.generation + 1
+        document = manifest_document(self, selected_views, remembered.as_ref(), transaction)?
+        digest = hexlify(sha256.digest(document))
+        manifest = manifest_path(root, following, digest)
+        ensure_directory(manifest.parent())?
+        place_synced(manifest, document)?
+        record_work(Operation.StoreManifestWrite, manifest.value, writing)
+        sync_directory(manifest.parent())?
+        publication_boundary("manifest-directory-synced")
+        mut returned_view = self.view.clone()
+        if execution_view != "":
+            returned_view = execution_view
+        mut selected_index = ""
+        for entry in selected_views:
+            if entry.view == returned_view:
+                selected_index = entry.root
+        mut selected = Snapshot(
+            root=root,
+            generation=following,
+            digest=digest,
+            view=returned_view,
+            index=selected_index,
+            views=Rc.new(selected_views),
+            histories=remembered,
+            layout_protocol=manifest_layout_protocol(root, len(remembered.as_ref()) > 0),
+        )
+        selected = selected.proven()
+        prepare_publication(self, selected)?
+        # Submit the graph's directory entries before staging CURRENT. The selection stages its own bytes before the
+        # graph barrier, so even an early-persisted rename can name only a complete pointer and graph.
+        sync_directory(root)?
+        sync_directory(root.parent())?
+        # The manifest is the pin's durable descriptor; its live OS lock precedes visibility.
+        mut pinned = pinned_publication(selected, execution_view, publishing=true)?
+        # FORMAT names packs before CURRENT names a graph holding one; a first commit places both under the readers' gate.
+        marker = (marked_current(root)?, f"{store_format(root)}\n".encode("utf-8"))
+        place_selection(root, self.generation == 0, marker, f"{following} {digest}\n".encode("utf-8"))?
+        sync_durable(root.joinpath("CURRENT"))?
+        publication_boundary("current-durable")
+        publication_boundary("root-synced")
+        counted["durable_commits"] = counted.get("durable_commits", 0) + 1
+        return Ok(pinned.finish_selection())
 
 
 pub model Transaction:
@@ -192,6 +284,8 @@ pub model Transaction:
     pub writes: list[Rc[Write]]
     pub payloads: list[PreparedPayload] = []
     pub snapshot_pins: list[Snapshot] = []
+    # Requested change feeds derive their before and after revisions from this commit's selected frames.
+    pub observations: list[RecordObservation] = []
     # The view revision a compared publication read; it publishes only while the view still has that revision.
     pub compared: Option[str] = None
     pub logical_base: Option[int] = None
@@ -381,15 +475,7 @@ def manifest_view(selected: Snapshot, name: str, skip_empty: bool = false) -> Sn
 
 pub def select_manifest_root(selected: Snapshot, name: str, index: str) -> Snapshot:
     """Scope an authenticated manifest to a root from its own inventory without inheriting a reader lease."""
-    return Snapshot(
-        root=selected.root,
-        generation=selected.generation,
-        digest=selected.digest,
-        view=name,
-        index=index,
-        views=selected.views,
-        histories=selected.histories,
-    )
+    return selected.scope_to(name, index)
 
 
 pub def current(view: Snapshot) -> Result[Snapshot, StoreError]:
@@ -439,10 +525,7 @@ pub def store_format(root: Path) -> str:
 
 pub def read_manifest(root: Path, generation: int, digest: str, view: str) -> Result[Snapshot, StoreError]:
     """One committed generation, after checking its manifest's digest, seen through `view`; traced as one read."""
-    clock = begin_work()
-    selected = checked_manifest(root, generation, digest, view)
-    record_work(Operation.StoreManifestRead, manifest_path(root, generation, digest).value, clock)
-    return selected
+    return Snapshot.read_checked(root, generation, digest, view)
 
 
 # ---- Reads ----
@@ -496,7 +579,7 @@ def select_binding(view: Snapshot, key: str, materialize: bool) -> Result[Bindin
             revision = binding_revision(key, location)
             match read_frame(view.root, key, location)?:
                 Lookup.Found(value) =>
-                    semantic = hexlify(view_digest(value.view))
+                    semantic = semantic_value_digest(location, value)
                     mut selected_value: bytes = b""
                     if materialize:
                         selected_value = owned(value)
@@ -526,10 +609,12 @@ pub def lookup_members(
     continuation: str,
     limit: int,
 ) -> Result[MemberBindings, StoreError]:
-    """Read one bounded canonical page of live keys below `prefix`, with a digest bound to the selected index root."""
+    """Read a bounded page below `prefix`, continuing after the prior page's last key, with `end` marking exhaustion."""
+    begin_page_request()
     begin_segment_reads()
     result = select_members(view, prefix, lower, upper, continuation, limit)
     end_segment_reads()
+    end_page_request()
     return result
 
 
@@ -542,12 +627,14 @@ def select_members(
     mut members: list[MemberBinding] = []
     mut next = "end"
     start = prefix + "\t"
-    for entry in visible_entries(view)?:
-        if not entry.key.startswith(start) or (lower != "" and entry.key < lower):
-            continue
+    mut seek = max([start, lower])
+    if continuation != "" and continuation != "end" and continuation > seek:
+        seek = continuation
+    mut entries = VisibleRange.seek(view, start, seek)
+    while let Some(entry) = entries.next()?:
         if upper != "" and entry.key >= upper:
             break
-        if continuation != "" and continuation != "end" and entry.key <= continuation:
+        if continuation != "" and continuation != "end" and entry.key == continuation:
             continue
         match entry.location:
             None => pass
@@ -555,16 +642,15 @@ def select_members(
                 if location.tombstone:
                     continue
                 if len(members) == limit:
-                    next = entry.key
+                    next = members[len(members) - 1].key
                     break
                 match read_frame(view.root, entry.key, location)?:
                     Lookup.Found(value) =>
-                        bytes = owned(value)
                         members.append(
                             MemberBinding(
                                 key=entry.key,
                                 revision=binding_revision(entry.key, location),
-                                semantic_digest=hexlify(sha256.digest(bytes)),
+                                semantic_digest=semantic_value_digest(location, value),
                             ),
                         )
                     Lookup.Deleted => pass
@@ -610,6 +696,13 @@ pub def read_frame(root: Path, key: str, location: Location) -> Result[Lookup, S
     selected = read_placed_frame(path, frame, key, location, mapped)?
     retain_frame(address, selected)
     return Ok(selected)
+
+
+def semantic_value_digest(location: Location, value: SegmentValue) -> str:
+    """Reuse the already authenticated digest when the complete stored frame is the value."""
+    if location.is_shared():
+        return location.segment
+    return hexlify(view_digest(value.view))
 
 
 def read_placed_frame(
@@ -711,58 +804,6 @@ pub def revisions_with_prefix(view: Snapshot, prefix: str) -> Result[list[str], 
     return Ok(live)
 
 
-pub def segments(view: Snapshot) -> Result[list[str], StoreError]:
-    """
-    The segments the generation's views reach, sorted: each segment one of their indexes locates a frame in.
-
-    A manifest does not list them, so the manifest a commit writes does not grow with the generations; verification
-    and tests walk the indexes instead, and collection already marks segments by that walk.
-    """
-    mut found: set[str] = set()
-    for entry in view.views.as_ref():
-        if entry.root == "":
-            continue
-        for leaf in index_entries(view.root, entry.root).map_err(index_failure)?:
-            if let Some(location) = leaf.location:
-                found.add(location.segment)
-    return Ok(sorted([name for name in found]))
-
-
-pub def verify_segments(view: Snapshot) -> list[StoreError]:
-    """
-    Read every byte of every segment the generation's views reach and report content-name damage, and each segment
-    that is there but could not be read.
-    """
-    mut damaged: list[StoreError] = []
-    mut reached: list[str] = []
-    mut evacuated: set[str] = set()
-    match segments(view):
-        Ok(names) => reached = names
-        Err(error) => damaged.append(error)
-    for digest in reached:
-        path = view.root.joinpath("segments").joinpath(f"{digest}.seg")
-        if view.root.managed_layouts and not path.exists():
-            evacuated.add(digest)
-            continue
-        match file_digest(path, "sha256"):
-            Err(error) => damaged.append(unreadable_failure(path, error))
-            Ok(found) =>
-                if hexlify(found) != digest:
-                    damaged.append(failure(StoreFailure.Integrity, path.value, "segment does not match its digest"))
-    if len(evacuated) > 0:
-        for root in view.views.as_ref():
-            match index_entries(view.root, root.root):
-                Err(error) => damaged.append(index_failure(error))
-                Ok(leaves) =>
-                    for leaf in leaves:
-                        if let Some(location) = leaf.location:
-                            if location.segment in evacuated:
-                                match read_frame(view.root, leaf.key, location):
-                                    Err(error) => damaged.append(error)
-                                    Ok(_) => pass
-    return damaged
-
-
 # ---- Segments ----
 
 
@@ -804,11 +845,11 @@ pub def delete(transaction: Transaction, key: str) -> Transaction:
 
 pub def stage_put(mut transaction: Transaction, key: str, value: bytes, expect: int = EXPECT_ANY) -> None:
     """Give the transaction a shared handle to one newly staged value."""
-    Vec.push(transaction.writes, Rc.new(Write(key=key, kind=KIND_VALUE, value=value, expect=expect)))
+    Vec.push(transaction.writes, Rc.new(Write.create(key=key, kind=KIND_VALUE, value=value, expect=expect)))
 
 pub def stage_delete(mut transaction: Transaction, key: str) -> None:
     """Give the transaction a shared handle to one newly staged tombstone."""
-    Vec.push(transaction.writes, Rc.new(Write(key=key, kind=KIND_TOMBSTONE, value=b"", expect=EXPECT_ANY)))
+    Vec.push(transaction.writes, Rc.new(Write.create(key=key, kind=KIND_TOMBSTONE, value=b"", expect=EXPECT_ANY)))
 
 pub def fork(view: Snapshot, name: str) -> Result[Snapshot, StoreError]:
     """
@@ -870,7 +911,7 @@ pub class PublicationOrder:
         self.shared = Some(selected)
         return Ok(selected)
 
-    pub def install_payloads(self, sources: list[Path]) -> Result[list[str], StoreError]:
+    pub def install_payloads(self, sources: list[PayloadInput]) -> Result[list[str], StoreError]:
         """Store a batch protected by the same publication lock the collector takes before marking and sweeping."""
         if self.held is None:
             return Err(failure(StoreFailure.Format, "publication", "this publication has already finished"))
@@ -888,7 +929,9 @@ pub class PublicationOrder:
         """Commit and release the lock, pinning the execution view before the switch when named."""
         if self.held is None:
             return Err(failure(StoreFailure.Format, "publication", "this publication has already finished"))
+        begin_page_request()
         published = self.publish_ordered(transactions, view, require_unchanged)
+        end_page_request()
         self.release()
         return published
 
@@ -918,16 +961,15 @@ pub class PublicationOrder:
             selected_view = execution_view
         latest = self.open(selected_view)?
         recover_releases(latest)?
-        staged = root.joinpath("staging").joinpath(transaction_id)
         if len(transactions) == 1 and transactions[0].fork != "":
             if execution_view != "":
                 return Err(failure(StoreFailure.Format, "transaction", "a fork does not select an execution view"))
-            return publish_fork(root, latest, transactions[0], staged).map((view) => Publication(snapshot=view))
+            return publish_fork(latest, transactions[0])
         # 1. Duplicate views are combined before their preconditions are checked.
         mut writes: Dict[str, list[Rc[Write]]] = {}
-        mut compared: Dict[str, str] = {}
+        mut compared: Dict[str, ViewComparison] = {}
         mut defaults: dict[str, HistoryPolicy] = {}
-        mut logical_bases: dict[str, int] = {}
+        mut observations: Dict[str, RecordObservations] = {}
         for transaction in transactions:
             if (
                 transaction.root.placement != root.placement
@@ -938,26 +980,28 @@ pub class PublicationOrder:
             check_view_key(transaction.view)?
             if transaction.view not in writes:
                 writes[transaction.view] = []
+                observations[transaction.view] = RecordObservations()
             writes[transaction.view].extend(transaction.writes)
-            if let Some(revision) = transaction.compared:
-                compared[transaction.view] = revision
-            if let Some(logical) = transaction.logical_base:
-                logical_bases[transaction.view] = logical
+            if transaction.compared is not None or transaction.logical_base is not None:
+                mut comparison = compared.get(transaction.view, ViewComparison())
+                comparison.include(transaction.compared, transaction.logical_base)
+                compared[transaction.view] = comparison
             if let Some(policy) = transaction.history_default:
                 defaults[transaction.view] = policy
-        mut changed: Dict[str, tuple[Snapshot, list[Rc[Write]]]] = {}
+            if len(transaction.observations) > 0:
+                observations[transaction.view].add(transaction.observations)
+        mut changed: Dict[str, tuple[Snapshot, PendingWrites]] = {}
         for view in sorted([name for name in writes.keys()]):
             current = match view == selected_view:
                 true => latest
                 false => self.open(view)?
-            base_moved = match logical_bases.get(view):
-                Some(logical) => logical != current_revision(current)
-                None => view in compared and compared[view] != current.index
+            base_moved = view in compared and compared[view].moved(current)
             if require_unchanged and base_moved:
                 return Err(revision_conflict(view))
             validate_layer_writes(current, writes[view])?
-            remaining = pending_writes(current, writes[view])?
-            if len(remaining) > 0:
+            let observed: Borrowed[RecordObservations] = observations[view]
+            remaining = pending_writes(current, writes[view], observed.keys)?
+            if len(remaining.writes) > 0:
                 if base_moved:
                     return Err(revision_conflict(view))
                 changed[view] = (current, remaining)
@@ -965,35 +1009,51 @@ pub class PublicationOrder:
             mut retained = pinned_publication(latest, execution_view)?
             return Ok(retained.maintain_selection())
 
-        ensure_directory(staged)?
-        publication_boundary("staging-created")
-        # 2. Stage every view before switching the manifest. Pack all new index pages into one file.
-        writer = PageWriter()
-        mut staged_roots: Dict[str, str] = {}
-        for name in sorted([view for view in changed.keys()]):
-            directory = staged.joinpath(hexlify(sha256.digest(name.encode("utf-8"))))
-            change = changed[name]
-            current, remaining = change
-            staged_roots[name] = stage_view(root, current, remaining, directory, writer)?
-        installing = begin_work()
-        pages = staged.joinpath("pages")
-        ensure_directory(page_directory(root))?
-        pack = install_pack(root, writer, pages).map_err(index_failure)?
-        sync_pages(root)?
-        record_work(Operation.StorePagesStage, pages.value, installing)
-        publication_boundary("pages-installed")
-        mut views = latest.views.as_ref().clone()
-        for name in sorted([view for view in staged_roots.keys()]):
-            views = with_view(views, name, installed_reference(staged_roots[name], pack))
-        mut histories = latest.histories.clone()
-        if len(histories.as_ref()) > 0 or len(defaults) > 0:
-            changed_views = [name for name in staged_roots.keys()]
-            updated = with_commits(histories.as_ref(), changed_views, defaults, latest.generation, latest.digest, root)?
-            histories = Rc.new(updated)
-        published = publish_switch(root, latest, views, transaction_id, execution_view, histories)?
+        staged = publication_staging(root).joinpath(transaction_id)
+        staged_result = stage_and_switch(
+            root, latest, changed, observations, defaults, staged, transaction_id, execution_view,
+        )
         remove_tree(staged)
-        advance_releases(published.snapshot)?
-        return Ok(published)
+        mut published = staged_result?
+        return Ok(published.maintain_selection())
+
+
+def stage_and_switch(
+    root: Path, latest: Snapshot, changed: Dict[str, tuple[Snapshot, PendingWrites]],
+    observations: Dict[str, RecordObservations], defaults: dict[str, HistoryPolicy], staged: Path,
+    transaction_id: str, execution_view: str,
+) -> Result[Publication, StoreError]:
+    """Install the staged group under the writer lock and switch its complete selection."""
+    ensure_directory(staged)?
+    publication_boundary("staging-created")
+    # 2. Stage every view before switching the manifest. Pack all new index pages into one file.
+    writer = PageWriter()
+    mut staged_roots: Dict[str, str] = {}
+    for name in sorted([view for view in changed.keys()]):
+        directory = staged.joinpath(hexlify(sha256.digest(name.encode("utf-8"))))
+        change = changed[name]
+        current, remaining = change
+        let observed: Borrowed[RecordObservations] = observations[name]
+        staged_roots[name] = stage_view(root, current, remaining, observed, directory, writer)?
+    mut histories = latest.histories.clone()
+    if len(histories.as_ref()) > 0 or len(defaults) > 0:
+        changed_views = [name for name in staged_roots.keys()]
+        histories = Rc.new(with_commits(
+            histories.as_ref(), changed_views, defaults, latest.generation, latest.digest, root, writer,
+        )?)
+    installing = begin_work()
+    pages = staged.joinpath("pages")
+    ensure_directory(page_directory(root))?
+    pack = install_pack(root, writer, pages).map_err(index_failure)?
+    sync_pages(root)?
+    record_work(Operation.StorePagesStage, pages.value, installing)
+    publication_boundary("pages-installed")
+    mut roots: Dict[str, str] = {}
+    for name in staged_roots.keys():
+        roots[name] = installed_reference(staged_roots[name], pack)
+    views = with_views(latest.views.as_ref(), roots)
+    histories = Rc.new(with_installed_roots(histories.as_ref(), pack))
+    return latest.publish_views(views, transaction_id, execution_view, histories)
 
 
 pub def commit_group(transactions: list[Transaction]) -> Result[Snapshot, StoreError]:
@@ -1029,29 +1089,24 @@ pub def durable_commits() -> int:
     """Successful durable generation switches in this process; no-op commits add zero."""
     return counted.get("durable_commits", 0)
 
-def publish_fork(root: Path, latest: Snapshot, transaction: Transaction, staged: Path) -> Result[Snapshot, StoreError]:
+def publish_fork(latest: Snapshot, transaction: Transaction) -> Result[Publication, StoreError]:
     """Name a new view at the source view's root; the caller holds the publication lock."""
     check_view_key(transaction.fork)?
     for existing in latest.views.as_ref():
         if existing.view == transaction.fork:
-            remove_tree(staged)
             return Err(failure(StoreFailure.Conflict, transaction.fork, "a view of this name already exists"))
-    published = switch(
-        root,
-        latest,
-        with_view(latest.views.as_ref(), transaction.fork, latest.index),
-        transaction.id,
-    )?
-    remove_tree(staged)
-    return Ok(published)
+    views = with_views(latest.views.as_ref(), {transaction.fork: latest.index})
+    return latest.publish_views(views, transaction.id, "", latest.histories)
 
 
-def with_view(views: Borrowed[list[ViewRoot]], view: str, index: str) -> list[ViewRoot]:
-    """`views` with `view` set to `index`, sorted by view name."""
+def with_views(views: Borrowed[list[ViewRoot]], replacements: Dict[str, str]) -> list[ViewRoot]:
+    """Apply the exact staged roots in one pass and return the canonical manifest order."""
     mut by_name: Dict[str, str] = {}
     for entry in views:
-        by_name[entry.view] = entry.root
-    by_name[view] = index
+        if entry.view not in replacements:
+            by_name[entry.view] = entry.root
+    for name in replacements.keys():
+        by_name[name] = replacements[name]
     return [ViewRoot(view=name, root=by_name[name]) for name in sorted([name for name in by_name.keys()])]
 
 
@@ -1093,72 +1148,7 @@ pub def switch_history(
     latest: Snapshot, views: list[ViewRoot], transaction: str, histories: Rc[dict[str, ViewHistory]],
 ) -> Result[Snapshot, StoreError]:
     """Publish policy and selected roots through the store's one durability boundary."""
-    return publish_switch(latest.root, latest, views, transaction, "", histories).map((value) => value.snapshot)
-
-
-def publish_switch(
-    root: Path,
-    latest: Snapshot,
-    views: list[ViewRoot],
-    transaction: str,
-    execution_view: str,
-    histories: Rc[dict[str, ViewHistory]],
-) -> Result[Publication, StoreError]:
-    """Write and sync the next manifest, then replace `CURRENT`; the caller holds the publication lock."""
-    writing = begin_work()
-    following = latest.generation + 1
-    schema = match len(histories.as_ref()) == 0:
-        true => MANIFEST_SCHEMA
-        false => MANAGED_MANIFEST_SCHEMA
-    mut lines = [schema, f"generation {following}", f"parent {latest.generation} {latest.digest}"]
-    lines.append(f"transaction {transaction}")
-    for entry in views:
-        if entry.root == "":
-            lines.append(f"view {entry.view}")
-        else:
-            lines.append(f"view {entry.view} {entry.root}")
-    if len(histories.as_ref()) > 0:
-        lines.extend(history_lines(histories.as_ref()))
-    document = ("\n".join(lines) + "\n").encode("utf-8")
-    digest = hexlify(sha256.digest(document))
-    manifest = manifest_path(root, following, digest)
-    ensure_directory(manifest.parent())?
-    place_synced(manifest, document)?
-    record_work(Operation.StoreManifestWrite, manifest.value, writing)
-    sync_directory(manifest.parent())?
-    publication_boundary("manifest-directory-synced")
-    mut returned_view = latest.view.clone()
-    if execution_view != "":
-        returned_view = execution_view
-    mut selected_index = ""
-    for entry in views:
-        if entry.view == returned_view:
-            selected_index = entry.root
-    selected = Snapshot(
-        root=root,
-        generation=following,
-        digest=digest,
-        view=returned_view,
-        index=selected_index,
-        views=Rc.new(views),
-        histories=histories,
-    )
-    prepare_publication(latest, selected)?
-    # Submit the graph's directory entries before staging CURRENT. The selection stages its own bytes before the
-    # graph barrier, so even an early-persisted rename can name only a complete pointer and graph.
-    sync_directory(root)?
-    sync_directory(root.parent())?
-    # The manifest is the pin's durable descriptor; its live OS lock precedes visibility.
-    pinned = pinned_publication(selected, execution_view, publishing=true)?
-    # FORMAT names packs before CURRENT names a graph holding one; a first commit places both under the readers' gate.
-    marker = (marked_current(root)?, f"{store_format(root)}\n".encode("utf-8"))
-    place_selection(root, latest.generation == 0, marker, f"{following} {digest}\n".encode("utf-8"))?
-    sync_durable(root.joinpath("CURRENT"))?
-    publication_boundary("current-durable")
-    publication_boundary("root-synced")
-    finish_publication(selected)?
-    counted["durable_commits"] = counted.get("durable_commits", 0) + 1
-    return Ok(pinned)
+    return latest.publish_views(views, transaction, "", histories).map((value) => value.snapshot)
 
 
 pub def claim(root: Path, key: str) -> Result[LockGuard, StoreError]:
@@ -1194,9 +1184,11 @@ pub def lease(view: Snapshot, publishing: bool = false) -> Result[ReaderLease, S
 def lease_registered(view: Snapshot) -> Result[ReaderLease, StoreError]:
     """Check retention before opening a manifest that collection may already have removed."""
     check_retained(view)?
+    if view.proves_root():
+        return register_lease(view)
     if view.generation > 0:
         checked = read_manifest(view.root, view.generation, view.digest, view.view)?
-        if checked.index != view.index:
+        if checked.index != view.index or checked.layout_protocol != view.layout_protocol:
             return Err(
                 failure(StoreFailure.Integrity, lease_path(view).value, "lease disagrees with its immutable manifest"),
             )
@@ -1204,7 +1196,7 @@ def lease_registered(view: Snapshot) -> Result[ReaderLease, StoreError]:
     return register_lease(view)
 
 
-def register_lease(view: Snapshot) -> Result[ReaderLease, StoreError]:
+pub def register_lease(view: Snapshot) -> Result[ReaderLease, StoreError]:
     """Hold the lease of a checked root while the caller still owns the lifecycle gate."""
     path = lease_path(view)
     ensure_directory(path.parent())?
@@ -1224,7 +1216,7 @@ pub model PreparedPayload:
     """An immutable digest with a placement lease spanning preparation through commit or abandonment."""
 
     pub digest: str
-    pub pin: Rc[LockGuard]
+    pub pin: Rc[ReaderLease]
 
 
 pub def quarantine_path(root: Path, object: str) -> Result[Path, StoreError]:
@@ -1286,14 +1278,10 @@ pub def check_retained(view: Snapshot) -> Result[None, StoreError]:
     registry = view.root.joinpath("RETAINED")
     if not registry.exists() or view.generation == 0:
         return Ok(None)
-    text = read_text(registry)?
-    lines = text.strip().split("\n")
-    if len(lines) == 0:
-        return Err(failure(StoreFailure.Integrity, registry.value, "empty retention registry"))
-    boundary = natural(lines[0])
-    match boundary:
-        None => return Err(failure(StoreFailure.Integrity, registry.value, "malformed retention generation"))
-        Some(generation) =>
-            if view.generation > generation or lease_token(view) in lines[1:]:
-                return Ok(None)
-    return Err(failure(StoreFailure.Expired, lease_token(view), "snapshot view was not retained by collection"))
+    retained = RetainedRegistry.open(registry)?
+    if view.generation > retained.through:
+        return Ok(None)
+    token = lease_token(view)
+    if retained.contains(token)?:
+        return Ok(None)
+    return Err(failure(StoreFailure.Expired, token, "snapshot view was not retained by collection"))

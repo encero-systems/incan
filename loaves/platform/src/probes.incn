@@ -4,12 +4,12 @@ from rust::std::env::consts import OS
 from rust::std::fs import read_to_string
 from rust::std::thread import available_parallelism
 from std.fs import Path
+pub from loaf.process_resources import TreeUsage, process_tree_usage, process_tree_usages
 from rust::incan_platform_clock import (
     current_process_footprint as native_current_footprint,
     current_process_live_allocated as native_current_live_allocated,
     darwin_sysctl_number,
     process_table_text,
-    process_tree_text,
 )
 
 # Where each reading sits in a process row `PID\tPARENT\tFOOTPRINT\tPEAK\tRESIDENT\tNAME` of the platform adapter.
@@ -19,11 +19,6 @@ const FOOTPRINT_COLUMN: int = 2
 const PEAK_COLUMN: int = 3
 const RESIDENT_COLUMN: int = 4
 const NAME_COLUMN: int = 5
-# Where each reading sits in a process-tree row `PID\tFOOTPRINT\tPEAK\tCPU_NS` of the platform adapter.
-const TREE_FOOTPRINT_COLUMN: int = 1
-const TREE_PEAK_COLUMN: int = 2
-const TREE_CPU_COLUMN: int = 3
-const TREE_COLUMNS: int = 4
 # The Darwin readings: the kernel's usable physical memory, and its memory pressure level as the delivery flag it
 # sends pressure observers (1 normal, 2 warning, 4 critical).
 const USABLE_MEMORY_KEY: str = "hw.memsize_usable"
@@ -157,18 +152,6 @@ pub model CgroupMemoryUsage:
         return min([self.limit, capacity]) - self.anonymous - self.kernel - self.shared - self.swapped
 
 
-pub model TreeUsage:
-    """One reading of a process and its live descendants: the memory they hold now and the CPU time they used."""
-
-    # The summed current physical footprint of every process read.
-    pub footprint: int
-    # The root's own lifetime maximum footprint; lifetime maxima of several processes never add up to a peak.
-    pub root_peak: int
-    # The summed user and system CPU time of every process read, in nanoseconds.
-    pub cpu_ns: int
-    pub processes: int
-
-
 pub def current_footprint() -> Result[int, str]:
     """This process's current physical footprint in bytes, or the platform probe's refusal."""
     return native_current_footprint().map((value) => int(value)).map_err((error) => str(error))
@@ -204,29 +187,6 @@ pub def parse_process_table(text: str) -> list[ProcessResource]:
             ),
         )
     return processes
-
-
-pub def process_tree_usage(root: int) -> Result[TreeUsage, str]:
-    """
-    One reading of the process `root` and its live descendants, summed.
-
-    The root must be live: a root that has ended, a tree too large to read and a platform without per-process readings
-    are errors. A descendant that ends while the tree is read is left out.
-    """
-    text = process_tree_text(root).map_err((error) => f"process tree of {root}: {error}")?
-    mut usage = TreeUsage(footprint=0, root_peak=0, cpu_ns=0, processes=0)
-    for line in text.split("\n"):
-        if line == "":
-            continue
-        fields = line.split("\t")
-        if len(fields) != TREE_COLUMNS:
-            return Err(f"process tree of {root}: malformed row `{line}`")
-        if usage.processes == 0:
-            usage.root_peak = int(fields[TREE_PEAK_COLUMN])
-        usage.footprint += int(fields[TREE_FOOTPRINT_COLUMN])
-        usage.cpu_ns += int(fields[TREE_CPU_COLUMN])
-        usage.processes += 1
-    return Ok(usage)
 
 
 pub def allowed_cpus() -> Result[int, str]:

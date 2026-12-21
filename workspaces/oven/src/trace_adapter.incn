@@ -8,7 +8,20 @@ from rust::std::time import SystemTime, UNIX_EPOCH
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
-from pub::incan_platform.trace import Clock, Counters, Emitter, EngineSpan, Operation, TraceError, append, begin, complete, record
+from pub::incan_platform.trace import (
+    MAX_TEXT,
+    Clock,
+    Counters,
+    Emitter,
+    EngineSpan,
+    Operation,
+    TraceError,
+    append,
+    begin,
+    complete,
+    record,
+    shortened,
+)
 from pub::incan_platform.trace import flush as flush_channels
 
 
@@ -392,7 +405,8 @@ def failure_message(error: TraceError) -> str:
 def compatibility_work(directory: str, span: Borrowed[EngineSpan]) -> Result[None, TraceError]:
     """
     Export the old JEC keys from the same completed span for existing measurement scripts. The wall-clock end lets a
-    measurement partition nested spans against its own command timestamps without double counting.
+    measurement partition nested spans against its own command timestamps without double counting. A key over the
+    bound is shortened before it is encoded, so the record stays one whole JSON line.
     """
     mut ended = 0
     if let Ok(now) = SystemTime.now().duration_since(UNIX_EPOCH):
@@ -400,9 +414,9 @@ def compatibility_work(directory: str, span: Borrowed[EngineSpan]) -> Result[Non
     fields = JsonValue.object(
         {"schema": JsonValue.string("incan.jec/1"), "process": JsonValue.int(span.process), "category": JsonValue.string(
             span.operation,
-        ), "input": JsonValue.string(span.key), "nanoseconds": JsonValue.int(span.end_ns - span.start_ns), "ended_ns": JsonValue.int(
-            ended,
-        ), "bytes": JsonValue.int(span.counters.bytes), "allocations": JsonValue.null()},
+        ), "input": JsonValue.string(shortened(span.key, MAX_TEXT)), "nanoseconds": JsonValue.int(
+            span.end_ns - span.start_ns,
+        ), "ended_ns": JsonValue.int(ended), "bytes": JsonValue.int(span.counters.bytes), "allocations": JsonValue.null()},
     )
     text = fields.to_json().map_err((_) => TraceError.InvalidSpan)?
     return append(Path(directory).joinpath(f"oven-{span.process}.jsonl").0, text + "\n")

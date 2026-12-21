@@ -1,0 +1,139 @@
+"""Share backing admission for all index operations in one store request."""
+
+from rust::std::collections import HashMap
+from loaf.store.backing import StoreBacking
+from loaf.store.path import StoreIoError, StorePath
+
+
+model PageBackings:
+    """
+    The backing identities admitted for one operation, with lazy mappings where needed.
+
+    With a byte limit, the retained backings' lengths stay within it: the oldest admissions leave first, and a backing
+    larger than the whole limit is used without being retained. Without one, the request keeps every admission.
+    """
+
+    pub serial: int = 0
+    limit: Option[int] = None
+    backings: dict[str, StoreBacking] = {}
+    # Admission order for eviction; names before `head` have already left.
+    order: list[str] = []
+    head: int = 0
+    bytes: int = 0
+
+    def admit(mut self, path: StorePath, key: str) -> Result[StoreBacking, StoreIoError]:
+        """Observe this placement name once and reuse the exact opened generation across its extents."""
+        if let Some(prior) = self.backings.get(key):
+            return Ok(prior)
+        found = path.store_open_backing()?
+        backings_observed += 1
+        self.retain(key, found.clone())
+        return Ok(found)
+
+    def store(mut self, key: str, backing: StoreBacking) -> None:
+        """Transfer backing lifetime to a freshly mapped view of the same inode."""
+        if let Some(prior) = self.backings.get(key):
+            self.bytes += backing.length - prior.length
+            self.backings[key] = backing
+        else:
+            self.retain(key, backing)
+
+    def retain(mut self, key: str, backing: StoreBacking) -> None:
+        """Keep one new admission, first releasing the oldest ones that its length would put over the limit."""
+        if let Some(ceiling) = self.limit:
+            if backing.length > ceiling:
+                return
+            while self.bytes + backing.length > ceiling and self.head < len(self.order):
+                oldest = self.order[self.head]
+                self.head += 1
+                if let Some(evicted) = HashMap.remove(self.backings, oldest):
+                    self.bytes -= evicted.length
+            if self.head > 64 and self.head * 2 > len(self.order):
+                self.order = self.order[self.head:]
+                self.head = 0
+            self.order.append(key)
+        self.bytes += backing.length
+        self.backings[key] = backing
+
+
+pub model PageRequest:
+    """Borrow the live outer admissions, switching to a fresh local inventory if a retained cursor outlives them."""
+
+    pub shared: bool
+    pub serial: int
+    local: PageBackings = PageBackings()
+
+    pub def admit(mut self, path: StorePath, key: str) -> Result[StoreBacking, StoreIoError]:
+        """Reuse only an observation made in this request, without probing on repeated hits."""
+        self.retain_owner()
+        if self.shared:
+            return shared_backings.admit(path, key)
+        return self.local.admit(path, key)
+
+    pub def generation(self, found: Borrowed[StoreBacking]) -> str:
+        """Use a request-scoped identity when the placement supplied no reusable generation."""
+        match found.generation:
+            Some(witness) => return witness
+            None => return f"request:{self.serial}"
+
+    pub def store_mapping(mut self, key: str, backing: StoreBacking) -> None:
+        """Keep the request's first mapping for its later pages."""
+        self.retain_owner()
+        if self.shared:
+            shared_backings.store(key, backing)
+        else:
+            self.local.store(key, backing)
+
+    def retain_owner(mut self) -> None:
+        """Detach a deferred cursor into a fresh local admission after its borrowed outer scope has ended."""
+        if self.shared and (depth == 0 or self.serial != shared_backings.serial):
+            self.shared = false
+            next_request += 1
+            self.serial = next_request
+
+
+static shared_backings: PageBackings = PageBackings()
+static next_request: int = 0
+static depth: int = 0
+static backings_observed: int = 0
+
+
+pub def begin_page_request() -> None:
+    """Keep admission evidence across the outermost store request and any nested operations."""
+    open_page_request(None)
+
+
+pub def begin_bounded_page_request(limit: int) -> None:
+    """
+    Keep admission evidence like `begin_page_request`, while the backings retained stay within `limit` bytes. A
+    nested request shares the outermost request's bound.
+    """
+    open_page_request(Some(limit))
+
+
+def open_page_request(limit: Option[int]) -> None:
+    """Start the outermost scope with its retention bound, or join the scope that is already open."""
+    if depth == 0:
+        next_request += 1
+        shared_backings = PageBackings(serial=next_request, limit=limit)
+    depth += 1
+
+
+pub def end_page_request() -> None:
+    """Drop the backing admissions once the outermost request returns."""
+    depth -= 1
+    if depth == 0:
+        shared_backings = PageBackings()
+
+
+pub def page_request() -> PageRequest:
+    """Share the current scope or give an independent traversal its own admission inventory."""
+    if depth > 0:
+        return PageRequest(shared=true, serial=shared_backings.serial)
+    next_request += 1
+    return PageRequest(shared=false, serial=next_request)
+
+
+pub def observed_page_backings() -> int:
+    """Count first backing observations independently of page layout hits and misses."""
+    return backings_observed

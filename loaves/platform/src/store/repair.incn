@@ -36,6 +36,7 @@ pub def repair_current(committed: Snapshot) -> Result[Snapshot, StoreError]:
 
     The caller supplies a snapshot retained from a successful commit or open, never a discovered staging manifest.
     This maintenance operation does not infer a root from generation order and never recomputes frozen records.
+    Managed stores need graph-aware repair because their reference queue must select the same generation as CURRENT.
     A damaged candidate refuses repair. Existing payload admission remains the owning adapter's responsibility.
 
     1. Lock publication and validate the supplied committed manifest.
@@ -44,6 +45,8 @@ pub def repair_current(committed: Snapshot) -> Result[Snapshot, StoreError]:
     """
     # 1. The caller's retained root is authority; generation order never chooses a candidate.
     root = committed.root
+    if root.managed_layouts:
+        return Err(failure(StoreFailure.Conflict, root.value, "direct repair requires an unmanaged store"))
     if committed.generation == 0 or committed.digest == "":
         return Err(failure(StoreFailure.Conflict, root.value, "repair requires a previously committed root"))
     held = root

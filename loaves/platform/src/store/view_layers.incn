@@ -1,11 +1,14 @@
 """Layered views keep their writes and borrow their base from the same committed generation."""
 
 from rust::std::rc import Rc
+from rust::std::mem import take
 from loaf.store import Snapshot, begin, commit, put, snapshot, switch
 from loaf.store.codec import KIND_VALUE, Write
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, ensure_directory, failure, index_failure, io_failure
-from loaf.store.index import Entry, Location, entries, entries_for_keys, entries_with_prefixes, find, first_stored_key
+from loaf.store.index import (
+    Entry, IndexCursor, Location, entries, entries_for_keys, entries_with_prefixes, find, first_stored_key,
+)
 from loaf.store.manifest import check_view_key
 from loaf.store.path import StorePath as Path
 
@@ -125,6 +128,38 @@ pub def visible_entries(view: Snapshot) -> Result[list[Entry], StoreError]:
     if parent == "":
         return Ok(local)
     return Ok(overlay_entries(local, entries(view.root, parent).map_err(index_failure)?))
+
+
+pub class VisibleRange:
+    """Seek each layer once and merge its ordered frontier, with local entries taking precedence."""
+
+    local: IndexCursor
+    inherited: IndexCursor
+    local_head: Option[Entry] = None
+    inherited_head: Option[Entry] = None
+
+    @staticmethod
+    pub def seek(view: Snapshot, prefix: str, lower: str) -> Self:
+        """Restrict both layer walks to the selected prefix and inclusive lower key."""
+        return VisibleRange(
+            local=IndexCursor.seek(view.root, view.index, prefix, lower),
+            inherited=IndexCursor.seek(view.root, inherited_index(view), prefix, lower),
+        )
+
+    pub def next(mut self) -> Result[Option[Entry], StoreError]:
+        """Take the next visible entry. A local tombstone also shadows an inherited key."""
+        if self.local_head is None:
+            self.local_head = self.local.next().map_err(index_failure)?
+        if self.inherited_head is None:
+            self.inherited_head = self.inherited.next().map_err(index_failure)?
+        if let Some(local) = self.local_head:
+            if let Some(inherited) = self.inherited_head:
+                if inherited.key < local.key:
+                    return Ok(take(self.inherited_head))
+                if inherited.key == local.key:
+                    self.inherited_head = None
+            return Ok(take(self.local_head))
+        return Ok(take(self.inherited_head))
 
 
 pub def visible_prefix_entries(view: Snapshot, prefix: str) -> Result[list[Entry], StoreError]:

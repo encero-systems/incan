@@ -1,0 +1,297 @@
+"""
+Keep physical collection marks in working memory while they fit a bounded share of the operation's allowance, and on
+scratch storage, with only one live-segment counter in memory, once they outgrow it.
+"""
+
+from rust::std::cell import RefCell
+from rust::std::mem import drop
+from rust::std::rc import Rc
+from std.primitives.crumb.values import IntegerValue, Value
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, ensure_directory, failure, io_failure
+from loaf.store.path import StoreDirectory, StorePath
+from loaf.store.record_rows import StoreRow
+from loaf.store.work_budget import MARK_MEMORY_BYTES, WorkBudget, inventory_bytes, reserve_decode
+
+
+model MarkTable:
+    """The names and counts a namespace holds in memory, their charged bytes, and whether they moved to scratch."""
+
+    names: dict[str, int] = {}
+    bytes: int = 0
+    spilled: bool = false
+
+
+model NameMemo:
+    """One exact immutable marker name and its capacity, shared only within the scratch owner's lifetime."""
+
+    name: str = ""
+    bytes: int = 0
+    present: bool = false
+
+
+static marks_written: int = 0
+
+
+pub def collection_marks_written() -> int:
+    """How many mark files collection namespaces in this process have written to scratch storage."""
+    return marks_written
+
+
+pub class CollectionNames:
+    """
+    One operation's exact physical-name membership and optional counts, released with its scratch owner.
+
+    Names and counts stay in a charged in-memory table up to a quarter of the operation's remaining allowance, at most
+    `MARK_MEMORY_BYTES`. The first name that does not fit moves the whole table to scratch storage once, and the
+    namespace continues there; a small collection creates no mark files.
+    """
+
+    directory: StorePath
+    work: WorkBudget
+    shape: StoreRow
+    allowance: int = 0
+    table: Rc[RefCell[MarkTable]] = Rc.new(RefCell.new(MarkTable()))
+    memo: Rc[RefCell[NameMemo]] = Rc.new(RefCell.new(NameMemo()))
+    recent: str = ""
+    amount: int = 0
+    recent_bytes: int = 0
+    dirty: bool = false
+
+    @staticmethod
+    pub def open(directory: StorePath, work: WorkBudget) -> CollectionNames:
+        """Start an empty namespace without listing or materializing its names."""
+        allowance = min([MARK_MEMORY_BYTES, work.remaining() // 4])
+        return CollectionNames(directory=directory, work=work, shape=name_shape(), allowance=allowance)
+
+    pub def contains(self, name: str) -> bool:
+        """Probe one exact name; the content name identifies the private marker, as in the repacking census."""
+        if self.held(name).is_some():
+            return true
+        if not self.spilled():
+            return false
+        seen = self.memo.replace(NameMemo())
+        found = seen.present and seen.name == name
+        _ = self.memo.replace(seen)
+        return found or (self.dirty and name == self.recent) or self.path(name).is_file()
+
+    pub def add(self, name: str) -> Result[None, StoreError]:
+        """Record one membership without keeping a growing in-memory name inventory."""
+        _ = self.insert(name)?
+        return Ok(None)
+
+    pub def insert(self, name: str) -> Result[bool, StoreError]:
+        """Return whether the mark is new; repeated adjacent readers share one bounded name receipt."""
+        if self.contains(name):
+            return Ok(false)
+        if self.keep(name, 0)?:
+            return Ok(true)
+        self.write(name, 0)?
+        prior = self.memo.replace(NameMemo())
+        prior_bytes = prior.bytes.clone()
+        charge = inventory_bytes(name)
+        self.work.reserve(charge, "collection physical mark receipt")?
+        _ = self.memo.replace(NameMemo(name=name, bytes=charge, present=true))
+        drop(prior)
+        self.work.release(prior_bytes)?
+        return Ok(true)
+
+    pub def increment(mut self, name: str, amount: int) -> Result[None, StoreError]:
+        """Coalesce adjacent frames of one segment; a segment change flushes the previous scalar once."""
+        if amount < 0:
+            return Err(failure(StoreFailure.Format, name, "negative collection increment; report this segment"))
+        if not self.spilled():
+            if let Some(prior) = self.held(name):
+                mut table = self.table.replace(MarkTable())
+                table.names[name] = prior + amount
+                _ = self.table.replace(table)
+                return Ok(None)
+            if self.keep(name, amount)?:
+                return Ok(None)
+        if name != self.recent or self.recent_bytes == 0:
+            if self.dirty:
+                self.write(self.recent, self.amount)?
+            # Own the eight-byte charge before replacing the cached key and its reservation.
+            prior_bytes = self.recent_bytes.clone()
+            charge = inventory_bytes(name)
+            self.work.reserve(charge, "collection live-segment counter")?
+            self.amount = self.stored_amount(name)?
+            self.recent = name
+            self.recent_bytes = charge
+            self.dirty = false
+            self.work.release(prior_bytes)?
+        self.amount += amount
+        self.dirty = true
+        return Ok(None)
+
+    pub def value(self, name: str) -> Result[int, StoreError]:
+        """Read the exact total, including the one scalar still owned by the active counter cache."""
+        if not self.spilled():
+            return Ok(self.held(name).unwrap_or(0))
+        if self.recent_bytes > 0 and name == self.recent:
+            return Ok(self.amount)
+        return self.stored_amount(name)
+
+    pub def cursor(mut self) -> Result[CollectionNameCursor, StoreError]:
+        """Flush the sole pending counter and stream this namespace without materializing its names."""
+        if not self.spilled():
+            table = self.table.replace(MarkTable())
+            listed = [name for name in table.names.keys()]
+            listing = table.bytes.clone()
+            _ = self.table.replace(table)
+            # The listing holds the same names the table already charges, so it reserves their bytes once more.
+            self.work.reserve(listing, "collection mark listing")?
+            return Ok(CollectionNameCursor(
+                prefixes=None, work=self.work, shape=self.shape, listed=listed, listing=listing,
+            ))
+        self.flush()?
+        mut prefixes: Option[StoreDirectory] = None
+        if self.directory.is_dir():
+            prefixes = Some(self.directory.store_open_children().map_err(
+                (error) => io_failure(self.directory, error),
+            )?)
+        return Ok(CollectionNameCursor(prefixes=prefixes, work=self.work, shape=self.shape))
+
+    def held(self, name: str) -> Option[int]:
+        """The in-memory count of `name`, while the namespace still holds it in memory."""
+        table = self.table.replace(MarkTable())
+        found = table.names.get(name)
+        _ = self.table.replace(table)
+        return found
+
+    def spilled(self) -> bool:
+        """Whether this namespace moved its marks to scratch storage."""
+        table = self.table.replace(MarkTable())
+        moved = table.spilled.clone()
+        _ = self.table.replace(table)
+        return moved
+
+    def keep(self, name: str, amount: int) -> Result[bool, StoreError]:
+        """Hold a new name in memory while it fits the allowance; otherwise move the table to scratch once."""
+        mut table = self.table.replace(MarkTable())
+        if table.spilled:
+            _ = self.table.replace(table)
+            return Ok(false)
+        charge = inventory_bytes(name) + 16
+        if table.bytes + charge <= self.allowance:
+            match self.work.reserve(charge, "collection mark table"):
+                Err(error) =>
+                    _ = self.table.replace(table)
+                    return Err(error)
+                Ok(_) => pass
+            table.names[name] = amount
+            table.bytes += charge
+            _ = self.table.replace(table)
+            return Ok(true)
+        released = table.bytes.clone()
+        _ = self.table.replace(MarkTable(spilled=true))
+        for held in table.names.keys():
+            self.write(held, table.names[held])?
+        self.work.release(released)?
+        return Ok(false)
+
+    def flush(mut self) -> Result[None, StoreError]:
+        """Publish the one dirty scalar before replacing its key or opening a complete membership cursor."""
+        if self.dirty:
+            self.write(self.recent, self.amount)?
+            self.dirty = false
+        return Ok(None)
+
+    def path(self, name: str) -> StorePath:
+        """Shard exact content names so no operation needs a whole physical-name directory inventory."""
+        digest = hexlify(sha256.digest(name.encode("utf-8")))
+        return self.directory.joinpath(digest[:2]).joinpath(digest)
+
+    def write(self, name: str, amount: int) -> Result[None, StoreError]:
+        """Bound one typed marker's encoding scratch before creating it; no payload bytes enter these rows."""
+        charge = 4096 + len(name) * 32
+        self.work.reserve(charge, "collection physical mark encoding")?
+        path = self.path(name)
+        ensure_directory(path.parent())?
+        data = self.shape.encode(name, [Value.Text(name), integer(amount)])?
+        path.store_write_bytes(data).map_err((error) => io_failure(path, error))?
+        marks_written += 1
+        return self.work.release(charge)
+
+    def stored_amount(self, name: str) -> Result[int, StoreError]:
+        """Decode one previously flushed counter; absence means no selected frame has used the segment."""
+        path = self.path(name)
+        if not path.is_file():
+            return Ok(0)
+        size = path.store_stat().map_err((error) => io_failure(path, error))?.length
+        charge = reserve_decode(self.work, size, "collection live-segment counter")?
+        data = path.store_read_bytes().map_err((error) => io_failure(path, error))?
+        cells = self.shape.decode(path.value, data)?
+        if text(path.value, cells[0])? != name:
+            return Err(failure(StoreFailure.Integrity, path.value, "collection counter names another segment"))
+        value = number(path.value, cells[1])?
+        self.work.release(charge)?
+        return Ok(value)
+
+
+pub class CollectionNameCursor:
+    """Own one shard stream and one bounded decoded marker, never the complete mark inventory."""
+
+    pub prefixes: Option[StoreDirectory]
+    pub work: WorkBudget
+    pub shape: StoreRow
+    pub listed: list[str] = []
+    pub listing: int = 0
+    position: int = 0
+    files: Option[StoreDirectory] = None
+    charge: int = 0
+
+    pub def next(mut self) -> Result[Option[str], StoreError]:
+        """Release the previous marker before admitting the next one from the next nonempty shard."""
+        self.work.release(self.charge)?
+        self.charge = 0
+        if self.position < len(self.listed):
+            self.position += 1
+            return Ok(Some(self.listed[self.position - 1]))
+        if self.listing > 0:
+            self.work.release(self.listing)?
+            self.listing = 0
+        loop:
+            if let Some(files) = self.files.as_mut():
+                if let Some(path) = files.next().map_err((error) => io_failure(files.directory, error))?:
+                    size = path.store_stat().map_err((error) => io_failure(path, error))?.length
+                    self.charge = reserve_decode(self.work, size, "collection physical mark iterator")?
+                    data = path.store_read_bytes().map_err((error) => io_failure(path, error))?
+                    cells = self.shape.decode(path.value, data)?
+                    return Ok(Some(text(path.value, cells[0])?))
+            self.files = None
+            if let Some(prefixes) = self.prefixes.as_mut():
+                if let Some(path) = prefixes.next().map_err((error) => io_failure(prefixes.directory, error))?:
+                    self.files = Some(path.store_open_children().map_err((error) => io_failure(path, error))?)
+                    continue
+            return Ok(None)
+
+
+def name_shape() -> StoreRow:
+    """Describe a private membership and optional live-byte scalar in the existing typed-row format."""
+    return StoreRow.define(b"gcmrk1\x00", "incan.store.collection-name/1", [
+        ("name", "string"), ("amount", "i64"),
+    ])
+
+
+def integer(value: int) -> Value:
+    """Encode a live-byte counter in the store's supported signed range."""
+    return Value.Integer(IntegerValue.Signed(value.saturating_resize[i128]()))
+
+
+def number(key: str, cell: Value) -> Result[int, StoreError]:
+    """Reject a malformed or negative private live-byte counter."""
+    if let Value.Integer(IntegerValue.Signed(value)) = cell:
+        if let Some(number) = value.try_resize[int]():
+            if number >= 0:
+                return Ok(number)
+    return Err(failure(StoreFailure.Integrity, key, "invalid collection counter"))
+
+
+def text(key: str, cell: Value) -> Result[str, StoreError]:
+    """Require the declared name before disclosing a private marker."""
+    if let Value.Text(value) = cell:
+        return Ok(value)
+    return Err(failure(StoreFailure.Integrity, key, "invalid collection mark name"))

@@ -1,0 +1,194 @@
+"""Sample the live process trees a build coordinator currently needs."""
+
+from rust::std::env::consts import OS
+from rust::std::fs import read_dir, read_to_string
+from rust::std::path import Path as RustPath
+from rust::incan_platform_clock import darwin_child_pids, darwin_process_usage, linux_cpu_time
+
+
+const TREE_PROCESS_LIMIT: int = 4096
+const KIB: int = 1024
+
+
+pub model TreeUsage:
+    """Summed current footprint and CPU time, with the root's own lifetime peak."""
+
+    pub footprint: int = 0
+    pub root_peak: int = 0
+    pub cpu_ns: int = 0
+    pub processes: int = 0
+
+
+pub model TreeSample:
+    """One result per requested root and the physical readings shared by the sample."""
+
+    pub trees: list[Result[TreeUsage, str]]
+    pub status_rows: int = 0
+    pub usage_reads: int = 0
+
+
+model ProcessStatus:
+    """The live process fields Linux supplies together in one status row."""
+
+    parent: int = 0
+    footprint: int = 0
+    peak: int = 0
+
+
+model ProcessReading:
+    """One selected process's memory and CPU readings."""
+
+    footprint: int
+    peak: int
+    cpu: int
+
+
+class Observation:
+    """Own one batch's host evidence and reuse each selected process reading across roots."""
+
+    status_rows: int = 0
+    status: dict[int, ProcessStatus] = {}
+    children: dict[int, list[int]] = {}
+    child_failures: dict[int, str] = {}
+    readings: dict[int, Result[ProcessReading, str]] = {}
+
+    @staticmethod
+    pub def sample(roots: list[int]) -> TreeSample:
+        """Create one sample and return the readings in the caller's root order."""
+        if len(roots) == 0:
+            return TreeSample(trees=[])
+        mut observation = Observation()
+        if OS == "linux":
+            if let Err(reason) = observation.capture_linux():
+                return TreeSample(trees=[Err(reason) for root in roots])
+        mut trees: list[Result[TreeUsage, str]] = []
+        for root in roots:
+            trees.append(observation.tree(root).map_err((error) => f"process tree of {root}: {error}"))
+        return TreeSample(trees=trees, status_rows=observation.status_rows, usage_reads=len(observation.readings))
+
+    def capture_linux(mut self) -> Result[None, str]:
+        """Read each readable Linux status row once and index the live edges by parent."""
+        directory = read_dir(RustPath.new("/proc")).map_err((error) => str(error))?
+        for child in directory:
+            if let Ok(entry) = child:
+                name = str(entry.file_name().to_string_lossy())
+                if not pid_name(name):
+                    continue
+                path = entry.path().join("status")
+                if let Ok(text) = read_to_string(path):
+                    self.status_rows += 1
+                    if let Some(fields) = linux_status(str(text)):
+                        pid = int(name)
+                        self.status[pid] = fields
+                        if fields.parent not in self.children:
+                            self.children[fields.parent] = []
+                        self.children[fields.parent].append(pid)
+        return Ok(None)
+
+    def reading(mut self, pid: int) -> Result[ProcessReading, str]:
+        """Read the selected process once, sharing both its reading and its disappearance."""
+        if let Some(prior) = self.readings.get(pid):
+            return prior
+        result = match OS == "linux":
+            true => self.linux_reading(pid)
+            false => mac_reading(pid)
+        if OS == "macos" and result.is_ok():
+            match mac_children(pid):
+                Ok(children) => self.children[pid] = children
+                Err(reason) => self.child_failures[pid] = reason
+        self.readings[pid] = result
+        return result
+
+    def linux_reading(self, pid: int) -> Result[ProcessReading, str]:
+        """Combine captured Linux memory with the selected process's live scheduler clock."""
+        if let Some(fields) = self.status.get(pid):
+            if let Some(cpu) = linux_cpu_time(pid):
+                return Ok(ProcessReading(footprint=fields.footprint, peak=fields.peak, cpu=int(cpu)))
+        return Err(f"process {pid} has ended")
+
+    def tree(mut self, root: int) -> Result[TreeUsage, str]:
+        """Visit only this root and its live descendants, using the batch's shared readings."""
+        initial = self.reading(root)?
+        if root in self.child_failures:
+            return Err(self.child_failures[root])
+        mut usage = TreeUsage(footprint=initial.footprint, root_peak=initial.peak, cpu_ns=initial.cpu, processes=1)
+        mut pending: list[int] = []
+        self.add_children(root, pending)
+        mut visited: set[int] = {root}
+        while len(pending) > 0:
+            pid = pending.pop()
+            if pid in visited:
+                continue
+            if len(visited) == TREE_PROCESS_LIMIT:
+                return Err(f"process tree of {root} exceeds {TREE_PROCESS_LIMIT} processes")
+            visited.add(pid)
+            if let Ok(found) = self.reading(pid):
+                usage.footprint += found.footprint
+                usage.cpu_ns += found.cpu
+                usage.processes += 1
+                self.add_children(pid, pending)
+        return Ok(usage)
+
+    def add_children(self, pid: int, mut pending: list[int]) -> None:
+        """Add the selected child IDs without copying their stored list first."""
+        if pid in self.children:
+            pending.extend(self.children[pid])
+
+
+pub def process_tree_usage(root: int) -> Result[TreeUsage, str]:
+    """Read one live root and its descendants through the same probe as a batch."""
+    return process_tree_usages([root]).trees[0]
+
+
+pub def process_tree_usages(roots: list[int]) -> TreeSample:
+    """Observe all requested trees together and preserve each root's independent result."""
+    return Observation.sample(roots)
+
+
+def linux_status(text: str) -> Option[ProcessStatus]:
+    """Extract the parent and memory of a live Linux process in one pass."""
+    mut fields = ProcessStatus(parent=-1)
+    for line in text.split("\n"):
+        if line.startswith("State:"):
+            state = line[6:].strip()
+            if state.startswith("Z") or state.startswith("X"):
+                return None
+        elif line.startswith("PPid:"):
+            fields.parent = int(line[5:].strip())
+        elif line.startswith("VmRSS:"):
+            fields.footprint = status_bytes(line[6:])
+        elif line.startswith("VmHWM:"):
+            fields.peak = status_bytes(line[6:])
+    if fields.parent < 0:
+        return None
+    return Some(fields)
+
+
+def status_bytes(field: str) -> int:
+    """Convert the leading KiB count from one kernel memory field."""
+    return int(field.strip().split(" ")[0]) * KIB
+
+
+def pid_name(name: str) -> bool:
+    """Distinguish a numeric Linux process directory from static proc entries."""
+    if len(name) == 0 or len(name) > 10:
+        return false
+    for character in name:
+        if character not in "0123456789":
+            return false
+    return true
+
+
+def mac_reading(pid: int) -> Result[ProcessReading, str]:
+    """Use Darwin's selected process calls without enumerating the host table."""
+    footprint, peak, cpu = darwin_process_usage(pid).map_err((error) => str(error))?
+    return Ok(ProcessReading(footprint=int(footprint), peak=int(peak), cpu=int(cpu)))
+
+
+def mac_children(pid: int) -> Result[list[int], str]:
+    """Convert the native child roster to the process IDs shared by this sample."""
+    listing = darwin_child_pids(pid).map_err((error) => str(error))?
+    mut children: list[int] = []
+    for child in listing:
+        children.append(int(child))
+    return Ok(children)

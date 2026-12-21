@@ -1,0 +1,187 @@
+"""Registration replacement and migration retain exact use ranks without reading unrelated slots."""
+
+from std.tempfile import TemporaryDirectory
+from rust::std::env import current_exe
+from rust::std::process import Command
+from rust::std::time import Instant
+from std.primitives.environ import read
+from loaf.error_text import io_result, store_io_result, store_result
+from loaf.store import snapshot
+from loaf.store.disk import root as disk_root
+from loaf.store.memory import root as memory_root
+from loaf.store.path import StorePath
+from loaf.store.registrations import CLEANING_INTERVAL, RegistrationIndex, RegistrationSlot, registration_work
+
+const MIGRATING: str = "INCAN_TEST_REGISTRATION_MIGRATION"
+
+
+pub def test_registration_memberships_migrate_and_replace_atomically() -> Result[None, str]:
+    """Use a complete legacy import, replace its newest contribution, and remove shared and last owners."""
+    child = read(MIGRATING).unwrap_or("")
+    if child != "":
+        mut index = store_result(RegistrationIndex.open(disk_root(child)))?
+        return store_result(index.migrate([
+            RegistrationSlot(project="owner", label="app", used=10, identities=["shared"]),
+        ]))
+    directory = io_result(TemporaryDirectory.try_new())?
+    verify_memberships(disk_root(directory.path().joinpath("registrations").0))?
+    verify_memberships(memory_root())?
+    verify_interrupted_import(directory.path().0)?
+    return Ok(None)
+
+
+def verify_interrupted_import(parent: str) -> Result[None, str]:
+    """A killed import exposes the old empty root or the complete new authority, never a partial membership."""
+    executable = current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned()
+    for boundary in ["objects-ordered", "current-replaced"]:
+        root = disk_root(parent).joinpath(boundary)
+        mut command = Command.new(executable)
+        command.args([
+            "--exact", "test_registration_memberships_migrate_and_replace_atomically", "--test-threads=1",
+        ]).env(MIGRATING, root.value).env("INCAN_STORE_CRASH_AFTER", boundary)
+        status = command.status().map_err((error) => str(error))?
+        assert status.code() == Some(86i32), "migration did not stop at the requested publication boundary"
+        mut index = store_result(RegistrationIndex.open(root))?
+        if store_result(index.ready())?:
+            assert store_result(index.uses(["shared"]))? == {"shared": 10}
+            assert len(store_result(index.slots())?) == 1
+        else:
+            assert len(store_result(index.slots())?) == 0
+            store_result(index.migrate([
+                RegistrationSlot(project="owner", label="app", used=10, identities=["shared"]),
+            ]))?
+            assert store_result(index.uses(["shared"]))? == {"shared": 10}
+    return Ok(None)
+
+
+def verify_memberships(root: StorePath) -> Result[None, str]:
+    """Exercise the same typed authority on disk and memory, including stale-operation refusal and reopening."""
+    mut index = store_result(RegistrationIndex.open(root))?
+    assert not store_result(index.ready())?
+    mut legacy = [
+        RegistrationSlot(project="older", label="app", allocated=2, committed=2, used=10, identities=["shared"]),
+        RegistrationSlot(project="newer", label="app", allocated=3, committed=3, used=20, identities=["shared"]),
+        RegistrationSlot(project="legacy-empty", label="app"),
+    ]
+    for position in range(1747):
+        legacy.append(RegistrationSlot(
+            project=f"unrelated-{position}", label="app", allocated=1, committed=1, used=1,
+            identities=[f"unit-{position}"],
+        ))
+    store_result(index.migrate(legacy))?
+    assert store_result(index.ready())?
+    imported = [slot for slot in store_result(index.slots())? if slot.project == "legacy-empty"]
+    assert len(imported) == 1 and imported[0].published
+    _ = store_result(index.allocate("pending", "app"))?
+    pending = [slot for slot in store_result(index.slots())? if slot.project == "pending"]
+    assert len(pending) == 1 and not pending[0].published
+    # An attempted repeat import cannot overwrite the complete selected root.
+    store_result(index.migrate([]))?
+    before = registration_work()
+    assert store_result(index.uses(["shared", "shared", "missing"]))? == {"shared": 20}
+    after = registration_work()
+    assert after.slots - before.slots == 0
+    assert after.memberships - before.memberships == 0
+    assert after.units - before.units == 1
+    println("registration lookup: 1750 legacy registrations, 0 slots, 0 memberships, 1 use row")
+    sequence = store_result(index.allocate("newer", "app"))?
+    store_result(index.replace("newer", "app", sequence, ["replacement"]))?
+    assert store_result(index.uses(["shared"]))? == {"shared": 10}
+    store_result(index.replace("newer", "app", 1, ["stale"]))?
+    assert len(store_result(index.uses(["stale"]))?) == 0
+    store_result(index.remove_projects(["newer"]))?
+    assert len(store_result(index.uses(["replacement"]))?) == 0
+    reopened = store_result(RegistrationIndex.open(root))?
+    assert store_result(reopened.uses(["shared"]))? == {"shared": 10}
+    store_result(index.remove_projects(["older"]))?
+    assert len(store_result(index.uses(["shared"]))?) == 0
+    store_result(index.collect())?
+    assert store_result(index.ready())?
+    assert store_result(index.uses(["unit-0"]))? == {"unit-0": 1}
+    return Ok(None)
+
+
+pub def test_registrations_release_superseded_layouts_and_register_in_one_commit() -> Result[None, str]:
+    """
+    A build's registration commits once, and the table keeps about its current size: each commit releases the
+    generations it supersedes, while a reader that holds an older one still reads it.
+    """
+    directory = io_result(TemporaryDirectory.try_new())?
+    root = disk_root(directory.path().joinpath("registrations").0)
+    mut index = store_result(RegistrationIndex.open(root))?
+    store_result(index.migrate([]))?
+    store_result(index.register("project", "app", ["unit-0"]))?
+    reader = store_result(RegistrationIndex.open(root))?
+    start = store_result(snapshot(root))?.generation
+    mut cleaning: list[int] = []
+    mut plain: list[int] = []
+    for number in range(1, 101):
+        clock = Instant.now()
+        store_result(index.register("project", "app", [f"unit-{number}"]))?
+        elapsed = int(clock.elapsed().as_micros())
+        if (start + number) % CLEANING_INTERVAL == 0:
+            cleaning.append(elapsed)
+        else:
+            plain.append(elapsed)
+        if number == 50:
+            held = store_result(reader.slots())?
+            assert len(held) == 1 and held[0].identities == ["unit-0"], "a reader lost the generation it holds"
+    commits = store_result(snapshot(root))?.generation - start
+    files = file_count(root)?
+    println(
+        f"registrations=100; generations={commits}; files={files}; cleaning median={median(cleaning)}us;"
+        + f" other median={median(plain)}us",
+    )
+    # Each registration is one commit; each cleaning may select one compacted generation of its own.
+    assert commits <= 100 + 100 // CLEANING_INTERVAL + 1, f"100 registrations made {commits} generations"
+    assert files < 160, f"the registration table kept {files} files after 100 registrations"
+    held = store_result(reader.slots())?
+    assert len(held) == 1 and held[0].identities == ["unit-0"], "a reader lost the generation it holds"
+    assert store_result(index.uses(["unit-100", "unit-0"]))? == {"unit-100": store_result(index.uses(["unit-100"]))?["unit-100"]}
+    return Ok(None)
+
+
+def median(values: list[int]) -> int:
+    """The middle of `values`, or zero when there are none."""
+    if len(values) == 0:
+        return 0
+    return sorted(values)[len(values) // 2]
+
+
+def file_count(path: StorePath) -> Result[int, str]:
+    """Every file below `path`."""
+    mut count = 0
+    for child in store_io_result(path.store_children())?:
+        if child.is_dir():
+            count += file_count(child)?
+        else:
+            count += 1
+    return Ok(count)
+
+
+pub def test_a_project_adopts_its_owner_less_legacy_slot() -> Result[None, str]:
+    """
+    A slot imported from a legacy directory without an owner file is replaced by its project's next result, and one
+    that no project adopts is retired with the other orphaned slots; the index counts the slots still waiting.
+    """
+    directory = io_result(TemporaryDirectory.try_new())?
+    mut index = store_result(RegistrationIndex.open(disk_root(directory.path().joinpath("registrations").0)))?
+    store_result(index.migrate([
+        RegistrationSlot(project="roots/adopted", label="app", used=5, identities=["old-unit"], legacy=true),
+        RegistrationSlot(project="roots/unadopted", label="app", used=6, identities=["stale-unit"], legacy=true),
+        RegistrationSlot(project="owned", label="app", used=7, identities=["shared-unit"]),
+    ]))?
+    legacy = [slot.project for slot in store_result(index.slots())? if slot.legacy]
+    assert sorted(legacy) == ["roots/adopted", "roots/unadopted"]
+    store_result(index.register("project", "app", ["new-unit"], legacy="roots/adopted"))?
+    projects = sorted([slot.project for slot in store_result(index.slots())?])
+    assert projects == ["owned", "project", "roots/unadopted"], f"adoption left {projects}"
+    assert len(store_result(index.uses(["old-unit"]))?) == 0, "the adopted legacy slot still retains its unit"
+    waiting = [slot for slot in store_result(index.slots())? if slot.legacy]
+    store_result(index.remove_slots(waiting))?
+    assert len(store_result(index.uses(["stale-unit"]))?) == 0
+    assert len([slot for slot in store_result(index.slots())? if slot.legacy]) == 0
+    # With none left, a registration naming a legacy directory reads no legacy row.
+    store_result(index.register("other", "app", ["other-unit"], legacy="roots/unadopted"))?
+    assert len(store_result(index.slots())?) == 3
+    return Ok(None)

@@ -1,0 +1,120 @@
+"""A managed selection releases changed backing while unaffected roots and prior readers keep their ownership."""
+
+from rust::std::env import current_exe
+from rust::std::process import Command
+from std.datetime.runtime import Duration
+from std.primitives.environ import read
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from std.tempfile import TemporaryDirectory
+from loaf.error_text import io_result, store_result
+from loaf.store import Snapshot, begin, commit, get, lease, put, snapshot
+from loaf.store.disk import root as disk_root
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import observe_work
+from loaf.store.history import set_history
+from loaf.store.history_state import HistoryPolicy
+from loaf.store.path import StorePath
+from loaf.store.release_state import release_directory
+from loaf.store.view_layers import layered_view, register_layer
+from loaf.trace import Clock, Operation, WorkObserver, begin as begin_span
+
+const CHILD_ROOT: str = "INCAN_TEST_CHANGED_LAYOUT_ROOT"
+const EXPIRE_HISTORY: str = "INCAN_TEST_EXPIRE_LAYOUT_HISTORY"
+static watched: str = ""
+static rewrites: int = 0
+
+
+pub def test_release_delta_leaves_unchanged_physical_roots_alone() -> Result[None, str]:
+    """Only the changed view moves backing, including recovery after CURRENT switches."""
+    child = read(CHILD_ROOT).unwrap_or("")
+    if child != "":
+        root = disk_root(child).managed()
+        if read(EXPIRE_HISTORY).unwrap_or("") == "1":
+            store_result(set_history(root, "changing", HistoryPolicy(expire_after=Some(Duration.seconds(0)))))?
+        else:
+            _ = write_view(root, "changing", b"interrupted")?
+        return Err("writer passed the selected interruption point")
+
+    scratch = io_result(TemporaryDirectory.try_new())?
+    root = disk_root(scratch.path().0).managed()
+    _ = write_view(root, "quiet", b"first")?
+    store_result(set_history(root, "quiet", HistoryPolicy(expire_after=None)))?
+    _ = write_view(root, "quiet", b"second")?
+    quiet = write_view(root, "quiet", b"third")?
+    _ = write_view(root, "changing", b"prior")?
+    store_result(set_history(root, "changing", HistoryPolicy(expire_after=None)))?
+    held = store_result(snapshot(root, "changing"))?
+    key = "p:" + quiet.index
+    digest = hexlify(sha256.digest(key.encode("utf-8")))
+    watched = release_directory(root).joinpath(f"refs/{digest[:2]}/{digest}").value
+    rewrites = 0
+    observe_work(WorkObserver(start=Some(start_observation), finish=Some(count_reference_write)))
+    changed = write_view(root, "changing", b"selected")
+    observe_work(WorkObserver())
+    selected = changed?
+    assert rewrites == 0, "publication cycled the count of an unchanged physical root"
+    assert store_result(get(held, "value"))? == Some(b"prior")
+    assert store_result(get(selected, "value"))? == Some(b"selected")
+
+    crash_after_selection(root, false)?
+    reopened = store_result(snapshot(root, "changing"))?
+    assert store_result(get(reopened, "value"))? == Some(b"interrupted")
+    assert store_result(get(held, "value"))? == Some(b"prior")
+    observe_work(WorkObserver(start=Some(start_observation), finish=Some(count_reference_write)))
+    recovered = write_view(root, "changing", b"recovered")
+    observe_work(WorkObserver())
+    _ = recovered?
+    assert rewrites == 0, "redo recovery rewrote an unchanged physical root"
+    assert store_result(get(store_result(snapshot(root, "quiet"))?, "value"))? == Some(b"third")
+    _ = store_result(lease(held))?
+    crash_after_selection(root, true)?
+    match lease(held):
+        Err(error) => assert error.kind == StoreFailure.Expired, error.message()
+        Ok(_) => return Err("a new lease bypassed a retirement already selected in CURRENT")
+    assert store_result(get(held, "value"))? == Some(b"prior"), "an existing reader lost its old backing"
+    return verify_shared_parent(root)
+
+
+def verify_shared_parent(root: StorePath) -> Result[None, str]:
+    """Changing a parent moves the layer's backing group without changing the layer's writable index."""
+    _ = write_view(root, "base", b"base before")?
+    name = store_result(layered_view("overlay", "base"))?
+    store_result(register_layer(root, name))?
+    prior = store_result(snapshot(root, name))?
+    _ = write_view(root, "base", b"base after")?
+    selected = store_result(snapshot(root, name))?
+    assert selected.index == prior.index
+    assert store_result(get(prior, "value"))? == Some(b"base before")
+    assert store_result(get(selected, "value"))? == Some(b"base after")
+    return Ok(None)
+
+
+def write_view(root: StorePath, name: str, data: bytes) -> Result[Snapshot, str]:
+    """Select a normal single-view mutation under managed publication."""
+    selected = store_result(snapshot(root, name))?
+    return store_result(commit(put(begin(selected), "value", data)))
+
+
+def crash_after_selection(root: StorePath, expire: bool) -> Result[None, str]:
+    """Exit a real writer with its redo still pending for the next process."""
+    executable = current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned()
+    mut command = Command.new(executable)
+    command.args(["--exact", "test_release_delta_leaves_unchanged_physical_roots_alone", "--test-threads=1"])
+    command.env(CHILD_ROOT, root.value).env("INCAN_STORE_CRASH_AFTER", "current-durable")
+    if expire:
+        command.env(EXPIRE_HISTORY, "1")
+    status = command.status().map_err((error) => str(error))?
+    assert status.code() == Some(86i32), "writer did not exit after the durable selection"
+    return Ok(None)
+
+
+def start_observation() -> Option[Clock]:
+    """Collect actual persisted reference updates."""
+    return begin_span(true)
+
+
+def count_reference_write(operation: Operation, path: str, _clock: Option[Clock], _bytes: int) -> None:
+    """Count every write to the unaffected view's physical root reference."""
+    if operation == Operation.StoreFileWrite and path == watched:
+        rewrites += 1

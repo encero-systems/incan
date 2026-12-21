@@ -8,10 +8,12 @@ from pub::incan_platform.children import ChildTerminal
 from pub::incan_platform.probes import (
     DeploymentMemory,
     MemoryPressure,
+    TreeUsage,
     allowed_cpus as allowed_cpu_count,
     deployment_memory,
     memory_pressure,
     process_tree_usage,
+    process_tree_usages,
     usable_physical_memory,
 )
 from decimal_text import digits_only
@@ -269,12 +271,16 @@ pub model Reservation:
         return self.process > 0 and now - self.sampled >= USAGE_SAMPLE_MS
 
     pub def sample(mut self, now: int) -> None:
+        """Take the final independent reading when this reservation settles."""
+        self.record_sample(now, process_tree_usage(self.process))
+
+    pub def record_sample(mut self, now: int, result: Result[TreeUsage, str]) -> None:
         """
         Read the watched process tree once: its summed footprint, and its root's lifetime peak once this work raised
         it, bound the peak; CPU time is what the tree used since watching began.
         """
         self.sampled = now
-        match process_tree_usage(self.process):
+        match result:
             Err(reason) =>
                 if self.readings == 0:
                     self.unread = reason
@@ -460,13 +466,21 @@ pub class CoordinatorResources:
                 reservation.watch(process, now)
                 self.active[index] = reservation
 
-    pub def observe(mut self, now: int) -> None:
-        """Read each watched reservation's process tree once its sampling interval has passed."""
+    pub def observe(mut self, now: int) -> int:
+        """Share one process observation across due reservations and return status rows read."""
+        mut positions: list[int] = []
+        mut roots: list[int] = []
         for index in range(len(self.active)):
             if self.active[index].due(now):
-                mut reservation = self.active[index]
-                reservation.sample(now)
-                self.active[index] = reservation
+                positions.append(index)
+                roots.append(self.active[index].process)
+        sampled = process_tree_usages(roots)
+        for offset in range(len(positions)):
+            index = positions[offset]
+            mut reservation = self.active[index]
+            reservation.record_sample(now, sampled.trees[offset])
+            self.active[index] = reservation
+        return sampled.status_rows
 
     pub def detached(mut self, holder: str) -> None:
         """Record that every caller of `holder`'s work detached; its charge stays until the work itself ends."""

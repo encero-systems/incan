@@ -6,7 +6,8 @@ from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, failure, natural
 from loaf.store.manifest import check_view_key
 from loaf.store.history_index import advance_history, history_due
-from loaf.store.index import PageWriter, installed_reference
+from loaf.store.index import installed_reference
+from loaf.store.index_packs import PageWriter
 pub from loaf.store.history_policy import HistoricalRevision, HistoryPolicy, ViewHistory, available, time_left
 from loaf.store.path import StorePath as Path
 

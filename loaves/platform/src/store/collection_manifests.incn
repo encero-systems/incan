@@ -1,0 +1,237 @@
+"""Project authenticated manifests once into temporary marking facts instead of retaining whole inventories."""
+
+from rust::std::cell import RefCell
+from rust::std::rc import Rc
+from std.primitives.crumb.values import IntegerValue, Value
+from loaf.store import HOME_VIEW, Snapshot, ViewRoot, lease_coordinates, read_manifest
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, ensure_directory, failure, io_failure, publication_staging, unreadable_failure
+from loaf.store.history_policy import HistoryPolicy, ViewHistory
+from loaf.store.manifest import manifest_path
+from loaf.store.memory import root as memory_root
+from loaf.store.path import StorePath
+from loaf.store.record_rows import StoreRow
+from loaf.store.view_layers import layer_parent
+from loaf.store.work_budget import WorkBudget, inventory_bytes, reserve_decode
+
+
+pub class CollectionManifests:
+    """Own one temporary projection namespace, releasing it on every exit including failed collection."""
+
+    scratch: StorePath
+    initialized: Rc[RefCell[bool]] = Rc.new(RefCell.new(false))
+    charge: int = 0
+    current: Option[Snapshot] = None
+    complete: Option[CompleteManifests] = None
+
+    @staticmethod
+    pub def open(root: StorePath) -> CollectionManifests:
+        """
+        Name this publication-scoped projection owner before any selection borrows it. Every owner that writes here
+        holds publication's exclusive lock, so one fixed name serves them all, and a replayed process makes the same
+        paths; `initialize` clears what a stopped owner left.
+        """
+        return CollectionManifests(scratch=publication_staging(root).joinpath("mark"))
+
+    @staticmethod
+    pub def for_inventory(root: StorePath) -> CollectionManifests:
+        """Preserve complete public Snapshot values for the explicit reader-inventory API, outside marking."""
+        mut manifests = CollectionManifests.open(root)
+        manifests.complete = Some(CompleteManifests())
+        return manifests
+
+    pub def namespace(self, name: str) -> Result[StorePath, StoreError]:
+        """Lend private mark storage; full public inventories keep their unused bookkeeping in memory."""
+        if self.complete is not None:
+            # Public enumeration keeps its original read-only filesystem contract.
+            return Ok(memory_root().joinpath(name))
+        self.initialize()?
+        return Ok(self.scratch.joinpath("marks").joinpath(name))
+
+    pub def select(
+        mut self, root: StorePath, generation: int, digest: str, token: str, work: WorkBudget,
+    ) -> Result[Option[Snapshot], StoreError]:
+        """Retain only a leased selection's compact facts until the caller finishes its lease inventory."""
+        if let Some(inventory) = self.complete.as_mut():
+            return inventory.select(root, generation, digest, token, work)
+        selected, bytes = self.read(root, generation, digest, token, work)?
+        self.charge += bytes
+        return Ok(selected)
+
+    pub def release(mut self, work: WorkBudget) -> Result[None, StoreError]:
+        """Return the charge for leased projections after the inventory and mark complete."""
+        work.release(self.charge)?
+        self.charge = 0
+        return Ok(None)
+
+    pub def remember(mut self, admitted: Snapshot) -> None:
+        """Share the already-live current inventory; project it only if a later edge actually selects it."""
+        self.current = Some(admitted)
+
+    pub def read(
+        mut self, root: StorePath, generation: int, digest: str, token: str, work: WorkBudget,
+    ) -> Result[tuple[Option[Snapshot], int], StoreError]:
+        """
+        Admit each full manifest once and hold only the selected row for its consumer.
+
+        1. Project the authenticated inventory once in this operation's private scratch.
+        2. Reserve and decode the selected view's compact facts until the consumer releases them.
+        """
+        # 1. A live current inventory is shared; older inventories are authenticated before projection.
+        self.initialize()?
+        directory = self.scratch.joinpath(f"{generation}-{digest}")
+        if not directory.is_dir():
+            if let Some(admitted) = self.current:
+                if admitted.generation == generation and admitted.digest == digest:
+                    self.project(admitted, directory)?
+        if not directory.is_dir():
+            path = manifest_path(root, generation, digest)
+            length = path.store_stat().map_err((error) => unreadable_failure(path, error))?.length
+            charge = reserve_decode(work, length, "collection manifest projection")?
+            admitted = read_manifest(root, generation, digest, HOME_VIEW)?
+            self.project(admitted, directory)?
+            work.release(charge)?
+        # 2. Only this view's facts cross the frontier, without a manifest proof or a public lease.
+        path = directory.joinpath(token)
+        if not path.is_file():
+            return Ok((None, 0))
+        length = path.store_stat().map_err((error) => io_failure(path, error))?.length
+        charge = reserve_decode(work, length, "collection selected root")?
+        data = path.store_read_bytes().map_err((error) => io_failure(path, error))?
+        selected = projected_snapshot(
+            root, generation, digest, path.value, projection_shape().decode(path.value, data)?,
+        )?
+        return Ok((Some(selected), charge))
+
+    pub def finish[T](self, result: Result[T, StoreError]) -> Result[T, StoreError]:
+        """Remove this operation's projections on both success and failure, without hiding its original refusal."""
+        mut cleanup: Result[None, StoreError] = Ok(None)
+        directory = self.scratch
+        if self.initialized.replace(false) and directory.is_dir():
+            cleanup = directory.store_remove_tree().map_err((error) => io_failure(directory, error))
+        match result:
+            Ok(value) =>
+                cleanup?
+                return Ok(value)
+            Err(error) =>
+                if let Err(cleanup_error) = cleanup:
+                    return Err(failure(error.kind, error.object, error.detail + "; " + cleanup_error.message()))
+                return Err(error)
+
+    def initialize(self) -> Result[None, StoreError]:
+        """Never reuse a stopped operation's rows; aliases share this one initialization boundary."""
+        if not self.initialized.replace(true):
+            if self.scratch.exists():
+                self.scratch.store_remove_tree().map_err((error) => io_failure(self.scratch, error))?
+            ensure_directory(self.scratch)?
+        return Ok(None)
+
+    def project(self, admitted: Snapshot, directory: StorePath) -> Result[None, StoreError]:
+        """Write each view once using one index for parent lookup; keep no decoded generation after this call."""
+        ensure_directory(directory)?
+        indexes = {entry.view: entry.root for entry in admitted.views.as_ref()}
+        shape = projection_shape()
+        for entry in admitted.views.as_ref():
+            selected = admitted.scope_to(entry.view, entry.root)
+            mut parent = layer_parent(selected)
+            if parent not in indexes:
+                parent = ""
+            mut history = ""
+            mut revision = -1
+            if let Some(state) = admitted.histories.as_ref().get(entry.view):
+                history = state.index_root
+                revision = state.head
+            token = lease_coordinates(admitted.generation, admitted.digest, entry.view)
+            path = directory.joinpath(token)
+            data = shape.encode(token, [
+                Value.Text(entry.view), Value.Text(entry.root), Value.Text(parent),
+                Value.Text(indexes.get(parent, "")), Value.Text(history), integer(revision),
+                integer(admitted.layout_protocol),
+            ])?
+            path.store_write_bytes(data).map_err((error) => io_failure(path, error))?
+        return Ok(None)
+
+
+def projection_shape() -> StoreRow:
+    """Describe the exact collector facts; these scratch rows never become a second persistent authority."""
+    return StoreRow.define(b"colvw1\x00", "incan.store.collection-view/1", [
+        ("view", "string"), ("index", "string"), ("parent", "string"), ("parent_index", "string"),
+        ("history_index", "string"), ("revision", "i64"), ("layout_protocol", "i64"),
+    ])
+
+
+def projected_snapshot(
+    root: StorePath, generation: int, digest: str, key: str, cells: list[Value],
+) -> Result[Snapshot, StoreError]:
+    """Reconstruct private marking facts only; this deliberately carries no public manifest proof or lease."""
+    name = text(key, cells[0])?
+    index = text(key, cells[1])?
+    parent = text(key, cells[2])?
+    mut views = [ViewRoot(view=name, root=index)]
+    if parent != "":
+        views.append(ViewRoot(view=parent, root=text(key, cells[3])?))
+    mut histories: dict[str, ViewHistory] = {}
+    revision = number(key, cells[5])?
+    if revision >= 0:
+        histories[name] = ViewHistory(head=revision, policy=HistoryPolicy(), index_root=text(key, cells[4])?)
+    return Ok(Snapshot(
+        root=root, generation=generation, digest=digest, view=name, index=index, views=Rc.new(views),
+        histories=Rc.new(histories), layout_protocol=number(key, cells[6])?,
+    ))
+
+
+def integer(value: int) -> Value:
+    """Encode a projection counter in the store's fixed signed range."""
+    return Value.Integer(IntegerValue.Signed(value.saturating_resize[i128]()))
+
+
+def number(key: str, cell: Value) -> Result[int, StoreError]:
+    """Require a projection counter in the host's supported integer range."""
+    if let Value.Integer(IntegerValue.Signed(value)) = cell:
+        if let Some(number) = value.try_resize[int]():
+            return Ok(number)
+    return Err(failure(StoreFailure.Integrity, key, "invalid collection projection integer"))
+
+
+def text(key: str, cell: Value) -> Result[str, StoreError]:
+    """Require the declared text field before using a scratch projection."""
+    if let Value.Text(value) = cell:
+        return Ok(value)
+    return Err(failure(StoreFailure.Integrity, key, "invalid collection projection text"))
+
+
+model CompleteManifest:
+    """One public reader inventory's authenticated full manifest and exact token lookup."""
+
+    snapshot: Snapshot
+    roots: dict[str, int]
+
+
+class CompleteManifests:
+    """The public inventory intentionally returns full snapshots; collection never uses this owner."""
+
+    entries: dict[str, Rc[CompleteManifest]] = {}
+
+    pub def select(
+        mut self, root: StorePath, generation: int, digest: str, token: str, work: WorkBudget,
+    ) -> Result[Option[Snapshot], StoreError]:
+        """Share one complete inventory among the public descriptors returned for its registered views."""
+        key = f"{generation}-{digest}"
+        if key not in self.entries:
+            path = manifest_path(root, generation, digest)
+            length = path.store_stat().map_err((error) => unreadable_failure(path, error))?.length
+            _ = reserve_decode(work, length, "registered reader manifest inventory")?
+            admitted = read_manifest(root, generation, digest, HOME_VIEW)?
+            work.reserve(inventory_bytes(key), "registered reader manifest inventory")?
+            mut roots: dict[str, int] = {}
+            views = admitted.views.as_ref()
+            for position in range(len(views)):
+                name = lease_coordinates(generation, digest, views[position].view)
+                work.reserve(inventory_bytes(name), "registered reader view index")?
+                roots[name] = position
+            self.entries[key] = Rc.new(CompleteManifest(snapshot=admitted, roots=roots))
+        admitted = self.entries[key].as_ref()
+        if token not in admitted.roots:
+            return Ok(None)
+        entry = admitted.snapshot.views.as_ref()[admitted.roots[token]]
+        return Ok(Some(admitted.snapshot.scope_to(entry.view, entry.root)))
