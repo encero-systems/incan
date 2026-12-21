@@ -38,8 +38,6 @@ from release_script_tests import GATE as RELEASE_SCRIPT_TESTS, ScriptTests
 from release_support import (
     FAMILIES,
     BaselineReport,
-    ReleaseSpan,
-    ReleaseTrace,
     ReservedStep,
     installed_toolchain,
     Step,
@@ -50,7 +48,6 @@ from release_support import (
     begin_step_trace,
     counts_json,
     digest,
-    finish_step_trace,
     reclaim_paths,
     require_step,
     run_reserved_steps,
@@ -58,12 +55,12 @@ from release_support import (
     tree_bytes,
     write_json,
 )
+from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseTrace, finish_traced_result, traced_result
 from shared_residents import shared_places
 from verification_bakery_storage import (
     collect_retained_verification_bakery, owned_verification_builder, retire_used_builder_bakery,
 )
 from verification_options import (
-    RECLAIM_VERIFICATION_WORK,
     RETAIN_VERIFICATION_BAKERY,
     RETIRE_BUILDER_BAKERY,
     TEST_DEPENDENCY_VIEW_PROJECT,
@@ -126,6 +123,7 @@ pub model Installation:
     pub jobs: int
     pub timeout_seconds: int
     pub test_state: str = ""
+    pub trace: Option[ReleaseTrace] = None
 
 
 def main() -> None:
@@ -158,10 +156,11 @@ pub def verify(output: Path, jobs: int, timeout_seconds: int) -> Result[Path, st
        its own runner and checks the installed language server live), memory, and the release-script tests.
     3. Preserve every committed PASS key, require the language-server case, and keep all per-phase evidence.
     """
-    mut installation = prepare(output, jobs, timeout_seconds)?
-    # 1. Refuse path-keyed cache payloads before any gate can regenerate them.
-    require_pristine_relocation_inputs(installation.home)?
-    require_rust_std_dispatch(installed_toolchain(installation.home)?)?
+    trace = verification_release_trace()?
+    setup = begin_step_trace(trace, "verification-setup")?
+    prepared = prepare_verification(output, jobs, timeout_seconds)
+    mut installation = finish_traced_result(trace, setup, prepared)?
+    installation.trace = trace
 
     # 2. The relocation audit and independent gates share only the read-only installed toolchain.
     scratch = verification_test_state()?
@@ -171,13 +170,21 @@ pub def verify(output: Path, jobs: int, timeout_seconds: int) -> Result[Path, st
     report, suites = run_concurrent_gates(installation)?
     retain_phase_timing(installation, "concurrent-gates", phase_started)?
     if disposable_verification_views() and get_or(str(RETAIN_VERIFICATION_BAKERY), "") == "1":
-        collect_retained_verification_bakery(installation.home, installation.run, timeout_seconds)?
+        collect_retained_verification_bakery(installation.home, installation.run, timeout_seconds, trace)?
 
     # 3. The caller receives one durable evidence directory even on hosts with shared temporary storage.
     summary = baseline_summary(report) + f"; {suites} Rust facet suites\n"
     write(installation.run.joinpath("summary.txt"), summary)?
     println(summary.strip())
     return Ok(installation.run)
+
+
+def prepare_verification(output: Path, jobs: int, timeout_seconds: int) -> Result[Installation, str]:
+    """Refuse path-keyed cache payloads before any gate can regenerate them."""
+    installation = prepare(output, jobs, timeout_seconds)?
+    require_pristine_relocation_inputs(installation.home)?
+    require_rust_std_dispatch(installed_toolchain(installation.home)?)?
+    return Ok(installation)
 
 
 def verification_test_state() -> Result[TemporaryDirectory, str]:
@@ -199,8 +206,8 @@ def retain_phase_timing(installation: Installation, phase: str, started: Instant
 
 def verification_release_trace() -> Result[Option[ReleaseTrace], str]:
     """Join the outer release trace only when both its directory and installed-CI parent are supplied."""
-    directory = get_or("INCAN_RELEASE_TRACE_DIR", "")
-    parent = get_or("INCAN_RELEASE_TRACE_PARENT", "")
+    directory = get_or(str(RELEASE_TRACE_DIR), "")
+    parent = get_or(str(RELEASE_TRACE_PARENT), "")
     if directory == "" and parent == "":
         return Ok(None)
     if directory == "" or parent == "":
@@ -233,18 +240,19 @@ def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineRep
     between = ReleaseResidents(
         oven=installation.oven, home=installation.home, bakery=get_or("INCAN_BAKERY", ""), compilers_only=true,
     )
-    failed = run_all_failures(verifier.0, invocations, width, memory, len(ordinary), Some(between))?
+    failed = run_all_failures(verifier.0, invocations, width, memory, len(ordinary), Some(between), installation.trace)?
     mut names = [verification_phase_name(ordinary[index].phase) for index in failed]
     if len(failed) == 0:
         if let Some(bakery) = owned_bakery:
-            retire_used_builder_bakery(bakery, installation.oven)?
+            retire_used_builder_bakery(bakery, installation.oven, installation.trace)?
     if split_census:
         census = [plan for plan in plans if plan.phase == VerificationPhase.Census]
         invocation = verification_invocations(installation, census, jobs)?
-        if len(run_all_failures(verifier.0, invocation, 1, memory, 1)?) != 0:
+        if len(run_all_failures(verifier.0, invocation, 1, memory, 1, trace=installation.trace)?) != 0:
             names.append(verification_phase_name(VerificationPhase.Census))
-    between.retire()?
-    if len(run_all_failures(verifier.0, isolated, 1, memory, 1)?) != 0:
+    retirement = begin_step_trace(installation.trace, "resident-retirement-before-memory")?
+    finish_traced_result(installation.trace, retirement, between.retire())?
+    if len(run_all_failures(verifier.0, isolated, 1, memory, 1, trace=installation.trace)?) != 0:
         names.append(verification_phase_name(VerificationPhase.Memory))
     if len(names) > 0:
         return Err(installed_verification_failure(installation.run, names))
@@ -309,6 +317,7 @@ pub def verification_invocations(
                 # The census compiled again in a worker the driver integration started, where no other gate's
                 # worker was used by a later gate.
                 serves_next=plan.phase == VerificationPhase.DriverIntegration,
+                link_trace_child=true,
             ),
         )
     return Ok(invocations)
@@ -467,26 +476,31 @@ def run_phase(arguments: list[str]) -> Result[None, str]:
     run = io_result(Path(arguments[PHASE_RUN_ARGUMENT]).resolve())?
     jobs = phase_positive(arguments[PHASE_JOBS_ARGUMENT], "jobs")?
     timeout_seconds = phase_positive(arguments[PHASE_TIMEOUT_ARGUMENT], "timeout")?
-    installation = phase_installation(run, jobs, timeout_seconds, phase != VerificationPhase.ReleaseScripts)?
-    reclaim = disposable_verification_views()
-    started = Instant.now()
+    mut installation = phase_installation(run, jobs, timeout_seconds, phase != VerificationPhase.ReleaseScripts)?
     trace = verification_release_trace()?
+    installation.trace = trace
     name = verification_phase_name(phase)
-    mut span: Option[ReleaseSpan] = None
-    if phase == VerificationPhase.Census:
-        # The runner build belongs under the Census phase in this child's trace stream.
-        if let Some(selected) = trace.clone():
-            selected.phase(name)?
-    else:
-        span = begin_step_trace(trace, name)?
-    outcome = run_selected_phase(installation, phase, span, trace)
-    finished = match (trace, span):
-        (Some(selected), Some(opened)) => selected.finish(opened)
-        (Some(selected), None) => selected.complete()
-        _ => Ok(None)
-    return outcome.and_then((_) => finished).and_then(
-        (_) => record_verification_phase(installation, phase, started.elapsed().as_secs_f64(), reclaim),
+    if let Some(selected) = trace:
+        selected.phase(name)?
+    started = Instant.now()
+    execution = begin_step_trace(trace, f"{name}-work")?
+    executed = finish_traced_result(trace, execution, run_selected_phase(installation, phase))
+    outcome = executed.and_then(
+        (_) => settle_gate_storage(installation, phase, started.elapsed().as_secs_f64()),
     )
+    if let Some(selected) = trace:
+        terminal = match outcome:
+            Ok(_) => "passed"
+            Err(_) => "refused"
+        return traced_result(outcome, selected.complete(terminal))
+    return outcome
+
+
+def settle_gate_storage(installation: Installation, phase: VerificationPhase, elapsed: float) -> Result[None, str]:
+    """Keep cleanup evidence distinct from the gate's own execution time."""
+    span = begin_step_trace(installation.trace, "gate-owned-scratch")?
+    outcome = record_verification_phase(installation, phase, elapsed, disposable_verification_views())
+    return finish_traced_result(installation.trace, span, outcome)
 
 
 pub def record_verification_phase(
@@ -571,23 +585,22 @@ def finished_loaf_targets(installation: Installation) -> Result[list[Path], str]
     return Ok(targets)
 
 
-def run_selected_phase(
-    installation: Installation, phase: VerificationPhase, span: Option[ReleaseSpan], trace: Option[ReleaseTrace],
-) -> Result[None, str]:
+def run_selected_phase(installation: Installation, phase: VerificationPhase) -> Result[None, str]:
     """Run one closed installed-verification audit or gate after its process-level trace span is open."""
     match phase:
         VerificationPhase.Relocation =>
             audit_relocation(installation.home, [get_or("INCAN_BUILDER_HOME", ""), get_or("INCAN_BUILDER_SOURCE", "")])?
-        VerificationPhase.Oven => run_oven_tests(installation, span)?
+        VerificationPhase.Oven => run_oven_tests(installation)?
         VerificationPhase.RustFacets =>
             suites = run_rust_facets(installation)?
             write(installation.run.joinpath("rust-facet-count.txt"), str(suites) + "\n")?
         VerificationPhase.DriverIntegration => run_driver_integration(installation)?
         VerificationPhase.Census =>
-            runner = build_census_runner(installation, trace)?
+            runner = build_census_runner(installation)?
             report = run_contracts(installation, runner)?
-            if get_or(str(RECLAIM_VERIFICATION_WORK), "") == "1":
-                reclaim_census_scratch(installation, report)?
+            if disposable_verification_views():
+                cleanup = begin_step_trace(installation.trace, "census-fixture-scratch")?
+                finish_traced_result(installation.trace, cleanup, reclaim_census_scratch(installation, report))?
         VerificationPhase.Memory => measure_memory(installation)?
         VerificationPhase.ReleaseScripts =>
             gate = ScriptTests(
@@ -596,6 +609,7 @@ def run_selected_phase(
                 evidence=installation.run,
                 jobs=installation.jobs,
                 timeout_seconds=installation.timeout_seconds,
+                trace=installation.trace,
             )
             gate.run()?
     return Ok(None)
@@ -688,18 +702,15 @@ pub def require_shipped_standard_sources(home: Path) -> Result[None, str]:
     return Ok(None)
 
 
-def build_census_runner(installation: Installation, trace: Option[ReleaseTrace]) -> Result[Path, str]:
+def build_census_runner(installation: Installation) -> Result[Path, str]:
     """Build the private runner inside the Census reservation and retain its separate build timing."""
     started = Instant.now()
-    span = begin_step_trace(trace, "runner-build")?
     built = build_runner(installation)
-    finished = finish_step_trace(trace, span)
     runner = match built:
         Ok(executable) => executable
         Err(reason) =>
             _ = remember_census_runner_failure(installation.run, reason)
             return Err(reason)
-    finished?
     retain_phase_timing(installation, "runner-build", started)?
     return Ok(runner)
 
@@ -740,7 +751,7 @@ def build_runner(installation: Installation) -> Result[Path, str]:
     return Ok(runner)
 
 
-def run_oven_tests(installation: Installation, span: Option[ReleaseSpan]) -> Result[None, str]:
+def run_oven_tests(installation: Installation) -> Result[None, str]:
     """Run the stable Oven and Loaf Incan-test inventory through the installed toolchain."""
     guarded = guarded_release_memory(host_memory()) > 0
     mut step = command_step(
@@ -754,8 +765,7 @@ def run_oven_tests(installation: Installation, span: Option[ReleaseSpan]) -> Res
         installation.root,
         installation.run.joinpath("oven-tests-command.log"),
     )
-    if let Some(opened) = span:
-        step.environment["INCAN_RELEASE_TRACE_PARENT"] = opened.id
+    step.link_trace_child = installation.trace is not None
     # This one step runs the whole inventory, failures included, so it gets the inventory's deadline, not one command's.
     step.timeout_seconds = installation.timeout_seconds * 4
     return require_step(step)
@@ -802,6 +812,7 @@ def run_rust_facets(installation: Installation) -> Result[int, str]:
                     directory=Some(installation.root),
                     log=output.joinpath(f"{label}.log"),
                     timeout_seconds=installation.timeout_seconds,
+                    trace=installation.trace,
                 ),
                 reservation=FACET_RESERVATION_BYTES,
             ),
@@ -1074,6 +1085,7 @@ def measure_memory(installation: Installation) -> Result[None, str]:
             directory=Some(installation.root),
             log=installation.run.joinpath("memory-budget.log"),
             timeout_seconds=installation.timeout_seconds * 20,
+            trace=installation.trace,
         ),
     )
 
@@ -1107,6 +1119,7 @@ def command_step(
         directory=Some(directory),
         log=log,
         timeout_seconds=installation.timeout_seconds,
+        trace=installation.trace,
     )
 
 

@@ -14,8 +14,9 @@ from native_build import (
     runtime_library,
     standard_profiles,
 )
-from release_support import TOOLCHAIN_DIRECTORY, append_timing, digest
+from release_support import TOOLCHAIN_DIRECTORY, append_timing, begin_step_trace, digest
 from release_residents import ReleaseResidents
+from release_trace import finish_traced_result, traced_result
 from relink import Relink, release_relink
 from check_support import io_result, make_directory, write
 
@@ -66,6 +67,16 @@ pub def prove_fixed_point(context: NativeContext, driver: Path) -> Result[None, 
     # 5-6. Both compared generations took their files from the build that produced them.
     artifacts = named_artifacts(context, third_driver)?
     third = snapshot_generation(evidence, artifacts, "generation-three", second)?
+    compared = begin_step_trace(context.trace, "compare-generations-two-and-three")?
+    result = compare_generations(evidence, artifacts, first, second, third)
+    return finish_traced_result(context.trace, compared, result)
+
+
+def compare_generations(
+    evidence: Path, artifacts: list[Artifact], first: Dict[str, RetainedArtifact],
+    second: Dict[str, RetainedArtifact], third: Dict[str, RetainedArtifact],
+) -> Result[None, str]:
+    """Compare independently produced generations and retain all three digest sets even on mismatch."""
     mismatches = [
         artifact.name for artifact in artifacts if second[artifact.name].sha256 != third[artifact.name].sha256
     ]
@@ -150,13 +161,17 @@ def retain_artifact(
 def rebuild_generation(context: NativeContext, evidence: Path, builder: Path, generation: str) -> Result[Path, str]:
     """Produce one successor then retire its builder's residents before passing the home to the next generation."""
     residents = ReleaseResidents.build(builder, context.home)
-    return residents.finish(build_generation(context, evidence, builder, generation))
+    built = build_generation(context, evidence, builder, generation)
+    retired = begin_step_trace(context.trace, f"{generation}-resident-retirement")?
+    cleanup = finish_traced_result(context.trace, retired, residents.retire())
+    return traced_result(built, cleanup)
 
 
 def build_generation(context: NativeContext, evidence: Path, builder: Path, generation: str) -> Result[Path, str]:
     """Relink and build one complete generation with the preceding generation's retained Oven and compiler."""
     driver_started = Instant.now()
-    built = release_relink(
+    span = begin_step_trace(context.trace, f"{generation}-driver")?
+    result = release_relink(
         Relink(
             repo=context.repo,
             bootstrap=context.lane.joinpath("bootstrap"),
@@ -166,7 +181,8 @@ def build_generation(context: NativeContext, evidence: Path, builder: Path, gene
             profile="release",
             log=evidence.joinpath(f"{generation}-driver.log"),
         ),
-    )?
+    )
+    built = finish_traced_result(context.trace, span, result)?
     append_timing(context.timings, f"{generation}-driver", driver_started.elapsed().as_secs_f64())?
     verify_driver_binary(built.executable)?
     helper = context.lane.joinpath("out/native-builds/toolchain-native")
@@ -181,6 +197,7 @@ def build_generation(context: NativeContext, evidence: Path, builder: Path, gene
         jobs=context.jobs,
         memory=context.memory,
         timeout_seconds=context.timeout_seconds,
+        trace=context.trace,
     )
     readmit_build_home(successor, helper, f"{generation}-driver-readmit")?
     build_standard_packages(successor, helper, f"{generation}-", standard_profiles(StandardGeneration.Candidate))?

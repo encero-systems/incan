@@ -12,12 +12,12 @@ from std.json import JsonValue
 from driver_evidence import DriverEvidence
 from native_build import NativeContext
 from portable_driver_pair import PortableDriverPair
+from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseTrace, traced_result
 from release_signer import SIGNED_ASSETS
 from release_verifier_teardown import finish_installed_verifier
 from release_support import (
     TOOLCHAIN_DIRECTORY,
     ReleaseOptions,
-    ReleaseTrace,
     Step,
     append_timing,
     digest,
@@ -162,12 +162,15 @@ pub def require_installed_verifier(run: ReleaseRun, mut child: Step) -> Result[N
     """Run the installed verifier below a linked span and wait for its private engines before cleanup."""
     span = run.trace.begin(child.name)?
     oven = str(child.executable)
-    child.environment["INCAN_RELEASE_TRACE_DIR"] = run.paths.output.joinpath("trace").0
-    child.environment["INCAN_RELEASE_TRACE_PARENT"] = span.id
+    child.environment[str(RELEASE_TRACE_DIR)] = run.trace.directory().0
+    child.environment[str(RELEASE_TRACE_PARENT)] = span.id
     child.trace = None
-    outcome = finish_installed_verifier(oven, require_release_step(run, child))
-    run.trace.finish(span)?
-    return outcome
+    verified = require_release_step(run, child)
+    outcome = run.trace.finish_result(span, verified)
+    retirement = run.trace.begin("installed-verifier-retirement")
+    retired = finish_installed_verifier(oven, Ok(None))
+    cleanup = run.trace.finish_result(retirement?, retired)
+    return traced_result(outcome, cleanup)
 
 
 pub def require_release_step_at(run: ReleaseRun, timings: Path, child: Step) -> Result[None, str]:

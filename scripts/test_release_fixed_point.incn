@@ -18,7 +18,8 @@ from release_receipts import (
     write_receipt,
 )
 from release_run import ReleasePaths, ReleaseRun, release_paths
-from release_support import ReleaseOptions, ReleaseTrace, digest, parse_release_options, write_json
+from release_support import Counts, ReleaseOptions, digest, parse_release_options, write_json
+from release_trace import ReleaseTrace
 
 
 const SHA: str = "0123456789abcdef0123456789abcdef01234567"

@@ -4,10 +4,13 @@ from std.fs import Path
 from pub::incan_platform.resident_processes import remove_resident_scratch
 from check_support import io_result
 from release_residents import ReleaseResidents
-from release_support import Step, require_step
+from release_support import Step, begin_step_trace, require_step
+from release_trace import ReleaseTrace, finish_traced_result
 
 
-pub def collect_retained_verification_bakery(home: Path, evidence: Path, timeout_seconds: int) -> Result[None, str]:
+pub def collect_retained_verification_bakery(
+    home: Path, evidence: Path, timeout_seconds: int, trace: Option[ReleaseTrace] = None,
+) -> Result[None, str]:
     """Collect the retained private Bakery once, after its gates and residents have settled."""
     bakery = home.joinpath("bakery")
     if bakery.is_symlink():
@@ -15,8 +18,9 @@ pub def collect_retained_verification_bakery(home: Path, evidence: Path, timeout
     if not bakery.joinpath("CURRENT").is_file():
         return Ok(None)
     oven = home.joinpath("bin/oven")
-    residents = ReleaseResidents(oven=oven, home=home, bakery=bakery.0, private_oven=true)
-    residents.retire()?
+    residents = ReleaseResidents(oven=oven, home=home, bakery=bakery.0)
+    retirement = begin_step_trace(trace, "resident-retirement-before-collection")?
+    finish_traced_result(trace, retirement, residents.retire())?
     return require_step(
         Step(
             name="retained verification Bakery collection",
@@ -27,6 +31,7 @@ pub def collect_retained_verification_bakery(home: Path, evidence: Path, timeout
             directory=Some(evidence),
             log=evidence.joinpath("bakery-collection-retained.log"),
             timeout_seconds=timeout_seconds,
+            trace=trace,
         ),
     )
 
@@ -39,10 +44,11 @@ pub def owned_verification_builder(home: Path, selected: str, disposable: bool) 
     return None
 
 
-pub def retire_used_builder_bakery(bakery: Path, oven: Path) -> Result[None, str]:
+pub def retire_used_builder_bakery(bakery: Path, oven: Path, trace: Option[ReleaseTrace]) -> Result[None, str]:
     """Retire the assigned build Bakery and its residents after all its scheduled consumers have joined."""
     if not bakery.exists():
         return Ok(None)
     if io_result(bakery.resolve())?.0 != bakery.0 or bakery.is_symlink():
         return Err(f"verification build Bakery changed location: {bakery.0}")
-    return remove_resident_scratch(oven, bakery)
+    retirement = begin_step_trace(trace, "verification-builder-bakery-retirement")?
+    return finish_traced_result(trace, retirement, remove_resident_scratch(oven, bakery))
