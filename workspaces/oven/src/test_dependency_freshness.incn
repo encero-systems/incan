@@ -34,7 +34,7 @@ from compiler_facts import admit_fact, verified_fact, relocate_fact, fact_identi
 from unit_rust import add_extern, compile_library_unit, prepare_linked
 from unit_publication import admit_payload, import_publication, published_facts, published_identity, record_path, record_payload, verified_payload, relocate_payload
 from pub::internal_models_bindings.unit_admission import PayloadAdmission, decode_unit_admission, encode_unit_admission
-from unit_freshness import ArtifactIdentities, artifact_files, record, fingerprint
+from unit_freshness import ArtifactIdentities, artifact_files, published_artifact_files, record, fingerprint
 from lowering_record_fixtures import stop_example_engine
 from freshness_fixtures import fixture, make_executable, publish_manifest, reconcile, unit_key, write
 from dependency_freshness_archive import verify_archive_members
@@ -418,7 +418,7 @@ def comparable_matrix_output(relative: str) -> bool:
     if "/.products/" in "/" + relative:
         return relative.endswith(".incnitems") or relative.endswith(".incnfunction")
     if "/release/bin/" in "/" + relative:
-        return not relative.endswith(".oven-view")
+        return not relative.endswith(".oven-view") and not relative.endswith(".oven-unit")
     if not relative.startswith("incan/loaves/") or "/release/" not in relative:
         return false
     for suffix in [".rlib", ".incnlib", ".incnbody", ".incngraph", ".native.json", ".rustabi"]:
@@ -1008,9 +1008,8 @@ def verify_completed_library_abi(scratch: Path) -> Result[None, str]:
     mut script = "#!/bin/sh\n[ \"${3:-}\" = --source-graph ] && exit 2\nset -eu\n"
     script += "[ \"$1\" = --resident ] && exit 1\n" + f"printf x >> '{attempts.0}'\n"
     script += "directory=${4%/*}\nmkdir -p \"$directory\"\n"
-    script += "for name in libapp.rlib app.incnlib app.incnbody app.native.json app.incngraph app.rustabi; do\n"
-    script += "printf published > \"$directory/$name\"\ndone\n"
-    script += f"cp '{header.0}' \"$directory/app.incnlib\"\n"
+    script += f"cp '{members.0}'/* \"$directory\"/\n"
+    script += "printf published > \"$directory/app.rustabi\"\n"
     write(driver, script)?
     make_executable(driver)?
     # 2. The completed stamp must include the cache that publication added.
@@ -1030,6 +1029,24 @@ def verify_completed_library_abi(scratch: Path) -> Result[None, str]:
     assert library_directory(bakery()?, output.parent())?.0 == output.parent().0
     assert read(attempts)? == "xx"
     return Ok(None)
+
+def compiled_library_members(scratch: Path) -> Result[Path, str]:
+    """Compile a library named `app` once with the real compiler and copy every member it published."""
+    project = scratch.joinpath("real-library")
+    write(project.joinpath("loaf.toml"), "[project]\nname = \"app\"\nversion = \"0.1.0\"\n")?
+    write(project.joinpath("src/lib.incn"), "\"\"\"A library.\"\"\"\n\n\npub def one() -> int:\n    return 1\n")?
+    store = scratch.joinpath("real-library-bakery")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    built = Command.new(binary).args(["build", "."]).current_dir(project.0).env("INCAN_BAKERY", store.0).output()
+    if store.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, store)?
+    output = built.map_err((error) => str(error))?
+    assert output.status.success(), decoded(output.stderr)
+    members = scratch.joinpath("real-library-members")
+    make_directory(members)?
+    for member in published_artifact_files(project.joinpath("target/incan/loaves/app/debug"), "app")?:
+        io_result(members.joinpath(member.name()).write_bytes(read_bytes(member)?))?
+    return Ok(members)
 
 def verify_toolchain_interface_admission(scratch: Path, toolchain: Toolchain) -> Result[None, str]:
     """A selected toolchain admits transported native, standard and registry payloads and refuses changed bytes."""

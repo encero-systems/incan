@@ -1,3 +1,5 @@
 """Receipts and position or documentation reads from an admitted compiler archive."""
 
-pub from rust::internal_models_native::library_fact_archive import published_documentation_revisions
+pub from rust::internal_models_native::library_fact_archive import (
+    FactSetReceipt, published_archive_semantic_facts, published_documentation_revisions, published_runtime_positions,
+)

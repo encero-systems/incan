@@ -26,6 +26,8 @@ pub struct ParsedModule {
     pub physical_import_path: Option<PathBuf>,
     /// Line starts built once with the source and shared by diagnostic and codegraph projections.
     pub source_positions: SourcePositionIndex,
+    /// Comments and blank lines from the ordinary lexer, requested only for native library sources.
+    pub native_trivia: Vec<crate::ast::Span>,
     /// The source text, retained so a diagnostic can quote the span it points at.
     pub source: String,
     /// The parsed program.

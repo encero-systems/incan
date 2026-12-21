@@ -92,7 +92,7 @@ pub fn dependency_report(arguments: &[String]) -> Result<(), Box<dyn std::error:
             };
             tracing::trace!(
                 target: "incan::invocation", phase = "dependency_root", source = %source.display(), loaf = %library,
-                identity = %incan_semantics_core::encode_incan_symbol_identity(identity), runtime,
+                identity = %incan_semantics_core::encode_checked_declaration_identity(identity), runtime,
             );
             roots += 1;
         }

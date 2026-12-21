@@ -1,0 +1,307 @@
+"""Regenerate a private Mach-O object's source coordinates for the platform debug linker."""
+
+from std.io import BytesIO, Endian, _BytesIO
+from pub::incan_platform.error_text import io_result
+from loaf.mach64_layout import little_u32
+from loaf.dwarf_apple_names import authored_apple_names
+from loaf.dwarf_line_program import LineAnchor, directory_from_debug_info, line_unit_files, relocate_line_table
+from loaf.dwarf_source_attributes import DebugOperand, authored_debug_attributes, relocated_debug_operand
+
+const MACHO_64: int = 4277009103
+const MH_OBJECT: int = 1
+const LC_SEGMENT_64: int = 25
+const HEADER: int = 32
+const SECTION_HEADER: int = 80
+const RELOCATION: int = 8
+const DWARF64: int = 4294967295
+const LINE_UNIT_HEADER: int = 8
+const LINE_UNIT_VERSION: int = 4
+const LINE: int = 0
+const INFO: int = 1
+const ABBREVIATIONS: int = 2
+const STRINGS: int = 3
+const APPLE_NAMES: int = 4
+const APPLE_OBJC: int = 5
+const APPLE_NAMESPACES: int = 6
+const APPLE_TYPES: int = 7
+
+
+model DebugSection:
+    """Locations of a debug section and its relocations in a little-endian Mach-O member."""
+
+    segment: int
+    command: int
+    size: int
+    start: int
+    relocations: int
+    count: int
+
+
+model DebugPatch:
+    """Replacement debug data and offsets of the relocation operands it retains."""
+
+    section: DebugSection
+    data: bytes
+    operands: Dict[int, int] = {}
+    fields: list[DebugOperand] = []
+
+    pub def growth(self) -> int:
+        """Pad growth to retain the alignment of the following sections."""
+        return 8 * ((max([0, len(self.data) - self.section.size]) + 7) // 8)
+
+
+pub def authored_debug_object(image: bytes, positions: Dict[str, list[LineAnchor]]) -> Result[Option[bytes], str]:
+    """
+    Return a private copy with authored line data when this object has a selected Incan source.
+
+    1. Find the object's bounded line and relocation ranges.
+    2. Regenerate line rows and DIE attributes and retarget references to them.
+    3. Replace only the authored debug contributions in the private object.
+    """
+    # 1. Other archive members have no Mach-O line section, or line units that another compiler wrote.
+    sections = debug_sections(image)?
+    if LINE not in sections:
+        return Ok(None)
+    lines = section_bytes(image, sections, LINE)
+    if not holds_compiler_lines(lines, positions)?:
+        return Ok(None)
+    info = section_bytes(image, sections, INFO)
+    abbrev = section_bytes(image, sections, ABBREVIATIONS)
+    directory = directory_from_debug_info(info, abbrev, section_bytes(image, sections, STRINGS))?
+    # 2. A single authored file inventory identifies both line rows and DIE source attributes.
+    line = relocate_line_table(lines, positions, directory)?
+    if len(line.addresses) == 0:
+        return Ok(None)
+    line_section = sections[LINE]
+    mut patches = {line_section.start: DebugPatch(section=line_section, data=line.data, operands=line.addresses)}
+    attributes = authored_debug_attributes(info, abbrev, line.files, positions).map_err(
+        (error) => f"Mach-O debug information: {error}",
+    )?
+    if let Some(authored) = attributes:
+        info_section = sections[INFO]
+        abbrev_section = sections[ABBREVIATIONS]
+        patches[info_section.start] = DebugPatch(section=info_section, data=authored.info, fields=authored.operands)
+        patches[abbrev_section.start] = DebugPatch(section=abbrev_section, data=authored.abbreviations)
+        for kind in [APPLE_NAMES, APPLE_OBJC, APPLE_NAMESPACES, APPLE_TYPES]:
+            if kind in sections:
+                index = sections[kind]
+                data = authored_apple_names(section_bytes(image, sections, kind), authored.dies).map_err(
+                    (error) => f"Mach-O debug accelerator: {error}",
+                )?
+                patches[index.start] = DebugPatch(section=index, data=data)
+    # 3. dsymutil reads the authored contributions under the original object member's native address inventory.
+    return Ok(Some(replace_sections(image, line_section.segment, patches)?))
+
+
+def holds_compiler_lines(lines: bytes, positions: Dict[str, list[LineAnchor]]) -> Result[bool, str]:
+    """
+    The Incan compiler writes one DWARF32 version 4 line unit per object.
+
+    A C object follows its own compiler's version, and Rust's runtime library joins several units in one object. An
+    authored file in joined units is refused, because its rows would keep their compiler positions.
+    """
+    mut at = 0
+    while at < len(lines):
+        if len(lines) - at < LINE_UNIT_HEADER:
+            return Ok(false)
+        length = little_u32(lines, at)?
+        stop = at + length + 4
+        if length == DWARF64 or stop > len(lines) or little_u32(lines, at + 4)? % 65536 != LINE_UNIT_VERSION:
+            return Ok(false)
+        if at == 0 and stop == len(lines):
+            return Ok(true)
+        for file in line_unit_files(lines[at:stop])?:
+            if file in positions:
+                return Err(f"native object joins the authored line unit of {file} with another")
+        at = stop
+    return Ok(false)
+
+
+def section_bytes(image: bytes, sections: Dict[int, DebugSection], name: int) -> bytes:
+    """Read the exact section data, allowing an omitted auxiliary string section."""
+    if name not in sections:
+        return b""
+    section = sections[name]
+    return image[section.start:section.start + section.size]
+
+
+def debug_sections(image: bytes) -> Result[Dict[int, DebugSection], str]:
+    """Inventory the line table and the sections needed to resolve its relative file paths."""
+    if len(image) < HEADER or little_u32(image, 0)? != MACHO_64 or little_u32(image, 12)? != MH_OBJECT:
+        return Ok({})
+    mut sections: Dict[int, DebugSection] = {}
+    mut start = HEADER
+    stop = start + little_u32(image, 20)?
+    if stop > len(image):
+        return Err("Mach-O object load commands extend beyond the object")
+    for _command in range(little_u32(image, 16)?):
+        kind = little_u32(image, start)?
+        size = little_u32(image, start + 4)?
+        if size < 8 or start + size > stop:
+            return Err("Mach-O object has an invalid load command")
+        if kind == LC_SEGMENT_64 and size >= 72:
+            read_debug_sections(image, start, size, sections)?
+        start += size
+    return Ok(sections)
+
+
+def read_debug_sections(
+    image: bytes, segment: int, size: int, mut sections: Dict[int, DebugSection],
+) -> Result[None, str]:
+    """Identify the bounded debug sections and their relocation ranges within this segment."""
+    count = little_u32(image, segment + 64)?
+    if 72 + count * SECTION_HEADER > size:
+        return Err("Mach-O segment has an invalid section inventory")
+    for index in range(count):
+        at = segment + 72 + index * SECTION_HEADER
+        if let Some(name) = debug_section_name(image[at:at + 16]):
+            if little_u32(image, at + 44)? != 0:
+                return Err("Mach-O debug section exceeds the supported object size")
+            section = DebugSection(
+                segment=segment, command=at,
+                size=little_u32(image, at + 40)?, start=little_u32(image, at + 48)?,
+                relocations=little_u32(image, at + 56)?, count=little_u32(image, at + 60)?,
+            )
+            if section.start + section.size > len(image) or section.relocations + section.count * RELOCATION > len(image):
+                return Err("Mach-O debug section data extends beyond its object")
+            sections[name] = section
+    return Ok(None)
+
+
+def debug_section_name(field: bytes) -> Option[int]:
+    """Match one padded Mach-O section name from the fixed byte field."""
+    if field == b"__debug_line\x00\x00\x00\x00":
+        return Some(LINE)
+    if field == b"__debug_info\x00\x00\x00\x00":
+        return Some(INFO)
+    if field == b"__debug_abbrev\x00\x00":
+        return Some(ABBREVIATIONS)
+    if field == b"__debug_str\x00\x00\x00\x00\x00":
+        return Some(STRINGS)
+    if field == b"__apple_names\x00\x00\x00":
+        return Some(APPLE_NAMES)
+    if field == b"__apple_objc\x00\x00\x00\x00":
+        return Some(APPLE_OBJC)
+    if field == b"__apple_namespac":
+        return Some(APPLE_NAMESPACES)
+    if field == b"__apple_types\x00\x00\x00":
+        return Some(APPLE_TYPES)
+    return None
+
+
+def replace_sections(image: bytes, segment: int, patches: Dict[int, DebugPatch]) -> Result[bytes, str]:
+    """Write all replacements in one pass, leaving code and unwind section addresses alone."""
+    data = BytesIO(b"")
+    mut previous = 0
+    mut growth = 0
+    mut shifts: list[tuple[int, int]] = []
+    starts = sorted(patches.keys())
+    segment_start = little_u32(image, segment + 40)?
+    segment_size = little_u32(image, segment + 48)?
+    mut virtual_size = little_u32(image, segment + 32)?
+    for start in starts:
+        patch = patches[start]
+        stop = start + patch.section.size
+        if start < previous or start < segment_start or stop > segment_start + segment_size:
+            return Err("Mach-O debug replacements overlap or extend outside their segment")
+        _ = io_result(data.write_bytes(image[previous:start]))?
+        _ = io_result(data.write_bytes(patch.data))?
+        for _padding in range(patch.section.size + patch.growth() - len(patch.data)):
+            _ = io_result(data.write_bytes(b"\x00"))?
+        previous = stop
+        growth += patch.growth()
+        shifts.append((stop, growth))
+    _ = io_result(data.write_bytes(image[previous:]))?
+    shift_object_offsets(image, data, shifts)?
+    for start in starts:
+        patch = patches[start]
+        section = patch.section
+        rebase_relocations(image, data, patch, shifts)?
+        write_wide_word(data, section.command + 40, len(patch.data))?
+        if patch.growth() > 0:
+            address = 8 * ((virtual_size + 7) // 8)
+            write_wide_word(data, section.command + 32, little_u32(image, segment + 24)? + address)?
+            virtual_size = address + len(patch.data)
+    write_wide_word(data, segment + 32, virtual_size)?
+    write_wide_word(data, segment + 48, segment_size + growth)?
+    return Ok(data.getvalue())
+
+
+def rebase_relocations(
+    image: bytes, output: _BytesIO, patch: DebugPatch, shifts: list[tuple[int, int]],
+) -> Result[None, str]:
+    """Move the rewritten section's relocation operands while retaining their targets and types."""
+    section = patch.section
+    for index in range(section.count):
+        at = section.relocations + index * RELOCATION
+        original = little_u32(image, at)?
+        _ = io_result(output.seek(shifted_offset(at, shifts), 0))?
+        if original in patch.operands:
+            put_word(output, patch.operands[original])?
+        elif let Some(rebased) = relocated_debug_operand(patch.fields, original):
+            put_word(output, rebased)?
+        else:
+            return Err(f"Mach-O debug relocation at {original} does not name a retained operand")
+    return Ok(None)
+
+
+def shift_object_offsets(image: bytes, output: _BytesIO, shifts: list[tuple[int, int]]) -> Result[None, str]:
+    """Adjust the relocation, symbol, and auxiliary table offsets after the affected section."""
+    mut start = HEADER
+    for _command in range(little_u32(image, 16)?):
+        kind = little_u32(image, start)?
+        size = little_u32(image, start + 4)?
+        if kind == LC_SEGMENT_64:
+            count = little_u32(image, start + 64)?
+            for index in range(count):
+                at = start + 72 + index * SECTION_HEADER
+                for field in [48, 56]:
+                    shift_offset(image, output, at + field, shifts)?
+        elif kind == 2:
+            for field in [8, 16]:
+                shift_offset(image, output, start + field, shifts)?
+        elif kind == 11:
+            for field in [32, 40, 48, 56, 64, 72]:
+                shift_offset(image, output, start + field, shifts)?
+        elif kind in [38, 41, 46]:
+            shift_offset(image, output, start + 8, shifts)?
+        start += size
+    return Ok(None)
+
+
+def shift_offset(image: bytes, output: _BytesIO, at: int, shifts: list[tuple[int, int]]) -> Result[None, str]:
+    """Leave absent and preceding sections alone while extending a physical file offset."""
+    original = little_u32(image, at)?
+    new = shifted_offset(original, shifts)
+    if new != original:
+        _ = io_result(output.seek(at, 0))?
+        put_word(output, new)?
+    return Ok(None)
+
+
+def shifted_offset(original: int, shifts: list[tuple[int, int]]) -> int:
+    """Translate a file offset by the growth of the preceding sections."""
+    mut result = original.clone()
+    for stop, growth in shifts:
+        if original < stop:
+            break
+        result = original + growth
+    return result
+
+
+def write_wide_word(output: _BytesIO, at: int, value: int) -> Result[None, str]:
+    """Write a segment address, section size, or segment extent in the Mach-O 64-bit header."""
+    _ = io_result(output.seek(at, 0))?
+    word: u64 = value.wrapping_resize()
+    _ = io_result(output.write(word, Endian.Little))?
+    return Ok(None)
+
+
+def put_word(data: _BytesIO, raw: int) -> Result[None, str]:
+    """Write one bounded Mach-O 32-bit file or relocation offset."""
+    value: Option[u32] = raw.try_resize()
+    match value:
+        None => return Err("Mach-O debug object offset exceeds 32 bits")
+        Some(word) =>
+            _ = io_result(data.write(word, Endian.Little))?
+            return Ok(None)

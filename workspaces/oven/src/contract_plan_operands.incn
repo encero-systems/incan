@@ -19,7 +19,7 @@ from error_text import intake_result
 from environments import command_admission
 from runner_options import RUNNER_VALUE_OPTIONS, RunnerOptions, split_runner_options
 from rust_activation import ActivationPurpose
-from test_batches import batch_groups
+from testing_batches import batch_groups
 from testing import TestCase, collected_cases, directory_test_sources, may_select, test_sources
 from workspace import ONE_MEMBER, find_workspace, parse_selection, root_scope, selected
 from pub::incan_platform.error_text import io_result

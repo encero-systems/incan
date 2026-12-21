@@ -1,6 +1,6 @@
 //! Independently stored unit inventories. A module body edit can leave every table's encoded value in place.
 
-use super::codec::{binary_list, read_binary_list, read_export, wire_export};
+use super::codec::{binary_list, export_record_fields, read_binary_list, read_export, wire_export};
 use super::function::{decode_noted_runtime, encode_runtime};
 use super::interface_tables::{
     read_generic_enum, read_generic_model, read_span, read_static, read_text_list, text_list, wire_generic_enum,
@@ -10,7 +10,7 @@ use super::layout::{
     decode_enums, decode_models, decode_zip_carriers, encode_enums, encode_models, encode_zip_carriers,
 };
 use super::wire_schema::UNIT_TABLE_SCHEMA;
-use crate::plan::Plan;
+use crate::plan::{Plan, PlanExport};
 use crate::wire::{
     Shape, ShapeBody, Wire, WireField, alternative, field, list, read_list, read_wire, variant, write_wire,
 };
@@ -18,7 +18,8 @@ use crate::wire::{
 const TABLE: &[u8] = b"mirtbl\0";
 
 macro_rules! unit_tables {
-    ($($table:ident($member:ident, $tag:literal, $name:literal, $storage:literal, $encode:ident, $decode:ident)),+ $(,)?) => {
+    ($($table:ident($member:ident, $tag:literal, $name:literal, $storage:literal, $encode:ident, $decode:ident
+        $(, $agrees:ident)?)),+ $(,)?) => {
         /// The unit facts that change independently of its positioned modules.
         #[derive(Clone, Copy)]
         pub enum UnitTable {
@@ -41,7 +42,7 @@ macro_rules! unit_tables {
 
             /// Compare only the facts owned by this table.
             pub fn agrees(self, plan: &Plan, previous: &Plan) -> bool {
-                match self { $(Self::$table => plan.$member == previous.$member),+ }
+                match self { $(Self::$table => unit_tables!(@agrees plan.$member, previous.$member $(, $agrees)?)),+ }
             }
 
             /// Encode the changed table and restore it into the retained snapshot to check losslessness.
@@ -80,11 +81,13 @@ macro_rules! unit_tables {
             ]),
         };
     };
+    (@agrees $left:expr, $right:expr) => { $left == $right };
+    (@agrees $left:expr, $right:expr, $compare:ident) => { $compare(&$left, &$right) };
 }
 
 unit_tables! {
     Enums(enums, b"enums_", "enums", "list<binary>", wire_enums, read_enums),
-    Exports(exports, b"export", "exports", "list<tuple<string,string>>", wire_exports, read_exports),
+    Exports(exports, b"export", "exports", "list<tuple<string,string>>", wire_exports, read_exports, exports_agree),
     GenericEnums(generic_enums, b"genenu", "generic-enums",
         "list<tuple<string,list<string>,list<tuple<string,list<enum@67656e747970>>>,list<string>,tuple<string,i64,i64>>>",
         wire_generic_enums, read_generic_enums),
@@ -100,6 +103,13 @@ unit_tables! {
         wire_statics, read_statics),
     Tests(tests, b"tests_", "tests", "list<string>", wire_text, read_unit_text),
     ZipCarriers(zip_carriers, b"zipcar", "zip-carriers", "list<binary>", wire_zip, read_zip),
+}
+
+/// Compare each ordered export by its wire fields so bound and restored tables can share a record.
+fn exports_agree(left: &[PlanExport], right: &[PlanExport]) -> bool {
+    left.iter()
+        .map(export_record_fields)
+        .eq(right.iter().map(export_record_fields))
 }
 
 /// Wire lists of values whose owning codec writes a typed payload for each row.

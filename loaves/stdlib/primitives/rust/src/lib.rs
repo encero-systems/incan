@@ -18,6 +18,7 @@ pub mod directory;
 pub mod errors;
 pub mod file;
 pub mod frozen;
+mod image_load;
 pub mod iter;
 pub mod locking;
 pub mod mapping;
@@ -37,5 +38,9 @@ pub use reflection::{HasClassName, HasFieldInfo, HasFieldValueReflection, HasTyp
 ///
 /// These are toolchain-locked implementation details rather than user-facing standard-library API.
 pub mod __private {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64", target_endian = "little"))]
+    pub use crate::image_load::main_executable_load_bias;
+    #[cfg(all(target_os = "macos", target_pointer_width = "64"))]
+    pub use crate::image_load::main_executable_slide;
     pub use tokio;
 }

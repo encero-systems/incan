@@ -43,9 +43,9 @@ pub use plan::{
     AttributeArgument, AttributeValue, Carrier, EnumDeclaration, EnumVariant, ExternalFunction,
     FallibleIteratorMethods, Function, FunctionSlot, GenericEnumDeclaration, GenericEnumVariant, GenericLayoutField,
     GenericLayoutType, GenericLoan, GenericModelDeclaration, IteratorMethods, ModelDeclaration, NativeAttribute,
-    NativeTraitAdoption, NativeTraitMethod, OpenBound, OpenOwner, OpenParameter, OpenTrait, OpenTraitField,
-    OpenTraitImplementation, OpenTraitMethod, Plan, PlanExport, PositionedFunction, StaticCell, ZipCarrier,
-    semantic_type_matches,
+    NativeTraitAdoption, NativeTraitMethod, OpenBound, OpenForwarder, OpenOwner, OpenParameter, OpenTrait,
+    OpenTraitField, OpenTraitImplementation, OpenTraitMethod, Plan, PlanExport, PositionedFunction, StaticCell,
+    ZipCarrier, semantic_type_matches,
 };
 pub use positions::{PositionChange, WirePositions};
 pub use records::codec::{decode_record_plan, encode_entry_binding, encode_record_plan, restore_record_plan};
@@ -99,6 +99,7 @@ pub use types::{
     ListLeaf, OPEN_CARRIER_PREFIX, PlanType, SharedPlanValue, SizedNumeric, SourceSpan, TupleElement, ZipElement,
     list_leaf_type, range_field_types, sized_plan_type, source_span, tuple_element_type,
 };
+pub use types::{native_coordinate, with_native_positions};
 
 #[cfg(test)]
 mod tests;

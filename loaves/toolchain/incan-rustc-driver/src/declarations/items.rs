@@ -250,16 +250,21 @@ pub(crate) fn mixed_items(
     krate: &mut ast::Crate,
     plan: &crate::plan::Plan,
     attributes: &ast::attr::AttrIdGenerator,
+    declaration_spans: Option<&std::collections::BTreeMap<String, Span>>,
 ) -> Result<(), crate::error::PlanError> {
     let span = krate.spans.inner_span;
     let indexes = DeclarationIndexes::new(&plan.functions, &plan.externals);
     let declarations = DeclarationInputs::from_plan(plan, &indexes);
     for declaration in &plan.functions {
+        let owner = declaration_spans
+            .and_then(|spans| spans.get(&declaration.name))
+            .copied()
+            .unwrap_or(span);
         krate.items.push(function(
             &declarations,
             &CallableDeclaration::from(&**declaration),
             None,
-            span,
+            owner,
         )?);
     }
     for model in &plan.models {

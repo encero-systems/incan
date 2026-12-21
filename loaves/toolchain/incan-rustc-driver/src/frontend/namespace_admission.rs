@@ -324,7 +324,7 @@ pub(super) fn checked_package_roots(encoded: Vec<String>) -> Result<Arc<[Canonic
     encoded
         .into_iter()
         .map(|encoded| {
-            incan_semantics_core::decode_incan_symbol_identity(&encoded)
+            incan_semantics_core::decode_checked_declaration_identity(&encoded)
                 .ok()
                 .flatten()
                 .filter(|identity| matches!(identity.origin, SymbolOrigin::Package { .. }))

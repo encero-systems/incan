@@ -131,6 +131,7 @@ mod tests {
         let alias = |slot| PlanExport {
             name: format!("{LINKED_STATIC_ACCESSOR_PREFIX}with_ref_source"),
             path: format!("crate::{}", static_accessor_name(slot, "with_ref")),
+            declaration: None,
         };
         let before = StaticNativeNames::new(&[declaration("held", 0)], &[alias(0)]);
         let after = StaticNativeNames::new(&[declaration("added", 0), declaration("held", 1)], &[alias(1)]);

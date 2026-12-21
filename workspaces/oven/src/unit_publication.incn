@@ -373,7 +373,14 @@ pub def admit_payload(path: Path) -> Result[None, str]:
 
 
 pub def record_path(path: Path) -> Path:
-    """The portable producer record that accompanies one artifact."""
+    """Keep the producer record with its artifact, outside Apple's directory of debugger images."""
+    dwarf = path.parent()
+    if dwarf.name() == "DWARF":
+        resources = dwarf.parent()
+        contents = resources.parent()
+        if resources.name() == "Resources" and contents.name() == "Contents":
+            if contents.parent().name().endswith(".dSYM"):
+                return resources.joinpath(path.name() + ".oven-unit")
     return Path(f"{path.0}.oven-unit")
 
 
@@ -396,6 +403,9 @@ def available_record(path: Path) -> Result[Path, str]:
         if let Some(stamp) = document.get("observation"):
             if string_value(stamp)? == observe(path)?.stamp:
                 return Ok(local)
+    elif local.parent() != path.parent():
+        # A relocated bundle receipt must exist before a cached admission can refresh its observation.
+        return Ok(local)
     imported = imported_record(path)?
     if imported.is_file():
         return Ok(imported)

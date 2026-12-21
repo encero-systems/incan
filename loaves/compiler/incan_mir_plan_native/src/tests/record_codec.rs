@@ -5,7 +5,8 @@ use crate::body::{Callee, CalleeKind, Parameter, Projection, Terminator, Termina
 use crate::nominal::{NominalKind, ProductNominal};
 use crate::plan::{
     Carrier, EnumDeclaration, EnumVariant, ExternalFunction, GenericEnumDeclaration, GenericEnumVariant,
-    GenericLayoutField, GenericLayoutType, GenericModelDeclaration, ModelDeclaration, Plan, PlanExport, StaticCell,
+    GenericLayoutField, GenericLayoutType, GenericModelDeclaration, ModelDeclaration, OpenForwarder, OpenOwner,
+    OpenParameter, Plan, PlanExport, StaticCell,
 };
 use crate::record_types::{CheckedPrimitiveType, CheckedType};
 use crate::records::codec::{decode_record_plan, encode_record_plan};
@@ -15,6 +16,7 @@ use crate::records::unit_interface::UnitTable;
 use crate::types::{ListLeaf, PlanType, TupleElement, source_span};
 use crate::wire::read_wire;
 use incan_lang::lang::derives::{self, DeriveId};
+use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind};
 
 /// Generator and call-only callback targets retain their distinct signatures through the shared function codec.
 #[test]
@@ -229,6 +231,39 @@ fn complete_plan_round_trip() -> Result<(), String> {
     Ok(())
 }
 
+/// Retain ordered export names and paths while discarding the producer's checked binding.
+fn check_authored_export(plan: &mut Plan) -> Result<(), String> {
+    let mut retained = Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), plan.span.clone());
+    let table = UnitTable::Exports;
+    let original = table.encode(plan, &mut retained)?;
+    let whole_original = encode_record_plan(plan)?;
+    plan.exports[0].declaration = Some(CanonicalSymbolId::module_declaration(
+        vec!["native_tables".to_owned()],
+        "Provider",
+        SemanticSourceTargetKind::Model,
+        HirSourceSpan::new(0, 10),
+    ));
+    assert_eq!(table.encode(plan, &mut retained)?, original);
+    assert!(retained.exports[0].declaration.is_none());
+    assert!(table.agrees(plan, &retained));
+    assert_eq!(encode_record_plan(plan)?, whole_original);
+
+    // ---- Changed persisted facts ----
+    retained.exports[0].name.push('2');
+    assert!(!table.agrees(plan, &retained));
+    retained.exports[0].name.pop();
+    retained.exports[0].path.push('2');
+    assert!(!table.agrees(plan, &retained));
+    retained.exports[0].path.pop();
+    retained.exports.swap(0, 1);
+    assert!(!table.agrees(plan, &retained));
+    retained.exports.swap(0, 1);
+    retained.exports.pop();
+    assert!(!table.agrees(plan, &retained));
+    plan.exports[0].declaration = None;
+    Ok(())
+}
+
 /// Keep computed storage and its slot references, library names and generic declarations, and test registration.
 #[test]
 fn complete_native_inventory() -> Result<(), String> {
@@ -282,14 +317,17 @@ fn complete_native_inventory() -> Result<(), String> {
     });
     plan.exports = vec![
         PlanExport {
+            declaration: None,
             name: "Published".to_owned(),
             path: "crate::Provider".to_owned(),
         },
         PlanExport {
+            declaration: None,
             name: "Imported".to_owned(),
             path: "::dependency::Name".to_owned(),
         },
     ];
+    check_authored_export(&mut plan)?;
     plan.tests.push("test_storage".to_owned());
     let parameter = GenericLayoutType::Parameter("T".to_owned());
     let applied = GenericLayoutType::Applied("Provider".to_owned(), vec![parameter.clone()]);
@@ -391,6 +429,48 @@ fn whole_plan_keeps_its_own_runtime_inventory() -> Result<(), String> {
         read_wire(&keyed[0], b"mirpln\x00", schema).is_err(),
         "a function product was accepted under the unit plan selector"
     );
+    Ok(())
+}
+
+/// An open method keeps the by-value method that Rust callers see, with or without documented defaults.
+#[test]
+fn an_open_method_keeps_its_by_value_method() -> Result<(), String> {
+    let span = source_span("open_methods.incn", 1, 1);
+    for (default_docs, forwarder) in [
+        (Vec::new(), None),
+        (vec!["`count` defaults to 1.".to_owned()], None),
+        (
+            Vec::new(),
+            Some(OpenForwarder {
+                method: "get".to_owned(),
+                owned: vec![1],
+            }),
+        ),
+        (
+            vec!["`count` defaults to 1.".to_owned()],
+            Some(OpenForwarder {
+                method: "get".to_owned(),
+                owned: vec![1, 2],
+            }),
+        ),
+    ] {
+        let mut function = empty_function("__incan_open_get", PlanType::Unit, &span);
+        function.open_parameters = vec![OpenParameter {
+            name: "T".to_owned(),
+            bounds: Vec::new(),
+        }];
+        function.open_owner = Some(OpenOwner {
+            item: "Shelf".to_owned(),
+            method: "__incan_open_get".to_owned(),
+            binders: 1,
+            receiver: true,
+            public: forwarder.is_none(),
+            default_docs,
+            forwarder,
+        });
+        let plan = Plan::new(Vec::new(), Vec::new(), vec![function], Vec::new(), span.clone());
+        assert!(decode_record_plan(&encode_record_plan(&plan)?)? == plan);
+    }
     Ok(())
 }
 

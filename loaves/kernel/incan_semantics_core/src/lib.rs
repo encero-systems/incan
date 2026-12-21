@@ -38,6 +38,8 @@ pub mod executable_representation;
 mod facts;
 mod hir;
 pub mod namespace;
+/// Source-file position maps shared by checked publication and native compilation.
+pub mod native_positions;
 pub mod receipts;
 pub mod record_identity;
 pub mod registry_value_types;
@@ -50,7 +52,8 @@ pub mod wire_digest;
 
 pub use emitted_symbol::{
     EmittedSymbolDecodeError, INCAN_SYMBOL_PROJECTION_VERSION, INCAN_SYMBOL_RUST_PREFIX,
-    decode_incan_identity_from_demangled_symbol, decode_incan_symbol_identity, encode_incan_symbol_identity,
+    decode_checked_declaration_identity, decode_emitted_symbol, decode_incan_identity_from_demangled_symbol,
+    encode_checked_declaration_identity, encode_checked_declaration_property, encode_emitted_symbol,
 };
 pub use facts::{
     AuthorityDecision, AuthorityDenialReason, AuthorityGrantContext, AuthorityMode, AuthorityOutcome,

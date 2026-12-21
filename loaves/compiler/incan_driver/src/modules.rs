@@ -16,6 +16,7 @@ use crate::diagnostics::{CliDiagnosticFailure, render_module_warnings};
 use crate::error::CliResult;
 use crate::session::CompilationSession;
 use crate::sources::{read_captured_source, read_source_for_diagnostics};
+use crate::unit::UnitKind;
 use incan_frontend::ast::{Declaration, ImportKind, ImportPath, Program};
 use incan_frontend::module::{
     MissingSourceModule, SourceModuleImportResolution, SourceModuleRef, canonicalize_source_module_segments,
@@ -366,28 +367,29 @@ fn collect_file(
 ) -> Result<CollectedFile, CliDiagnosticFailure> {
     let source = collected_source(file_path, session, open_sources)?;
     let file_path_obj = Path::new(&file_path);
-    let (mut ast, gated_exports) =
-        match session
-            .parse_source_unprojected(file_path_obj, &source, true)
-            .and_then(|unprojected| {
-                let gated = incan_frontend::library_exports::gated_public_exports(&unprojected, &path_segments);
-                session.project_parsed_program(unprojected).map(|ast| (ast, gated))
-            }) {
-            Ok((a, gated)) => {
-                // Surface non-fatal parser warnings immediately, so they reach the user whichever command ran. They
-                // are collected for machine-readable reports later, off the retained AST, by the typecheck pass.
-                render_module_warnings(&file_path, &source, &a.warnings);
-                (a, gated)
-            }
-            Err(errs) => {
-                return Err(CliDiagnosticFailure::from_errors(
-                    file_path,
-                    source,
-                    errs,
-                    diagnostics::DiagnosticPhase::Parse,
-                ));
-            }
-        };
+    let mut native_trivia = Vec::new();
+    let trivia = (session.unit().kind == UnitKind::Library).then_some(&mut native_trivia);
+    let (mut ast, gated_exports) = match session
+        .parse_source_with_trivia(file_path_obj, &source, true, trivia)
+        .and_then(|unprojected| {
+            let gated = incan_frontend::library_exports::gated_public_exports(&unprojected, &path_segments);
+            session.project_parsed_program(unprojected).map(|ast| (ast, gated))
+        }) {
+        Ok((a, gated)) => {
+            // Surface non-fatal parser warnings immediately, so they reach the user whichever command ran. They
+            // are collected for machine-readable reports later, off the retained AST, by the typecheck pass.
+            render_module_warnings(&file_path, &source, &a.warnings);
+            (a, gated)
+        }
+        Err(errs) => {
+            return Err(CliDiagnosticFailure::from_errors(
+                file_path,
+                source,
+                errs,
+                diagnostics::DiagnosticPhase::Parse,
+            ));
+        }
+    };
 
     let current_base = file_path_obj.parent().unwrap_or(base_dir);
     respell_project_library_imports(&mut ast, current_base, session);
@@ -468,6 +470,7 @@ fn collect_file(
             file_path: PathBuf::from(file_path),
             physical_import_path: None,
             source_positions,
+            native_trivia,
             source,
             ast,
             gated_exports,

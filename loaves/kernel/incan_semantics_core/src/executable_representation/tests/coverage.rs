@@ -131,13 +131,31 @@ fn linked_static_paths_follow_the_declaration_name() -> Result<(), Box<dyn std::
     ));
     assert_eq!(crumb_projection::write(Kind::Declaration, &seed)?, old);
 
+    let signature = |params| IncanType::Function {
+        params,
+        return_type: Box::new(IncanType::Primitive(IncanPrimitiveType::Int)),
+    };
     let mut replacement = StaticDeclaration {
         canonical: identity("decorate", 1),
-        ty: IncanType::Primitive(IncanPrimitiveType::Int),
+        ty: signature(Vec::new()),
         initial: StaticInitializer::Computed(Box::new(body("decorate", 1))),
     };
     let first = LinkedStaticAccessors::for_declaration(&replacement).ok_or("missing replacement binding")?;
     replacement.canonical = identity("decorate", 2);
+    assert_eq!(
+        LinkedStaticAccessors::for_declaration(&replacement).as_ref(),
+        Some(&first)
+    );
+    replacement.ty = signature(vec![crate::IncanCallableParam {
+        name: Some("value".into()),
+        ty: IncanType::Primitive(IncanPrimitiveType::Int),
+        kind: crate::IncanCallableParamKind::Normal,
+        has_default: false,
+        is_partial_preset: false,
+        is_mut: false,
+        native_owned: false,
+        input_access: crate::IncanInputAccess::Inferred,
+    }]);
     let second = LinkedStaticAccessors::for_declaration(&replacement).ok_or("missing overload binding")?;
     assert_ne!(first.load, second.load);
     assert_eq!(first.initialize_module, second.initialize_module);
@@ -444,7 +462,7 @@ fn public_membership_and_explicit_empty_body_coverage() -> Result<(), Box<dyn st
     Ok(())
 }
 
-/// Linked declarations keep the checked frame allocation and immediately retire its implementation statements.
+/// A compiled frame retires implementation statements but preserves the checked identity needed to link it.
 #[test]
 fn linked_callable_moves_its_frame_without_copying_implementation() -> Result<(), Box<dyn std::error::Error>> {
     use crate::body_ir::LoafCallable;
@@ -466,6 +484,56 @@ fn linked_callable_moves_its_frame_without_copying_implementation() -> Result<()
     assert_eq!(std::ptr::from_ref(frame), original);
     assert_eq!(frame.block.stmts.capacity(), 0);
     assert_eq!(frame.canonical.as_ref(), Some(&callable.canonical));
+
+    let mut static_member = body("new", 2);
+    static_member.type_parameters.clear();
+    let member = static_member.canonical.as_mut().ok_or("missing method identity")?;
+    member.kind = SemanticSourceTargetKind::Method;
+    member.namespace = crate::SymbolNamespace::Member;
+    let eligible = BTreeSet::from([member.clone()]);
+    let owner = CanonicalSymbolId {
+        kind: SemanticSourceTargetKind::Class,
+        declaration_span: HirSourceSpan::new(199, 300),
+        ..identity("Hasher", 1)
+    };
+    static_member.named_type_identities =
+        std::collections::BTreeMap::from([(owner.declaration_name.clone(), owner)]).into();
+    let native = static_member
+        .stable_callable_identity(None)
+        .ok_or("missing native member")?;
+    let path = crate::body_ir::loaf_symbol_path(&native).ok_or("missing native path")?;
+    let (declaration, requirements) =
+        publication::project_compiled_frame(&static_member, &module(Vec::new()), "probe", &eligible)
+            .map_err(|reason| reason.to_string())?;
+    let ExecutableDeclaration::CompiledCallableFrame { frame, callables, .. } = declaration else {
+        return Err("expected compiled member frame".into());
+    };
+    assert!(frame.named_type_identities.is_empty());
+    let symbol = crate::encode_emitted_symbol(&native);
+    let declaration = ExecutableDeclaration::CompiledCallableFrame {
+        frame,
+        callables,
+        native_symbol: Some(symbol),
+    };
+    let encoded = crumb_projection::write(Kind::Declaration, &declaration)?;
+    let restored: ExecutableDeclaration = crumb_projection::read(Kind::Declaration, &encoded)?;
+    let restored_identity = restored
+        .identity()
+        .ok_or("compiled symbol failed declaration admission")?
+        .clone();
+    let ExecutableDeclaration::CompiledCallableFrame {
+        frame,
+        native_symbol: Some(symbol),
+        ..
+    } = restored
+    else {
+        return Err("compiled member lost its published symbol".into());
+    };
+    let callable =
+        LoafCallable::from_published_frame(frame, &symbol).ok_or("projected static member lost its export")?;
+    assert_eq!(restored_identity, callable.canonical);
+    assert_eq!(callable.item, path);
+    assert!(requirements.is_empty());
     Ok(())
 }
 

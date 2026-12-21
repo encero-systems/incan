@@ -32,6 +32,7 @@ use crate::frame_instances::{lower_instances, merge_externals};
 use crate::generic_enums::generic_enums;
 use crate::generic_layouts::{generic_models, referenced_templates};
 use crate::instance_products::{InstanceProducts, instance_transport};
+use crate::library_exports::loaf_exports;
 use crate::native_type_identity::{
     ConstructorIndex, constructor_index_with_packages as index_constructors, extend_constructor_authority,
     extend_constructor_index, extend_generic_constructor_arities, with_generic_constructor_arities,
@@ -42,7 +43,7 @@ use crate::plan_indices::plan_index;
 use crate::plan_modules::PlanAdmissions;
 use crate::program_context::{ProgramContext, extend_program_context, static_storage_declarations};
 use crate::program_entries::{
-    EmittedFrames, PlanEntries, comparison_bridge_instances, loaf_exports, lower_ordinary_bodies, no_emitted_frames,
+    EmittedFrames, PlanEntries, comparison_bridge_instances, lower_ordinary_bodies, no_emitted_frames,
     validate_program_entry_selection,
 };
 use crate::project::{project_context, project_context_parallel};
