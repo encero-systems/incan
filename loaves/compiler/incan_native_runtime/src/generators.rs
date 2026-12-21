@@ -24,9 +24,9 @@ pub fn list_generator<T: 'static>(values: Vec<T>) -> Generator<T> {
     Generator::new(values.into_iter())
 }
 
-/// Yield one set snapshot's elements in the set's iteration order.
+/// Yield one owned set's elements lazily in the set's iteration order, without another snapshot.
 pub fn set_generator<T: 'static>(values: HashSet<T>) -> Generator<T> {
-    list_generator(values.into_iter().collect())
+    Generator::new(values.into_iter())
 }
 
 /// Construct the builtin range now, refusing a zero step, and yield its integers lazily.
@@ -302,4 +302,24 @@ pub fn find_int_generator(values: Generator<i64>, predicate: fn(i64) -> bool) ->
 /// Run the action on every remaining item, in order.
 pub fn for_each_int_generator(values: Generator<i64>, action: fn(i64)) {
     values.for_each(action);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::{poll_generator, set_generator};
+
+    /// An owned set is yielded in its own iteration order, one element per poll.
+    #[test]
+    fn a_set_generator_yields_the_set_in_its_iteration_order() {
+        let values: HashSet<i64> = (0..1_000).collect();
+        let order: Vec<i64> = values.iter().copied().collect();
+        let mut generator = set_generator(values);
+        let mut drawn = Vec::new();
+        assert!(poll_generator(&mut generator, &mut drawn));
+        assert_eq!(drawn, &order[..1]);
+        while poll_generator(&mut generator, &mut drawn) {}
+        assert_eq!(drawn, order);
+    }
 }

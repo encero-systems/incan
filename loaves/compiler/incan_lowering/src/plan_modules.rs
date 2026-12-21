@@ -15,10 +15,10 @@ use std::sync::{Arc, OnceLock};
 use incan_mir_plan_native::{
     ADMITTED_MODULE_NOTE, AdmittedDefinition, AdmittedFunction, AdmittedModule, LoweringEvent,
     MAX_PLAN_MODULE_SELECTION_BYTES, PARTIAL_MODULE_NOTE, PLAN_MODULE_SELECTION_PAGE, POSITIONED_MODULE_PAGE,
-    PlanModuleMember, PlanModuleReuse, PlanModuleSelectionRecord, PlanModuleValue, PlanSelectedModule,
-    PlanSelectionScope, REPOSITION_MODULE_PAGE, WholeModuleAdmission, decode_plan_module, decode_plan_module_selection,
-    decode_staged_plan_module_selection, encode_module_note, encode_whole_module_admission, open_lowering_event,
-    projected_definition, read_plan_module_selection, write_module_placement,
+    PlanModuleMember, PlanModuleReuse, PlanModuleSelectionRecord, PlanSelectedModule, PlanSelectionScope,
+    REPOSITION_MODULE_PAGE, WholeModuleAdmission, decode_staged_plan_module_selection, encode_module_note,
+    encode_module_placement, encode_whole_module_admission, open_lowering_event, projected_definition,
+    read_plan_module_selection,
 };
 
 use internal_models_bindings::{MappedView, complete_view, take_mapped_bytes};
@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use crate::LoweringError;
 use crate::file_access;
 use crate::plan_indices::recorded_length;
-use crate::resident_products::{ResidentPage, resident_full_page, resident_page};
+use crate::resident_products::{ResidentPage, page_key, resident_full_page, resident_page};
 use file_stamp::FileStamp;
 
 pub use compact::{AuthenticatedWholeAdmission, read_plan_module_admission_notes, read_plan_module_admissions};
@@ -37,19 +37,139 @@ pub use compact::{AuthenticatedWholeAdmission, read_plan_module_admission_notes,
 /// separated by tabs. Oven writes it once per request.
 pub const FRAME_LIST: &str = "frames.list";
 
-/// Where Bakery places the plan record of an admitted module: named by the module, never by a product key. A page
-/// offered by its store frame is named in its directory's frame list instead of having a file.
-pub fn module_page(products: &str, module: &str) -> PathBuf {
-    let basename = hex::encode(module.as_bytes());
-    let placed = Path::new(products).join(format!("{basename}{POSITIONED_MODULE_PAGE}"));
-    if placed.is_file() || listed_frame(&placed).is_some() {
-        return placed;
-    }
-    Path::new(products).join(format!("{basename}{REPOSITION_MODULE_PAGE}"))
+/// One activation's staged page directory, with a lazy inventory of pages offered by immutable store frames.
+pub(crate) struct StagedFrames {
+    directory: PathBuf,
+    index: OnceLock<Result<HashMap<String, ListedFrame>, String>>,
 }
 
-/// One page a frame list offers: where its bytes are and the digest they must have.
-#[derive(Clone)]
+impl StagedFrames {
+    /// Bind one request's transport without reading a frame list that copy-only requests may never need.
+    pub(crate) fn new(directory: &Path) -> Self {
+        Self {
+            directory: directory.to_path_buf(),
+            index: OnceLock::new(),
+        }
+    }
+
+    /// The request-private directory in which Oven staged its copies and transport metadata.
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    /// Borrow the frame named for a selected page in this activation.
+    fn frame(&self, path: &Path) -> Result<Option<&ListedFrame>, String> {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("staged page has no UTF-8 name")?;
+        if path.parent() != Some(self.directory()) {
+            return Err("staged page belongs to a different directory".into());
+        }
+        let frames = self
+            .index
+            .get_or_init(|| read_frame_list(&self.directory.join(FRAME_LIST)))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        Ok(frames.get(name))
+    }
+
+    /// Select a positioned page when offered, otherwise the page that needs current placement.
+    pub(crate) fn module_page(&self, module: &str) -> Result<PathBuf, String> {
+        let basename = hex::encode(module.as_bytes());
+        let placed = self.directory.join(format!("{basename}{POSITIONED_MODULE_PAGE}"));
+        if placed.is_file() || self.frame(&placed)?.is_some() {
+            return Ok(placed);
+        }
+        Ok(self.directory.join(format!("{basename}{REPOSITION_MODULE_PAGE}")))
+    }
+
+    /// Read and authenticate a page against the independent selected digest. A transport digest must agree when
+    /// present.
+    pub(crate) fn selected_page(&self, path: &Path, expected: &[u8; 32]) -> Result<Vec<u8>, String> {
+        if self.named_content(path)?.is_some_and(|named| named != *expected) {
+            return Err(format!(
+                "staged page {} does not name its selected digest",
+                path.display()
+            ));
+        }
+        self.read_page(path, Some(*expected))
+    }
+
+    /// Reuse lowering's admitted directory and retain only the verified backing for selected publication events.
+    pub(crate) fn publication_page(&self, path: &Path, module: &str) -> Result<Arc<PublicationPage>, String> {
+        let named = self.named_content(path)?;
+        let inspect = path.to_string_lossy().ends_with(REPOSITION_MODULE_PAGE);
+        let read = || {
+            let bytes = self.read_page(path, named)?;
+            let content = named.unwrap_or_else(|| Sha256::digest(&bytes).into());
+            let charge = recorded_length(bytes.len());
+            let backing = transferred_view(bytes).ok_or("admitted Plan module has no backing")?;
+            let directory = resident_page(&content, module, inspect, || {
+                Some((read_page(&backing, module, inspect)?, charge))
+            })
+            .ok_or("admitted Plan module directory refused")?;
+            Ok((
+                PublicationPage {
+                    directory,
+                    backing,
+                    module: module.to_owned(),
+                },
+                charge,
+            ))
+        };
+        match named {
+            Some(content) => resident_full_page(&page_key(&content, module, inspect), read),
+            None => read().map(|(page, _)| Arc::new(page)),
+        }
+    }
+
+    /// Read a page from its copy or bounded frame, checking the content pin once when supplied.
+    fn read_page(&self, path: &Path, content: Option<[u8; 32]>) -> Result<Vec<u8>, String> {
+        count_staged_read(path);
+        let bytes = self.bytes(path)?;
+        if content.is_some_and(|content| <[u8; 32]>::from(Sha256::digest(&bytes)) != content) {
+            return Err(format!("staged page {} differs from its named digest", path.display()));
+        }
+        Ok(bytes)
+    }
+
+    /// Read the staged copy when present. Only a missing copy can use the frame transport.
+    fn bytes(&self, path: &Path) -> Result<Vec<u8>, String> {
+        match File::open(path) {
+            Ok(file) => read_bounded_file(file, path, MAX_PLAN_MODULE_SELECTION_BYTES)
+                .map_err(|error| format!("cannot read staged page {}: {error}", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let frame = self
+                    .frame(path)?
+                    .ok_or_else(|| format!("no staged page at {}", path.display()))?;
+                framed_bytes(frame).ok_or_else(|| format!("cannot read bounded staged frame for {}", path.display()))
+            }
+            Err(error) => Err(format!("cannot read staged page {}: {error}", path.display())),
+        }
+    }
+
+    /// Read a copy's named digest or the content bound to its frame. Unnamed ordinary copies remain request-local.
+    fn named_content(&self, path: &Path) -> Result<Option<[u8; 32]>, String> {
+        let mut companion = path.as_os_str().to_os_string();
+        companion.push(".digest");
+        let companion = Path::new(&companion);
+        match File::open(companion) {
+            Ok(file) => {
+                let text = read_bounded_file(file, companion, 64)?;
+                parse_digest(&text)
+                    .map(Some)
+                    .ok_or_else(|| format!("invalid staged page digest in {}", companion.display()))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(self.frame(path)?.map(|frame| frame.content))
+            }
+            Err(error) => Err(format!("cannot open {}: {error}", companion.display())),
+        }
+    }
+}
+
+/// One page a frame list offers, with its bounded segment range and content digest.
 struct ListedFrame {
     segment: PathBuf,
     offset: u64,
@@ -57,100 +177,59 @@ struct ListedFrame {
     content: [u8; 32],
 }
 
-/// The last frame list this worker parsed beyond its timestamp tick, by path and stamp.
-type ParsedList = (PathBuf, FileStamp, HashMap<String, ListedFrame>);
-static LISTED: Mutex<Option<ParsedList>> = Mutex::new(None);
-
-/// The frame the list of a staged page's directory offers for it, if it names the page.
-fn listed_frame(path: &Path) -> Option<ListedFrame> {
-    let list = path.parent()?.join(FRAME_LIST);
-    let name = path.file_name()?.to_str()?;
-    let observed = FileStamp::at_path(&list);
-    if let Ok(guard) = LISTED.lock()
-        && let Some((kept, stamp, frames)) = guard.as_ref()
-        && *kept == list
-        && Some(stamp) == observed.as_ref()
+/// Validate a full lowercase content digest at the transport boundary.
+fn parse_digest(text: &[u8]) -> Option<[u8; 32]> {
+    if text.len() != 64
+        || !text
+            .iter()
+            .all(|digit| digit.is_ascii_digit() || (b'a'..=b'f').contains(digit))
     {
-        return frames.get(name).cloned();
+        return None;
     }
-
-    let mut file = File::open(&list).ok()?;
-    let retain = FileStamp::opened(&file).filter(|stamp| stamp.precedes_read(&list));
-    let mut text = String::new();
-    file.read_to_string(&mut text).ok()?;
-    let frames = parse_frame_list(&text)?;
-    let found = frames.get(name).cloned();
-    if let Some(stamp) = retain
-        && FileStamp::opened(&file).as_ref() == Some(&stamp)
-        && let Ok(mut guard) = LISTED.lock()
-    {
-        *guard = Some((list, stamp, frames));
-    }
-    found
+    hex::decode(text).ok()?.try_into().ok()
 }
 
-/// Interpret the canonical staged frame columns without reading their payloads.
-fn parse_frame_list(text: &str) -> Option<HashMap<String, ListedFrame>> {
+/// Read one bounded activation inventory, preserving the line number of a malformed or duplicate binding.
+fn read_frame_list(path: &Path) -> Result<HashMap<String, ListedFrame>, String> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) => return Err(format!("cannot open {}: {error}", path.display())),
+    };
+    let bytes = read_bounded_file(file, path, MAX_PLAN_MODULE_SELECTION_BYTES)?;
+    let text = std::str::from_utf8(&bytes).map_err(|error| format!("{}: {error}", path.display()))?;
     let mut frames = HashMap::new();
-    for line in text.lines() {
-        let fields: Vec<&str> = line.split('\t').collect();
-        let [name, segment, offset, length, content] = fields.as_slice() else {
-            return None;
+    for (number, line) in text.lines().enumerate() {
+        let invalid = || format!("malformed staged frame binding at {}:{}", path.display(), number + 1);
+        let mut fields = line.split('\t');
+        let (Some(name), Some(segment), Some(offset), Some(length), Some(content), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return Err(invalid());
         };
-        let content: [u8; 32] = hex::decode(content).ok()?.try_into().ok()?;
         let frame = ListedFrame {
             segment: PathBuf::from(segment),
-            offset: offset.parse().ok()?,
-            length: length.parse().ok()?,
-            content,
+            offset: offset.parse().map_err(|_| invalid())?,
+            length: length.parse().map_err(|_| invalid())?,
+            content: parse_digest(content.as_bytes()).ok_or_else(invalid)?,
         };
-        frames.insert((*name).to_owned(), frame);
+        if name.is_empty() || segment.is_empty() {
+            return Err(invalid());
+        }
+        if frames.insert(name.to_owned(), frame).is_some() {
+            return Err(format!(
+                "duplicate staged frame binding at {}:{}",
+                path.display(),
+                number + 1
+            ));
+        }
     }
-    Some(frames)
-}
-
-/// A staged page's bytes: its copy, or the store frame range its directory's frame list names. The caller checks them
-/// against the page's content digest. A page with neither is refused, and a copy that cannot be read is refused with
-/// the reason.
-fn staged_bytes(path: &Path) -> Result<Vec<u8>, String> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => listed_frame(path)
-            .and_then(|frame| framed_bytes(&frame))
-            .ok_or_else(|| format!("cannot read staged page {}", path.display())),
-        Err(error) => Err(format!("cannot read staged page {}: {error}", path.display())),
-    }
-}
-
-/// A staged page's bytes for a reader outside the worker's kept pages: its copy, or the store frame range its
-/// companion names, which is read only with the content digest the page is named by and only when it matches.
-pub(crate) fn staged_page(path: &Path) -> Result<Vec<u8>, String> {
-    count_staged_read(path);
-    let bytes = staged_bytes(path)?;
-    match named_content(path) {
-        Some(content) if <[u8; 32]>::from(Sha256::digest(&bytes)) == content => Ok(bytes),
-        Some(_) => Err(format!("staged page {} differs from its named digest", path.display())),
-        None if path.is_file() => Ok(bytes),
-        None => Err(format!(
-            "staged page {} is offered by its frame without a digest",
-            path.display()
-        )),
-    }
-}
-
-/// An admitted module's plan page with its events: the page this worker already read and checked for the content
-/// Oven names it by, else read now through its copy or frame, checked against that digest and kept. A copy Oven names
-/// no digest for is read for this request only.
-pub(crate) fn admitted_plan_page(path: &Path) -> Result<Arc<PlanModuleValue>, String> {
-    let read = || {
-        let bytes = staged_page(path)?;
-        let page = decode_plan_module(&bytes).map_err(|error| format!("admitted plan module refused: {error:?}"))?;
-        Ok((page, recorded_length(bytes.len())))
-    };
-    match named_content(path) {
-        Some(content) => resident_full_page(&content, read),
-        None => read().map(|(page, _)| Arc::new(page)),
-    }
+    Ok(frames)
 }
 
 /// How many times this process read each staged page, for counted contracts.
@@ -190,6 +269,14 @@ fn framed_bytes(frame: &ListedFrame) -> Option<Vec<u8>> {
 
 /// Read exactly one bounded frame from the open segment.
 fn read_range(file: &mut std::fs::File, offset: u64, length: usize) -> Option<Vec<u8>> {
+    let metadata = file.metadata().ok()?;
+    let size = u64::try_from(length).ok()?;
+    if !metadata.is_file()
+        || size > MAX_PLAN_MODULE_SELECTION_BYTES
+        || offset.checked_add(size).is_none_or(|end| end > metadata.len())
+    {
+        return None;
+    }
     file.seek(SeekFrom::Start(offset)).ok()?;
     let mut bytes = vec![0; length];
     file.read_exact(&mut bytes).ok()?;
@@ -248,6 +335,7 @@ impl AdmittedPage {
 /// not kept and only when they match the page's content digest.
 pub struct ModulePage {
     resident: Arc<ResidentPage>,
+    frames: Option<Arc<StagedFrames>>,
     path: PathBuf,
     content: [u8; 32],
     /// This request's page bytes, read at most once and refused when they do not match `content`.
@@ -268,6 +356,7 @@ impl ModulePage {
     fn empty() -> Self {
         Self {
             resident: ResidentPage::unkept(no_page()),
+            frames: None,
             path: PathBuf::new(),
             content: [0; 32],
             encoded: OnceLock::new(),
@@ -310,11 +399,11 @@ impl ModulePage {
         if let Some(view) = self.encoded.get() {
             return view.is_some();
         }
-        if let Some(frame) = listed_frame(&self.path)
+        if let Some(Ok(Some(frame))) = self.frames.as_ref().map(|frames| frames.frame(&self.path))
             && frame.content == self.content
             && !self.path.is_file()
             && let Ok(mut file) = std::fs::File::open(&frame.segment)
-            && let Some(mut backing) = SegmentRange::observe(&frame, &file)
+            && let Some(mut backing) = SegmentRange::observe(frame, &file)
         {
             if self.resident.authenticated_segment(&backing) {
                 return true;
@@ -361,12 +450,7 @@ impl ModulePage {
 
     /// Open the exact range of an already selected directory member.
     fn member_view(&self, member: &PlanModuleMember) -> Option<MappedView> {
-        let mut view = self.view()?.clone();
-        view.0 = view.0.slice(
-            i64::try_from(member.event.start).ok()?,
-            i64::try_from(member.event.len()).ok()?,
-        )?;
-        Some(view)
+        member_view(self.view()?, member)
     }
 
     /// Project one native fingerprint from the same authenticated backing as the admitted page directory.
@@ -383,8 +467,63 @@ impl ModulePage {
 
     /// This request's page bytes, when they match the page's content digest.
     fn view(&self) -> Option<&MappedView> {
-        page_view(&self.encoded, &self.path, &self.content)
+        page_view(&self.encoded, self.frames.as_deref()?, &self.path, &self.content)
     }
+}
+
+/// The complete immutable backing and the directory shared with lowering's same-content admission.
+pub(crate) struct PublicationPage {
+    directory: Arc<ResidentPage>,
+    backing: MappedView,
+    module: String,
+}
+
+impl PublicationPage {
+    /// Lend only the member identified by the settled function's exact name and the admitted directory.
+    pub(crate) fn open(&self, function: &str) -> Result<(LoweringEvent, MappedView), &'static str> {
+        let member = self
+            .directory
+            .event(function)
+            .ok_or("the settled function has no event")?;
+        open_member_event(&self.module, member, &self.backing)
+    }
+
+    /// Probe the selected ranges without admitting them as events.
+    #[cfg(test)]
+    fn event_bytes(&self, function: &str) -> Option<&[u8]> {
+        self.backing
+            .0
+            .as_bytes()
+            .get(self.directory.event(function)?.event.clone())
+    }
+}
+
+/// Bound a selected member's range against the immutable backing that supplied its directory.
+fn member_view(backing: &MappedView, member: &PlanModuleMember) -> Option<MappedView> {
+    let mut view = backing.clone();
+    view.0 = view.0.slice(
+        i64::try_from(member.event.start).ok()?,
+        i64::try_from(member.event.len()).ok()?,
+    )?;
+    Some(view)
+}
+
+/// Admit one event and its bounded product from the exact backing that supplied the member directory.
+fn open_member_event(
+    module: &str,
+    member: &PlanModuleMember,
+    backing: &MappedView,
+) -> Result<(LoweringEvent, MappedView), &'static str> {
+    let view = member_view(backing, member).ok_or("its page event is gone")?;
+    let (event, product) = open_lowering_event(&view).map_err(|_| "its page event does not decode")?;
+    if event.key != member.key
+        || event.function != member.function
+        || event.identity != member.symbol
+        || event.module != module
+    {
+        return Err("its page entry names another event");
+    }
+    Ok((event, product))
 }
 
 /// A checked member selection and the exact authenticated page that supplies its event.
@@ -396,23 +535,20 @@ pub(crate) struct SelectedPlanEvent<'a> {
 impl SelectedPlanEvent<'_> {
     /// Open the member's product range only after its event agrees with the selected directory entry and owner.
     pub(crate) fn open(&self) -> Result<(LoweringEvent, MappedView), &'static str> {
-        let view = self.page.member_view(self.member).ok_or("its page event is gone")?;
-        let (event, product) = open_lowering_event(&view).map_err(|_| "its page event does not decode")?;
-        if event.key != self.member.key
-            || event.function != self.member.function
-            || event.identity != self.member.symbol
-            || event.module != self.page.module
-        {
-            return Err("its page entry names another event");
-        }
-        Ok((event, product))
+        let backing = self.page.view().ok_or("its page event is gone")?;
+        open_member_event(&self.page.module, self.member, backing)
     }
 }
 
 /// Read a page's bytes into `cell` once, from its copy or its store frame, keeping them only when their digest is
 /// `content`. A page that cannot be read admits nothing, as [`admitted_page`] describes.
-fn page_view<'a>(cell: &'a OnceLock<Option<MappedView>>, path: &Path, content: &[u8; 32]) -> Option<&'a MappedView> {
-    cell.get_or_init(|| verified_view(staged_bytes(path).ok()?, content))
+fn page_view<'a>(
+    cell: &'a OnceLock<Option<MappedView>>,
+    frames: &StagedFrames,
+    path: &Path,
+    content: &[u8; 32],
+) -> Option<&'a MappedView> {
+    cell.get_or_init(|| verified_view(frames.bytes(path).ok()?, content))
         .as_ref()
 }
 
@@ -426,22 +562,6 @@ fn verified_view(bytes: Vec<u8>, content: &[u8; 32]) -> Option<MappedView> {
 /// Transfer the request's encoded allocation to the range reader without copying a page.
 fn transferred_view(mut bytes: Vec<u8>) -> Option<MappedView> {
     complete_view(&take_mapped_bytes(&mut bytes).ok()?)
-}
-
-/// The content digest Oven named a staged page by: its `.digest` companion's 64 lowercase hexadecimal digits, or the
-/// digest its directory's frame list names it by.
-fn named_content(path: &Path) -> Option<[u8; 32]> {
-    let Ok(named) = std::fs::read(format!("{}.digest", path.display())) else {
-        return listed_frame(path).map(|frame| frame.content);
-    };
-    if named.len() != 64
-        || !named
-            .iter()
-            .all(|digit| digit.is_ascii_digit() || (b'a'..=b'f').contains(digit))
-    {
-        return None;
-    }
-    hex::decode(&named).ok()?.try_into().ok()
 }
 
 /// One request's exact selected graph and module inventory, checked against the digest the selector passed separately.
@@ -488,9 +608,10 @@ impl PlanModuleSelection {
         let mut companion = products.join(PLAN_MODULE_SELECTION_PAGE).into_os_string();
         companion.push(".digest");
         if read_selection_file(Path::new(&companion), 64).map_err(refused)? != hex::encode(expected).as_bytes() {
-            return Err(refused(
-                "staged plan-module selection does not name the accepted digest".into(),
-            ));
+            return Err(refused(format!(
+                "staged plan-module selection {} does not name the accepted digest",
+                Path::new(&companion).display(),
+            )));
         }
         Ok(())
     }
@@ -515,7 +636,12 @@ impl PlanModuleSelection {
 
 /// Bound the request-private descriptor and its named digest before allocating their byte buffers.
 fn read_selection_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let file = std::fs::File::open(path).map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    let file = File::open(path).map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    read_bounded_file(file, path, limit)
+}
+
+/// Read an already opened staged file with a bound on both its observed length and the actual read.
+fn read_bounded_file(file: File, path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     let metadata = file
         .metadata()
         .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
@@ -552,17 +678,20 @@ fn read_selection_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 /// known by the digest of its bytes: the one Oven names it by when it stages one, else the digest of the bytes read
 /// here. A page this worker already read for that content is the page it kept, with the products it restored from it,
 /// and its bytes are not read again.
-pub fn admitted_page(products: Option<&str>, module: &str, generation: Option<&str>) -> ModulePage {
-    let (Some(directory), Some(_)) = (products, generation) else {
+pub(crate) fn admitted_page(frames: Option<&Arc<StagedFrames>>, module: &str, generation: Option<&str>) -> ModulePage {
+    let (Some(frames), Some(_)) = (frames, generation) else {
         return ModulePage::empty();
     };
-    let path = module_page(directory, module);
+    let Ok(path) = frames.module_page(module) else {
+        return ModulePage::empty();
+    };
     let inspect = path.to_string_lossy().ends_with(REPOSITION_MODULE_PAGE);
     let encoded = OnceLock::new();
-    let content = match named_content(&path) {
-        Some(content) => content,
-        None => {
-            let Ok(bytes) = staged_bytes(&path) else {
+    let content = match frames.named_content(&path) {
+        Ok(Some(content)) => content,
+        Err(_) => return ModulePage::empty(),
+        Ok(None) => {
+            let Ok(bytes) = frames.bytes(&path) else {
                 return ModulePage::empty();
             };
             let content = Sha256::digest(&bytes).into();
@@ -571,7 +700,7 @@ pub fn admitted_page(products: Option<&str>, module: &str, generation: Option<&s
         }
     };
     let resident = resident_page(&content, module, inspect, || {
-        let view = page_view(&encoded, &path, &content)?;
+        let view = page_view(&encoded, frames, &path, &content)?;
         let page = read_page(view, module, inspect)?;
         Some((page, recorded_length(view.0.as_bytes().len())))
     });
@@ -580,6 +709,7 @@ pub fn admitted_page(products: Option<&str>, module: &str, generation: Option<&s
     };
     ModulePage {
         resident,
+        frames: Some(Arc::clone(frames)),
         path,
         content,
         encoded,
@@ -623,6 +753,8 @@ fn note_suffix(complete: bool) -> &'static str {
 pub struct PlanAdmissions {
     selection: Option<PlanModuleSelection>,
     modules: BTreeMap<String, SettledModule>,
+    #[serde(skip)]
+    frames: OnceLock<Arc<StagedFrames>>,
 }
 
 impl PlanAdmissions {
@@ -631,7 +763,22 @@ impl PlanAdmissions {
         Self {
             selection,
             modules: BTreeMap::new(),
+            frames: OnceLock::new(),
         }
+    }
+
+    /// Discard the transport snapshot when the caller begins another activation with this admission object.
+    pub(crate) fn begin_activation(&mut self) {
+        self.frames.take();
+    }
+
+    /// Share the request's lazy index with readers that need to keep their selected page after this borrow ends.
+    pub(crate) fn staged(&self, directory: &Path) -> Result<&Arc<StagedFrames>, String> {
+        let frames = self.frames.get_or_init(|| Arc::new(StagedFrames::new(directory)));
+        if frames.directory() != directory {
+            return Err("Plan admission was rebound to a different staged directory".into());
+        }
+        Ok(frames)
     }
 
     /// The independently accepted selection for this entire request.
@@ -844,8 +991,30 @@ fn validate_admitted_products(
 fn write_admitted_note(path: &Path, diagnostic: &Path, note: &AdmittedModule) -> Result<(), String> {
     let encoded = encode_module_note(note)?;
     prepare_note_directory(path)?;
-    write_module_placement(&placement_path(path).to_string_lossy(), note)?;
+    store_module_placement(&placement_path(path), note)?;
     write_note_bytes(path, diagnostic, &encoded)
+}
+
+/// Store only the note's changed placements at the companion `path`, or remove a stale companion.
+pub(crate) fn store_module_placement(path: &Path, note: &AdmittedModule) -> Result<(), String> {
+    match encode_module_placement(note)? {
+        Some(encoded) => Ok(file_access::write_file(path, encoded)?),
+        None if path.is_file() => Ok(file_access::remove_file(path)?),
+        None => Ok(()),
+    }
+}
+
+/// Read an admission note with its sparse placement companion, as Oven's Plan facade reads it.
+#[cfg(test)]
+pub(crate) fn read_module_admission(path: &Path) -> Result<AdmittedModule, String> {
+    use incan_mir_plan_native::{bind_module_placement, decode_module_note};
+
+    let note = decode_module_note(&file_access::read_file(path)?)?;
+    let companion = placement_path(path);
+    if !companion.is_file() {
+        return Ok(note);
+    }
+    bind_module_placement(note, &file_access::read_file(&companion)?)
 }
 
 /// Ensure the request-private admission directory exists before emitting either note shape.
@@ -863,7 +1032,7 @@ fn write_note_bytes(path: &Path, diagnostic: &Path, encoded: &[u8]) -> Result<()
 }
 
 /// The coordinates beside the note Oven reads.
-fn placement_path(note: &Path) -> PathBuf {
+pub(crate) fn placement_path(note: &Path) -> PathBuf {
     PathBuf::from(format!("{}.placement", note.display()))
 }
 
@@ -886,7 +1055,7 @@ fn read_admitted(directory: &Path) -> Result<Vec<AdmittedModule>, String> {
         if !text.ends_with(ADMITTED_MODULE_NOTE) && !text.ends_with(PARTIAL_MODULE_NOTE) {
             continue;
         }
-        let note = incan_mir_plan_native::read_module_admission(&path.to_string_lossy())?;
+        let note = read_module_admission(&path)?;
         let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
         let expected = format!("{}{}", hex::encode(note.module.as_bytes()), note_suffix(note.complete));
         if name.as_deref() != Some(expected.as_str()) {

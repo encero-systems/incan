@@ -59,9 +59,13 @@ fn retain(
         nominal_instances: &mut nominal_instances,
         instances: &mut retained.instances,
     };
+    let mut index = crate::frame_instances::ExternalIndex::default();
     let inventories = RuntimeInventories {
         functions: &mut retained.functions,
-        externals: &mut retained.externals,
+        externals: crate::frame_instances::ExternalBatch {
+            values: &mut retained.externals,
+            index: &mut index,
+        },
         intrinsics: &mut intrinsics,
         unions: &mut unions,
     };

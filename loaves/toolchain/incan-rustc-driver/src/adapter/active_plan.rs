@@ -284,9 +284,9 @@ impl PlanReader {
         };
         match std::fs::read(report.join(incan_mir_plan_native::native_interface_filename())) {
             Ok(bytes) => {
-                let interface = incan_mir_plan_native::decode_native_interface(&bytes)
+                let empty = incan_mir_plan_native::native_interface_plan_is_empty(bytes)
                     .map_err(|error| format!("cannot decode native-interface record: {error}"))?;
-                if interface.plan.is_empty() {
+                if empty {
                     return Err("native-interface record has no encoded plan".into());
                 }
                 reader.function_inputs = Arc::new(reader.read_function_inputs(report, compact)?);

@@ -32,6 +32,12 @@ pub enum UnitKind {
 }
 
 impl UnitKind {
+    /// Whether a native unit executes entry points rather than publishing a library. Programs and test harnesses
+    /// share resident source-body custody; their invocation-owned entry selections are removed before retention.
+    pub fn is_executable(self) -> bool {
+        matches!(self, Self::Program | Self::Test)
+    }
+
     /// The kind spelling shared with Incan lowering and Oven's unit description.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -432,6 +438,9 @@ mod tests {
     /// Refuse a sparse unit file at the intake boundary before attempting to decode its contents.
     #[test]
     fn oversized_unit_file_is_refused_before_decoding() -> Result<(), Box<dyn std::error::Error>> {
+        assert!(super::UnitKind::Program.is_executable());
+        assert!(super::UnitKind::Test.is_executable());
+        assert!(!super::UnitKind::Library.is_executable());
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("unit.crumb");
         std::fs::File::create(&path)?.set_len(65 * 1024 * 1024)?;

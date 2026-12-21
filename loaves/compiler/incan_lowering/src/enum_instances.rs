@@ -1,25 +1,65 @@
 //! Concrete enum payload layouts selected from checked Body IR declaration binders and uses.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{BodyIrModule, EnumDeclaration};
+use incan_semantics_core::{CanonicalSymbolId, IncanType};
 
 use crate::nominal_frames::declaration_storage;
 use crate::nominal_instances::nominal_symbol;
 use crate::type_parameters::substitute;
 
 /// One enum declaration and its closed checked arguments, with a dependency lineage for recursion refusal.
-struct EnumInstance {
-    declaration: EnumDeclaration,
-    arguments: Vec<IncanType>,
+struct EnumInstance<'a> {
+    declaration: &'a EnumDeclaration,
+    arguments: Arc<[IncanType]>,
     ancestors: Vec<String>,
+}
+
+/// Closed enum uses indexed by checked identity and arguments, in their original discovery order.
+#[derive(Default)]
+struct EnumInstances<'a> {
+    arguments: HashMap<&'a CanonicalSymbolId, HashSet<Arc<[IncanType]>>>,
+    ordered: Vec<EnumInstance<'a>>,
+}
+
+impl<'a> EnumInstances<'a> {
+    /// Queue the first occurrence of this layout, sharing its arguments with the membership index.
+    ///
+    /// A use of a layout already queued adds nothing, so an enum can hold itself at a layout its own arguments name. A
+    /// new layout of an ancestor is refused, because its payload can grow at every step.
+    fn retain(
+        &mut self,
+        declaration: &'a EnumDeclaration,
+        arguments: &[IncanType],
+        ancestors: &[String],
+    ) -> Result<(), String> {
+        let known = self.arguments.entry(&declaration.canonical).or_default();
+        if known.contains(arguments) {
+            return Ok(());
+        }
+        if ancestors.contains(&declaration.canonical.render_compact()) {
+            return Err(format!(
+                "unsupported Body IR recursive enum payload instantiation on {}",
+                declaration.carrier_name()
+            ));
+        }
+        let arguments = Arc::from(arguments);
+        known.insert(Arc::clone(&arguments));
+        self.ordered.push(EnumInstance {
+            declaration,
+            arguments,
+            ancestors: ancestors.to_vec(),
+        });
+        Ok(())
+    }
 }
 
 /// Close the enum payload layouts a module's checked types use; open templates never become physical declarations.
 pub fn specialized_enum_layouts(module: &BodyIrModule) -> Result<Vec<EnumDeclaration>, String> {
     let generics = generic_carriers(module);
-    let mut instances: Vec<EnumInstance> = Vec::new();
+    let mut instances = EnumInstances::default();
     for ty in declaration_storage(module) {
         collect_type(module, &generics, ty, &mut instances, &[])?;
     }
@@ -34,9 +74,11 @@ pub fn specialized_enum_layouts(module: &BodyIrModule) -> Result<Vec<EnumDeclara
             collect_type(module, &generics, field, &mut instances, &[])?;
         }
     }
-    let mut layouts: Vec<EnumDeclaration> = Vec::new();
+    let mut layouts = Vec::new();
+    let mut names = HashSet::new();
     for declaration in &module.enum_declarations {
         if declaration.type_parameters.is_empty() {
+            names.insert(declaration.name.clone());
             layouts.push(declaration.clone());
             for variant in &declaration.variants {
                 for field in &variant.fields {
@@ -46,12 +88,12 @@ pub fn specialized_enum_layouts(module: &BodyIrModule) -> Result<Vec<EnumDeclara
         }
     }
     let mut cursor = 0;
-    while cursor < instances.len() {
-        let declaration = close_layout(&instances[cursor])?;
-        let mut lineage = instances[cursor].ancestors.clone();
-        lineage.push(instances[cursor].declaration.canonical.render_compact());
+    while let Some(instance) = instances.ordered.get(cursor) {
+        let declaration = close_layout(instance)?;
+        let mut lineage = instance.ancestors.clone();
+        lineage.push(instance.declaration.canonical.render_compact());
         cursor += 1;
-        if layouts.iter().any(|retained| retained.name == declaration.name) {
+        if !names.insert(declaration.name.clone()) {
             return Err(format!(
                 "unsupported Body IR enum instance symbol collision {}",
                 declaration.name
@@ -86,11 +128,11 @@ fn generic_carriers(module: &BodyIrModule) -> HashMap<String, usize> {
 }
 
 /// Visit checked aggregate positions, retaining only closed enum uses and their exact declared argument order.
-fn collect_type(
-    module: &BodyIrModule,
+fn collect_type<'a>(
+    module: &'a BodyIrModule,
     generics: &HashMap<String, usize>,
     ty: &IncanType,
-    instances: &mut Vec<EnumInstance>,
+    instances: &mut EnumInstances<'a>,
     ancestors: &[String],
 ) -> Result<(), String> {
     match ty {
@@ -108,13 +150,7 @@ fn collect_type(
                 if declaration.type_parameters.len() != args.len() {
                     return Err(format!("unsupported Body IR enum type argument arity on {base}"));
                 }
-                if ancestors.contains(&declaration.canonical.render_compact()) {
-                    return Err(format!(
-                        "unsupported Body IR recursive enum payload instantiation on {base}"
-                    ));
-                }
-                retain_instance(declaration, args.clone(), instances, ancestors);
-                return Ok(());
+                return instances.retain(declaration, args, ancestors);
             }
         }
         IncanType::Tuple(elements) => {
@@ -128,26 +164,6 @@ fn collect_type(
         _ => {}
     }
     Ok(())
-}
-
-/// Deduplicate a layout by its canonical declaration and arguments, independently of a written alias.
-fn retain_instance(
-    declaration: &EnumDeclaration,
-    arguments: Vec<IncanType>,
-    instances: &mut Vec<EnumInstance>,
-    ancestors: &[String],
-) {
-    if instances
-        .iter()
-        .any(|retained| retained.declaration.canonical == declaration.canonical && retained.arguments == arguments)
-    {
-        return;
-    }
-    instances.push(EnumInstance {
-        declaration: declaration.clone(),
-        arguments,
-        ancestors: ancestors.to_vec(),
-    });
 }
 
 /// Keep unresolved placeholders out of executable enum layouts, including nested aggregate arguments.
@@ -166,11 +182,11 @@ fn closed_arguments(arguments: &[IncanType]) -> bool {
 }
 
 /// Substitute payload fields while keeping each source variant's declaration and canonical identities.
-fn close_layout(instance: &EnumInstance) -> Result<EnumDeclaration, String> {
+fn close_layout(instance: &EnumInstance<'_>) -> Result<EnumDeclaration, String> {
     let mut result = instance.declaration.clone();
     result.linked_layout_witness = None;
     result.name = nominal_symbol(&instance.declaration.carrier_name(), &instance.arguments);
-    result.native_type_arguments = instance.arguments.clone();
+    result.native_type_arguments = instance.arguments.to_vec();
     result.variants.clear();
     for variant in &instance.declaration.variants {
         let mut closed = variant.clone();

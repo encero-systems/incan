@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use incan_mir_plan_native::plan::static_accessor_name;
+use incan_mir_plan_native::plan::{static_accessor_name, static_loan_accessor};
 use incan_mir_plan_native::{
     Constant, ExternalFunction, Function, Local, Parameter, PlanExport, PlanType, RvalueKind, SourceSpan,
     TerminatorKind, assign, place, source_span,
@@ -14,10 +14,9 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
 
 use crate::collections::is_owned_collection;
-use crate::computed_statics::{module_initializer_name, static_owner};
+use crate::computed_statics::{module_initializer_name, static_initializer_name, static_owner};
 use crate::decls::ScalarCellOperation;
 use crate::frame::literal;
-use crate::frame_instances::merge_externals;
 use crate::frame_runtime::FrameRuntimeCall;
 use crate::lowering::Inventories;
 use crate::models::model_type;
@@ -36,7 +35,7 @@ pub(crate) fn publish_static_accessors(
     declare_static_accessors(program, selected, file, exports, |accessor| {
         let (function, externals) = accessor.lower(program)?;
         inventories.functions.push(function.into());
-        merge_externals(&mut inventories.externals, externals)
+        inventories.merge_externals(externals)
     })
 }
 
@@ -61,6 +60,11 @@ pub(crate) fn declare_static_accessors(
         let native_slot = i64::try_from(slot).map_err(|_| "native static slot exceeds its plan representation")?;
         emitted += 1;
         if let Some(guarded) = &accessors.guarded {
+            export(
+                exports,
+                &static_loan_accessor(&guarded.with_ref),
+                &static_loan_accessor(&static_initializer_name(declaration, &program.decorated_bindings)),
+            );
             if matches!(
                 declaration.canonical.kind,
                 SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Method

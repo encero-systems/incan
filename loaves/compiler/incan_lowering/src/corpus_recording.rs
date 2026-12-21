@@ -82,7 +82,7 @@ impl Recording {
 
     /// Write the report a plan publishes, under the digest of the reference plan it is compared for.
     pub fn write_publication(&self, plan_digest: &str, files: &[(String, Vec<u8>)]) -> Result<(), CorpusError> {
-        let bytes = postcard::to_allocvec(&files.to_vec()).map_err(|source| CorpusError::EncodePublication {
+        let bytes = postcard::to_allocvec(&files).map_err(|source| CorpusError::EncodePublication {
             plan_digest: plan_digest.to_owned(),
             source,
         })?;

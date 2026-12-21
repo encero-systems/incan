@@ -10,6 +10,7 @@ use crate::closures::closure_capture_type;
 use crate::frame::{Builder, read_place, temporary, value_type};
 use crate::generators::{generator_element, generator_shape};
 use crate::lists::{is_builtin_iteration, is_owned_list, list_element};
+use crate::numerics::numeric_carrier;
 use crate::plan_indices::table_position;
 
 /// Return the Body IR local the deferred body polls each first-source item into.
@@ -169,14 +170,16 @@ pub(crate) fn checked_step_item(builder: &Builder, binding: i64, source: &Operan
 
 /// Name the runtime chain family for a first-source item the step takes by value.
 ///
-/// A tuple, owned list, or model item uses the chain generic over its item, preserving the step's by-value ownership.
+/// Sized numerics, decimals, tuples, owned lists and models use the generic item chain, preserving exact storage and
+/// the step's by-value ownership.
 fn item_family(item: &PlanType) -> Result<&'static str, String> {
     match item {
         PlanType::Int => Ok("int"),
         PlanType::Float => Ok("float"),
         PlanType::Bool => Ok("bool"),
         PlanType::String => Ok("str"),
-        PlanType::Tuple(_) | PlanType::Model(..) => Ok("item"),
+        PlanType::Tuple(_) | PlanType::Model(..) | PlanType::Decimal => Ok("item"),
+        _ if numeric_carrier(item) => Ok("item"),
         _ if is_owned_list(item) => Ok("item"),
         _ => Err(
             "unsupported Body IR generator expression item outside scalars, text, tuples, owned lists and models"
@@ -185,13 +188,15 @@ fn item_family(item: &PlanType) -> Result<&'static str, String> {
     }
 }
 
-/// Admit reusable step captures: Copy scalars and function pointers, or owned text, list, callable and zip snapshots.
+/// Admit reusable step captures: Copy numeric values, including decimals, and function pointers, or owned text, list,
+/// callable and zip snapshots.
 ///
 /// Owned values are cloned out of the environment for each call, because the step runs once per item. A zip clone
 /// preserves both cursors without polling; borrowed zip handles and arbitrary generators remain refused.
 pub fn step_capture_type(ty: &PlanType) -> bool {
     match ty {
         PlanType::Model(..) => false,
+        PlanType::Decimal => true,
         PlanType::FunctionPointer(_) | PlanType::Closure(_) | PlanType::ZipIterator(..) => true,
         PlanType::Tuple(elements) => {
             // Destructured loop items remain bound as a tuple in each nested step. Only scalar Copy tuples cross here.

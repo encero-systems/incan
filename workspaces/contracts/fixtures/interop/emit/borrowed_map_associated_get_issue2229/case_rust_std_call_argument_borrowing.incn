@@ -51,3 +51,113 @@ pub def main() -> None:
     show_value_borrows()
     show_mutable_slice()
     show_shared_slice()
+    check_indexed_borrows()
+    check_authored_defaults()
+    check_static_loans()
+
+
+@derive(Default, Clone)
+model Row:
+    """An owned nominal element that can be replaced by its default."""
+
+    value: int
+
+
+@derive(Default, Clone)
+class Entry:
+    """A class follows the same indexed storage contract as a model."""
+
+    pub value: int
+
+
+def take_row(mut rows: list[Row]) -> Row:
+    """Take the first stored row through a duckborrowed exclusive list."""
+    return take(rows[0])
+
+
+def check_indexed_borrows() -> None:
+    """Exercise generic native loans of owned and lent list elements without copying their contents."""
+    mut rows = [Row(value=17), Row(value=18)]
+    selected = take_row(rows)
+    assert selected.value == 17 and rows[0].value == 0
+    assert size_of_val(rows[0]) == size_of_val(selected)
+    mut replacement = Row(value=19)
+    swap(rows[1], replacement)
+    assert rows[1].value == 19 and replacement.value == 18
+    mut entries = [Entry(value=23)]
+    entry = take(entries[0])
+    assert entry.value == 23 and entries[0].value == 0
+    mut pairs = [(5, "kept")]
+    pair = take(pairs[0])
+    assert pair == (5, "kept") and pairs[0] == (0, "")
+    mut numbers = [4, 8]
+    previous = take(numbers[-1])
+    assert previous == 8 and numbers == [4, 0]
+    selected_rows = take(rows[0:1])
+    assert selected_rows[0].value == 0 and rows[0].value == 0
+
+    mut nested = [Row(value=29)]
+    copied = take(nested[0:1][0])
+    assert copied.value == 29 and nested[0].value == 29
+    mut keyed = {"present": Row(value=31)}
+    removed = take(keyed["present"])
+    assert removed.value == 31 and keyed["present"].value == 0
+
+
+@derive(Default)
+model ConfiguredRow:
+    """An authored field default must survive native memory take."""
+
+    value: int = 43
+
+
+@derive(Default)
+model NestedDefault:
+    """A nested source default uses the same checked construction."""
+
+    row: ConfiguredRow
+
+
+def check_authored_defaults() -> None:
+    """Replace stored nominal and tuple values with their authored defaults."""
+    mut rows = [ConfiguredRow(value=37)]
+    selected = take(rows[0])
+    assert selected.value == 37 and rows[0].value == 43
+    mut nested = NestedDefault(row=ConfiguredRow(value=41))
+    previous = take(nested)
+    assert previous.row.value == 41 and nested.row.value == 43
+    mut pairs = [(ConfiguredRow(value=47), "kept")]
+    pair = take(pairs[0])
+    assert pair[0].value == 47 and pair[1] == "kept"
+    assert pairs[0][0].value == 43 and pairs[0][1] == ""
+
+
+static GUARDED_ROWS: list[Row] = [Row(value=53), Row(value=59)]
+static GUARDED_OTHER: list[Row] = [Row(value=61)]
+static INDEX_CALLS: int = 0
+
+
+@derive(Default)
+model ObservingDefault:
+    """An authored default can observe the static that the native call will mutate."""
+
+    value: int = len(OBSERVED_ROWS)
+
+
+static OBSERVED_ROWS: list[ObservingDefault] = [ObservingDefault(value=67)]
+
+
+def guarded_index() -> int:
+    """Count evaluation before entering the selected static's guard."""
+    INDEX_CALLS += 1
+    return 0
+
+
+def check_static_loans() -> None:
+    """Hold exclusive static guards through native element loans and release them before observing the result."""
+    selected = take(GUARDED_ROWS[guarded_index()])
+    assert INDEX_CALLS == 1 and selected.value == 53 and GUARDED_ROWS[0].value == 0
+    swap(GUARDED_ROWS[1], GUARDED_OTHER[0])
+    assert GUARDED_ROWS[1].value == 61 and GUARDED_OTHER[0].value == 59
+    previous = take(OBSERVED_ROWS[0])
+    assert previous.value == 67 and OBSERVED_ROWS[0].value == 1

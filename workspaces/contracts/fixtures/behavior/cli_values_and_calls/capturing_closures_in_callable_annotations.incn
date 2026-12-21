@@ -1,6 +1,9 @@
 # behavior: callable annotations hold capturing closures in fields, collections, parameters, and results
 # expect-stdout:
 #   11
+#   7
+#   a2
+#   a
 
 model Op:
     step: Callable[(int) -> int]
@@ -27,3 +30,9 @@ def main() -> None:
     kept = keep((x) => x + n)
     alias = apply
     println(alias((x) => x + n, 1))
+    pair = (3, 4)
+    println(apply((x) => x * pair.0 + pair.1, 1))
+    named = ("a", 2)
+    label: Callable[() -> str] = () => f"{named.0}{named.1}"
+    println(label())
+    println(named.0)

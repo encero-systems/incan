@@ -11,23 +11,28 @@ use incan_semantics_core::body_ir::{
 
 use crate::decls::{LayoutFacts, ViewLifetimeLayout, has_derive, library_enum_item, with_serde_derives};
 use crate::layout_types::native_source_type;
-use crate::native_type_identity::ConstructorIndex;
+use crate::native_type_identity::{ConstructorIndex, enum_position};
 use crate::plan_indices::plan_index;
 
 use crate::nominal_instances::nominal_symbol;
 use crate::symbols::model_symbol;
 
 /// A retained source enum, recognized before the model and scalar resolver runs.
-pub fn enum_type(declarations: &[SourceEnumDeclaration], ty: &IncanType) -> Option<PlanType> {
+pub fn enum_type(
+    constructors: &ConstructorIndex,
+    declarations: &[SourceEnumDeclaration],
+    ty: &IncanType,
+) -> Option<PlanType> {
+    let closed;
     let name = match ty {
-        IncanType::Named(name) => name.clone(),
-        IncanType::Generic { base, args } => nominal_symbol(base, args),
+        IncanType::Named(name) => name,
+        IncanType::Generic { base, args } => {
+            closed = nominal_symbol(base, args);
+            &closed
+        }
         _ => return None,
     };
-    declarations
-        .iter()
-        .position(|declaration| declaration.carrier_name() == name)
-        .map(|index| PlanType::Enum(plan_index(index), model_symbol(&name)))
+    enum_position(constructors, declarations, name).map(|index| PlanType::Enum(plan_index(index), model_symbol(name)))
 }
 
 /// Copy checked source-order variants and derives into the native declaration plan.

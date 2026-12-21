@@ -11,7 +11,7 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::{
     CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanCallableParamKind, IncanInputAccess, IncanPrimitiveType,
-    IncanType, SemanticSourceTargetKind, SymbolOrigin,
+    IncanType, SemanticSourceTargetKind, SymbolOrigin, generic,
 };
 use internal_models_native::library_declaration_rows::LibraryDeclarationKey;
 
@@ -20,7 +20,7 @@ use super::model_types::nominal;
 use crate::function_frames::FrameRequests;
 use crate::instance_products::{InstanceProducts, InstanceSource, instance_key, request_identity, restore_requests};
 use crate::native_type_identity::constructor_index;
-use crate::nominal_instances::retain_frame_nominals;
+use crate::nominal_instances::{close_owner_body_at, retain_frame_nominals};
 use crate::nominal_records::{PlanDependencySource, product_nominal_table, sync_product_models, unit_product_nominals};
 use crate::program_context::{ProgramContext, retain_nominal_tables, synthetic_program_context};
 use crate::symbols::model_symbol;
@@ -43,6 +43,35 @@ fn instance(body: incan_semantics_core::body_ir::Body) -> Instance {
         original_callable: false,
         callable_defaults: Vec::new(),
     }
+}
+
+/// A generic model's method closed by the model's collection argument keeps a value parameter owned, as a generic
+/// callable's own collection argument does, so the argument it stores moves in. A `mut` parameter keeps borrowing the
+/// caller's collection, and a scalar argument changes nothing.
+#[test]
+fn owner_collection_arguments_keep_value_parameters_owned() -> Result<(), String> {
+    let mut body = empty_body("set");
+    let span = body.span;
+    let parameter = |local: u32, name: &str, mutable: bool| CallableParam {
+        local: LocalId(local),
+        name: name.into(),
+        ty: IncanType::TypeVar("V".into()),
+        kind: IncanCallableParamKind::Normal,
+        span,
+        default: CallableParamDefault::Required,
+        mutable,
+        native_owned: false,
+        input_access: IncanInputAccess::Inferred,
+    };
+    body.params = vec![parameter(0, "value", false), parameter(1, "slot", true)];
+    let list = generic("List".into(), vec![IncanType::Primitive(IncanPrimitiveType::Int)]);
+    let closed = close_owner_body_at(&body, &["V".into()], std::slice::from_ref(&list))?;
+    assert_eq!(closed.params[0].ty, list);
+    assert!(closed.params[0].native_owned);
+    assert!(!closed.params[1].native_owned);
+    let scalar = close_owner_body_at(&body, &["V".into()], &[IncanType::Primitive(IncanPrimitiveType::Int)])?;
+    assert!(!scalar.params[0].native_owned);
+    Ok(())
 }
 
 /// Moving requests between frame producers preserves the selected body allocation and first occurrence order.

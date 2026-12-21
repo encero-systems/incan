@@ -155,7 +155,7 @@ pub(super) fn checked_attempt(
         &restored,
         &namespace_plan.rebindings,
         graph_body_records,
-        request.resident && unit.kind == UnitKind::Program && !request.inspection,
+        request.resident && unit.kind.is_executable() && !request.inspection,
     )?;
     if let Some(manifest) = &mut manifest {
         crate::rust_caller_defaults::publish(manifest, &modules, &program.bodies[own..]);

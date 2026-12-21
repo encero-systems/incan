@@ -120,7 +120,7 @@ pub fn native_source_type(
             }
         }
     }
-    if let Some(result) = enum_type(enums, ty) {
+    if let Some(result) = enum_type(constructors, enums, ty) {
         return Ok(result);
     }
     if *ty == IncanType::SelfType
@@ -714,7 +714,7 @@ fn hashed_leaf(
         let native = native_source_type(constructors, nominals, enums, &[], ty, intrinsics, "")?;
         return collection_leaf(&native);
     }
-    if let Some(found) = enum_type(enums, ty) {
+    if let Some(found) = enum_type(constructors, enums, ty) {
         return match found {
             PlanType::Enum(index, name) => {
                 let declaration = &enums[table_position(index)];

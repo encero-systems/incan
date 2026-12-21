@@ -8,7 +8,7 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::body_ir::{
     ArgumentBinding, ConstructorTarget, EnumDeclaration as SourceEnumDeclaration, NOMINAL_CARRIER_KEY_PREFIX,
-    NominalDeclaration, Place as SourcePlace, PlaceElem, nominal_carrier_key,
+    NominalDeclaration, Place as SourcePlace, PlaceElem,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType};
 
@@ -17,7 +17,9 @@ use crate::collections::primitive_leaf;
 use crate::compiler_record_adapters::authored_plan_symbol_id;
 use crate::generators::generator_type;
 use crate::layout_types::{native_source_type as retained_type, stored_field_type};
-use crate::native_type_identity::{ConstructorIndex, native_owner, representation_arguments};
+use crate::native_type_identity::{
+    ConstructorIndex, carrier_positions, declared_positions, native_owner, representation_arguments,
+};
 use crate::nominal_instances::nominal_symbol;
 use crate::plan_indices::{plan_index, table_position};
 use crate::ranges::range_field;
@@ -56,7 +58,7 @@ pub fn model_type(
         }
         IncanType::Never => Ok(PlanType::Never),
         IncanType::RustInteropPath(path) => Err(format!("unsupported Body IR type RustInteropPath {path}")),
-        IncanType::Named(name) => named_model_type(declarations, name),
+        IncanType::Named(name) => named_model_type(constructors, declarations, name),
         IncanType::Primitive(primitive) => primitive_type(primitive),
         IncanType::TypeToken(represented) => Ok(PlanType::TypeToken(vec![model_type(
             constructors,
@@ -96,38 +98,20 @@ pub fn model_type(
 }
 
 /// A named nominal: a canonical carrier key selects its one authenticated owner; a plain name its one declaration.
-fn named_model_type(declarations: &[NominalDeclaration], retained_name: &str) -> Result<PlanType, String> {
-    let carrier_query = retained_name.starts_with(NOMINAL_CARRIER_KEY_PREFIX);
-    let mut canonical_owner_count = 0;
-    let mut authenticated_owner_count = 0;
-    let mut authenticated_owner = None;
-    let mut legacy_owner_count = 0;
-    let mut legacy_owner = None;
-    for (position, declaration) in declarations.iter().enumerate() {
-        if carrier_query {
-            if nominal_carrier_key(&declaration.canonical).as_deref() != Some(retained_name) {
-                continue;
-            }
-            canonical_owner_count += 1;
-            if !declaration.type_parameters.is_empty() || declaration.type_parameter_count != 0 {
-                continue;
-            }
-            if declaration.carrier_name() != retained_name {
-                continue;
-            }
-            authenticated_owner_count += 1;
-            authenticated_owner = Some(position);
-        } else if declaration.name == retained_name {
-            legacy_owner_count += 1;
-            legacy_owner = Some(position);
-        }
-    }
-    let owner = if carrier_query && canonical_owner_count == 1 && authenticated_owner_count == 1 {
-        authenticated_owner
-    } else if !carrier_query && legacy_owner_count == 1 {
-        legacy_owner
+fn named_model_type(
+    constructors: &ConstructorIndex,
+    declarations: &[NominalDeclaration],
+    retained_name: &str,
+) -> Result<PlanType, String> {
+    let owner = if retained_name.starts_with(NOMINAL_CARRIER_KEY_PREFIX) {
+        sole(carrier_positions(constructors, declarations, retained_name)).filter(|position| {
+            let declaration = &declarations[*position];
+            declaration.type_parameters.is_empty()
+                && declaration.type_parameter_count == 0
+                && declaration.carrier_name() == retained_name
+        })
     } else {
-        None
+        sole(declared_positions(constructors, declarations, retained_name))
     };
     if let Some(owner) = owner {
         return Ok(PlanType::Model(
@@ -135,8 +119,14 @@ fn named_model_type(declarations: &[NominalDeclaration], retained_name: &str) ->
             model_symbol(&declarations[owner].name),
         ));
     }
-    let source_name = rejected_nominal_name(declarations, retained_name);
+    let source_name = rejected_nominal_name(constructors, declarations, retained_name);
     Err(format!("unsupported Body IR nominal type {source_name}"))
+}
+
+/// The only position, or none when several declarations answer: an ambiguous name selects no owner.
+fn sole(mut positions: impl Iterator<Item = usize>) -> Option<usize> {
+    let first = positions.next()?;
+    positions.next().is_none().then_some(first)
 }
 
 /// Normalize one queried specialization once and name the retained sibling keys when its closed layout is missing.
@@ -155,19 +145,16 @@ fn retained_nominal_type(
     } else {
         nominal_symbol(base, arguments)
     };
-    let mut retained: Vec<String> = Vec::new();
-    for (index, declaration) in declarations.iter().enumerate() {
-        if declaration.canonical != template.canonical {
-            continue;
-        }
-        retained.push(declaration.name.clone());
-        if declaration.name == name {
-            return Ok(Some(PlanType::Model(
-                plan_index(index),
-                model_symbol(&declaration.name),
-            )));
-        }
+    let sibling = |declaration: &NominalDeclaration| declaration.canonical == template.canonical;
+    let closed = declared_positions(constructors, declarations, &name).find(|index| sibling(&declarations[*index]));
+    if let Some(index) = closed {
+        return Ok(Some(PlanType::Model(plan_index(index), model_symbol(&name))));
     }
+    let retained: Vec<&str> = declarations
+        .iter()
+        .filter(|declaration| sibling(declaration))
+        .map(|declaration| declaration.name.as_str())
+        .collect();
     Err(format!(
         "unsupported Body IR unretained nominal specialization {name}; retained siblings {retained:?}"
     ))
@@ -196,13 +183,11 @@ pub fn runtime_storage_marker(ty: &IncanType) -> Option<PlanType> {
 }
 
 /// A rejected carrier's source name, only through its retained canonical owner.
-fn rejected_nominal_name(declarations: &[NominalDeclaration], name: &str) -> String {
-    for declaration in declarations {
-        if nominal_carrier_key(&declaration.canonical).as_deref() == Some(name) {
-            return declaration.canonical.declaration_name.clone();
-        }
+fn rejected_nominal_name(constructors: &ConstructorIndex, declarations: &[NominalDeclaration], name: &str) -> String {
+    match carrier_positions(constructors, declarations, name).next() {
+        Some(position) => declarations[position].canonical.declaration_name.clone(),
+        None => name.to_owned(),
     }
-    name.to_owned()
 }
 
 /// Admit a model key by its checked carrier and retain the same native slot and symbol as any other model value.

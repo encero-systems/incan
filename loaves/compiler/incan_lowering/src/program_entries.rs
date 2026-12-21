@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
@@ -20,8 +21,7 @@ use crate::checked_values::{SourcePositions, indexed_location, location};
 use crate::classes::{body_module_identity, function_name, is_program_entry};
 use crate::entry_frames::AsyncRunner;
 use crate::frame_instances::{
-    ExternalIndex, FunctionNames, append_synthesized, external_index, frame_name_collision, function_names,
-    merge_externals, merge_indexed, named_functions,
+    FunctionNames, append_synthesized, frame_name_collision, function_names, named_functions,
 };
 use crate::function_frames::FrameSelection;
 use crate::generators::append_generator_constructor;
@@ -39,8 +39,8 @@ use crate::resident_products::{FinalizedMember, FinalizedSlots, RestoreInputs};
 use crate::runtime_calls::sealed_runtime_path;
 use crate::scalar_store::{
     AdmittedPayload, ProductEvent, admitted_function, admitted_payload, event_nodes, event_reference, publish_record,
-    report_evaluated_scalar_refusal, report_scalar, report_scalar_product, report_scalar_refusal, retained_scalar,
-    scalar_miss,
+    report_evaluated_scalar_refusal, report_retained_scalar, report_scalar_product, report_scalar_refusal,
+    restore_keyed_product,
 };
 use crate::trace_channel::{emit, frame_product, tracing_products};
 use crate::traits::is_lazy_method_body;
@@ -117,6 +117,9 @@ pub fn lower_ordinary_bodies(
     let directory = scalar_products.as_deref();
     let mut keyed = KeyedProducts {
         directory,
+        staged: directory
+            .map(|path| admitted_records.staged(Path::new(path)).cloned())
+            .transpose()?,
         admitted: scalar_bodies,
         report: record_report,
         generation: producer_generation(directory),
@@ -126,7 +129,6 @@ pub fn lower_ordinary_bodies(
     let module_bodies = program.body_indices.modules()?;
     let test_names = tests.iter().map(String::as_str).collect();
     let mut names = function_names();
-    let mut signatures = external_index();
     let mut layout = (kind == "program" && directory.is_some() && record_report.is_some())
         .then(|| ModuleContext::new(inventories, context, &keyed, checked_links, program.overflow_checks))
         .flatten();
@@ -153,7 +155,6 @@ pub fn lower_ordinary_bodies(
             layout.as_mut(),
             &mut keyed,
             &mut names,
-            &mut signatures,
             admitted_records,
         )?;
         if let Some(routes) = &mut routes {
@@ -230,7 +231,6 @@ fn lower_ordinary_module_frames(
     keyed: &mut KeyedProducts<'_>,
     admission: &mut ModuleAdmission<'_>,
     names: &mut FunctionNames,
-    signatures: &mut ExternalIndex,
 ) -> Result<usize, crate::LoweringError> {
     let mut ordinary = 0;
     for &position in positions {
@@ -261,7 +261,7 @@ fn lower_ordinary_module_frames(
             let runtime = runner.external().clone();
             inventories.functions.push(runner.lower()?.into());
             inventories.functions.push(constructor.lower().into());
-            merge_externals(&mut inventories.externals, vec![runtime])?;
+            inventories.merge_externals(vec![runtime])?;
         }
         append_generator_constructor(
             &program.constructors,
@@ -278,7 +278,7 @@ fn lower_ordinary_module_frames(
         {
             admission.module_effects = None;
         }
-        merge_indexed(&mut inventories.externals, signatures, runtime)?;
+        inventories.merge_externals(runtime)?;
     }
     Ok(ordinary)
 }
@@ -287,6 +287,7 @@ fn lower_ordinary_module_frames(
 /// the records report, the producer profile and the unit's described declaration tables.
 pub struct KeyedProducts<'a> {
     pub directory: Option<&'a str>,
+    pub(crate) staged: Option<Arc<crate::plan_modules::StagedFrames>>,
     pub admitted: &'a BTreeMap<CompilerNodeId, String>,
     pub report: Option<&'a str>,
     pub generation: Option<String>,
@@ -555,7 +556,7 @@ fn lower_ordinary_frame(
         let witness = &inputs.key;
         let positions = &inputs.positions;
         sync_carriers(&mut keyed.nominals, intrinsics);
-        if let Some((function, runtime, references, frames, encoded)) = retained_scalar(
+        let verdict = restore_keyed_product(
             directory,
             witness,
             &keyed.nominals,
@@ -563,39 +564,36 @@ fn lower_ordinary_frame(
             Some(context),
             Some(&inputs.span),
             positions,
-        ) && let Some(requests) = restore_requests(&encoded, context, Some(program))
-        {
-            if let Some(effects) = &mut admission.module_effects {
-                effects.note_requests(&encoded);
-                let selected: Vec<_> = references.iter().map(event_reference).collect();
-                effects.note_member(&function, &frames, &selected);
+        );
+        let reason = match verdict {
+            Ok(((function, runtime, references, frames, encoded), capture)) => {
+                if let Some(requests) = restore_requests(&encoded, context, Some(program)) {
+                    if let Some(effects) = &mut admission.module_effects {
+                        effects.note_requests(&encoded);
+                        let selected: Vec<_> = references.iter().map(event_reference).collect();
+                        effects.note_member(&function, &frames, &selected);
+                    }
+                    report_retained_scalar(
+                        keyed.report,
+                        &owner.event(
+                            directory,
+                            witness,
+                            &function.name,
+                            true,
+                            runtime.len(),
+                            &references,
+                            positions,
+                        ),
+                        capture,
+                    )?;
+                    frame_product("reused", "ordinary", &frame_label(body));
+                    return Ok((function.into(), runtime, requests, frames, None));
+                }
+                Cow::Borrowed("a generic instance it requests is gone")
             }
-            report_scalar(
-                keyed.report,
-                &owner.event(
-                    directory,
-                    witness,
-                    &function.name,
-                    true,
-                    runtime.len(),
-                    &references,
-                    positions,
-                ),
-            )?;
-            frame_product("reused", "ordinary", &frame_label(body));
-            return Ok((function.into(), runtime, requests, frames, None));
-        }
-        // A witnessed body is lowered again although it may have a kept product: name why the product did not fit.
+            Err(reason) => reason,
+        };
         if tracing_products() {
-            let reason = scalar_miss(
-                directory,
-                witness,
-                &keyed.nominals,
-                &keyed.linked,
-                context,
-                Some(&inputs.span),
-                positions,
-            );
             frame_product("unreused", "ordinary", &format!("{} {reason}", frame_label(body)));
         }
     }
@@ -930,20 +928,9 @@ fn restore_admitted(
     let moved =
         current_identity != previous.identity || references != previous.references || !payload.coordinates_match;
     // A moved function's note names its nodes: the body's current ones, or those its page event recorded.
-    let placement = if moved {
-        let nodes = match current {
-            Some(positions) => event_nodes(positions),
-            None => match recorded_nodes(admission.page, &name) {
-                Some(nodes) => nodes,
-                None => return Admission::Missed("its page event does not decode"),
-            },
-        };
-        Some(AdmittedPlacement {
-            key: previous.key.clone(),
-            positions: nodes,
-        })
-    } else {
-        None
+    let placement = match restored_event_placement(admission.page, &name, &previous.key, current, moved) {
+        Ok(placement) => placement,
+        Err(reason) => return Admission::Missed(reason),
     };
     admission.report_product(&payload, &restored.slot, &restored.frames, &references);
     if admission.seeding && !moved && restored.slot.future_callee.is_none() && requests.is_empty() {
@@ -964,6 +951,27 @@ fn restore_admitted(
         placement,
     });
     Admission::Restored((restored.slot, restored.runtime, requests, restored.frames, None))
+}
+
+/// Describe placement only when the restored product differs from its stored coordinates.
+fn restored_event_placement(
+    page: &ModulePage,
+    name: &str,
+    key: &str,
+    current: Option<&[(i64, i64)]>,
+    moved: bool,
+) -> Result<Option<AdmittedPlacement>, &'static str> {
+    if !moved {
+        return Ok(None);
+    }
+    let positions = match current {
+        Some(positions) => event_nodes(positions),
+        None => recorded_nodes(page, name).ok_or("its page event does not decode")?,
+    };
+    Ok(Some(AdmittedPlacement {
+        key: key.to_owned(),
+        positions,
+    }))
 }
 
 /// The node positions the page event of `function` recorded, read from this request's page.
@@ -1104,26 +1112,13 @@ pub fn ordinary_body(context: &BodyIrModule, body: &Body, emitted_frames: &Emitt
     context.program_entrypoints.is_empty() || function_name(context, body) != "main"
 }
 
-/// Schedule the lazy method bodies that native comparison bridges call.
+/// Schedule the lazy method bodies that native comparison bridges call. No checked call selects them: an inherited
+/// trait default reaches the program only through the bridge that forwards a native comparison to it.
 pub fn comparison_bridge_instances(
     context: &BodyIrModule,
     models: &[ModelDeclaration],
     enums: &[EnumDeclaration],
 ) -> Vec<Instance> {
-    let mut instances = Vec::new();
-    for position in comparison_bridge_positions(context, models, enums) {
-        request_instance(&mut instances, &context.bodies[position], Vec::new(), Vec::new(), false);
-    }
-    instances
-}
-
-/// The lazy method bodies that native comparison bridges call. No checked call selects them: an inherited trait
-/// default reaches the program only through the bridge that forwards a native comparison to it.
-pub(crate) fn comparison_bridge_positions(
-    context: &BodyIrModule,
-    models: &[ModelDeclaration],
-    enums: &[EnumDeclaration],
-) -> Vec<usize> {
     let bridge_bodies: Vec<&String> = models
         .iter()
         .flat_map(|declaration| &declaration.comparison_methods)
@@ -1132,13 +1127,11 @@ pub(crate) fn comparison_bridge_positions(
     if bridge_bodies.is_empty() {
         return Vec::new();
     }
-    context
-        .bodies
-        .iter()
-        .enumerate()
-        .filter(|(_, body)| {
-            is_lazy_method_body(context, body) && bridge_bodies.contains(&&function_name(context, body))
-        })
-        .map(|(position, _)| position)
-        .collect()
+    let mut instances = Vec::new();
+    for body in &context.bodies {
+        if is_lazy_method_body(context, body) && bridge_bodies.contains(&&function_name(context, body)) {
+            request_instance(&mut instances, body, Vec::new(), Vec::new(), false);
+        }
+    }
+    instances
 }

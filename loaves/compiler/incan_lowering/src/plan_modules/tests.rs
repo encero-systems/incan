@@ -8,8 +8,8 @@ use incan_mir_plan_native::{
 };
 
 use super::{
-    AdmittedProduct, FRAME_LIST, PlanAdmissions, PlanModuleSelection, SegmentRange, admitted_page, admitted_plan_page,
-    listed_frame, read_admitted, report_admitted, staged_page, staged_page_reads,
+    AdmittedProduct, FRAME_LIST, PlanAdmissions, PlanModuleSelection, SegmentRange, StagedFrames, read_admitted,
+    report_admitted, staged_page_reads,
 };
 use crate::LoweringError;
 use crate::file_access;
@@ -18,6 +18,24 @@ use crate::resident_products::RestoreInputs;
 use crate::scalar_store::AdmittedPayload;
 use crate::tests::test_rows::{SourceMutRow, run_fallible_source_mut_rows};
 use sha2::{Digest, Sha256};
+
+/// Open a new staging activation for one direct page-admission probe.
+fn admitted_page(products: Option<&str>, module: &str, generation: Option<&str>) -> super::ModulePage {
+    let frames = products.map(|directory| Arc::new(StagedFrames::new(Path::new(directory))));
+    super::admitted_page(frames.as_ref(), module, generation)
+}
+
+/// Open a separately staged full Plan page.
+fn publication_page(path: &Path, module: &str) -> Result<Arc<super::PublicationPage>, String> {
+    let frame = StagedFrames::new(path.parent().ok_or("no staged directory")?);
+    frame.publication_page(path, module)
+}
+
+/// Read a staged page with the digest from the test activation's transport.
+fn staged_page(path: &Path) -> Result<Vec<u8>, String> {
+    let frames = StagedFrames::new(path.parent().ok_or("no staged directory")?);
+    frames.read_page(path, frames.named_content(path)?)
+}
 
 /// Offer the page at `path` by a frame range of `segment` in its directory's frame list, named by `digest`,
 /// replacing any line the list had for it.
@@ -459,19 +477,30 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
             let first = offer("resident_kappa", &encode_plan_module(&page("resident_kappa", 1))?)?;
             let second = offer("resident_closure", &encode_plan_module(&page("resident_closure", 2))?)?;
             let reads = || staged_page_reads(&first) + staged_page_reads(&second);
-            for path in [&first, &second] {
-                admitted_plan_page(path)?;
+            let earlier = admitted_page(root.to_str(), "resident_kappa", Some("checked-generation"));
+            assert!(Arc::ptr_eq(
+                earlier.resident(),
+                &publication_page(&first, "resident_kappa")?.directory,
+            ));
+            for (path, module) in [(&first, "resident_kappa"), (&second, "resident_closure")] {
+                publication_page(path, module)?;
             }
             assert_eq!(reads(), 2);
-            for path in [&first, &second] {
-                assert_eq!(admitted_plan_page(path)?.functions.len(), 1);
+            for (path, module) in [(&first, "resident_kappa"), (&second, "resident_closure")] {
+                assert_eq!(publication_page(path, module)?.directory.events.len(), 1);
             }
             assert_eq!(reads(), 2, "a page the worker holds was read again");
             // One page changes: the next request reads and hashes that page alone.
             let changed = offer("resident_closure", &encode_plan_module(&page("resident_closure", 3))?)?;
             assert_eq!(changed, second);
-            assert_eq!(admitted_plan_page(&first)?.functions[0].event, vec![1]);
-            assert_eq!(admitted_plan_page(&second)?.functions[0].event, vec![3]);
+            assert_eq!(
+                publication_page(&first, "resident_kappa")?.event_bytes("a"),
+                Some([1].as_slice())
+            );
+            assert_eq!(
+                publication_page(&second, "resident_closure")?.event_bytes("a"),
+                Some([3].as_slice())
+            );
             assert_eq!(reads(), 3, "one changed page was not the one page read");
             let _ = std::fs::remove_dir_all(&root);
             Ok(())
@@ -538,6 +567,13 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                 Ok(_) => return Err("a directory was read as a staged page".into()),
                 Err(reason) => assert!(reason.starts_with(&prefix), "{reason}"),
             }
+            let list = root.join(FRAME_LIST);
+            let bindings = file_access::read_text(&list)?;
+            file_access::write_file(&list, bindings.repeat(2))?;
+            let frames = StagedFrames::new(&root);
+            assert!(frames.frame(&framed).is_err_and(|reason| {
+                reason.contains(&format!("duplicate staged frame binding at {}:3", list.display()))
+            }));
             let _ = std::fs::remove_dir_all(&root);
             Ok(())
         },
@@ -622,10 +658,11 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
             assert!(original.current_positioned_bytes());
 
             file_access::write_file(&segment, vec![0; encoded.len()])?;
-            let frame = listed_frame(&path).ok_or("missing frame")?;
+            let frames = StagedFrames::new(&root);
+            let frame = frames.frame(&path)?.ok_or("missing frame")?;
             let file = std::fs::File::open(&segment).map_err(|error| error.to_string())?;
             // Model a clock that did not advance: the remembered stamp is exactly the one the rewrite reports.
-            if let Some(equal_stamp) = SegmentRange::observe(&frame, &file) {
+            if let Some(equal_stamp) = SegmentRange::observe(frame, &file) {
                 original.resident().remember_segment(equal_stamp);
             }
             let replaced = admitted_page(Some(&products), module, Some("profile"));
@@ -645,7 +682,9 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
             let segment = root.join("positioned.seg");
             let digest = Sha256::digest(b"page bytes");
             list_frame(&page, &segment, 0, 10, &digest)?;
-            assert!(listed_frame(&page).is_some());
+            let mut admissions = PlanAdmissions::default();
+            let current_activation = Arc::clone(admissions.staged(&root)?);
+            assert!(current_activation.frame(&page)?.is_some());
 
             let original = std::fs::metadata(&list).map_err(|error| error.to_string())?;
             let modified = original.modified().map_err(|error| error.to_string())?;
@@ -661,8 +700,13 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
             assert_eq!(current.len(), original.len());
             assert_eq!(current.modified().map_err(|error| error.to_string())?, modified);
 
-            assert!(listed_frame(&page).is_none());
-            assert!(listed_frame(&replacement).is_some());
+            // The first activation retains its inventory while an independent activation sees the new binding.
+            assert!(current_activation.frame(&page)?.is_some());
+            assert!(current_activation.frame(&replacement)?.is_none());
+            admissions.begin_activation();
+            let next_activation = admissions.staged(&root)?;
+            assert!(next_activation.frame(&page)?.is_none());
+            assert!(next_activation.frame(&replacement)?.is_some());
             let _ = std::fs::remove_dir_all(&root);
             Ok(())
         },

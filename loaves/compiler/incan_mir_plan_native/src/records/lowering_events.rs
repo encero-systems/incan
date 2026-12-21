@@ -10,9 +10,9 @@ use crate::records::plan_module::{
     WHOLE_ADMISSION, WHOLE_ADMISSION_SELECTOR, WholeModuleAdmission, whole_admission_fields,
 };
 use crate::wire::{
-    MAX_RECORD_BYTES, MappedAdmittedRow, Schema, Shape, ShapeBody, ShapeField, Wire, WireField, admit_root_view,
-    admit_row, boolean_value, borrowed_text, decode_graph_row, encode_graph_row, items, number, required, text,
-    tuple_items,
+    AdmittedRow, Dictionary, MAX_RECORD_BYTES, MappedAdmittedRow, Schema, Shape, ShapeBody, ShapeField, Wire,
+    WireField, admit_owned_row, admit_root_view, admit_row, boolean_value, borrowed_text, decode_graph_row,
+    encode_graph_row, items, number, required, text, tuple_items,
 };
 
 const EVENT: &[u8] = b"lowevt\x00";
@@ -346,11 +346,16 @@ pub fn encode_lowering_event(event: &LoweringEvent) -> Result<Vec<u8>, String> {
 
 /// Validate the complete event, including ordinal table, node positions and entry role.
 pub fn decode_lowering_event(encoded: &[u8]) -> Result<LoweringEvent, String> {
-    let owner = take_mapped_bytes(&mut encoded.to_vec())?;
-    let view = complete_view(&owner).ok_or("lowering event has no complete view")?;
-    let (mut event, product) = open_lowering_event(&view)?;
+    let (mut event, product) = take_lowering_event(encoded.to_vec())?;
     event.product = product.0.as_bytes().to_vec();
     Ok(event)
+}
+
+/// Transfer an owned event into an admitted view without copying its embedded product.
+pub fn take_lowering_event(mut encoded: Vec<u8>) -> Result<(LoweringEvent, MappedView), String> {
+    let owner = take_mapped_bytes(&mut encoded)?;
+    let view = complete_view(&owner).ok_or("lowering event has no complete view")?;
+    open_lowering_event(&view)
 }
 
 /// Read the metadata of an admitted event and lend its embedded product from the original page.
@@ -565,21 +570,32 @@ pub fn encode_native_interface(value: &NativeInterface) -> Result<Vec<u8>, Strin
 /// Read the complete plan from a current or bootstrap seed producer. The seed's keyed entry key is authenticated by
 /// its row description and remains in its separate entry event.
 pub fn decode_native_interface(encoded: &[u8]) -> Result<NativeInterface, String> {
-    let (row, dictionary) = admit_row(encoded, &READ_INTERFACE_SCHEMA, MAX_RECORD_BYTES)?;
+    let mut row = admit_native_interface(admit_row(encoded, &READ_INTERFACE_SCHEMA, MAX_RECORD_BYTES)?)?;
+    let Wire::Binary(plan) = row.read_field(b"plan__")? else {
+        return Err("native interface has no binary plan".into());
+    };
+    Ok(NativeInterface { plan })
+}
+
+/// Admit a report's validated native interface and observe whether it carries a plan without decoding that payload.
+pub fn native_interface_plan_is_empty(encoded: Vec<u8>) -> Result<bool, String> {
+    let report = admit_owned_row(encoded, &READ_INTERFACE_SCHEMA, MAX_RECORD_BYTES)?;
+    Ok(admit_native_interface(report)?.binary_field_extent(b"plan__")?.length == 0)
+}
+
+/// Check the shared interface envelope, including the bootstrap seed's required entry field.
+fn admit_native_interface((mut row, dictionary): (AdmittedRow, Dictionary)) -> Result<AdmittedRow, String> {
     if row.records() != 1 || dictionary.entries != 1 || dictionary.inline {
         return Err("native interface must contain one exact described row".into());
     }
-    let (selector, value) = row.read_root()?;
-    let Wire::Record(fields) = value else {
-        return Err("expected a native interface record".into());
-    };
-    let plan = match (selector.as_slice(), fields.as_slice()) {
-        (INTERFACE, [plan]) | (SEED_INTERFACE, [_, plan]) => plan,
+    match row.root_key().as_slice() {
+        INTERFACE => {}
+        SEED_INTERFACE => {
+            borrowed_text(&row.read_field(b"entry_")?)?;
+        }
         _ => return Err("unexpected native interface selector or fields".into()),
-    };
-    Ok(NativeInterface {
-        plan: binary(&plan.value, "native interface has no binary plan")?,
-    })
+    }
+    Ok(row)
 }
 
 /// A seed driver can still send its previous envelope to the Oven compiled from the new sources.
@@ -599,6 +615,12 @@ fn native_interface_reads_the_bootstrap_seed() -> Result<(), String> {
     assert_eq!(decode_native_interface(&seed)?.plan, plan);
     let current = encode_native_interface(&NativeInterface { plan: plan.clone() })?;
     assert_eq!(decode_native_interface(&current)?.plan, plan);
+    let empty = encode_native_interface(&NativeInterface { plan: Vec::new() })?;
+    let _ = crate::wire::take_materialized_binary_bytes();
+    assert!(!native_interface_plan_is_empty(seed)?);
+    assert!(!native_interface_plan_is_empty(current)?);
+    assert!(native_interface_plan_is_empty(empty)?);
+    assert_eq!(crate::wire::take_materialized_binary_bytes(), 0);
     Ok(())
 }
 

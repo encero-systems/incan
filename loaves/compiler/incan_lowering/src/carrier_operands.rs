@@ -132,26 +132,29 @@ pub fn boundary_plan_operand(
         builder.owned.push(output.local);
         return Ok(read_place(output, true, span));
     }
-    if source == PlanType::StaticText && *target == PlanType::String {
-        let output = native_format_text(builder, value, false, span)?;
+    if *target == PlanType::String {
+        let output = match source {
+            PlanType::StaticText => native_format_text(builder, value, false, span)?,
+            PlanType::StrRef => owned_slice_text(builder, value, span)?,
+            PlanType::StringRef => clone_text_reference(builder, value, span)?,
+            PlanType::FrozenStr => display_plan_operand(builder, value, span)?,
+            _ => return finish_boundary_operand(builder, value, &source, target, span),
+        };
         return Ok(read_place(output, true, span));
     }
-    if source == PlanType::StrRef && *target == PlanType::String {
-        let owned = owned_slice_text(builder, value, span);
-        return Ok(read_place(owned, true, span));
-    }
-    // Text an inferred-shared parameter lends reaching a destination that owns text is that destination's copy.
-    if source == PlanType::StringRef && *target == PlanType::String {
-        return Ok(read_place(clone_text_reference(builder, value, span)?, true, span));
-    }
-    // A `const` str reaching a destination that owns text, such as an `Err` payload or a list element, becomes owned
-    // text there, as at a `str` parameter.
-    if source == PlanType::FrozenStr && *target == PlanType::String {
-        let text = display_plan_operand(builder, value, span)?;
-        return Ok(read_place(text, true, span));
-    }
+    finish_boundary_operand(builder, value, &source, target, span)
+}
+
+/// Preserve loans or materialize owned snapshots after byte and text storage conversions have settled.
+fn finish_boundary_operand(
+    builder: &mut Builder,
+    value: Operand,
+    source: &PlanType,
+    target: &PlanType,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
     // A borrowed source model that reaches a destination owning one was admitted by the checker there, so it is cloned.
-    match (&source, target) {
+    match (source, target) {
         (PlanType::ScalarRef(types) | PlanType::ScalarMutRef(types), _)
             if (target.uses_open_parameter() || matches!(target, PlanType::Applied(..)))
                 && types.as_slice() == std::slice::from_ref(target)
@@ -171,7 +174,7 @@ pub fn boundary_plan_operand(
             };
         }
         (PlanType::Tuple(from), PlanType::Tuple(to)) => {
-            if source != *target {
+            if source != target {
                 return converted_tuple_operand(builder, value, from, to, span);
             }
         }
@@ -193,8 +196,8 @@ pub fn boundary_plan_operand(
         }
         _ => {}
     }
-    if converts_carrier(&source, target, &builder.intrinsics) {
-        return converted_carrier_operand(builder, value, &source, target, span);
+    if converts_carrier(source, target, &builder.intrinsics) {
+        return converted_carrier_operand(builder, value, source, target, span);
     }
     match target {
         PlanType::Closure(signature) => return owned_callable_value(builder, value, signature, span),
@@ -213,7 +216,7 @@ pub fn boundary_plan_operand(
         }
         _ => {}
     }
-    inject_boundary_value(builder, value, &source, target, span)
+    inject_boundary_value(builder, value, source, target, span)
 }
 
 /// Materialize the checked union or carrier injection after explicit representation conversions have settled.

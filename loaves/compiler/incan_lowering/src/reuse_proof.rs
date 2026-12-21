@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
-use incan_mir_plan_native::decode_plan_function_record;
+use incan_mir_plan_native::take_plan_function_record;
 use incan_semantics_core::CompilerNodeId;
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::semantic_digest::semantic_digest;
@@ -275,13 +275,14 @@ fn check_stored_product(
         .unwrap_or_default();
     report.stored_products.push((label.to_owned(), file_name));
     let file = owner.file.to_string();
-    let checked = decode_plan_function_record(&encoded).and_then(|record| {
+    let checked = take_plan_function_record(encoded).and_then(|(record, product)| {
         if record.inputs != key {
             return Err("stored inputs differ from the key".to_owned());
         }
-        let placed = positioned_product(&record.function, positions, &file, owner.line, &mut Vec::new())?;
+        let captured = product.0.as_bytes();
+        let placed = positioned_product(captured, positions, &file, owner.line, &mut Vec::new())?;
         let indexed = indexed_product(&placed, positions, &file, owner.line)?;
-        if indexed == record.function {
+        if indexed == captured {
             Ok(())
         } else {
             Err("placing and re-indexing changed the stored product".to_owned())

@@ -6,19 +6,23 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use incan_mir_plan_native::{
     EventPosition, EventReference, ExternalFunction, Function, FunctionSlot, LoweringEvent, LoweringRefusal,
     NominalKind, NominalReference, PlacedRecord, PlanFunctionRecord, PositionChange, ProductNominal,
     RestoreApplicability, RestoredSlot, SourceSpan, UnitNominals, WirePositions, borrowed_product_nominals,
-    decode_lowering_event, decode_plan_function_record, decode_product_parts, encode_borrowed_product,
-    encode_evaluated_lowering_refusal, encode_lowering_event, encode_lowering_refusal, encode_plan_function_record,
-    encode_product, open_plan_function_record, place_mapped_product_record, place_product_record, plan_function_digest,
-    resolve_nominals, unresolved_nominal,
+    decode_plan_function_record, decode_product_parts, encode_borrowed_product, encode_evaluated_lowering_refusal,
+    encode_lowering_event, encode_lowering_refusal, encode_plan_function_record, encode_product,
+    open_plan_function_record, place_mapped_product_record, place_product_record, plan_function_digest,
+    resolve_nominals, take_lowering_event, unresolved_nominal,
 };
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::semantic_digest::semantic_digest;
+use internal_models_bindings::MappedView;
 
 use crate::file_access;
 use crate::plan_indices::plan_index;
@@ -57,6 +61,8 @@ pub(crate) struct RetainedModuleScalar {
     /// Digest of the checked function product and its encoded generic requests.
     pub(crate) digest: String,
     pub(crate) product: RetainedProduct,
+    /// The record inside the page, which the product was read from.
+    pub(crate) record: MappedView,
 }
 
 /// Bind a native product to its checked body, consumed signatures, physical frame and diagnostic provenance.
@@ -96,14 +102,55 @@ pub fn record_scalar_inputs(
     ]
 }
 
-/// Read a complete native function whose full producer inputs and named declarations still match.
-///
-/// 1. Read the content-addressed private record.
-/// 2. Validate its input witness and payload digest, and resolve each declaration it names in the current unit.
-/// 3. Restore the complete native function at the current declaration and node positions, or return a cache miss.
-///
-/// The function returns with the generic instance requests its lowering made, still encoded. Ordinary planning
-/// supplies its runtime scope because it resolves returned demands before finishing the unit.
+/// The exact bytes admitted and restored for a keyed product. The report can consume this capture without rereading
+/// its shared source file. The placed value shares native storage with the restoration operation.
+pub(crate) struct KeyedCapture<'a> {
+    directory: &'a str,
+    inputs: &'a [String],
+    key: String,
+    encoded: Vec<u8>,
+    placed: PlacedRecord,
+}
+
+impl KeyedCapture<'_> {
+    /// Lend the record that the product was read from.
+    pub(crate) fn encoded(&self) -> &[u8] {
+        &self.encoded
+    }
+}
+
+/// Read, verify and restore a keyed function once, returning its exact capture or the first failed condition.
+pub(crate) fn restore_keyed_product<'a>(
+    directory: &'a str,
+    inputs: &'a [String],
+    unit: &UnitNominals,
+    linked: &BTreeSet<String>,
+    runtime_scope: Option<&BodyIrModule>,
+    span: Option<&SourceSpan>,
+    positions: &[(i64, i64)],
+) -> Result<(RetainedProduct, KeyedCapture<'a>), Cow<'static, str>> {
+    let key = scalar_key(inputs).map_err(|_| "its inputs have no product key")?;
+    let encoded =
+        std::fs::read(scalar_path_for_key(directory, &key)).map_err(|_| "no product is stored under its key")?;
+    let (placed, requests) = record_payload(&encoded, inputs, span, positions)?;
+    let resolved = resolve_nominals(placed.nominals(), unit).ok_or_else(|| {
+        unresolved_nominal(placed.nominals(), unit).unwrap_or("a declaration it names does not resolve")
+    })?;
+    let (function, runtime, frames) = restore_scalar_product(&placed, &resolved, linked, runtime_scope)?;
+    Ok((
+        (function, runtime, resolved, frames, requests),
+        KeyedCapture {
+            directory,
+            inputs,
+            key,
+            encoded,
+            placed,
+        },
+    ))
+}
+
+/// Restore a keyed test fixture without keeping publication evidence.
+#[cfg(test)]
 pub fn retained_scalar(
     directory: &str,
     inputs: &[String],
@@ -113,15 +160,9 @@ pub fn retained_scalar(
     span: Option<&SourceSpan>,
     positions: &[(i64, i64)],
 ) -> Option<RetainedProduct> {
-    // 1. Missing, corrupt and concurrently replaced entries all remain ordinary misses.
-    let path = scalar_path(directory, inputs).ok()?;
-    let encoded = std::fs::read(path).ok()?;
-    // 2. A changed or missing named declaration is a miss, never a stale position.
-    let (placed, requests) = record_payload(&encoded, inputs, span, positions)?;
-    let resolved = resolve_nominals(placed.nominals(), unit)?;
-    // 3. The record placed in step 2 restores directly; its placed bytes are never written or read.
-    let (function, runtime, frames) = restore_scalar_product(&placed, &resolved, linked, runtime_scope).ok()?;
-    Some((function, runtime, resolved, frames, requests))
+    restore_keyed_product(directory, inputs, unit, linked, runtime_scope, span, positions)
+        .ok()
+        .map(|(product, _)| product)
 }
 
 /// Restore the same keyed product directly from a selected module event. The authenticated page already owns its
@@ -148,44 +189,8 @@ pub(crate) fn retained_module_scalar(
         digest: payload.digest,
         coordinates_match: payload.coordinates_match,
         product: (function, runtime, resolved, frames, payload.requests),
+        record: payload.record,
     })
-}
-
-/// Say why [`retained_scalar`] restores no product for these inputs: none is stored under their key, or the stored one
-/// fails the step named. A diagnostic for the trace channel only; it repeats the lookup's reads.
-pub fn scalar_miss(
-    directory: &str,
-    inputs: &[String],
-    unit: &UnitNominals,
-    linked: &BTreeSet<String>,
-    runtime_scope: &BodyIrModule,
-    span: Option<&SourceSpan>,
-    positions: &[(i64, i64)],
-) -> String {
-    let Ok(path) = scalar_path(directory, inputs) else {
-        return "its inputs have no product key".into();
-    };
-    let Ok(encoded) = std::fs::read(path) else {
-        return "no product is stored under its key".into();
-    };
-    let Ok(record) = decode_plan_function_record(&encoded) else {
-        return "its stored product does not decode".into();
-    };
-    if record.inputs != inputs {
-        return input_difference(&record.inputs, inputs).into();
-    }
-    let Some((placed, _)) = record_payload(&encoded, inputs, span, positions) else {
-        return "its stored product fails its digest or does not place at the body's nodes".into();
-    };
-    let Some(resolved) = resolve_nominals(placed.nominals(), unit) else {
-        return unresolved_nominal(placed.nominals(), unit)
-            .unwrap_or("a declaration it names does not resolve")
-            .into();
-    };
-    if let Err(reason) = restore_scalar_product(&placed, &resolved, linked, Some(runtime_scope)) {
-        return reason;
-    }
-    "a generic instance it requests is gone".into()
 }
 
 /// Publish a loss-checked native function without changing compilation's verdict.
@@ -226,6 +231,7 @@ pub struct ProductEvent<'a> {
 }
 
 /// Publish one bounded product event for Bakery admission; records mode refuses incomplete transport.
+#[cfg(test)]
 pub fn report_scalar(directory: Option<&str>, event: &ProductEvent<'_>) -> Result<(), String> {
     let Some(directory) = directory else {
         return Ok(());
@@ -233,12 +239,34 @@ pub fn report_scalar(directory: Option<&str>, event: &ProductEvent<'_>) -> Resul
     let key = scalar_key(event.inputs)?;
     let encoded = std::fs::read(scalar_path_for_key(event.products, &key))
         .map_err(|error| format!("cannot read plan-function product {error}"))?;
+    if !valid_record(&encoded, event.inputs) {
+        return Err("plan-function product failed its lowering codec round trip".into());
+    }
     report_keyed_product(directory, event, key, encoded)
 }
 
 /// Validate and publish a freshly encoded product through the receipt's writable report.
 pub(crate) fn report_scalar_product(directory: &str, event: &ProductEvent<'_>, encoded: Vec<u8>) -> Result<(), String> {
+    if !valid_record(&encoded, event.inputs) {
+        return Err("plan-function product failed its lowering codec round trip".into());
+    }
     report_keyed_product(directory, event, scalar_key(event.inputs)?, encoded)
+}
+
+/// Publish the already authenticated capture after proving its native product restores at its own stored ordinals.
+pub(crate) fn report_retained_scalar(
+    directory: Option<&str>,
+    event: &ProductEvent<'_>,
+    capture: KeyedCapture<'_>,
+) -> Result<(), String> {
+    let Some(directory) = directory else { return Ok(()) };
+    if capture.directory != event.products
+        || capture.inputs != event.inputs
+        || !capture.placed.restores_at_own_ordinals()
+    {
+        return Err("plan-function product failed its lowering codec round trip".into());
+    }
+    report_keyed_product(directory, event, capture.key, capture.encoded)
 }
 
 /// Publish the one authenticated capture under its scalar key, preserving an earlier evaluation in this request.
@@ -248,22 +276,18 @@ fn report_keyed_product(
     key: String,
     encoded: Vec<u8>,
 ) -> Result<(), String> {
-    // Revalidate the exact bytes before they cross from private lowering transport into Bakery publication.
-    if !valid_record(&encoded, event.inputs) {
-        return Err("plan-function product failed its lowering codec round trip".into());
-    }
     let path = Path::new(directory).join(format!("{key}.event"));
     let mut reused = event.reused;
     // Oven empties this report for each compiler request. A runtime retry can read a product this request just
     // produced before its final native function existed. Keep that first production verdict while recording the
     // current nominal ordinals and positions. Other products still require exact equality.
     if event.reused && path.is_file() {
-        let prior = decode_lowering_event(&file_access::read_file(&path)?)?;
+        let (prior, prior_product) = take_lowering_event(file_access::read_file(&path)?)?;
         if prior.key == key
             && prior.module == event.module
             && prior.identity == event.identity
             && prior.function == event.function
-            && prior.product == encoded
+            && prior_product.0.as_bytes() == encoded
             && !prior.admitted
         {
             reused = prior.reused;
@@ -343,12 +367,12 @@ fn write_scalar_refusal(
     write_report(&Path::new(root).join(format!("{key}.refusal")), &encoded)
 }
 
-/// Write one report record, creating the report directory when it is missing.
-fn write_report(path: &Path, encoded: &[u8]) -> Result<(), String> {
+/// Publish an immutable report record. Existing readers may still hold a view of its previous inode.
+pub(crate) fn write_report(path: &Path, encoded: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         file_access::create_dir(parent)?;
     }
-    Ok(file_access::write_file(path, encoded)?)
+    publish_capture(path, encoded).map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
 /// Keep one resolved declaration position in an event or a module note.
@@ -460,25 +484,28 @@ fn record_payload(
     inputs: &[String],
     span: Option<&SourceSpan>,
     positions: &[(i64, i64)],
-) -> Option<(PlacedRecord, Vec<Vec<u8>>)> {
-    let record = decode_plan_function_record(encoded).ok()?;
+) -> Result<(PlacedRecord, Vec<Vec<u8>>), &'static str> {
+    let record = decode_plan_function_record(encoded).map_err(|_| "its stored product does not decode")?;
     if record.inputs != inputs {
-        return None;
+        return Err(input_difference(&record.inputs, inputs));
     }
-    if plan_function_digest(&record.function, &record.requests).ok()? != record.digest {
-        return None;
+    if plan_function_digest(&record.function, &record.requests).map_err(|_| "its stored product has no digest")?
+        != record.digest
+    {
+        return Err("its stored product fails its digest");
     }
     let placed = if inputs.first().map(String::as_str) == Some(RECORD_FUNCTION)
         && let Some(current) = span
     {
         // Node ordinals take this body's positions; a body without those nodes is a miss.
         resident_placed(&record.function, positions, &current.file.to_string(), current.line)
-            .ok()?
+            .map_err(|_| "its stored product does not place at the body's nodes")?
             .0
     } else {
-        place_product_record(&record.function, &WirePositions::preserve()).ok()?
+        place_product_record(&record.function, &WirePositions::preserve())
+            .map_err(|_| "its stored product does not place at the body's nodes")?
     };
-    Some((placed, record.requests))
+    Ok((placed, record.requests))
 }
 
 /// Move a records product's spans into its owner's node coordinate space after proving the move loses nothing.
@@ -517,7 +544,7 @@ fn indexed_record<'a>(
 
 /// Require a record to decode completely, binding each named declaration to its own ordinal.
 fn valid_record(encoded: &[u8], inputs: &[String]) -> bool {
-    record_payload(encoded, inputs, None, &[]).is_some_and(|(placed, _)| placed.restores_at_own_ordinals())
+    record_payload(encoded, inputs, None, &[]).is_ok_and(|(placed, _)| placed.restores_at_own_ordinals())
 }
 
 /// A finalized product and the prior reference slots selected by its encoded declaration order.
@@ -546,24 +573,26 @@ pub fn finalized_plan_product<T: std::ops::Deref<Target = Function>>(
     reused: bool,
     references: Vec<NominalReference>,
     positions: &[(i64, i64)],
-    reported: &[u8],
+    reported: &MappedView,
     resolve_frames: impl FnOnce(&[String]) -> Result<Vec<T>, String>,
 ) -> Result<FinalizedPlanProduct, String> {
     // 1. The checked exchange carries the original capture in its report. The shared cache also has its own file.
     if let Some(directory) = cache {
         let path = Path::new(directory).join(format!("{key}.incnfunction"));
-        if std::fs::read(&path).map_err(|error| format!("cannot read plan-function product {error}"))? != reported {
+        if std::fs::read(&path).map_err(|error| format!("cannot read plan-function product {error}"))?
+            != reported.0.as_bytes()
+        {
             return Err(format!(
                 "plan-function {} event disagrees with its retained capture",
                 function.name
             ));
         }
     }
-    let record = decode_plan_function_record(reported)?;
+    let (record, captured) = open_plan_function_record(reported)?;
     if scalar_key(&record.inputs)? != key {
         return Err("plan-function event key disagrees with its capture".into());
     }
-    if record.digest != plan_function_digest(&record.function, &record.requests)? {
+    if record.digest != plan_function_digest(captured.0.as_bytes(), &record.requests)? {
         return Err("plan-function product digest disagrees with its capture".into());
     }
     let mapping = WirePositions::new(PositionChange::PlaceAt(
@@ -573,7 +602,7 @@ pub fn finalized_plan_product<T: std::ops::Deref<Target = Function>>(
         function.span.file.to_string(),
         function.span.line,
     ));
-    let placed = place_product_record(&record.function, &mapping)?;
+    let placed = place_mapped_product_record(&captured, &mapping)?;
     let mut finalized = FinalizedPlanProduct {
         replacement: None,
         reference_order: None,
@@ -618,7 +647,7 @@ pub fn finalized_plan_product<T: std::ops::Deref<Target = Function>>(
         &record.requests,
     )?;
     finish_producer(retried, "produced");
-    if last == reported {
+    if last == reported.0.as_bytes() {
         return Ok(finalized);
     }
     // 3. A reused product was already final when retained, so any difference is a lowering defect, never a refresh.
@@ -706,7 +735,7 @@ pub(crate) fn admitted_payload(
         event: payload.event,
         coordinates_match: payload.coordinates_match,
         digest: payload.digest,
-        wire_bytes: payload.wire_bytes,
+        wire_bytes: payload.record.0.as_bytes().len(),
     })
 }
 
@@ -717,7 +746,7 @@ struct PlacedModulePayload {
     coordinates_match: bool,
     digest: String,
     requests: Vec<Vec<u8>>,
-    wire_bytes: usize,
+    record: MappedView,
 }
 
 /// Admit the selected event and bind its relative positions once, after the route verifies the complete input key.
@@ -748,7 +777,7 @@ fn place_selected_payload(
         coordinates_match,
         digest: record.digest,
         requests: record.requests,
-        wire_bytes: product.0.as_bytes().len(),
+        record: product,
     })
 }
 
@@ -804,7 +833,7 @@ pub fn admitted_function(
 }
 
 /// Admit deferred call demands only during ordinary planning, where the current sealed scope will resolve them.
-fn restore_scalar_product(
+pub(crate) fn restore_scalar_product(
     placed: &PlacedRecord,
     resolved: &[NominalReference],
     linked: &BTreeSet<String>,
@@ -835,18 +864,66 @@ fn scalar_key(inputs: &[String]) -> Result<String, String> {
 
 /// Use the existing digest owner; these fingerprints never define a second declaration identity.
 fn fingerprint(inputs: &[String]) -> Result<String, String> {
-    semantic_digest(&inputs.to_vec()).map_err(|error| error.to_string())
+    semantic_digest(&inputs).map_err(|error| error.to_string())
 }
 
-/// Publish one complete shared-cache record with a process-local temporary name under the producer's locked build.
+/// Publish one complete shared-cache record by atomically replacing its destination.
 pub(crate) fn publish_record(directory: &str, inputs: &[String], encoded: &[u8]) -> Result<(), String> {
     let path = scalar_path(directory, inputs)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| format!("cannot create scalar cache directory {error}"))?;
     }
-    let temporary = PathBuf::from(format!("{}.{}.pending", path.display(), std::process::id()));
-    std::fs::write(&temporary, encoded).map_err(|error| format!("cannot write scalar cache {error}"))?;
-    std::fs::rename(&temporary, &path).map_err(|error| format!("cannot replace scalar cache {error}"))
+    publish_capture(&path, encoded).map_err(|error| format!("cannot replace scalar cache {}: {error}", path.display()))
+}
+
+/// Write a complete immutable capture by replacing its destination only after the write closes.
+pub(crate) fn publish_capture(path: &Path, encoded: &[u8]) -> std::io::Result<()> {
+    let (mut output, pending) = PendingRecord::create(path)?;
+    output.write_all(encoded)?;
+    drop(output);
+    pending.publish(path)
+}
+
+/// Own a temporary record until its complete bytes are visible at the published path.
+struct PendingRecord(Option<PathBuf>);
+
+impl PendingRecord {
+    /// Reserve a distinct same-directory sibling even when two publishers share a process and destination.
+    fn create(path: &Path) -> std::io::Result<(File, Self)> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let mut temporary = path.as_os_str().to_os_string();
+            temporary.push(format!(
+                ".{}.{}.pending",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let temporary = PathBuf::from(temporary);
+            match OpenOptions::new().create_new(true).write(true).open(&temporary) {
+                Ok(file) => return Ok((file, Self(Some(temporary)))),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Disarm cleanup only after rename succeeds.
+    fn publish(mut self, destination: &Path) -> std::io::Result<()> {
+        if let Some(temporary) = self.0.as_ref() {
+            std::fs::rename(temporary, destination)?;
+            self.0 = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PendingRecord {
+    /// Remove an unpublished file left by a failed write or rename.
+    fn drop(&mut self) {
+        if let Some(temporary) = self.0.take() {
+            let _ = std::fs::remove_file(temporary);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -877,8 +954,9 @@ mod tests {
         directory.to_string_lossy().into_owned()
     }
 
+    /// Preserve the reference input order and the prior owned digest preimage.
     #[test]
-    fn scalar_inputs_spell_the_reference_key() {
+    fn scalar_inputs_spell_the_reference_key() -> Result<(), Box<dyn std::error::Error>> {
         let inputs = scalar_inputs(
             "sha256:ab",
             "main",
@@ -899,6 +977,23 @@ mod tests {
                 "witness"
             ]
         );
+        assert_eq!(super::fingerprint(&inputs)?, super::semantic_digest(&inputs.to_vec())?);
+        Ok(())
+    }
+
+    /// A failed atomic replace removes the writer's pending file.
+    #[test]
+    fn failed_scalar_publication_releases_its_pending_file() -> Result<(), String> {
+        let directory = product_directory("pending-replace");
+        let inputs = ["fixture".to_owned()];
+        let path = scalar_path(&directory, &inputs)?;
+        crate::file_access::create_dir(&path)?;
+        let failed = super::publish_record(&directory, &inputs, b"product").is_err();
+        let paths = crate::file_access::read_dir(&directory)?;
+        crate::file_access::remove_dir(&directory)?;
+        assert!(failed, "a file replaced a directory");
+        assert_eq!(paths, [path]);
+        Ok(())
     }
 
     #[test]
