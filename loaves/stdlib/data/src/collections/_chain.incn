@@ -7,17 +7,18 @@ from loaf.collections._values import _SnapshotIterator
 
 
 @derive(Clone)
-pub model ChainMap[K with (Clone, Eq), V with Clone]:
+pub model ChainMap[K with (Clone, Eq, Hash), V with Clone]:
     """
     Layered lookup across ordered mapping layers.
 
     Earlier layers override later layers. Writes go to the first mapping layer. Model and class values participate by
     passing their compiler-generated `__field_items__()` snapshot as a read-only field layer.
 
-    Adding or removing the highest-precedence layer takes amortized O(1) time, and a write changes that layer in place.
-    A lookup asks each layer in precedence order until one holds the key. `keys()`, `items()`, iteration and `len()`
-    walk every entry once and compare its key only with the keys that higher layers showed, so a shadowed value is
-    never copied.
+    Keys need equality and hashing, as `dict` keys do. Adding or removing the highest-precedence layer takes amortized
+    O(1) time, and a write changes that layer in place. A lookup asks each layer in precedence order until one holds the
+    key, one expected O(1) hashed lookup per layer. `keys()`, `items()`, iteration and `len()` walk every entry once
+    and look its key up among the keys higher layers showed, in expected O(1) time, so they take expected O(N) time for
+    N entries; a shadowed key or value is never copied.
     """
 
     # Layers from lowest to highest precedence: the last layer is the first one a lookup or a write reaches.
@@ -206,53 +207,23 @@ pub model ChainMap[K with (Clone, Eq), V with Clone]:
         return _chain_items(self.layers)
 
 
-def _chain_keys[K with (Clone, Eq), V with Clone](layers: Borrowed[list[OrderedDict[K, V]]]) -> list[K]:
-    """
-    Return the visible keys in one walk from the highest-precedence layer, copying each key once and no value.
-
-    Keys within one layer are distinct, so each key is compared only with the keys that higher layers showed.
-    """
+def _chain_keys[K with (Clone, Eq, Hash), V with Clone](layers: Borrowed[list[OrderedDict[K, V]]]) -> list[K]:
+    """Return the visible keys in one walk from the highest-precedence layer, copying each visible key and no value."""
+    mut shown: set[K] = set()
     mut out: list[K] = []
     for layer_index in range(len(layers) - 1, -1, -1):
         layer: Borrowed[OrderedDict[K, V]] = list_get(layers, layer_index)
-        shown_above = len(out)
-        # `len()` does not yet accept a borrowed model, so the length hook is called directly.
-        for entry_index in range(layer.__len__()):
-            key = layer.key_at(entry_index)
-            if not _is_shadowed(out, shown_above, key):
-                out.append(key)
+        layer._show_keys(shown, out)
     return out
 
 
-def _chain_items[K with (Clone, Eq), V with Clone](layers: Borrowed[list[OrderedDict[K, V]]]) -> list[Tuple[K, V]]:
-    """
-    Return the visible pairs in one walk from the highest-precedence layer; a shadowed value is never copied.
-
-    Keys within one layer are distinct, so each key is compared only with the keys of the pairs higher layers showed.
-    """
+def _chain_items[K with (Clone, Eq, Hash), V with Clone](
+    layers: Borrowed[list[OrderedDict[K, V]]],
+) -> list[Tuple[K, V]]:
+    """Return the visible pairs in one walk from the highest-precedence layer; a shadowed pair is never copied."""
+    mut shown: set[K] = set()
     mut out: list[Tuple[K, V]] = []
     for layer_index in range(len(layers) - 1, -1, -1):
         layer: Borrowed[OrderedDict[K, V]] = list_get(layers, layer_index)
-        shown_above = len(out)
-        # `len()` does not yet accept a borrowed model, so the length hook is called directly.
-        for entry_index in range(layer.__len__()):
-            key = layer.key_at(entry_index)
-            if not _is_shadowed_pair(out, shown_above, key):
-                out.append((key, layer.value_at(entry_index)))
+        layer._show_items(shown, out)
     return out
-
-
-def _is_shadowed[K with (Clone, Eq)](visible: list[K], shown_above: int, key: K) -> bool:
-    """Return whether one of the first `shown_above` visible keys equals `key`, stopping at the first that does."""
-    for index in range(shown_above):
-        if visible[index] == key:
-            return true
-    return false
-
-
-def _is_shadowed_pair[K with (Clone, Eq), V with Clone](pairs: list[Tuple[K, V]], shown_above: int, key: K) -> bool:
-    """Return whether the key of one of the first `shown_above` pairs equals `key`, stopping at the first that does."""
-    for index in range(shown_above):
-        if pairs[index][0] == key:
-            return true
-    return false

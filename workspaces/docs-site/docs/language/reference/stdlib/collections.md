@@ -161,16 +161,16 @@ Common decoding error kinds:
 
 ## Counter
 
-`Counter[T]` stores counts by element. Missing elements read as zero. Elements need only equality, so each lookup or update searches the `d` distinct elements once, in O(d) comparisons.
+`Counter[T]` stores counts by element. Missing elements read as zero. Elements need equality and hashing (`T with (Eq, Hash)`), as `dict` keys do, so each lookup or update hashes the element once, in expected O(1) time. A count that reaches zero removes its element, moving each later element one place, in O(d) time for `d` distinct elements.
 
 | API | Returns | Description |
 | --- | --- | --- |
 | `Counter[T]()` | `Counter[T]` | Construct an empty counter. |
-| `Counter.from_iter(items: list[T])` | `Counter[T]` | Count values from an iterable collection, with one search per value. |
-| `counter.get(value)` | `int` | Count for one value, or zero when absent, with one search. |
-| `counter.set(value, count: int)` | `None` | Set the count for one value with one search. |
-| `counter.update(values: list[T])` | `None` | Add one count for each value, with one search per value. |
-| `counter.subtract(values: list[T])` | `None` | Subtract one count for each value, with one search per value. |
+| `Counter.from_iter(items: list[T])` | `Counter[T]` | Count values from an iterable collection, with one lookup per value. |
+| `counter.get(value)` | `int` | Count for one value, or zero when absent, with one lookup. |
+| `counter.set(value, count: int)` | `None` | Set the count for one value with one lookup. |
+| `counter.update(values: list[T])` | `None` | Add one count for each value, with one lookup per value. |
+| `counter.subtract(values: list[T])` | `None` | Subtract one count for each value, with one lookup per value. |
 | `counter.total()` | `int` | Sum of counts, in O(d) time. |
 | `counter.most_common(n: int = -1)` | `list[tuple[T, int]]` | Returns up to `n` elements in descending count order, or all elements when `n` is negative. Ties follow first-seen order. All elements take one sort, O(d log d) time; a smaller `n` takes O(d log n) time, and `n = 0` returns at once. |
 | `counter.elements()` | `list[T]` | Expand positive counts back into repeated elements, in time proportional to the total count. |
@@ -191,7 +191,7 @@ Common decoding error kinds:
 | `default_dict.values()` | `list[V]` | Current values. |
 | `default_dict.items()` | `list[tuple[K, V]]` | Current key/value pairs. |
 
-Keys need only equality, so `default_dict[key]`, `get()`, `set()` and `key in default_dict` each search the stored keys once, with O(n) comparisons for n keys. `keys()`, `values()` and `items()` copy in O(n) time.
+Keys need equality and hashing (`K with (Eq, Hash)`), as `dict` keys do, so `default_dict[key]`, `get()`, `set()` and `key in default_dict` each hash the key once, in expected O(1) time. `keys()`, `values()` and `items()` copy in O(n) time for n keys.
 
 ## Ordered Collections
 
@@ -214,7 +214,7 @@ Keys need only equality, so `default_dict[key]`, `get()`, `set()` and `key in de
 | `ordered_set.contains(value)` | `bool` | Membership check. |
 | `ordered_set.to_list()` | `list[T]` | Values in insertion order. |
 
-Keys and values need only equality, so `set()`, `get()`, `remove()`, `add()`, `contains()` and membership each search the stored entries once, with O(n) comparisons for n entries, and `remove()` also moves the later entries. `OrderedDict.from_items(items)` and `OrderedSet.from_iter(items)` search once per item. `keys()`, `values()`, `items()` and `to_list()` copy in O(n) time.
+`OrderedDict` keys and `OrderedSet` values need equality and hashing (`with (Eq, Hash)`), as `dict` keys and `set` values do. Each keeps a hashed index beside its entries, so `set()`, `get()`, `add()`, `contains()` and membership each hash the key once, in expected O(1) time. `remove()` finds the key the same way, then moves each later entry one place, in O(n) time for n entries; `ordered_dict.remove(key)` moves the removed value out without copying it. `OrderedDict.from_items(items)` and `OrderedSet.from_iter(items)` hash once per item. `keys()`, `values()`, `items()` and `to_list()` copy in O(n) time.
 
 ## Sorted Collections
 
@@ -255,7 +255,7 @@ Both types find positions by binary search, so membership, `index_of()` and `sor
 | `chain.push_field_layer(layer)` | `None` | Add a highest-precedence read-only field snapshot. |
 | `chain.pop_layer()` | `OrderedDict[K, V]` | Remove the highest-precedence mapping layer in O(1) time. |
 
-Keys need only equality. `keys()`, `items()`, iteration and `len()` compare each entry's key only with the keys that higher layers showed and stop at the first equal key, so with m entries across all layers and v visible keys they make at most O(m v) equality checks.
+Keys need equality and hashing (`K with (Eq, Hash)`), as `dict` keys do. `chain[key]` and `chain.contains(key)` make one expected O(1) lookup per layer they ask. `keys()`, `items()`, iteration and `len()` look each entry's key up among the keys higher layers showed, so with m entries across all layers they take expected O(m) time, and they copy no shadowed key or value.
 
 Model and class field overlays use compiler-generated `__field_value__(name: str) -> Option[T]` and `__field_items__() -> list[tuple[str, T]]` views, where `T` is either the common field type or a union of the exposed field types. `ChainMap` accepts `__field_items__()` snapshots through `from_field_layers()` and `push_field_layer()`; these layers are read-only snapshots and preserve the field ordering reported by `__fields__()`.
 
