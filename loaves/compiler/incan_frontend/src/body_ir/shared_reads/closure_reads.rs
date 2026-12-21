@@ -11,8 +11,8 @@ use super::carrier_reads;
 use super::read_rules;
 use super::{
     Candidate, FieldTypes, IncanType, ReadContext, Signatures, argument_type, bir, call_input, call_parameter,
-    derived_temporaries_are_read_only, lend_temporaries, observing_temporaries, scalar_projection, uses, walk,
-    walk_mut, walk_neighbors,
+    derived_temporaries_are_read_only, lend_temporaries, observed_argument, observing_temporaries, read_only_callee,
+    scalar_projection, uses, walk, walk_mut, walk_neighbors,
 };
 
 /// Every body's closures that never leave their frame ([`frame_closures`]), found once per settlement.
@@ -391,8 +391,13 @@ fn frame_dependencies(statements: &[bir::Statement], context: &ReadContext<'_>, 
 
 /// Whether every read of `owner` in its frame leaves it in place, and nothing writes it once `closure` is built. The
 /// closure can then borrow the value for as long as it lives, which its own scope bounds, so a write that comes earlier
-/// in the same loop runs after it ended.
-fn frame_only_reads(statements: &[bir::Statement], owner: &ReadContext<'_>, closure: bir::LocalId) -> bool {
+/// in the same loop runs after it ended. A temporary in `lent` borrows the owner, whatever its provisional read says.
+fn frame_only_reads(
+    statements: &[bir::Statement],
+    owner: &ReadContext<'_>,
+    closure: bir::LocalId,
+    lent: &HashSet<bir::LocalId>,
+) -> bool {
     if !derived_temporaries_are_read_only(statements, owner) {
         return false;
     }
@@ -410,7 +415,7 @@ fn frame_only_reads(statements: &[bir::Statement], owner: &ReadContext<'_>, clos
         accepted &= if writes {
             !built
         } else {
-            shared_statement(statement, next, owner) && keeps_owner(&statement.kind, owner)
+            shared_statement(statement, next, owner) && keeps_owner(&statement.kind, owner, lent)
         };
     });
     accepted
@@ -422,10 +427,15 @@ fn transfers(operand: &bir::Operand, owner: &ReadContext<'_>) -> bool {
 }
 
 /// Whether a statement leaves the owner where it is, counting a call that only borrows its last read. A call that lends
-/// the argument keeps the owner, whatever its provisional read says; every other last read takes it.
-fn keeps_owner(kind: &bir::StatementKind, owner: &ReadContext<'_>) -> bool {
+/// or observes the argument keeps the owner, and so does a temporary in `lent`, whatever the provisional read says;
+/// every other last read takes it.
+fn keeps_owner(kind: &bir::StatementKind, owner: &ReadContext<'_>, lent: &HashSet<bir::LocalId>) -> bool {
     let mut kept = true;
     match kind {
+        bir::StatementKind::Assign {
+            place,
+            rvalue: bir::Rvalue::Use(_),
+        } if place.projection.is_empty() && place.local_id().is_some_and(|local| lent.contains(&local)) => {}
         bir::StatementKind::Call { callee, args, .. } => {
             for (index, argument) in args.iter().enumerate() {
                 let operand = match argument {
@@ -433,6 +443,8 @@ fn keeps_owner(kind: &bir::StatementKind, owner: &ReadContext<'_>) -> bool {
                     bir::ArgumentElement::Spread(spread) => &spread.source,
                 };
                 kept &= !transfers(operand, owner)
+                    || read_only_callee(callee)
+                    || observed_argument(callee, index)
                     || call_parameter(callee, index, owner.signatures, owner.candidates)
                         .is_some_and(|parameter| parameter.takes_loan(owner.candidates));
             }
@@ -456,123 +468,137 @@ pub(super) fn retain(
     candidates: &HashSet<Candidate>,
     closures: &HashSet<bir::LocalId>,
 ) {
-    // ---- Prove capture loans against final callable signatures ----
-    let mut loans = HashSet::new();
-    let mut readers = HashSet::new();
-    let mut observed = HashSet::new();
-    walk_neighbors(&body.block.stmts, &mut |statement, next| {
-        let bir::StatementKind::Assign {
-            place,
-            rvalue:
-                bir::Rvalue::Closure {
-                    params,
-                    captured_operands,
-                    body: closure,
-                    ..
-                },
-        } = &statement.kind
-        else {
-            return;
-        };
-        if captured_operands.len() != closure.capture_locals.len() {
-            return;
-        }
-        let context = |local| ReadContext {
-            locals: &body.locals,
-            signatures,
-            field_types,
-            candidates,
-            closures,
-            local,
-            cursor: false,
-            derived: false,
-        };
-        let Some(destination) = place.local_id() else { return };
-        let kept = closures.contains(&destination);
-        let immediate = immediate_callback(place, next, &context(destination));
-        if immediate && let Some(input) = lent_payload(params, closure, next, &context(destination)) {
-            readers.insert(destination);
-            observed.extend(observing_temporaries(
-                &closure.stmts,
-                &body.locals,
-                input,
+    ClosureLoans::proved(body, signatures, field_types, candidates, closures).publish(body);
+}
+
+/// The loans that the closures of one body were proved to take, before any of them changes the body.
+#[derive(Default)]
+struct ClosureLoans {
+    /// Each lent capture, by the temporary that creates its closure and its position there.
+    captures: HashSet<(bir::LocalId, usize)>,
+    /// The callbacks that borrow the payload they are called with, each by the temporary that creates it.
+    readers: HashSet<bir::LocalId>,
+    /// The temporaries, of the body or of one of its closures, that borrow what they read.
+    observed: HashSet<bir::LocalId>,
+}
+
+impl ClosureLoans {
+    /// Prove each closure's loans against the final callable signatures.
+    fn proved(
+        body: &bir::Body,
+        signatures: &Signatures,
+        field_types: &FieldTypes,
+        candidates: &HashSet<Candidate>,
+        closures: &HashSet<bir::LocalId>,
+    ) -> Self {
+        let mut loans = Self::default();
+        walk_neighbors(&body.block.stmts, &mut |statement, next| {
+            let bir::StatementKind::Assign {
+                place,
+                rvalue:
+                    bir::Rvalue::Closure {
+                        params,
+                        captured_operands,
+                        body: closure,
+                        ..
+                    },
+            } = &statement.kind
+            else {
+                return;
+            };
+            if captured_operands.len() != closure.capture_locals.len() {
+                return;
+            }
+            let context = |local| ReadContext {
+                locals: &body.locals,
                 signatures,
                 field_types,
                 candidates,
-            ));
-        }
-        for (index, (operand, local)) in captured_operands.iter().zip(&closure.capture_locals).enumerate() {
-            let context = context(*local);
-            if !capture_is_read_only(closure, *local, &context) {
-                continue;
+                closures,
+                local,
+                cursor: false,
+                derived: false,
+            };
+            let readers_of =
+                |local| observing_temporaries(&closure.stmts, &body.locals, local, signatures, field_types, candidates);
+            let Some(destination) = place.local_id() else { return };
+            let kept = closures.contains(&destination);
+            let immediate = immediate_callback(place, next, &context(destination));
+            if immediate && let Some(input) = lent_payload(params, closure, next, &context(destination)) {
+                loans.readers.insert(destination);
+                loans.observed.extend(readers_of(input));
             }
-            observed.extend(observing_temporaries(
-                &closure.stmts,
-                &body.locals,
-                *local,
-                signatures,
-                field_types,
-                candidates,
-            ));
-            let bir::Operand::Place(read) = operand else { continue };
-            if !matches!(read.fact, bir::OwnershipFact::Clone | bir::OwnershipFact::Move) {
-                continue;
+            for (index, (operand, local)) in captured_operands.iter().zip(&closure.capture_locals).enumerate() {
+                let context = context(*local);
+                if !capture_is_read_only(closure, *local, &context) {
+                    continue;
+                }
+                loans.observed.extend(readers_of(*local));
+                let bir::Operand::Place(read) = operand else { continue };
+                if !matches!(read.fact, bir::OwnershipFact::Clone | bir::OwnershipFact::Move) {
+                    continue;
+                }
+                if immediate && independent_capture(operand, place, next, &context) {
+                    loans.captures.insert((destination, index));
+                } else if kept && let Some(readers) = captures_in_place(read, body, destination, &context) {
+                    loans.captures.insert((destination, index));
+                    loans.observed.extend(readers);
+                }
             }
-            if immediate && independent_capture(operand, place, next, &context)
-                || kept && captures_in_place(read, body, destination, &context)
-            {
-                loans.insert((destination, index));
-            }
-        }
-    });
-    if loans.is_empty() && readers.is_empty() && observed.is_empty() {
-        return;
+        });
+        loans
     }
 
-    // ---- Publish only the individually proved capture facts ----
-    let statements = &mut Arc::make_mut(&mut body.block).stmts;
-    walk_mut(statements, &mut |statement| {
-        if let bir::StatementKind::Assign {
-            place,
-            rvalue:
-                bir::Rvalue::Closure {
-                    params,
-                    captured_operands,
-                    body: closure,
-                    ..
-                },
-        } = &mut statement.kind
-            && let Some(destination) = place.local_id()
-        {
-            if readers.contains(&destination)
+    /// Publish only the individually proved facts.
+    fn publish(self, body: &mut bir::Body) {
+        if self.captures.is_empty() && self.readers.is_empty() && self.observed.is_empty() {
+            return;
+        }
+        let statements = &mut Arc::make_mut(&mut body.block).stmts;
+        walk_mut(statements, &mut |statement| {
+            if let bir::StatementKind::Assign {
+                place,
+                rvalue:
+                    bir::Rvalue::Closure {
+                        params,
+                        captured_operands,
+                        body: closure,
+                        ..
+                    },
+            } = &mut statement.kind
+                && let Some(destination) = place.local_id()
+            {
+                if self.readers.contains(&destination)
+                    && let [input] = params.as_mut_slice()
+                {
+                    input.input_access = incan_semantics_core::IncanInputAccess::InferredShared;
+                }
+                // An environment holding a loan never promises an auto trait, so the checked storage has nothing to
+                // add.
+                if self.captures.iter().any(|(lent, _)| *lent == destination) {
+                    closure.native_storage = None;
+                }
+                for (index, operand) in captured_operands.iter_mut().enumerate() {
+                    if self.captures.contains(&(destination, index))
+                        && let bir::Operand::Place(read) = operand
+                    {
+                        read.fact = bir::OwnershipFact::Borrow;
+                        read.last_use = false;
+                    }
+                }
+            }
+        });
+        if !self.observed.is_empty() {
+            lend_temporaries(statements, &mut body.locals, &self.observed);
+        }
+        // The callable value names its evaluator's input, so both publish the loan.
+        for closure in self.readers {
+            if let Some(local) = body.locals.get_mut(closure.index())
+                && let IncanType::Function { params, .. } = &mut local.ty
                 && let [input] = params.as_mut_slice()
             {
                 input.input_access = incan_semantics_core::IncanInputAccess::InferredShared;
             }
-            // An environment holding a loan never promises an auto trait, so the checked storage has nothing to add.
-            if loans.iter().any(|(lent, _)| *lent == destination) {
-                closure.native_storage = None;
-            }
-            for (index, operand) in captured_operands.iter_mut().enumerate() {
-                if loans.contains(&(destination, index))
-                    && let bir::Operand::Place(read) = operand
-                {
-                    read.fact = bir::OwnershipFact::Borrow;
-                    read.last_use = false;
-                }
-            }
-        }
-    });
-    if !observed.is_empty() {
-        lend_temporaries(statements, &mut body.locals, &observed);
-    }
-    // The callable value names its evaluator's input, so both publish the loan.
-    for closure in readers {
-        if let Some(local) = body.locals.get_mut(closure.index())
-            && let IncanType::Function { params, .. } = &mut local.ty
-            && let [input] = params.as_mut_slice()
-        {
-            input.input_access = incan_semantics_core::IncanInputAccess::InferredShared;
         }
     }
 }
@@ -598,31 +624,41 @@ fn lent_payload(
 }
 
 /// Whether a closure that never leaves its frame can borrow this capture: its owner is lent to the frame, which then
-/// only reads it, or the frame owns it, keeps it past the closure and only reads it.
+/// only reads it, or the frame owns it, keeps it past the closure and only reads it. Returns the frame's temporaries
+/// that then borrow the owner too.
 fn captures_in_place(
     read: &bir::PlaceOperand,
     body: &bir::Body,
     closure: bir::LocalId,
     context: &ReadContext<'_>,
-) -> bool {
-    let Some(owner) = read.place.local_id() else {
-        return false;
-    };
+) -> Option<HashSet<bir::LocalId>> {
+    let owner = read.place.local_id()?;
     let lent = body.locals.get(owner.index()).is_some_and(|local| {
         local.inferred_loan || matches!(local.origin, bir::LocalOrigin::Receiver { mutable: false })
     }) || body
         .params
         .iter()
         .any(|parameter| parameter.local == owner && parameter.input_access.is_shared());
-    lent || read.fact == bir::OwnershipFact::Clone
-        && frame_only_reads(
-            &body.block.stmts,
-            &ReadContext {
-                local: owner,
-                ..*context
-            },
-            closure,
-        )
+    if lent {
+        return Some(HashSet::new());
+    }
+    if read.fact != bir::OwnershipFact::Clone {
+        return None;
+    }
+    let statements = &body.block.stmts;
+    let readers = observing_temporaries(
+        statements,
+        context.locals,
+        owner,
+        context.signatures,
+        context.field_types,
+        context.candidates,
+    );
+    let owner = ReadContext {
+        local: owner,
+        ..*context
+    };
+    frame_only_reads(statements, &owner, closure, &readers).then_some(readers)
 }
 
 /// Keep a named function's declared by-value callable shape by lowering its forwarding closure as an adapter when

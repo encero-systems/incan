@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use super::call_proofs::{Checks, Conjunction, Proof};
 use super::carrier_reads;
-use super::place_reads::independent_value;
+use super::place_reads::{independent_value, stored_part};
 use super::read_rules::statement_proof;
 use super::{
     Candidate, FieldTypes, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures, bir, borrowed_temporary,
@@ -67,11 +67,11 @@ pub(super) fn derived_temporaries_proof(
     })
 }
 
-/// Publish the reference carrier for compiler temporaries that observe a lent source: its whole text, or a text field
-/// of the lent value. The source remains the owner named by its type, and nothing writes or transfers it while it is
-/// lent. A temporary initialized by a checked borrow of the whole text is already a loan; every other one becomes a
-/// loan only when its complete use is read-only. The remaining temporaries keep their owned value, which lowering
-/// copies from the lent text at that initialization.
+/// Publish the reference carrier for compiler temporaries that observe a lent source: its whole text, or a text the
+/// lent value stores in a field or an element. The source remains the owner named by its type, and nothing writes or
+/// transfers it while it is lent. A temporary initialized by a checked borrow of the whole text is already a loan;
+/// every other one becomes a loan only when its complete use is read-only. The remaining temporaries keep their owned
+/// value, which lowering copies from the lent text at that initialization.
 pub(super) fn retain_shared_temporaries(
     body: &mut bir::Body,
     source: bir::LocalId,
@@ -102,6 +102,18 @@ pub(super) fn observing_temporaries(
     field_types: &FieldTypes,
     candidates: &HashSet<Candidate>,
 ) -> HashSet<bir::LocalId> {
+    // Text is no closure's storage.
+    let none = HashSet::new();
+    let observed = |local| ReadContext {
+        locals,
+        signatures,
+        field_types,
+        candidates,
+        closures: &none,
+        local,
+        cursor: false,
+        derived: true,
+    };
     let mut retained = Vec::new();
     walk(statements, &mut |statement| {
         let bir::StatementKind::Assign {
@@ -120,11 +132,7 @@ pub(super) fn observing_temporaries(
         };
         if declaration.ty == IncanType::Primitive(IncanPrimitiveType::Str)
             && place.projection.is_empty()
-            && read
-                .place
-                .projection
-                .iter()
-                .all(|step| matches!(step, bir::PlaceElem::Field { .. }))
+            && stored_part(&read.place, &observed(source))
             && matches!(declaration.origin, bir::LocalOrigin::Temporary)
             && place_type(&read.place, locals, field_types).as_ref() == Some(&declaration.ty)
             && matches!(
@@ -136,32 +144,13 @@ pub(super) fn observing_temporaries(
             retained.push((local, loan));
         }
     });
-    retained.retain(|(local, loan)| {
-        let context = ReadContext {
-            locals,
-            signatures,
-            field_types,
-            candidates,
-            // Text is no closure's storage.
-            closures: &HashSet::new(),
-            local: *local,
-            cursor: false,
-            derived: true,
-        };
-        *loan || temporary_is_read_only(statements, &context)
-    });
+    retained.retain(|(local, loan)| *loan || temporary_is_read_only(statements, &observed(*local)));
     let mut lent = retained.into_iter().map(|(local, _)| local).collect::<HashSet<_>>();
     lent.extend(carrier_reads::observing_carriers(
         statements,
         &ReadContext {
-            locals,
-            signatures,
-            field_types,
-            candidates,
-            closures: &HashSet::new(),
-            local: source,
-            cursor: false,
             derived: false,
+            ..observed(source)
         },
     ));
     lent

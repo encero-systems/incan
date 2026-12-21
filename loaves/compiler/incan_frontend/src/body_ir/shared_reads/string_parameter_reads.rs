@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
-use super::place_reads::indexed_collection;
+use super::place_reads::stored_part;
 use super::{
-    Candidate, CollectionTypeId, FieldTypes, HashMap, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures,
-    argument_type, argument_uses, bir, call_argument_slot, call_input, lend_temporaries, read_only_callee,
-    temporary_is_read_only, walk,
+    Candidate, FieldTypes, HashMap, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures, argument_type,
+    argument_uses, bir, call_argument_slot, call_input, lend_temporaries, read_only_callee, temporary_is_read_only,
+    walk,
 };
 use crate::typechecker::TypeCheckInfo;
 
@@ -96,20 +96,7 @@ fn has_retainable_initializer(
             && place.projection.is_empty()
         {
             initializers += 1;
-            retainable &= (text || read.fact == bir::OwnershipFact::Clone)
-                && read
-                    .place
-                    .projection
-                    .iter()
-                    .enumerate()
-                    .all(|(depth, step)| match step {
-                        bir::PlaceElem::Field { .. } => true,
-                        bir::PlaceElem::Index(_) => matches!(
-                            indexed_collection(&read.place, depth, context),
-                            Some(CollectionTypeId::List | CollectionTypeId::Dict)
-                        ),
-                        _ => false,
-                    });
+            retainable &= (text || read.fact == bir::OwnershipFact::Clone) && stored_part(&read.place, context);
             source = Some(read.place.clone());
             live = true;
             return;

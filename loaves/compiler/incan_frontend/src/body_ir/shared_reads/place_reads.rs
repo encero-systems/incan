@@ -87,12 +87,21 @@ pub(super) fn projection_takes(value: &bir::Operand, context: &ReadContext<'_>) 
         })
 }
 
+/// Whether a place is its root or a part the root stores: a path of fields and of list or dictionary elements. A slice
+/// and a narrowed payload make a value of their own.
+pub(super) fn stored_part(place: &bir::Place, context: &ReadContext<'_>) -> bool {
+    place.projection.iter().enumerate().all(|(depth, step)| match step {
+        bir::PlaceElem::Field { .. } => true,
+        bir::PlaceElem::Index(_) => matches!(
+            indexed_collection(place, depth, context),
+            Some(CollectionTypeId::List | CollectionTypeId::Dict)
+        ),
+        _ => false,
+    })
+}
+
 /// The collection whose stored element the index at `depth` of this path selects.
-pub(super) fn indexed_collection(
-    place: &bir::Place,
-    depth: usize,
-    context: &ReadContext<'_>,
-) -> Option<CollectionTypeId> {
+fn indexed_collection(place: &bir::Place, depth: usize, context: &ReadContext<'_>) -> Option<CollectionTypeId> {
     let prefix = bir::Place {
         root: place.root.clone(),
         projection: place.projection[..depth].to_vec(),

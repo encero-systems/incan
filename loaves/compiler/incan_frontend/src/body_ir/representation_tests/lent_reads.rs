@@ -2,6 +2,7 @@
 //! it (RFC 164), and a closure that ends with its frame borrows what it captures (RFC 154).
 
 use super::{bir, shared_reads};
+use incan_lang::lang::builtins::BuiltinFnId;
 use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_semantics_core::IncanInputAccess;
@@ -50,13 +51,13 @@ fn copies(body: &bir::Body) -> usize {
             bir::StatementKind::IterNext { destination, .. } => owns(destination),
             _ => false,
         });
-        if matches!(
-            &statement.kind,
-            bir::StatementKind::Call {
-                callee: bir::Callee::Helper(_) | bir::Callee::Method(_),
-                ..
+        if let bir::StatementKind::Call { callee, .. } = &statement.kind
+            && match callee {
+                bir::Callee::Helper(_) | bir::Callee::Method(_) => true,
+                bir::Callee::Function(bir::CallableTarget::Named(target)) => target.builtin == Some(BuiltinFnId::Len),
+                _ => false,
             }
-        ) {
+        {
             return;
         }
         let mut operands = Vec::new();
@@ -622,6 +623,17 @@ def owned() -> int:
     first = reads(value)
     return first + run()
 
+def kept_list() -> int:
+    names = ["ab"]
+    size = () => len(names) + len(names[0])
+    first = len(names)
+    return first + size()
+
+def kept_text() -> int:
+    word = "ab"
+    size = () => len(word)
+    return size() + len(word)
+
 def rebuilt() -> int:
     mut value = Held(name="ab")
     value = Held(name="abc")
@@ -670,7 +682,7 @@ def fielded(value: Held) -> Handler:
 #[test]
 fn a_closure_that_ends_with_its_frame_borrows_its_captures() -> Result<(), Box<dyn std::error::Error>> {
     let module = settled(CAPTURE_SOURCE)?;
-    for name in ["item", "payload", "input", "owned", "rebuilt"] {
+    for name in ["item", "payload", "input", "owned", "kept_list", "kept_text", "rebuilt"] {
         let body = body(&module, name)?;
         assert_eq!(
             captures(body),

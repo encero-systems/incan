@@ -18,7 +18,7 @@ use crate::closure_constructor::ClosureConstructor;
 use crate::closure_evaluator::ClosureEvaluator;
 use crate::closures::{
     borrowed_capture, callable_signature, closure_arguments, closure_capture_type, closure_constructor,
-    exclusive_capture, function_assignment, packed_input,
+    exclusive_capture, function_assignment, packed_input, reference_capture,
 };
 use crate::collections::is_owned_collection;
 use crate::dictionary_key_text::is_dictionary_key_formatter;
@@ -548,6 +548,10 @@ fn capture_operand(
             let view = CallableView::Borrow(PlanType::ClosureRef(signature.clone()));
             let carrier = view.carrier().clone();
             return Ok((view.emit(builder, source, span), carrier));
+        }
+        // The frame was lent this value, so the closure holds the same loan. A scalar's reference is read as its value.
+        if read.fact == OwnershipFact::Borrow && reference_capture(&ty) && !matches!(ty, PlanType::ScalarRef(_)) {
+            return Ok((read_place(source, false, span), ty));
         }
         if let Some(expected) = crate::capture_storage::capture_loan(&ty, read.fact)? {
             let access = if read.fact == OwnershipFact::MutBorrow {
