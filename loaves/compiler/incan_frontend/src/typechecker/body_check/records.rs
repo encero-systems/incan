@@ -31,16 +31,18 @@ use identities::{
 use local_restore::{restore_local, restore_reflections};
 mod unsupported;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use super::super::canonical_nodes::{NodeBindingError, SemanticNodeAnchor, SemanticNodeBindings, callable_params};
+use super::super::canonical_nodes::{NodeBindingError, SemanticNodeBindings, callable_params};
 use super::super::diagnostic_values::DiagnosticPositions;
 use super::super::type_info::{RustCheckedEnum, RustCheckedLayout};
 use super::{BodyCheckInput, BodyLocal, CheckedBodyView, LocalOwnerKind, TypeChecker};
 use crate::ast::{Program, Span};
 
 use incan_semantics_core::stable_identity::{StableDeclarationId, StableDeclarationLocation};
+use incan_semantics_core::wire_digest::WireDigest;
 use incan_semantics_core::{CanonicalSymbolId, ScopeDiscriminant, SemanticSourceTargetKind, SymbolNamespace};
 use types::{next, parameter_fields, read_bool, read_parameters, read_type, type_fields};
 
@@ -214,6 +216,8 @@ impl OwnerIdentities {
 struct Positions<'a> {
     checker: &'a TypeChecker,
     bindings: PositionBindings,
+    /// The key found for each declaration that this owner's rows name. A changed binding forgets them.
+    keys: RefCell<HashMap<CanonicalSymbolId, Option<String>>>,
 }
 
 /// Owned structural positions can be retained across the settlement that mutates the checker.
@@ -240,11 +244,21 @@ impl std::ops::Deref for Positions<'_> {
 impl std::ops::DerefMut for Positions<'_> {
     /// Update lexical bindings while the ambient declaration authority is borrowed.
     fn deref_mut(&mut self) -> &mut Self::Target {
+        self.keys.get_mut().clear();
         &mut self.bindings
     }
 }
 
 impl<'a> Positions<'a> {
+    /// Read one owner's records through the current checker and the owner's bindings.
+    fn with_bindings(checker: &'a TypeChecker, bindings: PositionBindings) -> Self {
+        Self {
+            checker,
+            bindings,
+            keys: RefCell::default(),
+        }
+    }
+
     /// Select exactly one owner's syntax and current declaration/binding handles; never take semantic body tables.
     fn new(
         checker: &'a TypeChecker,
@@ -334,9 +348,9 @@ impl<'a> Positions<'a> {
                 declaration_span: owner,
             }
         });
-        Ok(Self {
+        Ok(Self::with_bindings(
             checker,
-            bindings: PositionBindings {
+            PositionBindings {
                 origin,
                 scopes: if declaration {
                     None
@@ -350,7 +364,7 @@ impl<'a> Positions<'a> {
                 type_identities,
                 package_types,
             },
-        })
+        ))
     }
 
     /// Bind one fresh local output's lexical identities without publishing it into the checker's pending queue.
@@ -462,7 +476,6 @@ impl<'a> Positions<'a> {
         records: [&Fields; 3],
         placement: Option<&placement::Placement>,
     ) -> Option<[u8; 32]> {
-        use sha2::{Digest, Sha256};
         let span = |current: &Span| match placement {
             Some(layout) => layout.prior_span(*current),
             None => Some(*current),
@@ -549,9 +562,14 @@ impl<'a> Positions<'a> {
             rows.sort_unstable();
             (rows, &fields.reflections)
         });
-        let bytes = postcard::to_allocvec(&(
+        let nodes = placement
+            .map_or_else(|| self.nodes.physical_nodes(), |layout| layout.nodes())
+            .iter()
+            .map(|(path, span)| (&**path, span))
+            .collect::<Vec<_>>();
+        let inputs = (
             self.nodes.root(),
-            placement.map_or_else(|| self.nodes.physical_nodes(), |layout| layout.nodes()),
+            nodes,
             values,
             handles,
             type_handles,
@@ -562,13 +580,23 @@ impl<'a> Positions<'a> {
             types,
             contexts,
             constants,
-        ))
-        .ok()?;
-        Some(Sha256::digest(bytes).into())
+        );
+        let digest = postcard::to_io(&inputs, WireDigest::new(std::io::sink())).ok()?;
+        Some(digest.finish().1)
+    }
+
+    /// The stable key of a declaration, selected once for all rows of this owner that name it.
+    fn identity_key(&self, canonical: &CanonicalSymbolId) -> Option<String> {
+        if let Some(key) = self.keys.borrow().get(canonical) {
+            return key.clone();
+        }
+        let key = self.select_identity_key(canonical);
+        self.keys.borrow_mut().insert(canonical.clone(), key.clone());
+        key
     }
 
     /// Choose the established first stable key among the exact admitted lexical and published handles.
-    fn identity_key(&self, canonical: &CanonicalSymbolId) -> Option<String> {
+    fn select_identity_key(&self, canonical: &CanonicalSymbolId) -> Option<String> {
         let lexical = StableDeclarationId::from_canonical(canonical, None, None).map(|key| key.render_compact());
         let published = self
             .checker
@@ -716,11 +744,7 @@ impl<'a> Positions<'a> {
 
     /// Bind a structural path only under the already authenticated selected owner/root.
     fn span(&self, path: &str) -> Result<Span, NodeBindingError> {
-        self.nodes.resolve(&SemanticNodeAnchor {
-            owner: self.nodes.owner().clone(),
-            root: self.nodes.root().to_owned(),
-            path: path.to_owned(),
-        })
+        self.nodes.span(path)
     }
 
     /// Return the selected owner's canonical structural path for owner-wide artifact rows.

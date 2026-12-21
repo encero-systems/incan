@@ -509,11 +509,8 @@ pub(crate) fn produce_final_record(
     checker.push_body_check(BodyCheckInput::Local(restored));
     checker.settle_body_checks(&mut current)?;
     let view = checker.checked_body(owner).ok_or(NodeBindingError::MissingOwner)?;
-    let positions = Positions {
-        checker: &checker,
-        bindings,
-    };
-    encode_final(&checker, &mut current, owner, view, &positions)
+    let positions = Positions::with_bindings(&checker, bindings);
+    encode_final(&checker, &mut current, owner, view, &positions, None)
 }
 
 /// Resolve one decoded declaration record to the current revision's source handle without reading checked payloads.

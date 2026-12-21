@@ -151,11 +151,9 @@ fn project_input_flow(
     ];
     project_flow_schema(&mut row, if ordinary { "10" } else { "5" }, capture_layout);
     match flow {
-        InputFlow::Checked { graph, analysis } => {
-            if &graph.owner != owner || flow::analyze(graph).as_ref() != Ok(analysis) {
-                return Err(NodeBindingError::InvalidField(
-                    "ownership graph analysis mismatch".into(),
-                ));
+        InputFlow::Checked { graph, .. } => {
+            if &graph.owner != owner {
+                return Err(NodeBindingError::InvalidField("ownership graph owner mismatch".into()));
             }
             row.push("checked".into());
             input_flow::project(positions, graph, ordinary, capture_layout, &mut row)?;
@@ -171,10 +169,8 @@ fn project_input_flow(
             reason.reason.clone(),
         ]),
         InputFlow::Invalid { graph, fault } => {
-            if &graph.owner != owner || flow::analyze(graph).as_ref().err() != Some(fault) {
-                return Err(NodeBindingError::InvalidField(
-                    "ownership graph refusal mismatch".into(),
-                ));
+            if &graph.owner != owner {
+                return Err(NodeBindingError::InvalidField("ownership graph owner mismatch".into()));
             }
             row.push("invalid".into());
             input_flow::project(positions, graph, ordinary, capture_layout, &mut row)?;

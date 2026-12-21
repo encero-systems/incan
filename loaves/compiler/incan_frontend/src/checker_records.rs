@@ -1037,8 +1037,8 @@ fn checked_graph_callable_outputs(
         module_path,
         owners.into_iter().filter(|(_, span, _)| {
             demanded.is_none_or(|identity| {
-                crate::typechecker::canonical_nodes::SemanticNodeBindings::declaration(checker, program, *span)
-                    .is_ok_and(|nodes| nodes.owner().render_compact() == identity)
+                crate::typechecker::canonical_nodes::SemanticNodeBindings::identity(checker, program, *span)
+                    .is_ok_and(|owner| owner.render_compact() == identity)
             })
         }),
     )
