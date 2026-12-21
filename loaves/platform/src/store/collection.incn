@@ -4,6 +4,7 @@ pages of mostly-dead index packs are rewritten into one new pack.
 """
 
 from rust::std::process import id
+from rust::std::sync import Arc
 from crate.store import (
     HOME_VIEW,
     Lookup,
@@ -65,6 +66,7 @@ model Marked:
     """The exact immutable roots and layout files reached by current views and live scoped leases."""
 
     roots: set[str] = set()
+    payload_frames: set[str] = set()
     files: set[str] = set()
     pages: set[str] = set()
     payloads: set[str] = set()
@@ -129,7 +131,7 @@ def collect_scoped(
         if len(pending) == 0:
             # 3. A producer that registered during traversal retains its digest under the same OS lock.
             mut result = sweep_layouts(root, marked)?
-            if payloads:
+            if len(marking.prefixes) > 0:
                 reclaimed = sweep_payloads(root, marked.payloads)?
                 result.files += reclaimed.files
                 result.bytes += reclaimed.bytes
@@ -281,6 +283,14 @@ def mark_snapshot(
                             _ => pass
                         marked.files.add(view.root.joinpath(f"segments/{location.segment}.seg").value)
     return Ok(None)
+
+
+def owns_payloads(prefixes: Borrowed[list[str]], key: str) -> bool:
+    """Select owning families from the index key before opening a frame."""
+    for prefix in prefixes:
+        if key.startswith(prefix):
+            return true
+    return false
 
 
 def sweep_layouts(root: Path, marked: Marked) -> Result[Reclaimed, StoreError]:

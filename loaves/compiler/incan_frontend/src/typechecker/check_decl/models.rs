@@ -1,5 +1,6 @@
 //! Model declaration checking.
 
+use super::native_trait_adoptions::NativeTraitOwner;
 use super::{
     CallableMarkerOwner, CollectionTypeId, CompileError, DeriveId, DerivedKind, DerivedMember, FieldDecl, HashSet,
     ModelDecl, Program, Receiver, ResolvedTraitAdoption, ResolvedType, ScopeKind, Span, Spanned, SymbolKind, TraitInfo,
@@ -8,6 +9,22 @@ use super::{
 };
 
 impl TypeChecker {
+    /// Project the native derives already available from the written model declaration and its collected bindings.
+    /// The mixed native unit verifies this list against the checked declaration before using the early layout.
+    pub fn written_model_native_derives(&mut self, model: &ModelDecl) -> Vec<String> {
+        let derives = self.extract_derive_names(&model.decorators);
+        self.model_native_derives(model, &derives).1
+    }
+
+    /// Select the common native derive contract from the model's admitted Rust, stdlib and written declarations.
+    fn model_native_derives(&mut self, model: &ModelDecl, derives: &[String]) -> (Vec<String>, Vec<String>, bool) {
+        let mut declared = self.adopted_serde_derives(&model.traits);
+        let native_complete = self.append_native_rust_derives(&model.name, &mut declared);
+        let native = self.native_derive_selection(derives, declared);
+        let body_ir = self.body_ir_native_derive_selection(&native);
+        (native, body_ir, native_complete)
+    }
+
     /// Validate a model declaration and defaults, returning its exact lexical inputs before member checking begins.
     pub(super) fn prepare_model_declaration(&mut self, model: &ModelDecl) -> (crate::symbols::PreparedScope, bool) {
         self.symbols.enter_scope(ScopeKind::Model);
@@ -20,16 +37,13 @@ impl TypeChecker {
         self.validate_derives(&model.decorators);
         self.validate_rust_derives(&model.decorators, "model", false, &model.traits);
         let derives = self.extract_derive_names(&model.decorators);
-        // Adopted serde derives and checked Rust derives join the model's explicit selection.
-        let mut declared = self.adopted_serde_derives(&model.traits);
-        if self.append_native_rust_derives(&model.name, &mut declared) {
+        let (native_derives, body_ir_derives, native_complete) = self.model_native_derives(model, &derives);
+        if native_complete {
             self.type_info
                 .declarations
                 .rust_native_derive_types
                 .insert(model.name.clone());
         }
-        let native_derives = self.native_derive_selection(&derives, declared);
-        let body_ir_derives = self.body_ir_native_derive_selection(&native_derives);
         self.type_info
             .declarations
             .body_ir_model_derives
@@ -176,9 +190,23 @@ impl TypeChecker {
         derives: &[String],
     ) -> Vec<ResolvedTraitAdoption> {
         let mut resolved_trait_adoptions = Vec::new();
+        let mut native_adoptions = Vec::new();
         for trait_ref in &model.traits {
             let trait_name = trait_ref.node.name.as_str();
-            if self.lookup_trait_info(trait_name).is_some() {
+            if let Some((trait_path, trait_metadata)) = self.imported_rust_trait_candidate(trait_name) {
+                native_adoptions.extend(self.check_native_trait_adoption(
+                    NativeTraitOwner {
+                        kind: "Model",
+                        name: &model.name,
+                        generic: !model.type_params.is_empty(),
+                        methods: &model.methods,
+                    },
+                    &trait_ref.node,
+                    trait_ref.span,
+                    &trait_path,
+                    trait_metadata.as_deref(),
+                ));
+            } else if self.lookup_trait_info(trait_name).is_some() {
                 let Some((trait_info, trait_args)) = self.resolve_adopted_trait_info(&trait_ref.node, trait_ref.span)
                 else {
                     continue;
@@ -207,6 +235,7 @@ impl TypeChecker {
         }
         self.append_derived_trait_adoptions(&model.name, &model.decorators, derives, &mut resolved_trait_adoptions);
         self.record_body_ir_trait_adoptions(&model.name, &resolved_trait_adoptions);
+        self.record_native_trait_adoptions(&model.name, native_adoptions);
         resolved_trait_adoptions
     }
 

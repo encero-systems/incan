@@ -14,7 +14,7 @@ pub const TEST_EXECUTION_ROOT: str = "OVEN_TEST_EXECUTION_ROOT"
 pub const TEST_DEPENDENCY_VIEW_PROJECT: str = "OVEN_TEST_DEPENDENCY_VIEW_PROJECT"
 
 # Git's configuration selection belongs to the calling invocation.
-pub const GIT_CONFIG_INPUTS = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"]
+pub const GIT_CONFIG_INPUTS: FrozenList[str] = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"]
 
 # The caller's executable search path, also observed by GCC when looking up its own helpers.
 const EXECUTABLE_SEARCH_PATH: str = "PATH"

@@ -84,7 +84,17 @@ pub fn clone_method(tcx: TyCtxt<'_>) -> Result<DefId, PlanError> {
     tcx.associated_item_def_ids(trait_id)
         .iter()
         .copied()
-        .find(|def| tcx.item_name(*def).as_str() == "clone")
+        .find(|def| {
+            tcx.def_kind(*def) == DefKind::AssocFn
+                && tcx
+                    .fn_sig(*def)
+                    .instantiate_identity()
+                    .skip_normalization()
+                    .skip_binder()
+                    .inputs()
+                    .len()
+                    == 1
+        })
         .ok_or_else(|| PlanError::UnknownCallee("Clone::clone".into()))
 }
 
@@ -117,7 +127,7 @@ pub fn fn_call(tcx: TyCtxt<'_>) -> Result<DefId, PlanError> {
     tcx.associated_item_def_ids(fn_trait)
         .iter()
         .copied()
-        .find(|def| tcx.item_name(*def).as_str() == "call")
+        .find(|def| tcx.def_kind(*def) == DefKind::AssocFn)
         .ok_or_else(|| PlanError::UnknownCallee("Fn::call".into()))
 }
 
@@ -130,7 +140,7 @@ fn fn_mut_call(tcx: TyCtxt<'_>) -> Result<DefId, PlanError> {
     tcx.associated_item_def_ids(trait_id)
         .iter()
         .copied()
-        .find(|def| tcx.item_name(*def).as_str() == "call_mut")
+        .find(|def| tcx.def_kind(*def) == DefKind::AssocFn)
         .ok_or_else(|| PlanError::UnknownCallee("FnMut::call_mut".into()))
 }
 
@@ -143,7 +153,7 @@ pub fn fn_once_call(tcx: TyCtxt<'_>) -> Result<DefId, PlanError> {
     tcx.associated_item_def_ids(trait_id)
         .iter()
         .copied()
-        .find(|def| tcx.item_name(*def).as_str() == "call_once")
+        .find(|def| tcx.def_kind(*def) == DefKind::AssocFn)
         .ok_or_else(|| PlanError::UnknownCallee("FnOnce::call_once".into()))
 }
 
@@ -330,8 +340,7 @@ fn external_with_signature(
     while let Some(segment) = segments.next() {
         let last = segments.peek().is_none();
         current = match tcx.def_kind(current) {
-            DefKind::Mod => tcx
-                .module_children(current)
+            DefKind::Mod => crate::rust_facts::module_children(tcx, current)
                 .iter()
                 .filter(|child| child.ident.name.as_str() == segment && (!last || child.vis.is_public()))
                 .filter_map(|child| child.res.opt_def_id())

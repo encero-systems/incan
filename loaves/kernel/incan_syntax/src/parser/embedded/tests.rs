@@ -519,12 +519,12 @@ mod embedded_fragment_tests {
     //
     // These tie the real consumer `.incn` files under `examples/pro/` to compiler correctness: each fixture uses
     // the exact keyword/descriptor shape the matching producer's `vocab_companion` crate registers (mirrored here
-    // by hand, since parser tests do not load a real manifest), and parses the real file content via
-    // `include_str!`. A grammar mismatch or typo in the example content fails here, not just in documentation.
+    // by hand, since parser tests do not load a real manifest). The harness runs from the syntax Loaf and reads
+    // each example at test time. The compiler's source inputs stay inside the Loaf.
 
     #[test]
     fn vocab_styleforge_consumer_example_parses() -> Result<(), Box<dyn std::error::Error>> {
-        let source = include_str!("../../../../../../examples/pro/vocab_styleforge/consumer/src/main.incn");
+        let source = std::fs::read_to_string("../../../examples/pro/vocab_styleforge/consumer/src/main.incn")?;
         let mut keyword_map = KeywordMap::new();
         keyword_map.insert(
             "styleforge".to_string(),
@@ -564,14 +564,14 @@ mod embedded_fragment_tests {
                     ),
             ],
         );
-        parse_embedded_fixture(source, &keyword_map, &surface_map)
+        parse_embedded_fixture(&source, &keyword_map, &surface_map)
             .map_err(|errs| format!("vocab_styleforge consumer example failed to parse: {errs:?}"))?;
         Ok(())
     }
 
     #[test]
     fn vocab_markform_consumer_example_parses() -> Result<(), Box<dyn std::error::Error>> {
-        let source = include_str!("../../../../../../examples/pro/vocab_markform/consumer/src/main.incn");
+        let source = std::fs::read_to_string("../../../examples/pro/vocab_markform/consumer/src/main.incn")?;
         let mut keyword_map = KeywordMap::new();
         keyword_map.insert(
             "markform".to_string(),
@@ -599,14 +599,14 @@ mod embedded_fragment_tests {
                     ),
             ],
         );
-        parse_embedded_fixture(source, &keyword_map, &surface_map)
+        parse_embedded_fixture(&source, &keyword_map, &surface_map)
             .map_err(|errs| format!("vocab_markform consumer example failed to parse: {errs:?}"))?;
         Ok(())
     }
 
     #[test]
     fn vocab_scriptkit_consumer_example_parses() -> Result<(), Box<dyn std::error::Error>> {
-        let source = include_str!("../../../../../../examples/pro/vocab_scriptkit/consumer/src/main.incn");
+        let source = std::fs::read_to_string("../../../examples/pro/vocab_scriptkit/consumer/src/main.incn")?;
         let mut keyword_map = KeywordMap::new();
         keyword_map.insert(
             "scriptkit".to_string(),
@@ -656,7 +656,7 @@ mod embedded_fragment_tests {
                     ),
             ],
         );
-        parse_embedded_fixture(source, &keyword_map, &surface_map)
+        parse_embedded_fixture(&source, &keyword_map, &surface_map)
             .map_err(|errs| format!("vocab_scriptkit consumer example failed to parse: {errs:?}"))?;
         Ok(())
     }

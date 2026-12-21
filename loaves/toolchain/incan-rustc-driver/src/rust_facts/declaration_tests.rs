@@ -182,6 +182,7 @@ fn check_storage(root: &Path, sparse: &Path, selected: Option<&Path>) -> TestRes
         .map_err(|error| error.message)?;
     let rust = RustFactsSetup {
         caches: vec![sparse.to_path_buf()],
+        local_headers: None,
     };
     let (report, _) = check_unit(&unit, &rust, GraphBodyRecords::default()).map_err(|error| error.message)?;
     Ok(report)

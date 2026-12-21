@@ -4,7 +4,7 @@ from rust::std::fs import remove_dir_all
 from store_selection_records import read_binding
 from std.encoding.hex import hexlify
 from std.fs import Path
-from bakery_records import Fact, claim_file, decode_unit_variants, record_key, staging_root, store_failure
+from bakery_records import Fact, UnitVariant, claim_file, decode_unit_variants, record_key, staging_root, store_failure
 from bakery_selection_roots import native_selection_roots
 from bakery_views import layout_identity
 from editor_view_owners import retire_unowned_editors
@@ -17,8 +17,8 @@ from pub::incan_platform.process_lease import ProcessLease, held, hold
 from pub::incan_platform.store import PublicationOrder, Snapshot, SnapshotAdmission, begin, delete, get, keys
 from pub::incan_platform.store.collection import StoredPayload, inspect_payloads
 from pub::incan_platform.store.failure_kind import StoreFailure
-from pub::incan_platform.store.files import StoreError, failure
-from store_path_conversion import collect_records, snapshot, store_path
+from pub::incan_platform.store.files import StoreError, failure, index_failure
+from store_path_conversion import snapshot, store_path
 from storage_admission import Collectable, read_reservations, release, tree_bytes
 from unit_freshness import fingerprint
 
@@ -30,6 +30,7 @@ pub model Collected:
     pub removed: int
     pub roots_dropped: int
     pub staging_cleared: int
+    pub staging_bytes: int = 0
     pub layouts_removed: int = 0
     pub bytes_reclaimed: int = 0
     pub payloads_removed: int = 0
@@ -124,23 +125,30 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
     unpublished content. Unit staging is removed only under its free claim. Nothing expires by age: `keep_days`
     remains accepted for CLI compatibility and does not expire a registration.
     """
-    # 1. Expiry only removes records from the current snapshot; step 2 then finds their payloads unreachable.
-    expired = expire_unregistered(store, installed)?
+    # 1. Expiry removes records from the current snapshot before marking their payloads.
+    expired, ownership = expire_unregistered(store, installed)?
     trace(
         f"bakery {store.0}: registration collection (keep-days {keep_days} unused), expired {expired.records}/{expired.roots}",
     )
     # 2. Live views, snapshots and preparations still protect what they name.
     retire_unowned_editors(store)?
-    collected = collect_records(store, payload_references).map_err(store_failure)?
+    marking = PayloadMarking(
+        prefixes=[record_key("")] + payload_record_prefixes(),
+        known=ownership,
+        references=Some((key, value) => payload_references(key, value)),
+    )
+    collected = collect_selected_records(store_path(store), marking).map_err(store_failure)?
     # 3. Staging is cleared only under its producer's free claim.
     current = snapshot(store).map_err(store_failure)?
     kept = len([key for key in keys(current).map_err(store_failure)? if key.startswith("incan.bakery.unit\t")])
+    staging_cleared, staging_bytes = collect_staging(store)?
     return Ok(
         Collected(
             kept=kept,
             removed=expired.records,
             roots_dropped=expired.roots,
-            staging_cleared=collect_staging(store)?,
+            staging_cleared=staging_cleared,
+            staging_bytes=staging_bytes,
             layouts_removed=collected.files - collected.payloads,
             bytes_reclaimed=collected.bytes,
             payloads_removed=collected.payloads,
@@ -414,8 +422,8 @@ pub def unit_facts(store: Path) -> Result[dict[str, list[Fact]], str]:
         match get(current, key).map_err(store_failure)?:
             None => pass
             Some(value) =>
-                alternatives = checked_facts(key, value).map_err(store_failure)?
-                facts[alternatives[0].identity] = alternatives
+                alternatives = checked_variants(key, value).map_err(store_failure)?
+                facts[alternatives[0].fact.identity] = [variant.fact for variant in alternatives]
     return Ok(facts)
 
 
@@ -461,38 +469,44 @@ pub def reached_from(roots: list[str], reaches: dict[str, list[str]]) -> dict[st
 
 def payload_references(key: str, value: bytes) -> Result[list[str], StoreError]:
     """Decode payload ownership at its family's boundary; malformed units abort collection before any unlink."""
-    if key.startswith("incan.bakery.unit\t"):
-        mut payloads: list[str] = []
-        for fact in checked_facts(key, value)?:
-            for file in fact.files:
-                payloads.append(file.digest)
-        return Ok(payloads)
+    if key.startswith(record_key("")):
+        return Ok(unit_payloads(checked_variants(key, value)?))
     return sealed_payload_references(key, value)
 
 
-def checked_facts(key: str, value: bytes) -> Result[list[Fact], StoreError]:
+def unit_payloads(variants: Borrowed[list[UnitVariant]]) -> list[str]:
+    """Project the digests from typed unit fields without retaining the encoded record."""
+    mut payloads: list[str] = []
+    for variant in variants:
+        for file in variant.fact.files:
+            payloads.append(file.digest)
+        payloads.extend(variant.receipts)
+    return payloads
+
+
+def checked_variants(key: str, value: bytes) -> Result[list[UnitVariant], StoreError]:
     """Decode complete unit payload ownership before collection can unlink anything."""
     variants = decode_unit_variants(value).map_err((detail) => failure(StoreFailure.Integrity, key, detail))?
-    mut facts: list[Fact] = []
     for variant in variants:
         if record_key(variant.fact.identity) != key:
             return Err(failure(StoreFailure.Integrity, key, "unit names another identity"))
-        facts.append(variant.fact)
-    return Ok(facts)
+    return Ok(variants)
 
 
-def collect_staging(store: Path) -> Result[int, str]:
-    """Clear ended unit staging, and its reservation, while holding the producer claim the kernel proved free."""
+def collect_staging(store: Path) -> Result[tuple[int, int], str]:
+    """Count and clear ended staging under its producer's free claim, including any reservation."""
     mut cleared = 0
+    mut bytes = 0
     for entry in staging_owners(store)?:
         # Holding the claim during removal keeps a new producer of the same staging name out.
         make_directory(Path(entry.claim).parent())?
         free = Path(entry.claim).try_lock_exclusive().map_err((error) => f"cannot {error.message()}")?
-        if free is not None:
+        if free is not None and entry.path.is_dir():
+            bytes += tree_bytes(entry.path)
             entry.path.remove_tree().map_err((error) => f"cannot {error.message()}")?
             release(store, entry.path.name())
             cleared += 1
-    return Ok(cleared)
+    return Ok((cleared, bytes))
 
 
 pub model StagingOwner:
@@ -514,7 +528,8 @@ pub def ended_staging(store: Path) -> Result[list[Path], str]:
 def staging_owners(store: Path) -> Result[list[StagingOwner], str]:
     """
     Each staging directory whose owner is known: the claim its reservation names, or, for staging without one, the
-    claim of the canonical identity it is named by. Staging whose owner is not known is never listed.
+    claim of the canonical identity it is named by. That identity may name a bakery unit or a native exchange owner.
+    Staging whose owner is not known is never listed.
     """
     directory = staging_root(store)
     mut owners: list[StagingOwner] = []

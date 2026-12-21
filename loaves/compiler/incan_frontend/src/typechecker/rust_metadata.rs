@@ -3,9 +3,9 @@
 use crate::rust_abi_cache::RustTypeAliasLookup;
 
 use super::{
-    Arc, BTreeSet, CanonicalSymbolId, HashSet, PublicLibraryTypeIdentity, ResolvedType, RustFunctionSig,
-    RustImportBindingKind, RustItemKind, RustItemMetadata, RustParam, RustTypeIdentity, SemanticSourceTargetKind,
-    SymbolKind, TypeChecker, render_resolved_type_as_rust_arg, split_top_level_rust_args,
+    Arc, BTreeSet, CanonicalSymbolId, PublicLibraryTypeIdentity, ResolvedType, RustFunctionSig, RustItemKind,
+    RustItemMetadata, RustParam, RustTypeIdentity, SemanticSourceTargetKind, SymbolKind, TypeChecker,
+    render_resolved_type_as_rust_arg, split_top_level_rust_args,
 };
 
 impl TypeChecker {
@@ -382,63 +382,6 @@ impl TypeChecker {
             }
             _ => None,
         }
-    }
-
-    /// Resolve a bare Rust display name through imported Rust items when the local scope makes that identity unique.
-    ///
-    /// Rust metadata can report field and payload displays relative to the Rust module that owns the item, for example
-    /// a field displayed as `Payload` while Incan imported the same Rust type as `DemoPayload`. Source aliases are
-    /// display projections; the Rust boundary still needs the canonical Rust identity so local/import/reexport
-    /// paths do not diverge.
-    pub(super) fn unique_imported_rust_item_path_for_display_tail(&self, display_tail: &str) -> Option<String> {
-        if display_tail.is_empty() {
-            return None;
-        }
-        // A qualified display names an item outright. Match it against the imported items by ancestral identity so
-        // metadata's `alloc::boxed::Box` finds a source-level `from rust::std::boxed import Box`, and hand back the
-        // import's own spelling so later nominal checks line up with the symbol the source actually bound.
-        if display_tail.contains("::") {
-            let wanted = incan_lang::interop::ancestral_rust_path(display_tail);
-            let mut matches = HashSet::new();
-            for symbol in self.symbols.all_symbols() {
-                let SymbolKind::RustItem(info) = &symbol.kind else {
-                    continue;
-                };
-                if matches!(info.binding, RustImportBindingKind::CrateRoot) {
-                    continue;
-                }
-                let path = Self::normalize_rust_namespace_path(info.path.as_str()).to_string();
-                if incan_lang::interop::ancestral_rust_path(path.as_str()) == wanted {
-                    matches.insert(path);
-                }
-            }
-            let mut iter = matches.into_iter();
-            let first = iter.next()?;
-            return if iter.next().is_none() { Some(first) } else { None };
-        }
-        let mut matches = HashSet::new();
-        for symbol in self.symbols.all_symbols() {
-            let SymbolKind::RustItem(info) = &symbol.kind else {
-                continue;
-            };
-            if matches!(info.binding, RustImportBindingKind::CrateRoot) {
-                continue;
-            }
-            let path = Self::normalize_rust_namespace_path(info.path.as_str()).to_string();
-            if path.rsplit("::").next() == Some(display_tail) {
-                matches.insert(path);
-                continue;
-            }
-            if let Some(metadata) = info.metadata.as_ref() {
-                let canonical_path = Self::normalize_rust_namespace_path(metadata.canonical_path.as_str()).to_string();
-                if canonical_path.rsplit("::").next() == Some(display_tail) {
-                    matches.insert(canonical_path);
-                }
-            }
-        }
-        let mut iter = matches.into_iter();
-        let first = iter.next()?;
-        if iter.next().is_none() { Some(first) } else { None }
     }
 
     /// Resolve a source-level rusttype backing type to its canonical Rust path spelling.

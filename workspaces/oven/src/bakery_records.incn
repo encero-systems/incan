@@ -12,10 +12,12 @@ from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_gra
 from files import json_text
 from json_fields import required_items, required_text, string_value
 from pub::incan_platform.store.files import StoreError
+from rust_macro_files import macro_receipt_name
 
 const UNIT_ROW: bytes = b"bakuni\x00"
 const UNIT_SCHEMA: str = "incan.bakery.unit/1"
 const VARIANTS_ROW: bytes = b"bakvar\x00"
+const RECEIPTED_VARIANTS_ROW: bytes = b"bakvrc\x00"
 # Where each field of a decoded unit row sits that a reader selects: Crumb orders a record's fields by identity.
 const UNIT_FILES_FIELD: int = 0
 const UNIT_IDENTITY_FIELD: int = 1
@@ -49,10 +51,11 @@ pub model Fact:
 
 
 pub model UnitVariant:
-    """One exact unit fact and the original bytes kept under the unit's current record."""
+    """One exact executable fact and digests of additional invocation receipts retained with it."""
 
     pub fact: Fact
     pub encoded: bytes
+    pub receipts: list[str] = []
 
 
 pub def record_key(identity: str) -> str:
@@ -155,6 +158,22 @@ def variants_description() -> Description:
     )
 
 
+def receipted_variants_description() -> Description:
+    """Bind each archived receipt digest to the corresponding ordered executable variant."""
+    return model_description(RECEIPTED_VARIANTS_ROW, "incan.bakery.unit-variants/2", [
+        ModelField(identity=b"macros", name="macro_receipts", storage="list<list<string>>"),
+        ModelField(identity=b"rows__", name="records", storage="list<binary>"),
+    ])
+
+
+pub def macro_invocation_receipt(fact: Borrowed[Fact]) -> Option[str]:
+    """Return the digest of the governed compiler's receipt, an observation of this invocation."""
+    for member in fact.files:
+        if member.path == macro_receipt_name() and not member.program:
+            return Some(member.digest)
+    return None
+
+
 pub def executable_member(fact: Fact) -> Option[FactFile]:
     """Identify a standalone executable only when its primary staged file is unique."""
     mut found: Option[FactFile] = None
@@ -168,6 +187,13 @@ pub def executable_member(fact: Fact) -> Option[FactFile]:
 
 pub def encode_unit_variants(variants: list[UnitVariant]) -> Result[bytes, str]:
     """Keep a singleton's original encoding and retain complete fact rows for a conflict."""
+    if len([row for row in variants if len(row.receipts) > 0]) > 0:
+        return encode_graph_row(RECEIPTED_VARIANTS_ROW, receipted_variants_description(), [
+            required_value(b"macros", Value.List([
+                Value.List([Value.Text(digest) for digest in row.receipts]) for row in variants
+            ])),
+            required_value(b"rows__", Value.List([Value.Binary(row.encoded) for row in variants])),
+        ])
     if len(variants) == 1:
         return Ok(variants[0].encoded)
     return encode_graph_row(
@@ -185,11 +211,19 @@ pub def decode_unit_variants(value: bytes) -> Result[list[UnitVariant], str]:
     single = match decode_fact(value):
         Ok(fact) => return Ok([UnitVariant(fact=fact, encoded=value)])
         Err(reason) => reason
-    fields = decode_graph_row(value, VARIANTS_ROW, variants_description(), 1).map_err(
-        (reason) => f"invalid unit record: {single}; as unit variants: {reason}",
-    )?
-    records = items(fields[0].value)?
-    if len(records) < 2:
+    mut receipts: list[Value] = []
+    mut records: list[Value] = []
+    match decode_graph_row(value, VARIANTS_ROW, variants_description(), 1):
+        Ok(fields) => records = items(fields[0].value)?
+        Err(legacy) =>
+            fields = decode_graph_row(value, RECEIPTED_VARIANTS_ROW, receipted_variants_description(), 2).map_err(
+                (reason) => f"invalid unit record: {single}; as unit variants: {legacy}; with receipts: {reason}",
+            )?
+            receipts = items(fields[0].value)?
+            records = items(fields[1].value)?
+            if len(receipts) != len(records):
+                return Err("unit variant receipt groups do not match its executable rows")
+    if len(records) == 0 or (len(records) == 1 and len(receipts) == 0):
         return Err("a unit variants record must contain at least two executable payloads")
     mut variants: list[UnitVariant] = []
     mut previous = ""
@@ -216,8 +250,24 @@ pub def decode_unit_variants(value: bytes) -> Result[list[UnitVariant], str]:
         else:
             executable_name = executable.path
         previous = executable.digest
-        variants.append(UnitVariant(fact=fact, encoded=encoded))
+        mut archived: list[str] = []
+        if len(receipts) > 0:
+            archived = checked_macro_receipts(receipts[len(variants)], macro_invocation_receipt(fact))?
+        variants.append(UnitVariant(fact=fact, encoded=encoded, receipts=archived))
     return Ok(variants)
+
+
+def checked_macro_receipts(value: Value, primary: Option[str]) -> Result[list[str], str]:
+    """Accept only distinct receipt payload digests alongside a variant's primary receipt."""
+    mut digests: list[str] = []
+    mut previous = ""
+    for member in items(value)?:
+        digest = text(member)?
+        if primary is None or primary == Some(digest) or not canonical_payload_digest(digest) or digest <= previous:
+            return Err("unit variant macro receipt digests must be distinct and ordered")
+        previous = digest
+        digests.append(digest)
+    return Ok(digests)
 
 
 def canonical_payload_digest(digest: str) -> bool:

@@ -1,0 +1,44 @@
+"""The governed native compiler reads exactly the static archives its link line names."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.fs import Path
+from compiler_runtime import compiler_executables
+from core_process import CompilerGrant, capture_compiler
+from files import make_directory, write
+from native_macro_handoff import linked_archive_reach
+from scratch import scratch_directory
+
+
+pub def test_a_contained_compiler_reads_only_the_archives_its_link_line_names() -> Result[None, str]:
+    """A named archive is readable under the worker's link reach; an archive beside it that is not named stays denied."""
+    directory = scratch_directory()?
+    search = directory.path().joinpath("interop/lib")
+    make_directory(search)?
+    named = search.joinpath("libbridge.a")
+    unnamed = search.joinpath("libunnamed.a")
+    write(named, "named archive")?
+    write(unnamed, "unnamed archive")?
+    archives, directories = linked_archive_reach([named.0])
+    assert archives == [named.0]
+    assert directories == [search.0]
+    candidates = ["/usr/lib", "/System/Library", "/lib", "/lib64", "/usr/lib64", "/etc/ld.so.cache"]
+    system = [path for path in candidates if Path(path).exists()]
+    reads = archives + system
+    # A dynamically linked `cat` starts only when its ELF loader may be executed, as every governed compiler's does.
+    execute = compiler_executables(reads, ["/bin/cat"])?
+    grant = CompilerGrant(read=reads, directories=directories, write=[], execute=execute)
+    assert read_contained(named, grant)? == "named archive", "the named archive was not readable"
+    assert read_contained(unnamed, grant)? == "", "an archive the link line does not name was readable"
+    return Ok(None)
+
+
+def read_contained(path: Path, grant: CompilerGrant) -> Result[str, str]:
+    """Read one file through a contained `cat`, or nothing when the containment refuses it."""
+    mut command = Command.new("/bin/cat")
+    command.arg(path.0)
+    output = capture_compiler(command, Some(grant)).map_err((error) => str(error))?
+    if not output.terminal.succeeded():
+        return Ok("")
+    text = from_utf8(output.stdout).map_err((error) => str(error))?
+    return Ok(str(text))

@@ -1,0 +1,594 @@
+//! Tests for the native adapter’s callable, incremental, and code generation contracts.
+
+use super::{
+    PrivateOutput, UnitKind, debuginfo, incremental_session, native_incremental, optimization_level, split_debuginfo,
+};
+use std::path::{Path, PathBuf};
+
+const CALLABLE_LENDING_SOURCE: &str = r#"def twice(callback: (int) -> bool) -> bool:
+    if callback(3):
+        return callback(5)
+    return false
+
+pub def forward(callback: (int) -> bool) -> bool:
+    return twice(callback)
+
+pub def read(value: Borrowed[int]) -> bool:
+    show: (int) -> bool = (item) => value < item
+    if show(1):
+        return true
+    return twice(show)
+
+class Cart:
+    """Own the list the closure updates."""
+
+    pub items: list[str]
+
+pub def add_twice(mut cart: Cart) -> None:
+    """Call the same writable closure twice."""
+    mut items = cart.items
+    add: (str) -> None = (item) => items.append(item)
+    add("plum")
+    add("fig")
+    println(cart.items)
+
+def call_twice(callback: (str) -> None) -> None:
+    """Invoke the callback twice without retaining it."""
+    callback("plum")
+    callback("fig")
+
+pub def forward_twice(mut cart: Cart) -> None:
+    """Observe the list after the forwarded writable callable's final use."""
+    mut items = cart.items
+    add: (str) -> None = (item) => items.append(item)
+    call_twice(add)
+    call_twice(add)
+    println(cart.items)
+
+pub def forward_in_one_arm(mut cart: Cart, flag: bool) -> None:
+    """Read the owner after forwarding on one continuing arm."""
+    mut items = cart.items
+    add: (str) -> None = (item) => items.append(item)
+    if flag:
+        call_twice(add)
+        println(cart.items)
+
+def make_transform() -> (str) -> str:
+    """Return a callable whose environment the caller owns."""
+    suffix = 1
+    return (item) => f"{item}-{suffix}"
+
+def after_mixed_capture() -> None:
+    """Mark the interval after the loan ends but before owner cleanup."""
+    println("after mixed capture")
+
+def after_mixed_scope() -> None:
+    """Mark the first statement after both local bindings have left scope."""
+    println("after mixed scope")
+
+pub def mixed_direct(mut cart: Cart, flag: bool) -> None:
+    if flag:
+        transform = make_transform()
+        mut items = cart.items
+        add: (str) -> None = (item) => items.append(transform(item))
+        add("plum")
+        println(cart.items)
+        after_mixed_capture()
+    after_mixed_scope()
+
+pub def mixed_forwarded(mut cart: Cart, flag: bool) -> None:
+    transform = make_transform()
+    mut items = cart.items
+    add: (str) -> None = (item) => items.append(transform(item))
+    if flag:
+        call_twice(add)
+        println(cart.items)
+    after_mixed_capture()
+
+pub def mixed_repeated(mut cart: Cart, count: int) -> None:
+    transform = make_transform()
+    mut items = cart.items
+    add: (str) -> None = (item) => items.append(transform(item))
+    for _iteration in range(count):
+        call_twice(add)
+    add("final")
+    println(cart.items)
+    after_mixed_capture()
+
+def admit_update(callback: (str) -> None) -> bool:
+    callback("guard")
+    return true
+
+pub def mixed_guard(mut cart: Cart, flag: bool) -> None:
+    transform = make_transform()
+    mut items = cart.items
+    add: (str) -> None = (item) => items.append(transform(item))
+    match flag:
+        true if admit_update(add) => println(cart.items)
+        _ => println(cart.items)
+    after_mixed_capture()
+
+pub def owned(limit: int) -> bool:
+    """Call an erased closure that captures an owned scalar."""
+    permits: (int) -> bool = (item) => limit < item
+    return permits(5)
+"#;
+
+/// Compile direct writable, lent shared, and cloneable erased callable environments.
+#[test]
+fn callable_lending_preserves_native_capture_access() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_frontend::body_ir::{BodyIrContext, ContextModules, ProviderOperationCatalog, build_body_ir_module};
+    use incan_frontend::{lexer, parser, typechecker::TypeChecker};
+    use incan_lowering::{PlanAdmissions, SourceInputs, UnitPlanning, unit_plan};
+
+    let source = CALLABLE_LENDING_SOURCE;
+    let directory = tempfile::tempdir()?;
+    let project = directory.path();
+    let file = project.join("src/lib.incn");
+    std::fs::create_dir(project.join("src"))?;
+    std::fs::write(
+        project.join("loaf.toml"),
+        "[project]\nname = \"callable_lending\"\nversion = \"0.1.0\"\n",
+    )?;
+    std::fs::write(&file, source)?;
+    let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+    let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let mut checker = TypeChecker::new();
+    checker
+        .check_program(&program)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let providers = ProviderOperationCatalog::new();
+    let module = build_body_ir_module(
+        &program,
+        &[],
+        checker.type_info(),
+        &BodyIrContext {
+            modules: ContextModules::default(),
+            provider_operations: &providers,
+            registry_package: None,
+            library_package: None,
+            include_inline_tests: false,
+        },
+    );
+    let inputs = SourceInputs {
+        sources: vec![source.to_owned()],
+        files: vec![file.to_string_lossy().into_owned()],
+        ..Default::default()
+    };
+    let UnitPlanning::Complete(Some(plan)) = unit_plan(
+        &[module],
+        &inputs,
+        0,
+        "library",
+        &mut Vec::new(),
+        &mut PlanAdmissions::default(),
+    )?
+    else {
+        return Err("missing native callable plan".into());
+    };
+    assert_callable_environments(&plan)?;
+    for name in ["mixed_direct", "mixed_forwarded", "mixed_repeated", "mixed_guard"] {
+        assert_mixed_callable_owner(&plan, name)?;
+    }
+    assert!(
+        plan.externals
+            .iter()
+            .any(|external| external.path == "incan_native_runtime::append_list"),
+        "missing the native list append"
+    );
+    build_callable_fixture(project)
+}
+
+/// Identify the caller's owned payload and its copied view in the writable environment constructor.
+fn assert_mixed_callable_owner(plan: &crate::plan::Plan, name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::plan::{CalleeKind, OperandKind, PlanType, Projection, RvalueKind, StatementKind, TerminatorKind};
+
+    let frame = plan
+        .functions
+        .iter()
+        .find(|function| function.name == name)
+        .ok_or(name)?;
+    let prefix = format!("__incan_closure_{name}_");
+    let constructor = plan
+        .functions
+        .iter()
+        .find(|function| function.name.starts_with(&prefix) && function.name.ends_with("_new"))
+        .ok_or("missing mixed environment constructor")?;
+    assert!(
+        matches!(constructor.return_type, PlanType::ExclusiveClosure(_)),
+        "{name}"
+    );
+    assert!(
+        constructor
+            .parameters
+            .iter()
+            .any(|capture| crate::plan::exclusive_capture(&capture.ty)),
+        "{name}"
+    );
+    let slot = constructor
+        .parameters
+        .iter()
+        .position(|capture| matches!(capture.ty, PlanType::ClosureRef(_)))
+        .ok_or("mixed environment must borrow the callable owner")?;
+    let (view, environment, continued, cleanup) = frame
+        .blocks
+        .iter()
+        .find_map(|block| {
+            let TerminatorKind::Call(callee, arguments, environment, continued, unwind) = &block.terminator.kind else {
+                return None;
+            };
+            let (CalleeKind::Planned(callee), crate::plan::Unwind::Cleanup(cleanup)) = (&callee.kind, unwind) else {
+                return None;
+            };
+            if callee != &constructor.name {
+                return None;
+            }
+            match &arguments.get(slot)?.kind {
+                OperandKind::Copy(view) => Some((view.local, environment.local, *continued, *cleanup)),
+                _ => None,
+            }
+        })
+        .ok_or("missing mixed environment call with borrowed capture and cleanup")?;
+    let owner = frame
+        .blocks
+        .iter()
+        .flat_map(|block| &block.statements)
+        .find_map(|statement| match &statement.kind {
+            StatementKind::Assign(result, value) if result.local == view => match &value.kind {
+                RvalueKind::ClosureObject(owner) if owner.projection == Projection::Whole => Some(owner.local),
+                _ => None,
+            },
+            _ => None,
+        })
+        .ok_or("missing whole callable owner for mixed environment")?;
+    let owner_local = usize::try_from(owner)
+        .ok()
+        .and_then(|owner| frame.locals.get(owner))
+        .ok_or("missing callable owner local for mixed environment")?;
+    assert!(matches!(owner_local.ty, PlanType::Closure(_)), "{name}");
+    assert_mixed_callable_drops(frame, environment, owner, continued, cleanup)
+}
+
+/// Follow both constructor outcomes and all continuing paths. The owner outlives the loan on normal and call
+/// unwind edges, including the carried state across a loop backedge.
+fn assert_mixed_callable_drops(
+    frame: &crate::plan::Function,
+    environment: i64,
+    owner: i64,
+    continued: i64,
+    cleanup: i64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::plan::{CalleeKind, OperandKind, Projection, RvalueKind, StatementKind, TerminatorKind, Unwind};
+
+    let mut pending = vec![
+        (continued, Some(environment), true, false),
+        (cleanup, None, true, false),
+    ];
+    let mut visited = std::collections::HashSet::new();
+    let mut saw_return = false;
+    let mut saw_unwind = false;
+    while let Some((index, mut environment_live, mut owner_live, mut marked)) = pending.pop() {
+        if !visited.insert((index, environment_live, owner_live, marked)) {
+            continue;
+        }
+        let block = usize::try_from(index)
+            .ok()
+            .and_then(|index| frame.blocks.get(index))
+            .ok_or("missing mixed closure block")?;
+        // The checked expression first initializes a temporary, then moves its environment to its binding.
+        for statement in &block.statements {
+            if let StatementKind::Assign(destination, value) = &statement.kind
+                && let RvalueKind::Use(operand) = &value.kind
+                && let OperandKind::Move(source) = &operand.kind
+                && Some(source.local) == environment_live
+            {
+                assert_eq!(source.projection, Projection::Whole);
+                assert_eq!(destination.projection, Projection::Whole);
+                environment_live = Some(destination.local);
+            }
+        }
+        match &block.terminator.kind {
+            TerminatorKind::Goto(target) => pending.push((*target, environment_live, owner_live, marked)),
+            TerminatorKind::SwitchBool(_, no, yes) => {
+                pending.push((*no, environment_live, owner_live, marked));
+                pending.push((*yes, environment_live, owner_live, marked));
+            }
+            TerminatorKind::AssertOverflow(_, _, _, _, target, unwind) => {
+                pending.push((*target, environment_live, owner_live, marked));
+                if let Unwind::Cleanup(target) = unwind {
+                    pending.push((*target, environment_live, owner_live, marked));
+                }
+            }
+            TerminatorKind::Call(callee, _, _, target, unwind) => {
+                if matches!(&callee.kind, CalleeKind::CallExclusiveClosure(_))
+                    || matches!(&callee.kind, CalleeKind::Planned(name) if name == "call_twice" || name == "admit_update")
+                {
+                    assert!(
+                        environment_live.is_some() && owner_live,
+                        "{} lost a live environment between calls",
+                        frame.name
+                    );
+                }
+                if matches!(&callee.kind, CalleeKind::Planned(name) if name == "after_mixed_capture") {
+                    assert!(
+                        environment_live.is_none() && owner_live,
+                        "{} bypassed mixed capture separation",
+                        frame.name
+                    );
+                    marked = true;
+                }
+                if matches!(&callee.kind, CalleeKind::Planned(name) if name == "after_mixed_scope") {
+                    assert!(
+                        marked && !owner_live,
+                        "{} keeps the callable beyond its scope",
+                        frame.name
+                    );
+                }
+                pending.push((*target, environment_live, owner_live, marked));
+                if let Unwind::Cleanup(target) = unwind {
+                    pending.push((*target, environment_live, owner_live, marked));
+                }
+            }
+            TerminatorKind::Drop(place, target, _) => {
+                if Some(place.local) == environment_live {
+                    assert!(owner_live, "{} destroys the loan out of order", frame.name);
+                    environment_live = None;
+                }
+                if place.local == owner {
+                    assert!(
+                        owner_live && environment_live.is_none() && (block.cleanup || marked),
+                        "{} destroys the callable owner outside its cleanup edge",
+                        frame.name
+                    );
+                    owner_live = false;
+                }
+                pending.push((*target, environment_live, owner_live, marked));
+            }
+            TerminatorKind::Return => {
+                assert!(
+                    marked && environment_live.is_none() && !owner_live,
+                    "{} misses normal cleanup",
+                    frame.name
+                );
+                saw_return = true;
+            }
+            TerminatorKind::UnwindResume => {
+                assert!(
+                    environment_live.is_none() && !owner_live,
+                    "{} misses unwind cleanup",
+                    frame.name
+                );
+                saw_unwind = true;
+            }
+            TerminatorKind::Unreachable => {}
+            _ => return Err(format!("unexpected mixed closure edge in {}", frame.name).into()),
+        }
+    }
+    assert!(saw_return && saw_unwind, "{} needs normal and unwind exits", frame.name);
+    Ok(())
+}
+
+/// Compile the fixture through Oven so the selected native macro reach is settled before publication.
+fn build_callable_fixture(project: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let selected_path = |variable| {
+        std::env::var_os(variable)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    };
+    let oven = if let Some(engine) = selected_path("OVEN_ENGINE_BINARY") {
+        engine.with_file_name("oven")
+    } else {
+        let home = selected_path("INCAN_HOME")
+            .or_else(|| {
+                ["HOME", "USERPROFILE"]
+                    .into_iter()
+                    .find_map(selected_path)
+                    .map(|home| home.join(".incan"))
+            })
+            .ok_or("no Incan home for the callable fixture")?;
+        home.join("bin").join("oven")
+    };
+    let output = std::process::Command::new(&oven)
+        .current_dir(project)
+        .args(["build", "--profile", "release"])
+        .output()
+        .map_err(|error| format!("cannot run {} for the callable fixture: {error}", oven.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "could not build callable fixture: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    let library = project.join("target/incan/loaves/callable_lending/release/libcallable_lending.rlib");
+    assert!(
+        library.is_file(),
+        "missing callable fixture library at {}",
+        library.display()
+    );
+    Ok(())
+}
+
+/// Check the actual native carriers and captures before compiling the fixture.
+fn assert_callable_environments(plan: &crate::plan::Plan) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::plan::PlanType;
+
+    let helper = plan
+        .functions
+        .iter()
+        .find(|function| function.name == "twice")
+        .ok_or("missing call-only helper")?;
+    assert!(
+        matches!(helper.parameters.as_slice(), [parameter] if matches!(parameter.ty, PlanType::ExclusiveClosure(_)))
+    );
+    for owner in ["read", "forward"] {
+        let constructor_prefix = format!("__incan_borrowed_callable_{owner}_");
+        let envelope = plan
+            .functions
+            .iter()
+            .find(|function| function.name.starts_with(&constructor_prefix) && function.name.ends_with("_new"))
+            .ok_or_else(|| {
+                let names: Vec<_> = plan
+                    .functions
+                    .iter()
+                    .filter_map(|function| {
+                        function
+                            .name
+                            .starts_with("__incan_borrowed_callable_")
+                            .then_some(&function.name)
+                    })
+                    .collect();
+                format!("missing {owner} lending envelope among {names:?}")
+            })?;
+        assert!(
+            matches!(envelope.return_type, PlanType::ExclusiveClosure(_)),
+            "{} has lending carrier {:?}",
+            envelope.name,
+            envelope.return_type
+        );
+        let [capture] = envelope.parameters.as_slice() else {
+            return Err(format!("{} has {} captures", envelope.name, envelope.parameters.len()).into());
+        };
+        assert!(
+            matches!(capture.ty, PlanType::ClosureRef(_) | PlanType::BorrowingClosureRef(_)),
+            "{} capture is {:?}",
+            envelope.name,
+            capture.ty
+        );
+    }
+    let write = plan
+        .functions
+        .iter()
+        .find(|function| function.name.starts_with("__incan_closure_add_twice_") && function.name.ends_with("_new"))
+        .ok_or("missing direct writable constructor")?;
+    assert!(matches!(write.return_type, PlanType::ExclusiveClosure(_)));
+    assert!(
+        matches!(write.parameters.as_slice(), [capture] if crate::plan::exclusive_capture(&capture.ty)),
+        "direct writable constructor must retain an exclusive capture"
+    );
+    assert!(plan.functions.iter().any(|function| {
+        function.name.starts_with("__incan_closure_owned_")
+            && function.name.ends_with("_new")
+            && matches!(function.return_type, PlanType::Closure(_))
+            && matches!(function.parameters.as_slice(), [capture] if capture.ty == PlanType::Int)
+    }));
+    Ok(())
+}
+
+/// Two builds of one program compile to the same private output whatever output each was asked for, so rustc's
+/// output filenames, an input of every codegen unit, are the same between edits; one compilation holds it at a
+/// time.
+#[test]
+fn a_program_with_native_reuse_compiles_to_one_private_output() -> Result<(), Box<dyn std::error::Error>> {
+    let units = tempfile::tempdir()?;
+    let arguments = |requested: &str| {
+        vec![
+            "incan-rustc-driver".to_owned(),
+            "-o".to_owned(),
+            requested.to_owned(),
+            "lib.incn".to_owned(),
+        ]
+    };
+    let report = units.path().join("native-report");
+    let prepare = |args: &mut Vec<String>| native_incremental(args, "oven", "pinned-rustc", "target", &report, &[]);
+    let (mut first, mut contender, mut second) = (
+        arguments("/staging/one/oven"),
+        arguments("/staging/contender/oven"),
+        arguments("/staging/two/oven"),
+    );
+    let held = prepare(&mut first)?.ok_or("the private output is free")?;
+    let incremental_arguments = |args: &[String]| {
+        args.iter()
+            .filter(|argument| argument.starts_with("incremental="))
+            .count()
+    };
+    assert_eq!(incremental_arguments(&first), 1);
+    assert!(prepare(&mut contender)?.is_none());
+    assert_eq!(contender[2], "/staging/contender/oven");
+    assert_eq!(
+        incremental_arguments(&contender),
+        0,
+        "a compilation without the native output lease must not write its predecessor's incremental root"
+    );
+    drop(held);
+    let _again = prepare(&mut second)?.ok_or("the private output is free again")?;
+    assert_eq!(first, second);
+    assert!(Path::new(&first[2]).starts_with(units.path()));
+    Ok(())
+}
+
+/// The executable reaches the requested output, and the unit objects the development link already stored by
+/// content do not stay behind to be written again in place by the next build.
+#[test]
+fn a_private_output_publishes_its_executable_and_keeps_no_stored_objects() -> Result<(), Box<dyn std::error::Error>> {
+    let (units, staging) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let held = PrivateOutput::acquire(units.path(), "oven", "abc")?.ok_or("the private output is free")?;
+    let mut arguments = vec!["-o".to_owned(), String::new()];
+    held.redirect(&mut arguments);
+    let executable = Path::new(&arguments[1]).to_path_buf();
+    std::fs::write(&executable, b"executable")?;
+    let object = executable.with_file_name("oven.unit.rcgu.o");
+    std::fs::write(&object, b"object")?;
+    let requested = staging.path().join("oven");
+    held.publish(&requested, true)?;
+    assert_eq!(std::fs::read(&requested)?, b"executable");
+    assert!(!executable.exists());
+    assert!(!object.exists());
+    Ok(())
+}
+
+/// A program's incremental session is named by the crates it links as well as by its crate and compiler: the same
+/// linked crates name the same session; a linked crate that changed, such as a Rust facet built under another
+/// `-C metadata`, names a new one, since rustc stops on a session naming a crate whose identity changed; and the
+/// session named for the earlier crates is removed.
+#[test]
+fn a_program_s_incremental_session_is_named_by_the_crates_it_links() -> Result<(), Box<dyn std::error::Error>> {
+    let (units, crates) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let library = crates.path().join("libfacet.rlib");
+    std::fs::write(&library, b"facet built under one metadata")?;
+    let linked = vec![("facet".to_owned(), library.clone())];
+    let first = incremental_session(units.path(), "oven", "abc", &linked)?;
+    assert!(first.is_dir());
+    assert_eq!(incremental_session(units.path(), "oven", "abc", &linked)?, first);
+    std::fs::write(&library, b"facet built under another metadata")?;
+    let second = incremental_session(units.path(), "oven", "abc", &linked)?;
+    assert_ne!(second, first, "a changed linked crate kept the earlier session");
+    assert!(second.is_dir());
+    assert!(!first.exists(), "the session named for the earlier crates was kept");
+    Ok(())
+}
+
+/// Debug-profile units retain debug metadata; release units, libraries included, emit none.
+#[test]
+fn debug_metadata_follows_unit_profile() {
+    assert_eq!(debuginfo(true), "2");
+    assert_eq!(debuginfo(false), "0");
+}
+
+/// Only Apple targets split a development executable's debug information: elsewhere the split names would make a
+/// warm and a cold build differ.
+#[test]
+fn split_debug_information_follows_the_target() {
+    assert_eq!(
+        split_debuginfo(UnitKind::Program, "2", "aarch64-apple-darwin"),
+        Some("unpacked")
+    );
+    assert_eq!(
+        split_debuginfo(UnitKind::Test, "2", "x86_64-apple-darwin"),
+        Some("unpacked")
+    );
+    assert_eq!(
+        split_debuginfo(UnitKind::Program, "2", "x86_64-unknown-linux-gnu"),
+        None
+    );
+    assert_eq!(split_debuginfo(UnitKind::Test, "2", "aarch64-unknown-linux-gnu"), None);
+    assert_eq!(split_debuginfo(UnitKind::Program, "0", "aarch64-apple-darwin"), None);
+    assert_eq!(split_debuginfo(UnitKind::Library, "2", "aarch64-apple-darwin"), None);
+}
+
+/// Debug compilation remains fast while release compilation retains optimized native code.
+#[test]
+fn optimization_follows_unit_profile() {
+    assert_eq!(optimization_level(true), "0");
+    assert_eq!(optimization_level(false), "3");
+}

@@ -56,3 +56,9 @@ pub mod typechecker;
 pub mod unadmitted_rust;
 pub mod vocab_ast_bridge;
 pub mod vocab_desugar_pass;
+
+/// Read a canonical repository fixture when the frontend harness runs from its Loaf root.
+#[cfg(test)]
+fn read_workspace_fixture(path: &str) -> std::io::Result<String> {
+    std::fs::read_to_string(std::path::Path::new("../../..").join(path))
+}

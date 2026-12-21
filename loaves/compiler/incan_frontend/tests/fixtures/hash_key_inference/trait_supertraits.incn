@@ -1,0 +1,42 @@
+"""RFC 042: trait supertraits and generic trait annotations"""
+
+
+trait Collection[T]:
+    """Declare the inherited element accessor against a type parameter."""
+    def first(self) -> T: ...
+
+
+trait OrderedCollection[T] with Collection[T]:
+    """Require the collection accessor and add a same-type ordering operation."""
+    def sorted(self) -> Self: ...
+
+
+model BoxedValue[T] with OrderedCollection:
+    """Implement the supertrait and its derived ordering contract."""
+    value: T
+
+    def first(self) -> T:
+        """Read the element through the inherited trait requirement."""
+        return self.value
+
+    def sorted(self) -> Self:
+        """Keep the concrete receiver type across the ordering method."""
+        return self
+
+
+def take_first(values: Collection[int]) -> int:
+    """Dispatch through the parameterized supertrait annotation."""
+    return values.first()
+
+
+def take_sorted(values: OrderedCollection[int]) -> OrderedCollection[int]:
+    """Return the ordered trait annotation with its element type intact."""
+    return values.sorted()
+
+
+def main() -> None:
+    """Exercise trait annotations and concrete calls to inherited requirements."""
+    print(take_first(BoxedValue(value=1)))
+    print(take_sorted(BoxedValue(value=2)).first())
+    print(BoxedValue(value=3).first())
+    print(BoxedValue(value=4).sorted().first())

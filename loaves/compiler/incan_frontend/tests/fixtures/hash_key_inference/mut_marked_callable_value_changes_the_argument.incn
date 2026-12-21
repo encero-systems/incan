@@ -1,0 +1,24 @@
+class Counter:
+    """Supply a field whose mutation is observable after an indirect call."""
+    pub value: int
+
+
+def grow(mut counter: Counter, by: int) -> int:
+    """Mutate the counter through the callable's marked parameter."""
+    counter.value += by
+    return counter.value
+
+
+def apply(step: Callable[(mut Counter, int) -> int], mut counter: Counter) -> int:
+    """Apply a callable twice to the same mutable argument."""
+    println(step(counter, 2))
+    return step(counter, 3)
+
+
+def main() -> None:
+    """Compare mutation through a function value with a read-only closure."""
+    mut counter = Counter(value=1)
+    println(apply(grow, counter))
+    println(counter.value)
+    println(apply((c, by) => c.value + by, counter))
+    println(counter.value)

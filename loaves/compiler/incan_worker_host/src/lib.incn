@@ -3,4 +3,4 @@ The compiler worker's protocols for Incan callers. Implemented in Rust by `incan
 rustc driver's resident worker runs as its host; this Loaf keeps the reference import paths for Oven, the client.
 """
 
-pub from rust::incan_worker_host_native import completed_checker_key
+pub from rust::incan_worker_host_native import FOOTPRINT_SETTING, completed_checker_key, footprint_ceiling

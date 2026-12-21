@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use incan_worker_host_bindings::{Connection, bound_reads, dial, listen, receive_frame, send_frame, write_raw};
 
 use crate::host::{
-    HostSettings, WorkerActivation, WorkerHost, complete, complete_record, hands_rustc_off, host_for, lowered_bound,
-    next_activation, next_request,
+    HostSettings, WorkerActivation, WorkerHost, complete, complete_record, footprint_ceiling, hands_rustc_off,
+    host_for, lowered_bound, next_activation, next_request,
 };
 use crate::lifecycle::{
     ActivationOutcome, Bounds, FOOTPRINT_CEILING, FOOTPRINT_MARGIN, RELEASE_IDLE_MILLIS, Retirement, lifecycle,
@@ -397,6 +397,8 @@ fn a_lower_only_bound_shortens_and_never_lengthens() {
     assert_eq!(lowered_bound("-1", RELEASE_IDLE_MILLIS), RELEASE_IDLE_MILLIS);
     assert_eq!(lowered_bound("999999999", RELEASE_IDLE_MILLIS), RELEASE_IDLE_MILLIS);
     assert_eq!(lowered_bound("1", FOOTPRINT_CEILING), 1);
+    assert_eq!(footprint_ceiling("1"), 1);
+    assert_eq!(footprint_ceiling(""), FOOTPRINT_CEILING);
 }
 
 /// Growth is measured from the first successful retained editor check, so loading the project is not counted against

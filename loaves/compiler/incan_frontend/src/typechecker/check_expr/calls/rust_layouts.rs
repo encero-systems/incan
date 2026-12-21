@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use incan_lang::interop::{RustItemKind, RustTypeInfo};
+use incan_lang::interop::{RustItemKind, RustItemMetadata, RustTypeInfo};
 use incan_semantics_core::{SemanticSourceTargetKind, body_ir};
 
 use super::TypeChecker;
@@ -76,6 +76,23 @@ impl TypeChecker {
         })
     }
 
+    /// Whether a checked enum is Rust's Option or Result, including aliases that reach the same definition.
+    /// Construction and matching both use the same intrinsic tags for these exact native layouts.
+    pub(in crate::typechecker) fn rust_enum_has_builtin_tags(&self, path: &str, item: &RustItemMetadata) -> bool {
+        use incan_lang::lang::types::collections::CollectionTypeId;
+
+        let origin = self.loaves.attached_rust_origin(path, item);
+        let definition = origin
+            .as_deref()
+            .map(crate::rust_abi_cache::NativeDeclaration::definition_path)
+            .or(item.definition_path.as_deref())
+            .unwrap_or(&item.canonical_path);
+        matches!(
+            Self::rust_collection_id_from_display_base(definition),
+            Some(CollectionTypeId::Option | CollectionTypeId::Result)
+        )
+    }
+
     /// Retain a metadata-selected native variant and its storage adaptations. Named arguments select the same
     /// declaration slots as ordinary callable binding, independently of written order. Boxed fields carry an explicit
     /// owned Box construction into Body IR's argument boundary while the source signature stays semantic.
@@ -99,8 +116,7 @@ impl TypeChecker {
         };
 
         // ---- Variant identity ----
-        let ancestral = incan_lang::interop::ancestral_rust_path(path);
-        if matches!(ancestral.as_str(), "core::option::Option" | "core::result::Result") {
+        if self.rust_enum_has_builtin_tags(path, &metadata) {
             let Some(constructor) = incan_lang::lang::surface::constructors::from_str(variant) else {
                 return;
             };

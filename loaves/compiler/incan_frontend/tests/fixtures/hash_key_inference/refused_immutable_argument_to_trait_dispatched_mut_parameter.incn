@@ -1,0 +1,26 @@
+trait Grower:
+    """Require a mutable argument through trait dispatch."""
+    def grow(self, mut items: list[int]) -> int:
+        """Declare the mutable parameter that every implementation must preserve."""
+        return len(items)
+
+
+model Box with Grower:
+    """Supply a concrete witness for the generic trait bound."""
+    id: int
+
+    def grow(self, mut items: list[int]) -> int:
+        """Write through the mutable parameter in the concrete implementation."""
+        items.append(1)
+        return len(items)
+
+
+def run[T with Grower](grower: T, items: list[int]) -> int:
+    """Exercise refusal when forwarding an immutable parameter to a mutable slot."""
+    return grower.grow(items)
+
+
+def main() -> None:
+    """Supply an immutable list to the generic caller."""
+    fixed: list[int] = [1, 2]
+    println(run(Box(id=1), fixed))

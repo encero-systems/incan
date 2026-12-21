@@ -49,10 +49,18 @@ struct Listing {
 /// Preserve the original extern-parent and dependency-directory order while reusing unchanged filename indexes.
 /// User-provided search flags remain separate and are appended afterward by the callback, just as on the CLI.
 pub(crate) fn dependencies(externs: &[(String, PathBuf)], directories: &[PathBuf]) -> Vec<SearchPath> {
+    dependency_directories(externs.iter().map(|(_, path)| path.as_path()), directories)
+}
+
+/// Index the exact extern parents and merged search index of a unit, in native compilation order.
+pub(crate) fn dependency_directories<'path>(
+    externs: impl IntoIterator<Item = &'path Path>,
+    directories: &'path [PathBuf],
+) -> Vec<SearchPath> {
     let mut seen = BTreeSet::new();
     let paths = externs
-        .iter()
-        .filter_map(|(_, path)| path.parent())
+        .into_iter()
+        .filter_map(Path::parent)
         .chain(directories.iter().map(PathBuf::as_path))
         .filter(|path| seen.insert(*path));
     let Ok(mut listings) = LISTINGS.lock() else {

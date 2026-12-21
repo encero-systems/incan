@@ -1,0 +1,33 @@
+trait Grower:
+    """Carry a mutable argument through trait dispatch and a default method."""
+    def grow(self, mut items: list[int]) -> int:
+        """Publish a mutable parameter on the trait's dispatch contract."""
+        return len(items)
+
+    def regrow(self, mut items: list[int]) -> int:
+        """Forward the mutable argument through the receiver's selected method."""
+        return self.grow(items)
+
+
+model Box with Grower:
+    """Provide a concrete implementation that changes the caller's list."""
+    id: int
+
+    def grow(self, mut items: list[int]) -> int:
+        """Append through the argument and return the resulting length."""
+        items.append(1)
+        return len(items)
+
+
+def run[T with Grower](grower: T, mut items: list[int]) -> int:
+    """Dispatch to the implementation selected by the generic trait bound."""
+    return grower.grow(items)
+
+
+def main() -> None:
+    """Observe list mutations after both direct dispatch and a trait default."""
+    mut items: list[int] = [1, 2]
+    println(run(Box(id=1), items))
+    println(len(items))
+    println(Box(id=1).regrow(items))
+    println(len(items))
