@@ -228,7 +228,7 @@ def expire_unregistered(store: Path, installed: list[Path]) -> Result[tuple[Expi
     current = order.home().map_err(store_failure)?
     units = unit_inventory(current, true)?
     facts = units.facts
-    expired, superseded = expiring(store, current, facts, registrations, installed)?
+    expired, superseded = expiring(store, current, facts, registrations, installed, publishing=true)?
     retire_graph_bindings(store, facts, expired)?
     live = set([identity for identity in facts.keys() if identity not in expired])
     stale = stale_standalone_selectors(current, live, expired)?
@@ -356,11 +356,11 @@ def installed_units(store: Path, installed: list[Path], facts: dict[str, list[Fa
 
 def expiring(
     store: Path, current: Snapshot, facts: dict[str, list[Fact]], registrations: Registrations, installed: list[Path],
-    excluded_views: set[str] = set(),
+    excluded_views: set[str] = set(), publishing: bool = false,
 ) -> Result[tuple[dict[str, bool], int], str]:
     """
     Compute one transitive live closure, including any unit its producer still claims, and count the test slots
-    whose project's library replaced the generation they reach.
+    whose project's library replaced the generation they reach. Collection does so while `publishing`.
     """
     reaches = {identity: fact_reaches(facts[identity]) for identity in facts.keys()}
     mut roots = registrations.live + registrations.leased
@@ -370,7 +370,7 @@ def expiring(
         for project in registrations.projects:
             superseded += project.current_tests(facts, units, roots)
     roots.extend(installed_units(store, installed, facts)?)
-    roots.extend(native_selection_roots(current, excluded_views)?)
+    roots.extend(native_selection_roots(current, excluded_views, publishing)?)
     registered = set(roots)
     for identity in reaches.keys():
         if identity not in registered and claim_is_held(claim_file(store, identity))?:
