@@ -682,26 +682,32 @@ fn verify_projected_collection_reads(
         })
         .ok_or("fixture did not copy the matched Result dictionary")?;
     assert!(tables.externals.contains(active_payload));
-    for (source, element) in [
-        ("return Ok(flags)", incan_mir_plan_native::PlanType::Bool),
-        ("return Some(texts)", incan_mir_plan_native::PlanType::String),
-        ("return Err(weights)", incan_mir_plan_native::PlanType::Float),
-    ] {
+    // A returned collection input is taken owned, so the carrier moves the caller's list instead of copying a slice.
+    for source in ["return Ok(flags)", "return Some(texts)", "return Err(weights)"] {
         let line = COLLECTION_SOURCE
             .lines()
             .position(|line| line.contains(source))
             .ok_or("missing carrier fixture")?;
         let line = i64::try_from(line)? + 1;
-        let declaration = placed
-            .externals
+        assert!(
+            !placed
+                .externals
+                .iter()
+                .any(|external| external.path == "[]::to_vec" && external.span.line == line),
+            "{source} copied its returned input"
+        );
+        let function = placed
+            .functions
             .iter()
-            .find(|external| {
-                external.path == "[]::to_vec"
-                    && external.type_arguments == [element.clone()]
-                    && external.span.line == line
-            })
-            .ok_or_else(|| format!("{source} did not materialize the lent slice"))?;
-        assert!(tables.externals.contains(declaration));
+            .find(|function| function.span.line == line - 1)
+            .ok_or_else(|| format!("{source} has no placed frame"))?;
+        assert!(
+            matches!(
+                function.parameters.first().map(|parameter| &parameter.ty),
+                Some(incan_mir_plan_native::PlanType::List(..))
+            ),
+            "{source} did not take its collection input owned"
+        );
     }
     Ok(())
 }
