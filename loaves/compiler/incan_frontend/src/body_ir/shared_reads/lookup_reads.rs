@@ -21,13 +21,13 @@ use super::{
 };
 use crate::body_ir::match_::visit_pattern_bindings;
 
-/// The settled facts that every lookup of one body is proved against.
-struct Frame<'a> {
-    body: &'a bir::Body,
-    signatures: &'a Signatures,
-    field_types: &'a FieldTypes<'a>,
-    candidates: &'a HashSet<Candidate>,
-    closures: &'a HashSet<bir::LocalId>,
+/// The settled facts that the lookups and the key and value lists of one body are proved against.
+pub(super) struct Frame<'a> {
+    pub(super) body: &'a bir::Body,
+    pub(super) signatures: &'a Signatures,
+    pub(super) field_types: &'a FieldTypes<'a>,
+    pub(super) candidates: &'a HashSet<Candidate>,
+    pub(super) closures: &'a HashSet<bir::LocalId>,
 }
 
 /// One lookup that can lend: the locals that hold its Option, and the payloads that its matches bind.
@@ -119,7 +119,7 @@ pub(super) fn lend_lookups(
 
 impl Frame<'_> {
     /// Prove facts about one local of this body.
-    fn context(&self, local: bir::LocalId) -> ReadContext<'_> {
+    pub(super) fn context(&self, local: bir::LocalId) -> ReadContext<'_> {
         ReadContext {
             locals: &self.body.locals,
             signatures: self.signatures,
@@ -133,7 +133,7 @@ impl Frame<'_> {
     }
 
     /// The declared type of a local.
-    fn ty(&self, local: bir::LocalId) -> Option<&IncanType> {
+    pub(super) fn ty(&self, local: bir::LocalId) -> Option<&IncanType> {
         self.body.locals.get(local.index()).map(|local| &local.ty)
     }
 
@@ -299,7 +299,7 @@ impl Frame<'_> {
     }
 
     /// How many statements of this body store a value in a whole local.
-    fn writes(&self, local: bir::LocalId) -> usize {
+    pub(super) fn writes(&self, local: bir::LocalId) -> usize {
         let whole = bir::Place::from_local(local);
         let mut count = 0;
         walk_frames(&self.body.block.stmts, &mut |statements| {
@@ -380,7 +380,7 @@ fn stored_loan(statement: &bir::Statement, locals: &[bir::LocalDecl]) -> Option<
 
 /// Count the reads and writes of the locals that `known` selects in a statement and the statements nested in it, those
 /// of a closure's own frame excepted. A drop is not counted: the Option of a lookup that lends has nothing to release.
-fn mentions(statement: &bir::Statement, known: &dyn Fn(bir::LocalId) -> bool) -> usize {
+pub(super) fn mentions(statement: &bir::Statement, known: &dyn Fn(bir::LocalId) -> bool) -> usize {
     let mut count = 0;
     walk(std::slice::from_ref(statement), &mut |statement| {
         statement.kind.visit_storage_accesses(|access| {
@@ -414,7 +414,7 @@ fn mentions(statement: &bir::Statement, known: &dyn Fn(bir::LocalId) -> bool) ->
 }
 
 /// Count the selected locals that an operand reads, with those in its subscripts.
-fn operand_mentions(operand: &bir::Operand, known: &dyn Fn(bir::LocalId) -> bool) -> usize {
+pub(super) fn operand_mentions(operand: &bir::Operand, known: &dyn Fn(bir::LocalId) -> bool) -> usize {
     match operand {
         bir::Operand::Place(read) => place_mentions(&read.place, known),
         _ => 0,
@@ -436,7 +436,7 @@ fn place_mentions(place: &bir::Place, known: &dyn Fn(bir::LocalId) -> bool) -> u
 }
 
 /// Visit a statement list and each list nested in it, those of a closure's own frame excepted.
-fn visit_lists<'a>(statements: &'a [bir::Statement], visit: &mut dyn FnMut(&'a [bir::Statement])) {
+pub(super) fn visit_lists<'a>(statements: &'a [bir::Statement], visit: &mut dyn FnMut(&'a [bir::Statement])) {
     visit(statements);
     for statement in statements {
         match &statement.kind {

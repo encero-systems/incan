@@ -421,6 +421,61 @@ fn a_text_of_a_tuple_is_read_in_place() -> Result<(), Box<dyn std::error::Error>
     )
 }
 
+/// Frames that ask a dictionary for what its keys and values hold, and controls that need a list of them.
+const TABLE_VIEWS: &str = r#"
+def measured(table: dict[str, str]) -> int:
+    return len(table.keys()) + len(table.values())
+
+def searched(table: dict[str, str], name: str) -> bool:
+    return name in table.keys() and name not in table.values()
+
+def named(table: dict[str, str], wanted: list[str]) -> int:
+    names = table.keys()
+    held = table.values()
+    mut found = len(names)
+    for name in wanted:
+        if name in names or name in held:
+            found += 1
+    for name in names:
+        found += len(name)
+    for value in held:
+        found += len(value)
+    return found
+
+def generic[K with (Eq, Hash), V with Eq](table: dict[K, V], key: K, value: V) -> bool:
+    return key in table.keys() and value in table.values()
+
+def sized(table: dict[str, str]) -> int:
+    names = table.keys()
+    return len(names) + len(names[0])
+
+def main() -> int:
+    table = {"a": "x", "bb": "yy"}
+    assert measured(table) == 4
+    assert searched(table, "a") and not searched(table, "x") and not searched(table, "c")
+    assert named(table, ["a", "yy", "z"]) == 10
+    assert generic(table, "a", "yy") and not generic(table, "a", "b") and generic({"k": 1}, "k", 1)
+    assert sized({"abc": "x"}) == 4
+    return 0
+"#;
+
+/// The dictionary answers for a list of its keys or values that a frame only asks about, so the frame makes no list and
+/// copies no key or value. The control reads one key by its position, for which it needs the list.
+#[test]
+fn a_dictionary_answers_for_its_keys_and_values() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(TABLE_VIEWS, "lent-table-views")?;
+    assert_owned_answers(
+        TABLE_VIEWS,
+        &[
+            ("measured", 1, 0),
+            ("searched", 1, 0),
+            ("named", 1, 0),
+            ("generic", 2, 0),
+            ("sized", 1, 1),
+        ],
+    )
+}
+
 /// Check, compile and run `source`, then plan it eagerly.
 fn checked_plan(source: &str, name: &str) -> Result<Plan, Box<dyn std::error::Error>> {
     verify_checked_program(source, name)?;

@@ -39,6 +39,7 @@ mod rest_packs;
 mod seed;
 mod shared_loans;
 mod stored_collection_inputs;
+mod table_views;
 mod trait_adoptions;
 mod whole_lists;
 
