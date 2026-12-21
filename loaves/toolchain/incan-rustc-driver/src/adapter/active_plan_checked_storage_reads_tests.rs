@@ -5,6 +5,7 @@
 use incan_mir_plan_native::{CalleeKind, Plan, PlanType, TerminatorKind};
 
 use super::super::program_tests::verify_checked_program;
+use super::assert_owned_answers;
 
 /// Each read of one element of a constant or static list, with a control that reads the whole list.
 const ELEMENT_READS: &str = r#"
@@ -136,6 +137,127 @@ fn a_static_collection_changes_in_its_storage() -> Result<(), Box<dyn std::error
     }
     assert_eq!(whole_values(&plan, CHANGED_STATICS, "kept")?, 1);
     Ok(())
+}
+
+/// Frames that ask a dictionary for a value which they only read, and controls that keep it or change the dictionary.
+const DICTIONARY_LOOKUPS: &str = r#"
+model Held:
+    pub name: str
+    pub tags: list[str]
+
+class Shelf:
+    pub table: dict[str, Held]
+
+    pub def size(self, key: str) -> int:
+        match self.table.get(key):
+            Some(held) => return len(held.name) + len(held.tags)
+            None => return 0
+
+def matched(table: dict[str, str], key: str) -> int:
+    found = table.get(key)
+    match found:
+        Some(value) => return len(value)
+        None => return 0
+
+def renamed(table: dict[str, str], key: str) -> int:
+    found = table.get(key)
+    again = found
+    match again:
+        Some(value) => return len(value)
+        None => return 0
+
+def asked(table: dict[str, list[str]], key: str) -> bool:
+    return table.get(key).is_some()
+
+def opened(table: dict[str, list[str]], key: str, other: list[str]) -> int:
+    first = table.get(key).unwrap()
+    return len(first) + len(table.get("missing").unwrap_or(other))
+
+def looped(table: dict[str, list[str]], keys: list[str]) -> int:
+    mut total = 0
+    for key in keys:
+        if let Some(items) = table.get(key):
+            for item in items:
+                total += len(item)
+    return total
+
+def paired(table: dict[int, tuple[str, int]], key: int) -> int:
+    match table.get(key):
+        Some(pair) => return pair[1] + 4
+        None => return -1
+
+def missing(mut table: dict[str, int], names: dict[str, str], key: str) -> int:
+    match names.get(key):
+        Some(name) => return len(name)
+        None =>
+            table.clear()
+            return len(table)
+
+def ensured(mut table: dict[str, list[int]], key: str) -> int:
+    match table.get(key):
+        Some(items) => return len(items)
+        None =>
+            table[key] = [1, 2]
+            return 0
+
+def kept(table: dict[str, str], key: str) -> str:
+    match table.get(key):
+        Some(value) => return value
+        None => return key
+
+def changed(mut table: dict[str, str], key: str, value: str) -> int:
+    found = table.get(key)
+    table.clear()
+    match found:
+        Some(before) => return len(before) + len(value)
+        None => return 0
+
+def cleared(mut table: dict[str, str], key: str) -> int:
+    match table.get(key):
+        Some(value) =>
+            table.clear()
+            return len(value)
+        None => return 0
+
+def main() -> int:
+    shelf = Shelf(table={"a": Held(name="held", tags=["x"])})
+    assert shelf.size("a") == 5 and shelf.size("b") == 0
+    names = {"k": "value"}
+    assert matched(names, "k") == 5 and matched(names, "z") == 0
+    assert renamed(names, "k") == 5 and renamed(names, "z") == 0
+    lists = {"a": ["one", "two"], "b": ["three"]}
+    assert asked(lists, "a") and not asked(lists, "z")
+    assert opened(lists, "a", ["p"]) == 3
+    assert looped(lists, ["a", "z", "b"]) == 11
+    assert paired({1: ("pair", 5)}, 1) == 9 and paired({1: ("pair", 5)}, 2) == -1
+    assert missing({"a": 1}, names, "k") == 5 and missing({"a": 1}, names, "z") == 0
+    mut numbers: dict[str, list[int]] = {}
+    assert ensured(numbers, "n") + ensured(numbers, "n") == 2
+    assert kept(names, "k") + kept(names, "z") == "valuez"
+    assert changed({"k": "old"}, "k", "new") == 6
+    assert cleared({"k": "old"}, "k") == 3
+    return 0
+"#;
+
+/// A dictionary lends the value it finds to a frame that only reads it: no frame answers with an owned one, except the
+/// controls that return the value or change the dictionary while they still need it.
+#[test]
+fn a_dictionary_lookup_lends_the_value_it_finds() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(DICTIONARY_LOOKUPS, "lent-dictionary-lookups")?;
+    assert_owned_answers(
+        DICTIONARY_LOOKUPS,
+        &[
+            ("matched", 1, 0),
+            ("renamed", 1, 0),
+            ("asked", 1, 0),
+            ("opened", 1, 1),
+            ("looped", 1, 0),
+            ("paired", 1, 0),
+            ("missing", 1, 0),
+            ("changed", 1, 1),
+            ("cleared", 1, 1),
+        ],
+    )
 }
 
 /// Check, compile and run `source`, then plan it eagerly.

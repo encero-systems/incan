@@ -25,6 +25,7 @@ mod consumed_reads;
 mod cursor_reads;
 mod derived_reads;
 mod ended_loans;
+mod lookup_reads;
 mod loop_reads;
 pub(super) mod match_reads;
 mod owned_inputs;
@@ -357,6 +358,7 @@ pub(super) fn retain_modules_with_namespaces(
                 retain_shared_temporaries(body, receiver, &signatures, &field_types, &candidates);
             }
             carrier_reads::lend_results(body, &signatures, &field_types, &candidates);
+            lookup_reads::lend_lookups(body, &signatures, &field_types, &candidates, closures);
             match_reads::retain_borrowed_payload_bindings(body, &signatures, &field_types, &candidates, closures);
             loop_reads::retain_borrowed_loop_items(body, &signatures, &field_types, &candidates, closures);
             retain_body_calls(

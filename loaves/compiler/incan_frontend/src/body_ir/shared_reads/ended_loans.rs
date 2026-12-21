@@ -340,7 +340,7 @@ impl SlotUses<'_> {
 
 /// Whether a value of this type can hold a loan: a reference always can; a scalar, text, bytes, and a tuple or
 /// builtin collection of such values own all they reach. Any other type may wrap a reference.
-fn holds_loan(ty: &IncanType) -> bool {
+pub(super) fn holds_loan(ty: &IncanType) -> bool {
     match ty {
         IncanType::Ref(_) | IncanType::RefMut(_) => true,
         IncanType::Primitive(_) => false,

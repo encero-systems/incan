@@ -33,8 +33,8 @@ use crate::lists::is_exclusive_borrow;
 use crate::model_lists::structural_prefix;
 use crate::mutable_parameters::exclusive_referent;
 use crate::options::{
-    CarrierSource, PayloadAccess, carrier_layout, lower_carrier_method_plan, none_operand, propagate_result,
-    replace_owned_destination,
+    CarrierSource, PayloadAccess, carrier_layout, is_shared_loan, lower_carrier_method_plan, none_operand,
+    propagate_result, replace_owned_destination,
 };
 use crate::plan_indices::{plan_index, table_position};
 use crate::slice_inputs::{read_only_list_slot, slice_argument};
@@ -458,8 +458,9 @@ pub fn lower_carrier_method(
     lower_carrier_method_plan(builder, option_method, result_method, source, target, fallback, span)
 }
 
-/// The shared reference a method's destination holds when the checked body only reads the payload it asks for. A
-/// default that is a lent slice has no vector to refer to, so the destination then views either list as a slice.
+/// The shared reference a method's destination holds when the checked body only reads the payload it asks for. The
+/// carrier may itself hold that reference. A default that is a lent slice has no vector to refer to, so the destination
+/// then views either list as a slice.
 fn lent_payload(
     builder: &mut Builder,
     destination: &SourcePlace,
@@ -469,7 +470,12 @@ fn lent_payload(
 ) -> Result<Option<PlanType>, String> {
     let place = list_root_place(builder, destination, span)?;
     let held = place_type(&builder.locals, &place);
-    if held == *payload || !shared_receiver_type(payload.clone()).is_ok_and(|reference| reference == held) {
+    let lends = if held == *payload {
+        is_shared_loan(payload)
+    } else {
+        shared_receiver_type(payload.clone()).is_ok_and(|reference| reference == held)
+    };
+    if !lends {
         return Ok(None);
     }
     if slice_argument(builder, arguments, 1, span)?.is_none() {

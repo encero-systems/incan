@@ -22,6 +22,7 @@ use crate::collections::{
 use crate::display_projections::shared_dictionary_element;
 use crate::frame::{Builder, drop_owned, literal, place_type, read_place, temporary};
 use crate::hashed_lookups::{HashedLookup, KeyProbe};
+use crate::layout_types::shared_receiver_type;
 use crate::list_iteration::{frozen_dictionary_contains, list_root_place, set_constructor_source};
 use crate::list_methods::{
     argument_value, call_destination, exclusive_receiver_place, lower_list_helper, shared_receiver_place,
@@ -646,7 +647,8 @@ pub(crate) fn iterable_call(
     Ok(())
 }
 
-/// Copy a present value into the checked Option destination, replacing that destination's earlier value.
+/// Store what a key selects in the checked Option destination, replacing that destination's earlier value. The Option
+/// holds a copy of the stored value, or a reference to it when Body IR settled that the program only reads it.
 fn optional_dictionary_get(
     builder: &mut Builder,
     receiver: Place,
@@ -660,15 +662,35 @@ fn optional_dictionary_get(
     let output = list_root_place(builder, place, span)?;
     let ty = place_type(&builder.locals, &receiver);
     let types = collection_arguments(&ty);
-    let result = optional_get_result(builder, &types, &output)?;
+    let lent = lends_value(builder, &types, &output)?;
+    let lookup = if lent {
+        HashedLookup::FindLoan
+    } else {
+        HashedLookup::Find
+    };
+    let result = if lent {
+        place_type(&builder.locals, &output)
+    } else {
+        optional_get_result(builder, &types, &output)?
+    };
     let probe = KeyProbe::for_key(&looked_up_key(&ty)?)?;
-    let declaration = HashedLookup::Find.declare(&ty, &probe, Some(result.clone()), span)?;
+    let declaration = lookup.declare(&ty, &probe, Some(result.clone()), span)?;
     let key = lend_key(builder, &probe, arguments, span)?;
     let reference = borrow_collection(builder, &receiver, false, span)?;
     let found = temporary(builder, result, span);
     emit_collection_declaration(builder, declaration, vec![reference, key], found.clone(), span)?;
     replace_optional(builder, output, found, span);
     Ok(())
+}
+
+/// Whether the checked Option destination holds a reference to the dictionary's value.
+fn lends_value(builder: &Builder, types: &[PlanType], output: &Place) -> Result<bool, String> {
+    let (_, declaration) = carrier_layout(builder, &place_type(&builder.locals, output))?;
+    let Some(value) = types.get(1) else {
+        return Ok(false);
+    };
+    Ok(declaration.carrier == Carrier::Option
+        && declaration.variants[1].fields == [shared_receiver_type(value.clone())?])
 }
 
 /// The checked Option destination's carrier, required to hold exactly the dictionary's value type.

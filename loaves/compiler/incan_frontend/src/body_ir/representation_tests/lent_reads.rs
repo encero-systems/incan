@@ -2,7 +2,7 @@
 //! it (RFC 164), and a closure that ends with its frame borrows what it captures (RFC 154).
 
 use super::{bir, shared_reads};
-use incan_lang::lang::builtins::BuiltinFnId;
+use incan_lang::lang::builtins::{BuiltinFnId, BuiltinMethodId};
 use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_semantics_core::IncanInputAccess;
@@ -734,6 +734,94 @@ def listed(value: Held) -> list[Callable[() -> int]]:
 def fielded(value: Held) -> Handler:
     return Handler(run=() => reads(value))
 "#;
+
+/// Whether each dictionary lookup of a body, in order, answers with a loan of the value it finds.
+fn lent_lookups(body: &bir::Body) -> Vec<bool> {
+    let mut lent = Vec::new();
+    shared_reads::walk(&body.block.stmts, &mut |statement| {
+        if let bir::StatementKind::Call {
+            destination: Some(place),
+            callee: bir::Callee::Method(target),
+            ..
+        } = &statement.kind
+            && target.builtin_operation() == Some(BuiltinMethodId::Dict(DictMethodId::Get))
+            && let Some(answer) = place.local_id().and_then(|local| body.locals.get(local.index()))
+        {
+            let value = answer.ty.collection_arguments(CollectionTypeId::Option);
+            lent.push(matches!(value, Some([super::IncanType::Ref(_)])));
+        }
+    });
+    lent
+}
+
+/// A lookup lends the value it finds while the dictionary stays as it is, whether the answer is named, matched, asked
+/// or opened. One whose value leaves the frame, or whose dictionary changes first, answers with a value of its own.
+#[test]
+fn a_dictionary_lookup_lends_what_the_frame_only_reads() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+def named(table: dict[str, str], key: str) -> int:
+    found = table.get(key)
+    again = found
+    match again:
+        Some(value) => return len(value)
+        None => return 0
+
+def asked(table: dict[str, str], key: str) -> bool:
+    return table.get(key).is_some()
+
+def opened(table: dict[str, str], key: str, other: str) -> int:
+    return len(table.get(key).unwrap()) + len(table.get(other).unwrap_or(other))
+
+def ensured(mut table: dict[str, list[int]], key: str) -> int:
+    match table.get(key):
+        Some(items) => return len(items)
+        None =>
+            table[key] = [1]
+            return 0
+
+def kept(table: dict[str, str], key: str) -> str:
+    match table.get(key):
+        Some(value) => return value
+        None => return key
+
+def answered(table: dict[str, str], key: str) -> Option[str]:
+    return table.get(key)
+
+def cleared(mut table: dict[str, str], key: str) -> int:
+    match table.get(key):
+        Some(value) =>
+            table.clear()
+            return len(value)
+        None => return 0
+
+def changed(mut table: dict[str, str], key: str) -> int:
+    found = table.get(key)
+    table.clear()
+    match found:
+        Some(value) => return len(value)
+        None => return 0
+
+def number(table: dict[str, int], key: str) -> int:
+    return table.get(key).unwrap_or(0)
+"#;
+    let module = settled(source)?;
+    let expected: [(&str, &[bool]); 9] = [
+        ("named", &[true]),
+        ("asked", &[true]),
+        ("opened", &[true, true]),
+        ("ensured", &[true]),
+        ("kept", &[false]),
+        ("answered", &[false]),
+        ("cleared", &[false]),
+        ("changed", &[false]),
+        ("number", &[false]),
+    ];
+    for (name, lent) in expected {
+        let body = body(&module, name)?;
+        assert_eq!(lent_lookups(body), lent, "{name}: {}", body.render_snapshot());
+    }
+    Ok(())
+}
 
 /// A closure its frame only calls borrows the item, payload, input or local it reads, for as long as it lives: the
 /// frame drops an owned local only after the closure's last call.
