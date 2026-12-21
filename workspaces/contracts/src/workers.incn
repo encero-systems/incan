@@ -7,6 +7,7 @@ from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.fs import Path
 from processes import Outcome, expired, finish, launch, terminate_group
+from command_report import command_line, collecting_commands, remember_command
 from timing import elapsed_hint, record_elapsed
 from timing import report as report_time
 
@@ -30,8 +31,18 @@ pub model Invocation:
     pub environment: list[str] = []
     # Large protocol responses stay in an owned file and are selected by their consumer after reaping.
     pub stdout_file: Option[Path] = None
+    pub stdin_file: Option[Path] = None
     # The program name the child is started under; `oven` selects the project surface of the same program (RFC 118).
     pub arg0: Option[str] = None
+    # A worker that applies the deadline to its own children must be able to finish their report.
+    pub supervises_commands: bool = false
+
+    pub def line(self) -> str:
+        """The command line, identifying a selected entry when several cases share the executable."""
+        line = command_line(self.program, self.arguments, self.arg0)
+        if let Some(selector) = self.selector:
+            return f"INCAN_CONTRACT_CASE={selector} {line}"
+        return line
 
 
 model Started:
@@ -45,6 +56,8 @@ model Started:
     measure: bool
     stdout_file: Option[Path]
     capture: str
+    command: str
+    supervises_commands: bool
 
 
 # The runner enters one pool at a time; active records own child handles and their request metadata together.
@@ -132,8 +145,9 @@ pub model Pool:
             request.stdout_file,
             request.capture,
             request.arg0,
+            request.stdin_file,
         ):
-            Err(error) => record_failure(index, error)
+            Err(error) => record_failure(index, f"{request.line()}: {error}")
             Ok(child) =>
                 self.active.append(
                     Started(
@@ -145,6 +159,8 @@ pub model Pool:
                         measure=measured_command(request),
                         stdout_file=request.stdout_file,
                         capture=request.capture,
+                        command=request.line(),
+                        supervises_commands=request.supervises_commands,
                     ),
                 )
 
@@ -179,7 +195,13 @@ pub def invoke_many(requests: list[Invocation], jobs: int) -> list[Result[Outcom
     pool.add(requests)
     while pool.busy():
         _ = pool.step()
-    return close_pool(pool)
+    outcomes = close_pool(pool)
+    if collecting_commands():
+        for result in outcomes:
+            match result:
+                Ok(outcome) => remember_command(outcome.report())
+                Err(_) => pass
+    return outcomes
 
 
 pub model Background:
@@ -205,6 +227,7 @@ pub def start_background(request: Invocation) -> Result[Background, str]:
         request.stdout_file,
         request.capture,
         request.arg0,
+        request.stdin_file,
     )?
     return Ok(Background(child=Rc.new(RefCell.new(child)), project=request.project, clock=clock))
 
@@ -283,7 +306,7 @@ def pending_child(info: Started) -> Option[Started]:
             match status:
                 Some(status) => settle(info, status, false)
                 None =>
-                    if not expired(info.clock, info.deadline_seconds):
+                    if info.supervises_commands or not expired(info.clock, info.deadline_seconds):
                         return Some(info)
                     match terminate_group(pid):
                         Err(error) =>
@@ -305,7 +328,8 @@ def settle(info: Started, status: ExitStatus, timed_out: bool) -> None:
         None => pass
     if info.measure:
         record_elapsed(info.project, info.clock)
-    record_outcome(info.index, finish(info.project, code, timed_out, info.deadline_seconds, info.stdout_file, info.capture))
+    result = finish(info.project, code, timed_out, info.deadline_seconds, info.stdout_file, info.capture, info.command)
+    record_outcome(info.index, result)
     report_time(f"invocation {info.project.0}", info.clock)
 
 
