@@ -12,8 +12,8 @@ use crate::checker_records::{CheckedOwnerRecordFields, CheckedOwnerRecordOutput,
 use crate::diagnostics::CompileError;
 use crate::loaf_index::LoafIndex;
 use incan_lang::interop::{
-    RustAssociatedTypeBinding, RustFunctionSig, RustItemKind, RustItemMetadata, RustParam, RustTraitBound,
-    RustVisibility,
+    RustAssociatedTypeBinding, RustFieldInfo, RustFunctionSig, RustItemKind, RustItemMetadata, RustParam,
+    RustTraitBound, RustTypeInfo, RustTypeShape, RustVisibility,
 };
 
 /// How a check reads the provider.
@@ -73,6 +73,19 @@ pub model Excerpt:
 pub enum Shape:
     Empty
     Sized(Label, int)
+
+pub enum Tone(str):
+    Loud = "loud"
+    Quiet = "quiet"
+
+pub class Buffer:
+    pub text: str = ""
+
+    pub def write(mut self, value: int) -> None:
+        self.text += str(value)
+
+    pub def write(mut self, value: str) -> None:
+        self.text += value
 
 pub def measure(mut values: list[int]) -> int:
     return len(values)
@@ -145,6 +158,22 @@ const FORMS: &[Form] = &[
         source: "from rust::demo import start\nfrom shapes import Note\n\ndef use(note: Note) -> None:\n    start(() => len([note]))\n",
     },
     Form {
+        name: "a field of a Rust record inside another",
+        source: "from rust::demo import Message\n\ndef take(name: str) -> int:\n    return len(name)\n\ndef use(message: Borrowed[Message], proof: Owned[int] = 0) -> int:\n    held = message.header.name\n    return take(message.header.name) + len(held)\n",
+    },
+    Form {
+        name: "the members an enum with values provides",
+        source: "from shapes import Tone\n\ndef use(texts: list[str]) -> list[str]:\n    mut found: list[str] = []\n    mut index = 0\n    while index < len(texts):\n        text = texts[index]\n        match Tone.from_value(text):\n            Some(tone) => found.append(tone.value())\n            None => found.append(Tone.Quiet.value())\n        index += 1\n    return found\n",
+    },
+    Form {
+        name: "a function reached through its module",
+        source: "import shapes\n\ndef use(text: str) -> int:\n    return shapes.size(text)\n",
+    },
+    Form {
+        name: "one of a class's overloaded methods",
+        source: "from shapes import Buffer\n\ndef use(mut buffer: Buffer) -> int:\n    buffer.write(1)\n    buffer.write(\"one\")\n    return len(buffer.text)\n",
+    },
+    Form {
         name: "a guarded match on a borrowed value",
         source: "from shapes import Shape\n\ndef use(shape: Borrowed[Shape], limit: int) -> int:\n    match shape:\n        Shape.Sized(label, size) if size > limit => return len(label.text)\n        _ => return 0\n",
     },
@@ -190,6 +219,18 @@ const CHANGES: &[Change] = &[
         source: "from shapes import size\n\ndef use(text: str) -> int:\n    return size(text)\n",
     },
     Change {
+        name: "a function reached through its module starts changing an argument in place",
+        before: "pub def size(text: str)",
+        after: "pub def size(mut text: str)",
+        source: "import shapes\n\ndef use(text: str) -> int:\n    return shapes.size(text)\n",
+    },
+    Change {
+        name: "an overloaded method changes what it takes",
+        before: "pub def write(mut self, value: int)",
+        after: "pub def write(mut self, value: bool)",
+        source: "from shapes import Buffer\n\ndef use(mut buffer: Buffer) -> int:\n    buffer.write(1)\n    return len(buffer.text)\n",
+    },
+    Change {
         name: "a function stops marking an argument",
         before: "pub def measure(mut values: list[int])",
         after: "pub def measure(values: list[int])",
@@ -209,7 +250,8 @@ const CHANGES: &[Change] = &[
     },
 ];
 
-/// The Rust function the cases import: `demo::start<F: Fn() -> i64 + Send>(run: F)`.
+/// The Rust items the cases import: `demo::start<F: Fn() -> i64 + Send>(run: F)`, and a `demo::Message` whose
+/// `header` is a `demo::Header` with a `name`.
 fn rust_facts() -> BTreeMap<String, RustItemMetadata> {
     let path = "demo::start";
     let callable = RustTraitBound {
@@ -245,7 +287,34 @@ fn rust_facts() -> BTreeMap<String, RustItemMetadata> {
         visibility: RustVisibility::Public,
         kind: RustItemKind::Function(signature),
     };
-    BTreeMap::from([(path.into(), item)])
+    let record = |path: &str, field: &str, ty: &str, shape| RustItemMetadata {
+        canonical_path: path.into(),
+        definition_path: None,
+        visibility: RustVisibility::Public,
+        kind: RustItemKind::Type(RustTypeInfo {
+            fields: vec![RustFieldInfo {
+                name: field.into(),
+                type_display: ty.into(),
+                type_shape: shape,
+            }],
+            ..RustTypeInfo::default()
+        }),
+    };
+    let header = RustTypeShape::RustPath {
+        path: "demo::Header".into(),
+        args: Vec::new(),
+    };
+    BTreeMap::from([
+        (path.into(), item),
+        (
+            "demo::Message".into(),
+            record("demo::Message", "header", "demo::Header", header),
+        ),
+        (
+            "demo::Header".into(),
+            record("demo::Header", "name", "String", RustTypeShape::Str),
+        ),
+    ])
 }
 
 /// Check `source` against `provider`, restoring `records` for the bodies they name.
@@ -259,7 +328,8 @@ fn checked(
     checker.set_current_module_path(Some(vec!["main".into()]));
     checker.set_graph_body_records(records);
     if route == Route::Package {
-        let consumer = program(&source.replace("from shapes import", "from pub::provider import"))?;
+        let source = source.replace("from shapes import", "from pub::provider import");
+        let consumer = program(&source.replace("import shapes\n", "import pub::provider as shapes\n"))?;
         let (mut loaves, package) = provider_index(provider)?;
         let index = Arc::get_mut(&mut loaves).ok_or("the provider's index has another owner")?;
         index.add_rust_facts(&BTreeSet::new(), rust_facts());

@@ -88,7 +88,8 @@ pub(super) fn project(positions: &Positions, local: &BodyLocal, fields: &mut Row
 /// The current markers of every callable a body's references, forwarded parameters and undecided arguments name.
 ///
 /// The markers decide which arguments the body's check looks at, so they are inputs of the body although another
-/// declaration owns them: a record keeps them, and a restored body with other markers is checked again. A package's
+/// declaration owns them: a record keeps them, and a restored body with other markers is checked again. A function
+/// called through its module's name comes with the markers the module gave when the name was resolved. A package's
 /// method comes with the type or trait that declares it, whose layout carries the markers. A method another module's
 /// interface publishes needs none, because its key carries its signature.
 pub(super) fn marked_callees(positions: &Positions, local: &BodyLocal, mutation: &RecordedMutation) -> MarkedCallees {
@@ -112,7 +113,10 @@ pub(super) fn marked_callees(positions: &Positions, local: &BodyLocal, mutation:
         .filter_map(|(callee, owner)| {
             let marked = checker.declared_markers(callee).or_else(|| match owner {
                 Some(owner) => Some(marked_parameters(&package_method_parameters(checker, owner, callee)?)),
-                None => Some(marked_parameters(&checker.symbols.record_function(callee)?.params)),
+                None => match checker.symbols.record_function(callee) {
+                    Some(info) => Some(marked_parameters(&info.params)),
+                    None => Some(checker.module_member(callee)?.marked.clone()),
+                },
             })?;
             (!marked.is_empty()).then(|| (callee.clone(), marked))
         })

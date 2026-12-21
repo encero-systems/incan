@@ -8,6 +8,7 @@ pub(in crate::typechecker) mod imported_members;
 mod input_flow;
 mod inputs;
 mod local_restore;
+pub(in crate::typechecker) mod module_members;
 mod mutation;
 mod native_types;
 mod owner_records;
@@ -15,7 +16,7 @@ mod ownership;
 mod placement;
 mod protocol_artifacts_generated;
 mod rust_artifact_admission;
-mod rust_variants;
+mod rust_members;
 mod scope_layout;
 pub(in crate::typechecker) use scope_layout::CallableScopeLayout;
 mod rust_artifacts_generated;
@@ -167,6 +168,8 @@ pub(in crate::typechecker) struct RecordIndexes {
     pub(in crate::typechecker) types: BTreeMap<String, CanonicalSymbolId>,
     /// Checked source signatures by their stable keys. These indexes are separate from serialized checker facts.
     pub(in crate::typechecker) source: BTreeMap<String, CanonicalSymbolId>,
+    /// Declarations that bodies reach through a module's name, which no import binds, by their stable keys.
+    pub(in crate::typechecker) module_members: BTreeMap<String, module_members::ModuleMember>,
 }
 
 /// Owner-local handles can be queried by persisted key or by checked canonical identity.
@@ -378,6 +381,7 @@ impl<'a> Positions<'a> {
             });
         let requested = imported_members::MemberRequests::from_requests(requested);
         imported_members::bind_transitive_owners(checker, &mut positions, requested)?;
+        imported_members::bind_generated(&mut positions, &local.calls.compiler_generated_member_identities)?;
         Ok(positions)
     }
 
@@ -394,6 +398,8 @@ impl<'a> Positions<'a> {
     ) -> Result<Self, NodeBindingError> {
         let mut positions = Self::from_nodes(checker, program, owner, false, nodes)?;
         imported_members::bind_transitive(checker, &mut positions, &fields.rows)?;
+        let generated = artifact_admission::recorded_generated_members(&positions, &fields.rows)?;
+        imported_members::bind_generated(&mut positions, &generated)?;
         let layout = CallableScopeLayout::decode(&checker.symbols, &fields.rows, active)?
             .ok_or_else(|| NodeBindingError::InvalidField("callable scope allocation is missing".into()))?;
         let mut nested = Vec::new();
@@ -586,13 +592,27 @@ impl<'a> Positions<'a> {
                 .map(|stable| stable.render_compact())
                 .ok_or(NodeBindingError::MissingOwner);
         }
-        if let Some(key) = rust_variants::key(canonical)
-            && rust_variants::bound(self.checker, &key).as_ref() == Some(canonical)
+        if let Some(key) = rust_members::variant_key(canonical)
+            && rust_members::bound_variant(self.checker, &key).as_ref() == Some(canonical)
         {
             return Ok(key);
         }
         tracing::debug!(target: "incan::invocation", declaration = ?canonical, "unadmitted checker record reference");
         Err(NodeBindingError::Unsupported("unadmitted declaration reference"))
+    }
+
+    /// Bind a field that a place goes through. A Rust record's field has no declaration to bind: its key names the Rust
+    /// type and the field.
+    fn field_identity(&self, field: &CanonicalSymbolId) -> Result<String, NodeBindingError> {
+        if matches!(field.origin, incan_semantics_core::SymbolOrigin::RustCrate(_))
+            && let Some(stable) = StableDeclarationId::from_canonical(field, None, None)
+        {
+            let key = stable.render_compact();
+            if rust_members::bound_field(self.checker, &key).as_ref() == Some(field) {
+                return Ok(key);
+            }
+        }
+        self.identity(field)
     }
 
     /// Bind a source read to a checked lexical target, a Rust import, or the Rust field checked at that occurrence.
@@ -641,7 +661,7 @@ impl<'a> Positions<'a> {
         owner: &CanonicalSymbolId,
         binding_ordinal: u32,
     ) -> Result<String, NodeBindingError> {
-        imported_members::published_key(self.checker, member)
+        imported_members::declared_key(self.checker, member, owner)
             .map_or_else(|| stable_member_identity(member, owner, binding_ordinal), Ok)
     }
 
@@ -653,6 +673,13 @@ impl<'a> Positions<'a> {
             .or_else(|| self.checker.dependency_members_by_record_key.get(key))
             .or_else(|| self.checker.symbols.record_declaration(key))
             .or_else(|| self.checker.record_positions.source.get(key))
+            .or_else(|| {
+                self.checker
+                    .record_positions
+                    .module_members
+                    .get(key)
+                    .map(|member| &member.identity)
+            })
     }
 
     /// Bind the independently admitted type handle used by an expression record or its physical input witness.
@@ -668,7 +695,7 @@ impl<'a> Positions<'a> {
     fn canonical(&self, identity: &str) -> Result<CanonicalSymbolId, NodeBindingError> {
         self.bound_identity(identity)
             .cloned()
-            .or_else(|| rust_variants::bound(self.checker, identity))
+            .or_else(|| rust_members::bound_variant(self.checker, identity))
             .ok_or(NodeBindingError::MissingNode)
     }
 

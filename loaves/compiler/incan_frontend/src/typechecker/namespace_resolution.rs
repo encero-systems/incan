@@ -73,6 +73,7 @@ impl TypeChecker {
             self.record_nominal_member_identity(receiver, span, identity);
         } else {
             self.type_info.record_resolved_identity(span, identity);
+            self.index_module_member(resolved);
         }
     }
 

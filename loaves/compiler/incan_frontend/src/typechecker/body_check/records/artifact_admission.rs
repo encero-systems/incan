@@ -496,6 +496,24 @@ pub(super) fn project_compiler_generated_member_identities(
     Ok(())
 }
 
+/// The compiler-generated members a body's record names, with their owners.
+pub(super) fn recorded_generated_members(
+    positions: &Positions,
+    fields: &Rows,
+) -> Result<HashMap<CanonicalSymbolId, CanonicalSymbolId>, NodeBindingError> {
+    let mut members = HashMap::new();
+    for row in fields {
+        if let [family, path, selector, values @ ..] = row.as_slice()
+            && family == "artifact-call"
+            && selector == "compiler_generated_member_identities"
+        {
+            let span = positions.span(path)?;
+            restore_compiler_generated_member_identities(positions, &mut members, span, &mut values.iter())?;
+        }
+    }
+    Ok(members)
+}
+
 /// Restore compiler-generated member identities from the owner's row, refusing a row anchored elsewhere. Identities
 /// must be strictly ascending, name a field, method, property or variant, and rebuild exactly from owner, kind and
 /// name.

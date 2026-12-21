@@ -58,7 +58,7 @@ mod recorded;
 pub(in crate::typechecker) use super::flow::{MutationEffects, MutationForward as MutParamForward};
 use crate::typechecker::helpers::collection_type_id;
 use crate::typechecker::receiver_change::ReceiverChange;
-pub(in crate::typechecker) use recorded::{MarkedCallees, RecordedMutation, marked_parameters};
+pub(in crate::typechecker) use recorded::{MarkedCallees, MarkedParameters, RecordedMutation, marked_parameters};
 
 /// Exact callee/parameter projections selected by one caller's recorded pending arguments.
 pub(in crate::typechecker) type MutationEffectReads = HashMap<(CanonicalSymbolId, String), Option<bool>>;

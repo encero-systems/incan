@@ -159,7 +159,7 @@ impl BodyLocal {
 
     /// Keep each generated member this body reads in its own record. The shared table it was checked against went
     /// back to the enclosing writer, and a restored body must still prove that the member is its nominal's own.
-    fn retain_generated_member_reads(&mut self, enclosing: &Self) {
+    pub(super) fn retain_generated_member_reads(&mut self, enclosing: &Self) {
         let generated = &enclosing.calls.compiler_generated_member_identities;
         for member in self.references.resolved_identities.values() {
             if let Some(owner) = generated.get(member) {

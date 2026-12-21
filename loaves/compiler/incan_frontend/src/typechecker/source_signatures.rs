@@ -194,44 +194,71 @@ impl TypeChecker {
                 })
                 .or_else(|| checked.get(&method.node.name));
             let Some(candidate) = candidate else { continue };
-            let Some(canonical) = &candidate.identity else { continue };
-            let mut callable_parameters = candidate.params.clone();
-            if let Some(receiver) = candidate.receiver {
-                let mut receiver_parameter =
-                    CallableParam::named("self", ResolvedType::SelfType, crate::ast::ParamKind::Normal);
-                receiver_parameter.is_mut = receiver == Receiver::Mutable;
-                callable_parameters.insert(0, receiver_parameter);
-            }
-            let mut parameters = binder_names(binders);
-            parameters.extend(candidate.type_params.iter().cloned());
-            if let Some(identity) = source_callable_identity(
-                canonical,
-                SourceInputs {
-                    parameters: &callable_parameters,
-                    ownership: self.type_info.declarations.ownership_contracts.get(canonical),
-                    receiver_offset: usize::from(candidate.receiver.is_some()),
-                    implements: self
-                        .type_info
-                        .declarations
-                        .implemented_traits
-                        .get(canonical)
-                        .map_or(&[], Vec::as_slice),
-                    rust_items,
-                },
-                &candidate.return_type,
-                candidate.is_async,
-                &parameters,
-                self.declaration_nominal_scopes
-                    .get(canonical)
-                    .map_or(nominals, |scope| scope.as_ref()),
-                Some(StableDeclarationContext {
-                    owner: stable_owner.clone(),
-                    binding_ordinal: 0,
-                }),
-            ) {
-                identities.insert(canonical.clone(), identity);
+            let binders = binder_names(binders);
+            if let Some(identity) = self.method_identity(candidate, &stable_owner, binders, nominals, rust_items) {
+                identities.insert(identity.0.clone(), identity.1);
             }
         }
+    }
+
+    /// Project one checked method within its owner, whose type parameters are `binders`, with the method's identity.
+    fn method_identity<'a>(
+        &self,
+        method: &'a MethodInfo,
+        owner: &StableDeclarationId,
+        mut binders: Vec<String>,
+        nominals: &BTreeMap<String, CanonicalSymbolId>,
+        rust_items: &BTreeMap<String, CanonicalSymbolId>,
+    ) -> Option<(&'a CanonicalSymbolId, StableDeclarationId)> {
+        let canonical = method.identity.as_ref()?;
+        let mut parameters = method.params.clone();
+        if let Some(receiver) = method.receiver {
+            let mut receiver_parameter =
+                CallableParam::named("self", ResolvedType::SelfType, crate::ast::ParamKind::Normal);
+            receiver_parameter.is_mut = receiver == Receiver::Mutable;
+            parameters.insert(0, receiver_parameter);
+        }
+        binders.extend(method.type_params.iter().cloned());
+        let declarations = &self.type_info.declarations;
+        let identity = source_callable_identity(
+            canonical,
+            SourceInputs {
+                parameters: &parameters,
+                ownership: declarations.ownership_contracts.get(canonical),
+                receiver_offset: usize::from(method.receiver.is_some()),
+                implements: declarations
+                    .implemented_traits
+                    .get(canonical)
+                    .map_or(&[], Vec::as_slice),
+                rust_items,
+            },
+            &method.return_type,
+            method.is_async,
+            &binders,
+            self.declaration_nominal_scopes
+                .get(canonical)
+                .map_or(nominals, |scope| scope.as_ref()),
+            Some(StableDeclarationContext {
+                owner: owner.clone(),
+                binding_ordinal: 0,
+            }),
+        )?;
+        Some((canonical, identity))
+    }
+
+    /// The key that tells one of an imported type's overloaded methods from the others: the method's identity within
+    /// `owner`, whose type parameters are `binders`, with the signature that the imported layout gives it.
+    pub(in crate::typechecker) fn overloaded_method_key(
+        &self,
+        method: &MethodInfo,
+        owner: &CanonicalSymbolId,
+        binders: &[String],
+    ) -> Option<String> {
+        let owner = StableDeclarationId::from_canonical(owner, None, None)?;
+        let nominals = self.checked_nominal_type_identities();
+        let rust_items = self.imported_rust_items();
+        let (_, identity) = self.method_identity(method, &owner, binders.to_vec(), &nominals, &rust_items)?;
+        Some(identity.render_compact())
     }
 }
 

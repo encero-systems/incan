@@ -4,7 +4,7 @@ use super::{
     BTreeMap, BodyLocal, CanonicalSymbolId, NodeBindingError, Positions, SemanticSourceTargetKind, Span,
     StableDeclarationId, TypeChecker, call_artifacts_generated, inputs, next, protocol_artifacts_generated,
     read_number, read_parameters, read_type, read_type_identity_path, restore_identity_context, restored_identity,
-    retain_builtin_method_identity, retain_registry_identity, rust_artifacts_generated, rust_variants, span_of,
+    retain_builtin_method_identity, retain_registry_identity, rust_artifacts_generated, rust_members, span_of,
 };
 use crate::symbols::ResolvedType;
 
@@ -37,7 +37,7 @@ pub(super) fn restore_local(
                 Some(canonical) => canonical,
                 None => restored_identity(positions, record_identities, identity)?,
             };
-            if let Some((path, layout)) = rust_variants::layout(checker, &canonical) {
+            if let Some((path, layout)) = rust_members::layout(checker, &canonical) {
                 local.rust.checked_enums.insert(path, layout);
             }
             local.references.resolved_identities.insert(span, canonical);
@@ -472,19 +472,13 @@ fn restore_rust_field_reference(
 ) -> Option<CanonicalSymbolId> {
     use incan_lang::interop::RustItemKind;
 
-    let (path, name) = identity.strip_prefix("member/field:rust::")?.rsplit_once("::")?;
     local.rust.field_values.get(&span)?;
-    let owner = incan_semantics_core::body_ir::rust_item_identity(path)?;
+    let field = rust_members::bound_field(checker, identity)?;
+    let (path, _) = identity.strip_prefix("member/field:rust::")?.rsplit_once("::")?;
     let metadata = checker.rust_item_metadata_for_path(path)?;
     let RustItemKind::Type(info) = &metadata.kind else {
         return None;
     };
-    let field = TypeChecker::rust_field_for_source_name(info, name)?;
-    let canonical = owner.generated_member(&field.name, SemanticSourceTargetKind::Field);
-    let stable = StableDeclarationId::from_canonical(&canonical, None, None)?;
-    if stable.render_compact() != identity {
-        return None;
-    }
     let existing = local
         .rust
         .checked_layouts
@@ -493,7 +487,7 @@ fn restore_rust_field_reference(
     if let Some(layout) = checker.rust_layout_from_metadata(path, info, existing) {
         local.rust.checked_layouts.insert(path.to_owned(), layout);
     }
-    Some(canonical)
+    Some(field)
 }
 
 /// Restore an unbound Rust item only at the decoded expression's exact type component. The current ABI must

@@ -252,6 +252,7 @@ impl TypeChecker {
         // The invocation and the checker share the same authenticated row fields without copying the selected facts.
         let local_fields = selected.local;
         let final_fields = selected.final_value;
+        self.select_recorded_module_members(&local_fields.rows);
         let positions = Positions::for_decoded_local(self, program, owner, nodes, &local_fields, true)?;
         if !final_fields
             .rows

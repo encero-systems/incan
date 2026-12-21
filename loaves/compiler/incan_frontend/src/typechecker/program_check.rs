@@ -238,6 +238,7 @@ impl TypeChecker {
         self.record_positions.pending.clear();
         self.record_positions.types.clear();
         self.record_positions.source.clear();
+        self.record_positions.module_members.clear();
         self.checked_bodies.clear();
         self.checked_declarations.clear();
         self.produced_declaration_records.clear();

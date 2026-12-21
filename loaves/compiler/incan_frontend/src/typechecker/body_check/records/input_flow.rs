@@ -2,7 +2,7 @@
 //! offsets.
 
 use super::types::next;
-use super::{NodeBindingError, Positions, Span};
+use super::{NodeBindingError, Positions, Span, rust_members};
 use crate::typechecker::ownership_contracts::flow::{
     Access, ClosureCaptures, Event, Graph, InputEvaluation, Invocation, InvocationArgument, Loan, LoanId, LoanKind,
     MutationBody, Node, OperandDependency, OperationInputs, OwnedInitialization, Permission, Place, Projection, Root,
@@ -55,7 +55,7 @@ fn place(
     fields.push(value.projection.len().to_string());
     for item in &value.projection {
         match item {
-            Projection::Field(identity) => fields.extend(["field".into(), positions.identity(identity)?]),
+            Projection::Field(identity) => fields.extend(["field".into(), positions.field_identity(identity)?]),
             Projection::Element(span) => fields.extend(["element".into(), anchor(positions, *span)?]),
             Projection::TupleSlot(slot) if tuple_slots && *slot < 100_000 => {
                 fields.extend(["tuple-slot".into(), slot.to_string()]);
@@ -467,6 +467,11 @@ impl<'a> Reader<'a> {
     pub fn identity(&mut self) -> Result<CanonicalSymbolId, NodeBindingError> {
         self.positions.canonical(next(&mut self.values)?)
     }
+    /// Rebind a field a place goes through: a declared field, or the public field of a Rust type.
+    fn field(&mut self) -> Result<CanonicalSymbolId, NodeBindingError> {
+        let key = next(&mut self.values)?;
+        rust_members::bound_field(self.positions.checker, key).map_or_else(|| self.positions.canonical(key), Ok)
+    }
     /// Resolve a source anchor against current syntax, including expansion provenance.
     pub fn span(&mut self) -> Result<Span, NodeBindingError> {
         self.positions.span(next(&mut self.values)?)
@@ -508,7 +513,7 @@ impl<'a> Reader<'a> {
         let tuple_slots = self.graph_schema >= 6;
         for _ in 0..size {
             projection.push(match self.token()? {
-                "field" => Projection::Field(self.identity()?),
+                "field" => Projection::Field(self.field()?),
                 "element" => Projection::Element(self.semantic_span()?),
                 "tuple-slot" if tuple_slots => Projection::TupleSlot(self.tuple_ordinal()?),
                 _ => return Err(NodeBindingError::MissingNode),

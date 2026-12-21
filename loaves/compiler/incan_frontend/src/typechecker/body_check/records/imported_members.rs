@@ -106,6 +106,33 @@ impl<'a> Nominal<'a> {
             .into_iter()
             .chain(overloads.and_then(|groups| groups.get(name)).into_iter().flatten())
     }
+
+    /// The type parameters the layout's member signatures can name.
+    fn type_params(self) -> &'a [String] {
+        match self {
+            Self::Type(TypeInfo::Model(info)) => &info.type_params,
+            Self::Type(TypeInfo::Class(info)) => &info.type_params,
+            Self::Type(TypeInfo::Newtype(info)) => &info.type_params,
+            Self::Type(TypeInfo::Enum(info)) => &info.type_params,
+            Self::Type(TypeInfo::Builtin | TypeInfo::TypeAlias) => &[],
+            Self::Trait(info) => &info.type_params,
+        }
+    }
+
+    /// The key a record names `method` by, one of the methods this layout of `owner` declares under its name. The
+    /// module that checked the method supplies its key. Another method is named by its place in `owner`, with its
+    /// signature when the layout overloads the name.
+    fn method_key(self, checker: &TypeChecker, owner: &CanonicalSymbolId, method: &MethodInfo) -> Option<String> {
+        let identity = method.identity.as_ref()?;
+        if let Some(key) = published_key(checker, identity) {
+            return Some(key);
+        }
+        let mut others = self.methods(&identity.declaration_name).map(|other| &other.identity);
+        if others.any(|other| other.as_ref() != Some(identity)) {
+            return checker.overloaded_method_key(method, owner, self.type_params());
+        }
+        stable_member_identity(identity, owner, 0).ok()
+    }
 }
 
 /// Named members requested for each checked nominal owner. Only a matching stable key can bind a record.
@@ -229,6 +256,35 @@ pub(super) fn package_method_parameters(
     if !matches!(method.origin, SymbolOrigin::Package { .. }) {
         return None;
     }
+    declared_method(checker, owner, method, |_, info| Some(info.params.clone()))
+}
+
+/// The key a record names `member` of `owner` by: the key its own check gave it, or for a method, the key its layout
+/// gives it. `None` when neither is known, and the member's place in `owner` has to name it.
+pub(super) fn declared_key(
+    checker: &TypeChecker,
+    member: &CanonicalSymbolId,
+    owner: &CanonicalSymbolId,
+) -> Option<String> {
+    published_key(checker, member).or_else(|| {
+        (member.kind == SemanticSourceTargetKind::Method)
+            .then(|| {
+                declared_method(checker, owner, member, |nominal, info| {
+                    nominal.method_key(checker, owner, info)
+                })
+            })
+            .flatten()
+    })
+}
+
+/// Read `method` from the first layout of `owner` that declares it, among those this module imports and those its
+/// packages publish.
+fn declared_method<T>(
+    checker: &TypeChecker,
+    owner: &CanonicalSymbolId,
+    method: &CanonicalSymbolId,
+    read: impl FnOnce(Nominal<'_>, &MethodInfo) -> Option<T>,
+) -> Option<T> {
     let bindings = Arc::clone(
         checker
             .transitive_member_bindings
@@ -243,12 +299,29 @@ pub(super) fn package_method_parameters(
             SymbolKind::Trait(info) => Some(Nominal::Trait(info)),
             _ => None,
         });
-    imported
+    let (nominal, info) = imported
         .chain(package_layouts(checker, &bindings, owner))
         .find_map(|nominal| {
             let mut methods = nominal.methods(&method.declaration_name);
-            methods.find_map(|info| (info.identity.as_ref() == Some(method)).then(|| info.params.clone()))
-        })
+            let info = methods.find(|info| info.identity.as_ref() == Some(method))?;
+            Some((nominal, info))
+        })?;
+    read(nominal, info)
+}
+
+/// Bind the members the compiler generates for a type, such as an enum's `value()`. They have no declaration of their
+/// own, so the body's record of each with its owner is what binds them.
+pub(super) fn bind_generated(
+    positions: &mut Positions,
+    members: &HashMap<CanonicalSymbolId, CanonicalSymbolId>,
+) -> Result<(), NodeBindingError> {
+    for (member, owner) in members {
+        let key = stable_member_identity(member, owner, 0)?;
+        if positions.bound_identity(&key).is_none() {
+            positions.identities.insert(key, member.clone());
+        }
+    }
+    Ok(())
 }
 
 /// Bind the members of each requested sibling-module nominal that the checker reaches only transitively, as a
@@ -378,28 +451,26 @@ fn collect(
             }
             Nominal::Type(TypeInfo::Newtype(_) | TypeInfo::Builtin | TypeInfo::TypeAlias) => {}
         }
-        identities.extend(method_keys(checker, owner, nominal.methods(name), keys));
+        identities.extend(method_keys(checker, owner, nominal, name, keys));
     }
 }
 
-/// Bind overloads through their published signatures and leave an ambiguous unsigned method key unbound.
-fn method_keys<'a>(
+/// Bind the methods a layout declares as `name` through their keys, and leave a key that two of them share unbound.
+fn method_keys(
     checker: &TypeChecker,
     owner: &CanonicalSymbolId,
-    methods: impl Iterator<Item = &'a MethodInfo>,
+    nominal: Nominal<'_>,
+    name: &str,
     keys: &BTreeSet<String>,
 ) -> impl Iterator<Item = (String, CanonicalSymbolId)> {
     let mut named = BTreeMap::<String, Option<&CanonicalSymbolId>>::new();
-    for method in methods
-        .filter_map(|method| method.identity.as_ref())
-        .filter(|method| method.kind == SemanticSourceTargetKind::Method)
-    {
-        let key = match published_key(checker, method) {
-            Some(key) => key,
-            None => match stable_member_identity(method, owner, 0) {
-                Ok(key) => key,
-                Err(_) => continue,
-            },
+    for info in nominal.methods(name) {
+        let Some(method) = &info.identity else { continue };
+        if method.kind != SemanticSourceTargetKind::Method {
+            continue;
+        }
+        let Some(key) = nominal.method_key(checker, owner, info) else {
+            continue;
         };
         if keys.contains(&key) {
             named
