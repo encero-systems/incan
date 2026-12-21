@@ -161,6 +161,36 @@ model Registrations:
     projects: list[ProjectSlots] = []
 
 
+model LibraryReaders:
+    """The library units of each name, and the units that directly reach each unit, for every project to ask."""
+
+    generations: dict[str, list[str]] = {}
+    readers: dict[str, list[str]] = {}
+
+    @staticmethod
+    def read(facts: Borrowed[dict[str, list[Fact]]], reaches: Borrowed[dict[str, list[str]]]) -> LibraryReaders:
+        """Reverse the units' own dependency lists in one pass over the inventory."""
+        mut found = LibraryReaders()
+        for identity in reaches.keys():
+            found.readers[identity] = []
+        for identity in reaches.keys():
+            for dependency in reaches[identity]:
+                if dependency in found.readers:
+                    found.readers[dependency].append(identity)
+            for name in set([fact.name for fact in facts[identity] if fact.kind == "library"]):
+                if name not in found.generations:
+                    found.generations[name] = []
+                found.generations[name].append(identity)
+        return found
+
+    def reaching_replaced(self, names: Borrowed[set[str]], current: Borrowed[set[str]]) -> dict[str, bool]:
+        """The units whose closure holds a library unit of one of these names that is not among the current ones."""
+        mut replaced: list[str] = []
+        for name in names:
+            replaced.extend([identity for identity in self.generations.get(name, []) if identity not in current])
+        return reached_from(replaced, self.readers)
+
+
 model ProjectSlots:
     """The units one project's library slots name, and the units each of its test slots names."""
 
@@ -168,41 +198,25 @@ model ProjectSlots:
     tests: list[list[str]] = []
 
     def current_tests(
-        self, facts: Borrowed[dict[str, list[Fact]]], reaches: Borrowed[dict[str, list[str]]], mut roots: list[str],
+        self, facts: Borrowed[dict[str, list[Fact]]], units: Borrowed[LibraryReaders], mut roots: list[str],
     ) -> int:
         """
         Root the test slots whose closure reaches no library generation the project's library slots replaced: a
         library unit of the same name as one they name, that they do not name. Count the slots left out.
         """
-        current = set(self.libraries)
         mut names: set[str] = set()
         for identity in self.libraries:
             if identity in facts:
                 for fact in facts[identity]:
                     names.add(fact.name)
+        outdated = units.reaching_replaced(names, set(self.libraries))
         mut superseded = 0
         for slot in self.tests:
-            if replaced_library(reached_from(slot, reaches), current, names, facts):
+            if len([identity for identity in slot if identity in outdated]) > 0:
                 superseded += 1
             else:
                 roots.extend(slot)
         return superseded
-
-
-def replaced_library(
-    closure: Borrowed[dict[str, bool]], current: Borrowed[set[str]], names: Borrowed[set[str]],
-    facts: Borrowed[dict[str, list[Fact]]],
-) -> bool:
-    """Whether a closure reaches a library generation other than the current one of the same name."""
-    if len(names) == 0:
-        return false
-    for identity in closure.keys():
-        if identity in current or identity not in facts:
-            continue
-        for fact in facts[identity]:
-            if fact.kind == "library" and fact.name in names:
-                return true
-    return false
 
 
 def expire_unregistered(store: Path, installed: list[Path]) -> Result[tuple[Expired, PayloadWitnesses], str]:
@@ -351,8 +365,10 @@ def expiring(
     reaches = {identity: fact_reaches(facts[identity]) for identity in facts.keys()}
     mut roots = registrations.live + registrations.leased
     mut superseded = 0
-    for project in registrations.projects:
-        superseded += project.current_tests(facts, reaches, roots)
+    if len(registrations.projects) > 0:
+        units = LibraryReaders.read(facts, reaches)
+        for project in registrations.projects:
+            superseded += project.current_tests(facts, units, roots)
     roots.extend(installed_units(store, installed, facts)?)
     roots.extend(native_selection_roots(current, excluded_views)?)
     registered = set(roots)
