@@ -215,8 +215,8 @@ impl Projection {
                 continue;
             };
             let (source, fields) = if read.place.projection.is_empty() {
-                let callback = rust.then(|| native_callback_slot(callables, identity, slot));
-                let Some(source) = self.argument_source(owner, local, callback) else {
+                let callback = || native_callback_slot(callables, identity, slot);
+                let Some(source) = self.argument_source(owner, local, rust, callback) else {
                     continue;
                 };
                 (source, Vec::new())
@@ -264,8 +264,16 @@ impl Projection {
     /// Lend a live closure or its dominating binding across a branch that cannot replace the stored item. A local
     /// typed by one of the frame's own type parameters at a Rust callee's native callback slot holds that callback in
     /// every instance, so the instance reads its native callback from that local's storage.
-    /// `callback` is present for a Rust callee and says whether the argument's slot takes a native callback.
-    fn argument_source(&self, owner: &Body, local: usize, callback: Option<bool>) -> Option<CallableArgumentSource> {
+    ///
+    /// `rust` says whether the callee is a Rust function. `callback_slot` says whether the argument's slot takes a
+    /// native callback; it searches the callable inventory, so it is asked only for a local typed by a type parameter.
+    fn argument_source(
+        &self,
+        owner: &Body,
+        local: usize,
+        rust: bool,
+        callback_slot: impl FnOnce() -> bool,
+    ) -> Option<CallableArgumentSource> {
         if self.pointer_bindings.contains(&local) {
             return Some(CallableArgumentSource::Local(local));
         }
@@ -273,15 +281,16 @@ impl Projection {
             return Some(source);
         }
         let binding = owner.locals.get(local)?;
-        if callback == Some(true)
+        if rust
             && matches!(&binding.ty, IncanType::TypeVar(name) if owner.type_parameters.contains(name))
+            && callback_slot()
         {
             return Some(CallableArgumentSource::Local(local));
         }
         if !matches!(binding.ty.callable_view_signature(), IncanType::Function { .. }) {
             return None;
         }
-        if callback.is_some() && binding.origin == LocalOrigin::Temporary {
+        if rust && binding.origin == LocalOrigin::Temporary {
             // A temporary from a native expression is not automatically a concrete function pointer.
             return None;
         }
@@ -534,7 +543,7 @@ mod tests {
         let mut projection = Projection::for_body(&body);
         projection.live.insert(3, CallableArgumentSource::Closure(1));
         assert_eq!(
-            projection.argument_source(&body, 3, None),
+            projection.argument_source(&body, 3, false, || false),
             Some(CallableArgumentSource::Local(3))
         );
         for (slot, source) in [
