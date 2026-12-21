@@ -1,0 +1,33 @@
+"""Include supplied description preparation in the finite row reader's resource allowance."""
+
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb import Budget
+from loaf.primitives.crumb.descriptions import Description, DescriptionMode
+from loaf.primitives.crumb.encoding_errors import BinaryFailure
+from loaf.primitives.crumb.registrations import KindRegistry
+from loaf.primitives.crumb.row_reader import read_rows
+from loaf.primitives.crumb.values import Metadata
+from loaf.primitives.views import MappedFile
+
+
+def test_supplied_description_preparation_consumes_row_budget() -> Result[None, str]:
+    """Refuse a caller description larger than the allowance for an otherwise valid empty envelope."""
+    mut budget = crumb_result(Budget.create(bytes=64, elements=64, depth=64))?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    owner = MappedFile.owned(b"CRMB\x01\x01\x00\x02\x00\x00")?
+    view = match owner.view(0, owner.len()):
+        Some(selected) => selected
+        None => return Err("could not select the test envelope")
+    supplied = Description(metadata=Metadata.Binary([1u8 for _ in range(1024)]), mode=DescriptionMode.Inline)
+    match read_rows(view, [supplied], registry, false, budget):
+        Ok(_) => return Err("description preparation bypassed the row admission allowance")
+        Err(error) =>
+            assert error.kind == BinaryFailure.LimitExceeded
+    return Ok(None)
+
+
+def crumb_result[T](result: Result[T, CrumbError]) -> Result[T, str]:
+    """Preserve the CrumbError boundary failure as its exact message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

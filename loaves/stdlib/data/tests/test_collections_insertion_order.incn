@@ -1,0 +1,87 @@
+"""Check DefaultDict, OrderedDict and OrderedSet through the public collections facade."""
+
+from rust::std::vec import Vec
+from std.collections import DefaultDict, OrderedDict, OrderedSet
+
+
+def empty_list() -> list[str]:
+    """Supply a fresh value for each missing key."""
+    return []
+
+
+def test_ordered_dict_keeps_first_insertion_order() -> None:
+    """Replacing a key keeps its place, removing it frees its place, and positional reads follow the same order."""
+    mut table: OrderedDict[str, int] = OrderedDict.from_items([("b", 1), ("a", 2), ("b", 3), ("c", 4)])
+    assert table.items() == [("b", 3), ("a", 2), ("c", 4)]
+    table.set("a", 5)
+    assert table.remove("b") == 3
+    table["b"] = 6
+    assert table.keys() == ["a", "c", "b"]
+    assert table.values() == [5, 4, 6]
+    assert [table.key_at(index) for index in range(len(table))] == ["a", "c", "b"]
+    assert table.value_at(-1) == 6
+    assert table.get("z") == None
+    assert table.index_of("c") == 1
+    assert "z" not in table
+    assert remove_absent() raises KeyError
+
+
+def remove_absent() -> None:
+    """Remove a key the dict does not hold."""
+    mut table: OrderedDict[str, int] = OrderedDict.from_items([("a", 1)])
+    table.remove("b")
+
+
+def test_ordered_dict_hands_back_the_value_it_stored() -> None:
+    """Storing a value and removing its key move the value in and out, so the removed list keeps its spare room."""
+    mut stored = [1, 2]
+    stored.reserve(64)
+    mut table: OrderedDict[int, list[int]] = OrderedDict()
+    table.set(1, [0])
+    table.set(2, stored)
+    table.set(3, [3])
+    removed = table.remove(2)
+    assert removed == [1, 2]
+    # A copy of a list has no room to spare. The view reads the removed list itself; a read-only list parameter would
+    # lend a slice, and viewing that as a vector copies it.
+    native: Borrowed[Vec[int]] = removed
+    assert int(native.capacity()) - len(removed) >= 64
+    assert table.keys() == [1, 3]
+
+
+def test_default_dict_materializes_each_missing_key_once() -> None:
+    """Indexing a missing key stores its default once; `get()` never stores one."""
+    mut groups: DefaultDict[str, list[str]] = DefaultDict.with_factory(empty_list)
+    assert groups.get("fruit") == None
+    assert groups["fruit"] == []
+    groups.set("fruit", groups["fruit"] + ["apple"])
+    groups.set("veg", ["leek"])
+    groups.set("fruit", groups["fruit"] + ["pear"])
+    assert groups.items() == [("fruit", ["apple", "pear"]), ("veg", ["leek"])]
+    mut counts: DefaultDict[str, int] = DefaultDict.with_default(0)
+    counts["a"] = counts["a"] + 1
+    counts["a"] = counts["a"] + 1
+    assert counts.items() == [("a", 2)]
+    assert len(counts) == 1
+    assert "b" not in counts
+    assert missing_without_default() raises KeyError
+
+
+def missing_without_default() -> None:
+    """Index a missing key of a default dict that has no default."""
+    mut table = DefaultDict[str, int]()
+    _ = table["a"]
+
+
+def test_ordered_set_keeps_first_insertion_order() -> None:
+    """Re-adding keeps the first place, and removing then adding moves a value to the back."""
+    mut values = OrderedSet[str].from_iter(["b", "a", "b", "c"])
+    assert values.to_list() == ["b", "a", "c"]
+    values.add("a")
+    values.remove("b")
+    values.remove("z")
+    values.add("b")
+    assert values.to_list() == ["a", "c", "b"]
+    assert values.contains("c")
+    assert "z" not in values
+    assert len(values) == 3

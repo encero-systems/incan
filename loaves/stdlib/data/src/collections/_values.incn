@@ -1,35 +1,137 @@
 """Value helpers shared by the list-backed `std.collections` containers."""
 
-from rust::incan_std_primitives::collections import list_get
+from rust::incan_std_primitives::errors import raise_index_error
+from std.derives.collection import Iterator
 
 
-pub def _value_index[T with (Clone, Eq)](items: list[T], value: T) -> int:
-    """Return the position of the first item equal to `value`, or -1 when none is."""
-    for index in range(len(items)):
-        if items[index] == value:
-            return index
-    return -1
+pub def _lower_bound[T with (Clone, Ord)](values: list[T], target: T, low: int = 0) -> int:
+    """
+    Return the first position at or after `low` whose value is not less than `target`.
+
+    `values` must ascend. Each comparison halves the positions still in question, so the search makes O(log n)
+    comparisons. A result equal to `len(values)` means every value from `low` on is less than `target`.
+    """
+    mut first = low.clone()
+    mut last = len(values)
+    while first < last:
+        middle = (first + last) // 2
+        if values[middle] < target:
+            first = middle + 1
+        else:
+            last = middle
+    return first
 
 
-pub def _contains_value[T with (Clone, Eq)](items: Borrowed[list[T]], value: T) -> bool:
-    """Borrow the collection while retaining the explicit Clone and Eq effects of each comparison."""
-    for index in range(len(items)):
-        item: Borrowed[T] = list_get(items, index)
-        if _clone_referent(item) == value:
-            return true
-    return false
+pub def _holds_at[T with (Clone, Ord)](values: list[T], index: int, target: T) -> bool:
+    """Return whether `index` is a position of `values`, counted from the front, whose value equals `target`."""
+    if index < 0 or index >= len(values):
+        return false
+    return values[index] == target
 
 
-pub def _value_range[T with (Clone, Ord)](items: list[T], start: T, end: T) -> list[T]:
-    """Return copies of the items with `start <= item < end`, in list order."""
-    mut out: list[T] = []
-    for item in items:
-        value: T = item.clone()
-        if value >= start and value < end:
-            out.append(value)
-    return out
+pub def _insert_at[T with Clone](mut values: list[T], index: int, value: T) -> None:
+    """Insert `value` before position `index`, moving each later value one place toward the back."""
+    values.append(value)
+    mut position = len(values) - 1
+    while position > index:
+        values.swap(position, position - 1)
+        position -= 1
+
+
+pub def _remove_at[T with Clone](mut values: list[T], index: int) -> T:
+    """
+    Remove the value at `index` from `values` and return it, moving each later value one place toward the front.
+
+    `index` counts from the front; a position outside `values` raises `IndexError`.
+    """
+    if index < 0 or index >= len(values):
+        return raise_index_error(f"list index {index} out of range for length {len(values)}")
+    # `list.remove()` drops the value it removes; swapping it to the back and popping it hands it back without a copy.
+    mut position = index.clone()
+    while position < len(values) - 1:
+        values.swap(position, position + 1)
+        position += 1
+    return values.pop()
+
+
+pub def _stable_order[T with (Clone, Ord)](values: list[T]) -> list[int]:
+    """
+    Return the positions of `values` in ascending value order, with equal values in their original order.
+
+    This is a bottom-up merge sort over positions: each pass merges neighboring sorted runs of `width` positions, and
+    `width` doubles until one run covers the list. It makes O(n log n) comparisons and moves no values.
+    """
+    count = len(values)
+    mut order = [position for position in range(count)]
+    mut width = 1
+    while width < count:
+        mut merged: list[int] = []
+        mut start = 0
+        while start < count:
+            middle = min([start + width, count])
+            end = min([start + 2 * width, count])
+            _merge_runs(values, order, start, middle, end, merged)
+            start = end
+        order = merged
+        width *= 2
+    return order
+
+
+def _merge_runs[T with (Clone, Ord)](
+    values: list[T],
+    order: list[int],
+    start: int,
+    middle: int,
+    end: int,
+    mut merged: list[int],
+) -> None:
+    """Append the sorted runs `order[start:middle]` and `order[middle:end]` to `merged` as one sorted run."""
+    mut left = start.clone()
+    mut right = middle.clone()
+    while left < middle and right < end:
+        # Taking from the right run only when its value is smaller keeps equal values in their original order.
+        if values[order[right]] < values[order[left]]:
+            merged.append(order[right])
+            right += 1
+        else:
+            merged.append(order[left])
+            left += 1
+    merged.extend(order[left:middle])
+    merged.extend(order[right:end])
 
 
 pub def _clone_referent[T with Clone](value: Borrowed[T]) -> T:
     """Retain an explicit Clone effect on the referent rather than copying its shared reference."""
     return value.clone()
+
+
+pub model _SnapshotIterator[T with Clone] with Iterator[T]:
+    """
+    Iterator over a snapshot a collection's `__iter__` takes, handing its values out front to back.
+
+    Each step moves one value out of the snapshot. The first step turns the snapshot back to front in place, in O(n)
+    swaps, so every step after it pops the last value in O(1) time.
+    """
+
+    pub values: list[T]
+    pub turned: bool = false
+
+    def __next__(mut self) -> Option[T]:
+        """Move the next value out of the snapshot, or return `None` once every value has been handed out."""
+        # Turning the snapshot once lets every step take the next value from the back, where a pop moves nothing else.
+        if not self.turned:
+            _reverse_in_place(self.values)
+            self.turned = true
+        if len(self.values) == 0:
+            return None
+        return Some(self.values.pop())
+
+
+def _reverse_in_place[T with Clone](mut values: list[T]) -> None:
+    """Turn `values` back to front in place, swapping the outermost pair that is still unswapped each time."""
+    mut low = 0
+    mut high = len(values) - 1
+    while low < high:
+        values.swap(low, high)
+        low += 1
+        high -= 1

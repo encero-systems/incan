@@ -1,20 +1,10 @@
 from rust::std::string import String as RustString
 from rust::encoding_rs import Encoding
-from std.primitives.fs.file import (
-    FileHandle as PrimitiveFile,
-    flush as primitive_flush,
-    open_options as primitive_open_options,
-    read_chunk as primitive_read_chunk,
-    read_remaining as primitive_read_remaining,
-    seek as primitive_seek,
-    sync as primitive_sync,
-    sync_data as primitive_sync_data,
-    tell as primitive_tell,
-    write_all as primitive_write_all,
-)
+from rust::std::io import Error as NativeIoError, ErrorKind
+from std.primitives.fs.file import FileHandle as PrimitiveFile
 from std.primitives.fs.path import PrimitivePath
 pub from std.fs.path import Path
-from std.fs.path import _as_path, _fs_error, _io_error
+from std.fs.path import _as_path, _fs_error
 pub from std.io import BinaryReader, IoError
 
 
@@ -68,14 +58,14 @@ pub class File with BinaryReader:
         """
         mut buf: bytes = b""
         if size < 0:
-            match primitive_read_remaining(self.handle):
+            match self.handle.read_remaining():
                 Ok(data) => return Ok(data)
-                Err(error) => return Err(_io_error(self.path, "read", error))
+                Err(error) => return Err(_file_error(self.path, "read", error))
         if size == 0:
             return Ok(buf)
-        match primitive_read_chunk(self.handle, size):
+        match self.handle.read_chunk(size):
             Ok(data) => return Ok(data)
-            Err(error) => return Err(_io_error(self.path, "read", error))
+            Err(error) => return Err(_file_error(self.path, "read", error))
 
     pub def read_exact(self, size: int) -> Result[bytes, IoError]:
         """
@@ -108,9 +98,9 @@ pub class File with BinaryReader:
         encoding = _option_or_str(self.encoding, "utf-8")
         errors = _option_or_str(self.errors, "strict")
         bytes_out = _encode_text(self.path, out, encoding, errors)?
-        match primitive_write_all(self.handle, bytes_out):
+        match self.handle.write_all(bytes_out):
             Ok(_) => return Ok(len(out))
-            Err(error) => return Err(_io_error(self.path, "write", error))
+            Err(error) => return Err(_file_error(self.path, "write", error))
 
     pub def write_bytes(self, data: bytes) -> Result[int, IoError]:
         """
@@ -122,9 +112,9 @@ pub class File with BinaryReader:
         Returns:
             Number of bytes accepted for writing, or `Err(IoError)`.
         """
-        match primitive_write_all(self.handle, data):
+        match self.handle.write_all(data):
             Ok(written) => return Ok(written)
-            Err(error) => return Err(_io_error(self.path, "write", error))
+            Err(error) => return Err(_file_error(self.path, "write", error))
 
     pub def tell(self) -> Result[int, IoError]:
         """
@@ -133,9 +123,9 @@ pub class File with BinaryReader:
         Returns:
             Current stream position in bytes, or `Err(IoError)`.
         """
-        match primitive_tell(self.handle):
+        match self.handle.tell():
             Ok(position) => return Ok(position)
-            Err(error) => return Err(_io_error(self.path, "tell", error))
+            Err(error) => return Err(_file_error(self.path, "tell", error))
 
     pub def seek(self, offset: int, whence: int) -> Result[int, IoError]:
         """
@@ -151,9 +141,9 @@ pub class File with BinaryReader:
         Returns:
             New byte offset after seeking, or `Err(IoError)`.
         """
-        match primitive_seek(self.handle, offset, whence):
+        match self.handle.seek(offset, whence):
             Ok(position) => return Ok(position)
-            Err(error) => return Err(_io_error(self.path, "seek", error))
+            Err(error) => return Err(_file_error(self.path, "seek", error))
 
     pub def flush(self) -> Result[None, IoError]:
         """
@@ -162,9 +152,9 @@ pub class File with BinaryReader:
         Returns:
             `Ok(None)` after flushing, or `Err(IoError)`.
         """
-        match primitive_flush(self.handle):
+        match self.handle.flush():
             Ok(_) => return Ok(None)
-            Err(error) => return Err(_io_error(self.path, "flush", error))
+            Err(error) => return Err(_file_error(self.path, "flush", error))
 
     pub def sync(self) -> Result[None, IoError]:
         """
@@ -173,9 +163,9 @@ pub class File with BinaryReader:
         Returns:
             `Ok(None)` after the host completes the sync request, or `Err(IoError)`.
         """
-        match primitive_sync(self.handle):
+        match self.handle.sync():
             Ok(_) => return Ok(None)
-            Err(error) => return Err(_io_error(self.path, "sync", error))
+            Err(error) => return Err(_file_error(self.path, "sync", error))
 
     pub def fsync(self) -> Result[None, IoError]:
         """
@@ -193,9 +183,9 @@ pub class File with BinaryReader:
         Returns:
             `Ok(None)` after the host completes the data sync request, or `Err(IoError)`.
         """
-        match primitive_sync_data(self.handle):
+        match self.handle.sync_data():
             Ok(_) => return Ok(None)
-            Err(error) => return Err(_io_error(self.path, "sync", error))
+            Err(error) => return Err(_file_error(self.path, "sync", error))
 
 
 pub class OpenOptions:
@@ -600,9 +590,9 @@ def _open_primitive_file(
         An owned primitive handle, or `Err(IoError)` with the facade path attached.
     """
     primitive_path = PrimitivePath(value=path.0)
-    match primitive_open_options(primitive_path, readable, writable, appendable, truncating, creating, creating_new):
+    match PrimitiveFile.open_options(primitive_path, readable, writable, appendable, truncating, creating, creating_new):
         Ok(file) => return Ok(file)
-        Err(error) => return Err(_io_error(path, "open", error))
+        Err(error) => return Err(_file_error(path, "open", error))
 
 
 def _mode_from_flags(readable: bool, writable: bool, appendable: bool, truncating: bool, creating_new: bool) -> str:
@@ -646,3 +636,27 @@ def _plus_mode(base: str, readable: bool) -> str:
     if readable:
         return f"{base}+"
     return base
+
+
+def _file_error(path: Path, operation: str, error: NativeIoError) -> IoError:
+    """Attach the filesystem operation and path to the host's structured failure kind."""
+    return _fs_error(path, operation, _file_error_kind(error.kind()), str(error))
+
+
+def _file_error_kind(kind: ErrorKind) -> str:
+    """Translate host error identity into the filesystem facade's stable kind names."""
+    if kind == ErrorKind.NotFound:
+        return "not_found"
+    if kind == ErrorKind.PermissionDenied:
+        return "permission_denied"
+    if kind == ErrorKind.AlreadyExists:
+        return "already_exists"
+    if kind == ErrorKind.CrossesDevices:
+        return "cross_device"
+    if kind == ErrorKind.Unsupported:
+        return "unsupported"
+    if kind == ErrorKind.InvalidInput:
+        return "invalid_input"
+    if kind == ErrorKind.UnexpectedEof:
+        return "unexpected_eof"
+    return "other"

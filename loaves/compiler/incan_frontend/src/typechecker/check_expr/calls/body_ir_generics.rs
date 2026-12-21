@@ -557,7 +557,8 @@ impl TypeChecker {
         if let [parameter] = parameters.as_slice()
             && parameter.kind == crate::ast::ParamKind::Normal
             && !parameter.is_mut
-            && self.body_ir_runtime_bound_owner(bound, "incan_std_async::race::RuntimeRaceCallback")
+            && (self.body_ir_runtime_bound_owner(bound, trait_bounds::rust::RUNTIME_RACE_CALLBACK)
+                || self.body_ir_runtime_bound_owner(bound, trait_bounds::rust::LEGACY_RUNTIME_RACE_CALLBACK))
         {
             return Some(vec![parameter.ty.clone(), output.as_ref().clone()]);
         }

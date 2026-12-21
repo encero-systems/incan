@@ -4,7 +4,6 @@
 //! source API lives in `loaves/stdlib/data/src/json.incn`; this module provides the compiler/runtime carrier,
 //! parse/stringify boundary, and serde interop needed for that source API to participate in generated JSON model flows.
 
-use incan_std_primitives::errors::{json_decode_error_string, raise_json_serialization_error};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
 use std::error::Error;
@@ -564,7 +563,9 @@ fn kind_name_for_serde_value(value: &serde_json::Value) -> &'static str {
 /// Compiler-only JSON helpers used by compiled Incan code.
 #[doc(hidden)]
 pub mod __private {
-    use super::{Deserialize, Serialize, json_decode_error_string, raise_json_serialization_error};
+    use incan_std_primitives::json as primitive_json;
+
+    use super::{Deserialize, Serialize};
 
     /// Serialize a value to JSON or raise Incan's canonical runtime error.
     ///
@@ -575,11 +576,7 @@ pub mod __private {
     where
         T: Serialize + ?Sized,
     {
-        match serde_json::to_string(value) {
-            Ok(json) => json,
-            // The canonical error mirrors Python's `json.dumps` and names the type, not the serializer's reason.
-            Err(_) => raise_json_serialization_error(type_name),
-        }
+        primitive_json::stringify_or_raise(value, type_name)
     }
 
     /// Serialize a value to pretty JSON or raise Incan's canonical runtime error.
@@ -588,11 +585,7 @@ pub mod __private {
     where
         T: Serialize + ?Sized,
     {
-        match serde_json::to_string_pretty(value) {
-            Ok(json) => json,
-            // The canonical error mirrors Python's `json.dumps` and names the type, not the serializer's reason.
-            Err(_) => raise_json_serialization_error(type_name),
-        }
+        primitive_json::stringify_pretty_or_raise(value, type_name)
     }
 
     /// Decode JSON or return Incan's canonical JSON decode error string.
@@ -603,7 +596,7 @@ pub mod __private {
     where
         T: for<'de> Deserialize<'de>,
     {
-        serde_json::from_str(json).map_err(json_decode_error_string)
+        primitive_json::parse_or_error(json)
     }
 }
 

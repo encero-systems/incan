@@ -1,5 +1,6 @@
 """Finite column envelopes are fully admitted before any records or projections escape."""
 
+from rust::std::rc import Rc
 from loaf.primitives.crumb.budget import Budget
 from loaf.primitives.crumb.column_directory import FixedTable, read_table, group_index, prefix_at, locate
 from loaf.primitives.crumb.column_errors import ColumnError, ColumnFailure, failure, shared, primitive
@@ -23,7 +24,7 @@ from loaf.primitives.views import MappedView
 pub class ColumnSet:
     """Admitted immutable backing, complete written descriptions and bounded indexes."""
 
-    dictionary: Dictionary
+    dictionary: Rc[Dictionary]
     prefixes: FixedTable
     groups: list[GroupData]
     backing: MappedView
@@ -38,7 +39,7 @@ pub class ColumnSet:
         sealed: bool,
     ) -> Self:
         """Retain one fully admitted envelope, its bounded indexes and independent backing view."""
-        return ColumnSet(dictionary=dictionary, prefixes=prefixes, groups=groups, backing=backing, sealed=sealed)
+        return ColumnSet(dictionary=Rc.new(dictionary), prefixes=prefixes, groups=groups, backing=backing, sealed=sealed)
 
     pub def len(self) -> int:
         """Return the logical record count, including zero-field instances."""
@@ -51,7 +52,7 @@ pub class ColumnSet:
     pub def descriptions(self, mut budget: Budget) -> Result[list[Description], ColumnError]:
         """Copy descriptions and original modes for explicit original-shape re-encoding."""
         mut result: list[Description] = []
-        for description in self.dictionary.entries:
+        for description in self.dictionary.as_ref().entries:
             charge_copy(description.source.metadata, budget).map_err((e) => primitive(e, 0))?
             result.append(description.source)
         return Ok(result)
@@ -76,25 +77,24 @@ pub class ColumnSet:
         """Decode one format record without application constructors or normalization."""
         group = locate(self.prefixes, index, budget)?
         position = index - prefix_at(self.prefixes, group, budget)?
-        value = group_value(self.groups[group], position, self.dictionary, budget)?
+        dictionary = self.dictionary.as_ref()
+        value = group_value(self.groups[group], position, dictionary, budget)?
         budget
-            .charge_bytes(len(self.dictionary.entries[self.groups[group].description].key))
+            .charge_bytes(len(dictionary.entries[self.groups[group].description].key))
             .map_err((e) => primitive(e, 0))?
-        return Ok(RowRecord(key=self.dictionary.entries[self.groups[group].description].key, value=value))
+        return Ok(RowRecord(key=dictionary.entries[self.groups[group].description].key, value=value))
 
     pub def field(self, index: int, identity: bytes, mut budget: Budget) -> Result[ColumnField, ColumnError]:
-        """Retain selected backing and copied type facts independently of the set's scope."""
+        """Retain the selected block and share the admitted type dictionary past the set's scope."""
         group = locate(self.prefixes, index, budget)?
         position = index - prefix_at(self.prefixes, group, budget)?
-        for description in self.dictionary.entries:
-            charge_copy(description.source.metadata, budget).map_err((e) => primitive(e, 0))?
-        return project(self.groups[group], position, identity, self.dictionary, budget)
+        return project(self.groups[group], position, identity, self.dictionary.clone(), budget)
 
     pub def read_field(self, index: int, identity: bytes, mut budget: Budget) -> Result[Value, ColumnError]:
         """An unknown identity is distinct from a valid field's declared absence."""
         group = locate(self.prefixes, index, budget)?
         position = index - prefix_at(self.prefixes, group, budget)?
-        return project_value(self.groups[group], position, identity, self.dictionary, budget)
+        return project_value(self.groups[group], position, identity, self.dictionary.as_ref(), budget)
 
 
 pub def read_columns(

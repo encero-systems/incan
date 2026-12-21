@@ -22,17 +22,9 @@ pub fn fail_t<T>(msg: String) -> T {
 
 /// Run `block` and return the text of the panic it raises, or `None` when it returns.
 ///
-/// A panic payload is a type-erased `Box<dyn Any + Send>` with no Incan type, so the payload is read here: a `String`
-/// or `&str` payload yields its text, any other payload an empty string.
+/// The primitive the native runtime's `assert_raises` also reads panics with; this keeps its `std.testing` path.
 pub fn panic_text<F: FnOnce()>(block: F) -> Option<String> {
-    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(block)).err()?;
-    let text = match payload.downcast_ref::<String>() {
-        Some(text) => text.clone(),
-        None => payload
-            .downcast_ref::<&str>()
-            .map_or_else(String::new, |text| (*text).to_string()),
-    };
-    Some(text)
+    incan_std_primitives::errors::panic_text(block)
 }
 
 /// Raise a failure `panic_text` caught again, with its text as the payload, without reporting it again: resuming the
