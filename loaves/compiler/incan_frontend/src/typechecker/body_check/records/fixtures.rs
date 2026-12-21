@@ -80,7 +80,9 @@ fn verify_checked_fixture(
     }
     .cloned()
     .ok_or(NodeBindingError::MissingOwner)?;
-    let positions = Positions::new(&checker, &program, owner, declaration)?;
+    let mut positions = Positions::new(&checker, &program, owner, declaration)?;
+    // Members of imported nominals that the record names bind as they do when a reused body is restored.
+    super::imported_members::bind_transitive(&checker, &mut positions, &fields.rows)?;
     let expected_binding = checker.declaration_view().callable(owner).cloned();
     let expected_types = final_type_values(&checker, &expected);
     let expected_ownership = expected_binding
