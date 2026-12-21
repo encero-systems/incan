@@ -85,7 +85,7 @@ fn local_representation_operations_match_module_passes() -> Result<(), Box<dyn s
         &mut seed,
         &program,
         &facts,
-        crate::body_ir::ContextModules::default(),
+        &crate::body_ir::context_declarations::ContextDeclarations::default(),
         &selected,
     );
     assert_same_module(&expected, &seed)?;
@@ -101,7 +101,7 @@ fn local_representation_operations_match_module_passes() -> Result<(), Box<dyn s
         &mut seed,
         &program,
         &facts,
-        crate::body_ir::ContextModules::default(),
+        &crate::body_ir::context_declarations::ContextDeclarations::default(),
         &selected,
     );
     assert_same_module(&expected, &seed)?;
