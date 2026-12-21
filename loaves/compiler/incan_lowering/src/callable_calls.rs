@@ -390,7 +390,7 @@ fn static_receiver_owner(
     let Some(receiver) = &target.receiver_type else {
         return Ok(None);
     };
-    if let Some(owner) = enum_type(&module.enum_declarations, receiver) {
+    if let Some(owner) = enum_type(builder.constructors(), &module.enum_declarations, receiver) {
         return Ok(Some(owner));
     }
     if !builder.constructors().binders.is_empty() {
@@ -648,7 +648,8 @@ fn associated_default_body(
         let Some(instantiation) = &body.trait_default_instantiation else {
             continue;
         };
-        let concrete = match enum_type(&module.enum_declarations, &instantiation.receiver_type) {
+        let receiver = &instantiation.receiver_type;
+        let concrete = match enum_type(&program.constructors, &module.enum_declarations, receiver) {
             Some(enum_owner) => Some(enum_owner),
             None => nominal_owner(
                 module,

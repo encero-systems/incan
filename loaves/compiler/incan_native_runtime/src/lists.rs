@@ -88,6 +88,11 @@ pub fn extend_list<T: Clone>(values: &mut Vec<T>, other: &Vec<T>) {
     list_extend(values, other);
 }
 
+/// Move every element of an owned list onto the end of another, in order, copying none.
+pub fn move_into_list<T>(values: &mut Vec<T>, mut other: Vec<T>) {
+    values.append(&mut other);
+}
+
 /// Remove the last element, or raise the empty-list error.
 pub fn pop_list<T>(values: &mut Vec<T>) -> T {
     list_pop(values)

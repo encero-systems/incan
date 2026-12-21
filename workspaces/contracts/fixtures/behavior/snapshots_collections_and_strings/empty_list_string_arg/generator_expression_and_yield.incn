@@ -11,7 +11,229 @@ def numbers() -> Generator[int]:
 
 
 pub def main() -> None:
+    check_numeric_generators()
+    check_captured_numerics()
     values = positives([1, 2, 3], [2, 3, 4]).take(3).collect()
     print(f"{values[0]} {values[1]} {values[2]}")
     collected = numbers().collect()
     println(f"{collected[0]} {collected[1]} {collected[2]}")
+
+
+def yield_int() -> Generator[int]:
+    """Yield the exact int item type supported by list storage."""
+    yield 1
+
+
+def yield_float() -> Generator[float]:
+    """Yield the exact float item type supported by list storage."""
+    yield 1.25
+
+
+def yield_i8() -> Generator[i8]:
+    """Yield the exact i8 item type supported by list storage."""
+    yield 1i8
+
+
+def yield_i16() -> Generator[i16]:
+    """Yield the exact i16 item type supported by list storage."""
+    yield 1i16
+
+
+def yield_i32() -> Generator[i32]:
+    """Yield the exact i32 item type supported by list storage."""
+    yield 1i32
+
+
+def yield_i64() -> Generator[i64]:
+    """Yield the exact i64 item type supported by list storage."""
+    yield 1i64
+
+
+def yield_i128() -> Generator[i128]:
+    """Yield the exact i128 item type supported by list storage."""
+    yield 1i128
+
+
+def yield_isize() -> Generator[isize]:
+    """Yield the exact isize item type supported by list storage."""
+    yield 1isize
+
+
+def yield_u8() -> Generator[u8]:
+    """Yield the exact u8 item type supported by list storage."""
+    yield 1u8
+
+
+def yield_u16() -> Generator[u16]:
+    """Yield the exact u16 item type supported by list storage."""
+    yield 1u16
+
+
+def yield_u32() -> Generator[u32]:
+    """Yield the exact u32 item type supported by list storage."""
+    yield 1u32
+
+
+def yield_u64() -> Generator[u64]:
+    """Yield the exact u64 item type supported by list storage."""
+    yield 1u64
+
+
+def yield_u128() -> Generator[u128]:
+    """Yield the exact u128 item type supported by list storage."""
+    yield 1u128
+
+
+def yield_usize() -> Generator[usize]:
+    """Yield the exact usize item type supported by list storage."""
+    yield 1usize
+
+
+def yield_f32() -> Generator[f32]:
+    """Yield the exact f32 item type supported by list storage."""
+    yield 1.25f32
+
+
+def yield_f64() -> Generator[f64]:
+    """Yield the exact f64 item type supported by list storage."""
+    yield 1.25f64
+
+
+def yield_decimal() -> Generator[decimal[8, 2]]:
+    """Yield the exact decimal item type supported by list storage."""
+    value: decimal[8, 2] = 1.25d
+    yield value
+
+
+def nested_numerics() -> Generator[list[i8]]:
+    """Yield a nested list without widening its numeric leaf."""
+    yield [1i8]
+
+
+def check_numeric_generators() -> None:
+    """Preserve every numeric list leaf through yield, collect, and generator expressions."""
+    int_items = yield_int().collect()
+    assert int_items == [1]
+    int_expression = (value for value in [1]).collect()
+    assert int_expression == [1]
+    float_items = yield_float().collect()
+    assert float_items == [1.25]
+    float_expression = (value for value in [1.25]).collect()
+    assert float_expression == [1.25]
+    i8_items = yield_i8().collect()
+    assert i8_items == [1i8]
+    i8_expression = (value for value in [1i8]).collect()
+    assert i8_expression == [1i8]
+    i16_items = yield_i16().collect()
+    assert i16_items == [1i16]
+    i16_expression = (value for value in [1i16]).collect()
+    assert i16_expression == [1i16]
+    i32_items = yield_i32().collect()
+    assert i32_items == [1i32]
+    i32_expression = (value for value in [1i32]).collect()
+    assert i32_expression == [1i32]
+    i64_items = yield_i64().collect()
+    assert i64_items == [1i64]
+    i64_expression = (value for value in [1i64]).collect()
+    assert i64_expression == [1i64]
+    i128_items = yield_i128().collect()
+    assert i128_items == [1i128]
+    i128_expression = (value for value in [1i128]).collect()
+    assert i128_expression == [1i128]
+    isize_items = yield_isize().collect()
+    assert isize_items == [1isize]
+    isize_expression = (value for value in [1isize]).collect()
+    assert isize_expression == [1isize]
+    u8_items = yield_u8().collect()
+    assert u8_items == [1u8]
+    u8_expression = (value for value in [1u8]).collect()
+    assert u8_expression == [1u8]
+    u16_items = yield_u16().collect()
+    assert u16_items == [1u16]
+    u16_expression = (value for value in [1u16]).collect()
+    assert u16_expression == [1u16]
+    u32_items = yield_u32().collect()
+    assert u32_items == [1u32]
+    u32_expression = (value for value in [1u32]).collect()
+    assert u32_expression == [1u32]
+    u64_items = yield_u64().collect()
+    assert u64_items == [1u64]
+    u64_expression = (value for value in [1u64]).collect()
+    assert u64_expression == [1u64]
+    u128_items = yield_u128().collect()
+    assert u128_items == [1u128]
+    u128_expression = (value for value in [1u128]).collect()
+    assert u128_expression == [1u128]
+    usize_items = yield_usize().collect()
+    assert usize_items == [1usize]
+    usize_expression = (value for value in [1usize]).collect()
+    assert usize_expression == [1usize]
+    f32_items = yield_f32().collect()
+    assert f32_items == [1.25f32]
+    f32_expression = (value for value in [1.25f32]).collect()
+    assert f32_expression == [1.25f32]
+    f64_items = yield_f64().collect()
+    assert f64_items == [1.25f64]
+    f64_expression = (value for value in [1.25f64]).collect()
+    assert f64_expression == [1.25f64]
+    decimal_input: list[decimal[8, 2]] = [1.25d]
+    decimal_items = yield_decimal().collect()
+    assert decimal_items == decimal_input
+    decimal_expression = (value for value in decimal_input).collect()
+    assert decimal_expression == decimal_input
+    assert nested_numerics().collect() == [[1i8]]
+
+
+def check_captured_numerics() -> None:
+    """Keep every numeric capture at its exact type in a deferred generator step."""
+    int_limit: int = 1
+    int_values = (value for value in [int_limit] if value == int_limit).collect()
+    assert int_values == [int_limit]
+    float_limit: float = 1.25
+    float_values = (value for value in [float_limit] if value == float_limit).collect()
+    assert float_values == [float_limit]
+    i8_limit: i8 = 1i8
+    i8_values = (value for value in [i8_limit] if value == i8_limit).collect()
+    assert i8_values == [i8_limit]
+    i16_limit: i16 = 1i16
+    i16_values = (value for value in [i16_limit] if value == i16_limit).collect()
+    assert i16_values == [i16_limit]
+    i32_limit: i32 = 1i32
+    i32_values = (value for value in [i32_limit] if value == i32_limit).collect()
+    assert i32_values == [i32_limit]
+    i64_limit: i64 = 1i64
+    i64_values = (value for value in [i64_limit] if value == i64_limit).collect()
+    assert i64_values == [i64_limit]
+    i128_limit: i128 = 1i128
+    i128_values = (value for value in [i128_limit] if value == i128_limit).collect()
+    assert i128_values == [i128_limit]
+    isize_limit: isize = 1isize
+    isize_values = (value for value in [isize_limit] if value == isize_limit).collect()
+    assert isize_values == [isize_limit]
+    u8_limit: u8 = 1u8
+    u8_values = (value for value in [u8_limit] if value == u8_limit).collect()
+    assert u8_values == [u8_limit]
+    u16_limit: u16 = 1u16
+    u16_values = (value for value in [u16_limit] if value == u16_limit).collect()
+    assert u16_values == [u16_limit]
+    u32_limit: u32 = 1u32
+    u32_values = (value for value in [u32_limit] if value == u32_limit).collect()
+    assert u32_values == [u32_limit]
+    u64_limit: u64 = 1u64
+    u64_values = (value for value in [u64_limit] if value == u64_limit).collect()
+    assert u64_values == [u64_limit]
+    u128_limit: u128 = 1u128
+    u128_values = (value for value in [u128_limit] if value == u128_limit).collect()
+    assert u128_values == [u128_limit]
+    usize_limit: usize = 1usize
+    usize_values = (value for value in [usize_limit] if value == usize_limit).collect()
+    assert usize_values == [usize_limit]
+    f32_limit: f32 = 1.25f32
+    f32_values = (value for value in [f32_limit] if value == f32_limit).collect()
+    assert f32_values == [f32_limit]
+    f64_limit: f64 = 1.25f64
+    f64_values = (value for value in [f64_limit] if value == f64_limit).collect()
+    assert f64_values == [f64_limit]
+    decimal_limit: decimal[8, 2] = 1.25d
+    decimal_values = (value for value in [decimal_limit] if value == decimal_limit).collect()
+    assert decimal_values == [decimal_limit]

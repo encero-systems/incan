@@ -10,24 +10,22 @@ use std::path::Path;
 use incan_mir_plan_native::{
     ADMITTED_DEFINITIONS, AdmittedDefinition, AdmittedFunction, CompactAdmissionPin, EnumDeclaration, EventReference,
     ExternalFunction, Function, FunctionSlot, LoweringEvent, NATIVE_DEFINITIONS, NominalKind, NominalReference, Plan,
-    PlanType, REPOSITION_MODULE_PAGE, carrier_position, compact_admission_pin, decode_lowering_event,
-    decode_lowering_refusal, decode_plan_function_record, encode_admitted_definitions, encode_entry_record,
-    encode_lowering_event, is_carrier_index, open_lowering_event, open_plan_function_record, place_admitted_event,
-    plan_function_digest, product_frame_names, verify_entry_record,
+    PlanType, REPOSITION_MODULE_PAGE, WirePositions, carrier_position, compact_admission_pin, decode_lowering_refusal,
+    encode_admitted_definitions, encode_entry_record, encode_lowering_event, is_carrier_index, open_lowering_event,
+    open_plan_function_record, place_admitted_event, place_mapped_product_record, plan_function_digest,
+    take_lowering_event, verify_entry_record,
 };
 use incan_semantics_core::semantic_digest::semantic_digest;
-use internal_models_bindings::{complete_view, take_mapped_bytes};
+use internal_models_bindings::{MappedView, complete_view, map_immutable_file};
 
 use crate::file_access;
 use crate::native_interface::{INTERFACE_IDENTITY, publish_interface_record_from};
 use crate::plan_indices::plan_index;
-use crate::plan_modules::{
-    AdmittedProduct, PlanAdmissions, SettledMembers, admitted_plan_page, module_page, publish_settled_module_note,
-};
+use crate::plan_modules::{AdmittedProduct, PlanAdmissions, SettledMembers, publish_settled_module_note};
 use crate::producer_trace::{enter_producer, finish_producer};
-use crate::record_positions::placed_record;
 use crate::scalar_store::{
     event_positions, event_reference_kind, event_references, finalized_plan_product, report_scalar_refusal,
+    write_report,
 };
 
 #[cfg(test)]
@@ -171,7 +169,7 @@ pub(crate) fn publish_records_from_bodies(
                     PublicationMember::Admitted { event, .. } => event,
                     PublicationMember::Scalar(_) => None,
                 })
-                .filter(|event| event.admitted && event.product.is_empty())
+                .filter(|capture| capture.event.admitted && capture.product.0.as_bytes().is_empty())
                 .count(),
         );
     });
@@ -180,7 +178,7 @@ pub(crate) fn publish_records_from_bodies(
     let (members, carrier_inputs) = publication.index_members();
     // Keyed declarations keep their own finalized products. A report can name additional generated functions that
     // lack a graph body witness, but their native definitions do not make those functions individual graph products.
-    let verify_complete = publication.scalar.len() + publication.settled.len() == bodies.len();
+    let covers_all_functions = publication.scalar.len() + publication.settled.len() == bodies.len();
     let mut carried = HashSet::new();
     finalize_plan_products(
         bodies,
@@ -188,7 +186,7 @@ pub(crate) fn publish_records_from_bodies(
         cache,
         report_path,
         &members,
-        verify_complete,
+        covers_all_functions,
         &mut carried,
         &mut scalar_products,
     )?;
@@ -204,7 +202,8 @@ pub(crate) fn publish_records_from_bodies(
         .map(|position| bodies.name_at(position))
         .filter(|name| !members.contains_key(name) && !carried.contains(*name));
     let complete = report_unwitnessed_functions(report, unwitnessed)?;
-    if publish_interface_record_from(plan, bodies, report_path, Some(Path::new(products)))? && complete {
+    let staged = admissions.staged(Path::new(products))?;
+    if publish_interface_record_from(plan, bodies, report_path, Some(staged))? && complete {
         match ordinary_entry(&plan.programs, bodies) {
             Ok(main) => {
                 if let Some(selected) = members.get(main.as_str()).and_then(|member| *member) {
@@ -236,11 +235,9 @@ pub struct PublishedPlanAdmissions {
 /// product lend from the same backing, and neither the driver nor the query retains executable bytes here.
 /// Entry records bind a dispatcher selection and do not provide a definition input.
 pub fn read_native_definition_event(path: &Path) -> Result<Option<AdmittedDefinition>, String> {
-    let mut bytes = file_access::read_file(path)?;
-    let decode_error = |error: String| format!("cannot decode {}: {error}", path.display());
-    let owner = take_mapped_bytes(&mut bytes).map_err(&decode_error)?;
-    let view = complete_view(&owner).ok_or_else(|| decode_error("lowering event has no complete view".into()))?;
-    let (event, product) = open_lowering_event(&view).map_err(decode_error)?;
+    let bytes = file_access::read_file(path)?;
+    let (event, product) =
+        take_lowering_event(bytes).map_err(|error| format!("cannot decode {}: {error}", path.display()))?;
     if event.role == "entry" {
         return Ok(None);
     }
@@ -314,11 +311,10 @@ fn publish_entry_record(
         reused,
         ..LoweringEvent::default()
     };
-    file_access::write_file(
+    write_report(
         &report_path.join(format!("{key}.event")),
         &encode_lowering_event(&entry)?,
-    )?;
-    Ok(())
+    )
 }
 
 /// Name a native input for every plan function no event names, so native incremental reuse can track every definition
@@ -494,17 +490,19 @@ impl<Bodies: PublicationBodies + ?Sized> BodyRecordFinalizer<'_, '_, Bodies> {
                 let names = if self.publishable {
                     let function = self.functions.open(position)?;
                     let event = event.ok_or("complete native interface has no selected product event")?;
-                    let resolved = plan_positions(self.enums, self.base, &event_references(event)?)?;
-                    let record = decode_plan_function_record(&event.product)?;
+                    let resolved = plan_positions(self.enums, self.base, &event_references(&event.event)?)?;
+                    let (record, captured) = open_plan_function_record(&event.product)?;
                     if record.digest != product.digest {
                         return Err("admitted plan function digest differs from its settled product".into());
                     }
-                    let positioned = placed_record(
-                        &record.function,
-                        &event_positions(event),
-                        function.span.file.as_str(),
+                    let positions = WirePositions::new(incan_mir_plan_native::PositionChange::PlaceAt(
+                        event_positions(&event.event).into(),
+                        String::new(),
+                        0,
+                        function.span.file.to_string(),
                         function.span.line,
-                    )?;
+                    ));
+                    let positioned = place_mapped_product_record(&captured, &positions)?;
                     decoded_names = positioned.verify_function(&resolved, &function)?;
                     &decoded_names
                 } else {
@@ -595,20 +593,27 @@ struct ScalarWitness {
 
 impl ScalarWitness {
     /// Decode the original product once for its helper names and their native definition evidence.
-    fn read(event: &LoweringEvent) -> Result<Self, String> {
-        let record = decode_plan_function_record(&event.product)?;
+    fn read(product: &MappedView) -> Result<Self, String> {
+        let (record, function) = open_plan_function_record(product)?;
+        let placed = place_mapped_product_record(&function, &WirePositions::preserve())?;
         Ok(Self {
-            frames: product_frame_names(&record.function)?,
+            frames: placed.frame_names().map(str::to_owned).collect(),
             digest: record.digest,
         })
     }
+}
+
+/// One immutable report event and the bounded mapped field holding its product.
+struct EventCapture {
+    event: LoweringEvent,
+    product: MappedView,
 }
 
 /// One scalar row pending a whole-plan lookup, or its witness after consuming the original payload.
 #[derive(Default)]
 enum ScalarPayload {
     /// The event's contents after moving its membership and entry fields out to the index.
-    Pending(LoweringEvent),
+    Pending(EventCapture),
     Finalized(ScalarWitness),
     #[default]
     Consumed,
@@ -618,15 +623,15 @@ impl ScalarPayload {
     /// Read carrier evidence from an event with no active plan member, or use the evidence finalization read.
     fn witness(self) -> Result<ScalarWitness, String> {
         match self {
-            Self::Pending(event) => ScalarWitness::read(&event),
+            Self::Pending(capture) => ScalarWitness::read(&capture.product),
             Self::Finalized(witness) => Ok(witness),
             Self::Consumed => Err("native definitions have no scalar product witness".into()),
         }
     }
 }
 
-/// Read the request's scalar rows in key order. The index borrows their membership while the whole-plan join
-/// consumes the event payloads in declaration order, with no reread or second copy.
+/// Index the request's scalar rows in key order while their products lend immutable, disk-backed ranges.
+/// Writers publish replacements through a new inode. The join drops each spent range in declaration order.
 fn scalar_events(report: &Path) -> Result<(Vec<ScalarMember>, Vec<ScalarPayload>), String> {
     let mut paths = file_access::read_dir(report)?;
     paths.sort_by_key(|path| path.to_string_lossy().into_owned());
@@ -636,7 +641,10 @@ fn scalar_events(report: &Path) -> Result<(Vec<ScalarMember>, Vec<ScalarPayload>
         if !path.to_string_lossy().ends_with(".event") {
             continue;
         }
-        let mut event = decode_lowering_event(&file_access::read_file(&path)?)?;
+        let name = path.to_str().ok_or("scalar report event has no UTF-8 path")?;
+        let backing = map_immutable_file(&name.to_owned()).map_err(|error| format!("cannot map {name}: {error}"))?;
+        let view = complete_view(&backing).ok_or("scalar report event has no complete view")?;
+        let (mut event, product) = open_lowering_event(&view)?;
         members.push(ScalarMember {
             index: payloads.len(),
             function: std::mem::take(&mut event.function),
@@ -645,7 +653,7 @@ fn scalar_events(report: &Path) -> Result<(Vec<ScalarMember>, Vec<ScalarPayload>
             module: std::mem::take(&mut event.module),
             carries_frames: event.role != "entry",
         });
-        payloads.push(ScalarPayload::Pending(event));
+        payloads.push(ScalarPayload::Pending(EventCapture { event, product }));
     }
     Ok((members, payloads))
 }
@@ -659,11 +667,12 @@ fn finalize_scalar_event(
     cache: Option<&str>,
     report: &Path,
     member: &ScalarMember,
-    mut event: LoweringEvent,
+    capture: EventCapture,
     function: &Function,
     functions_by_name: &HashMap<&str, usize>,
     functions: &(impl PublicationBodies + ?Sized),
 ) -> Result<ScalarWitness, String> {
+    let EventCapture { mut event, product } = capture;
     if event.admitted {
         return Err(format!(
             "admitted plan function {} has no product evidence",
@@ -680,7 +689,7 @@ fn finalize_scalar_event(
         event.reused,
         references,
         &nodes,
-        &event.product,
+        &product,
         |names| {
             names
                 .iter()
@@ -694,6 +703,7 @@ fn finalize_scalar_event(
         },
     )?;
     finish_producer(attempt, "produced");
+    drop(product);
     if let Some(replacement) = last.replacement {
         event.product = replacement;
         if let Some(order) = last.reference_order {
@@ -706,7 +716,7 @@ fn finalize_scalar_event(
         event.key = member.key.clone();
         event.function = member.function.clone();
         event.module = member.module.clone();
-        file_access::write_file(
+        write_report(
             &report.join(format!("{}.event", event.key)),
             &encode_lowering_event(&event)?,
         )?;
@@ -798,7 +808,7 @@ enum PublicationMember<'a> {
         module: &'a str,
         function: &'a AdmittedFunction,
         product: &'a AdmittedProduct,
-        event: Option<&'a LoweringEvent>,
+        event: Option<&'a EventCapture>,
     },
 }
 
@@ -837,7 +847,7 @@ impl<'a> PublicationMember<'a> {
 struct AdmittedPublication<'a> {
     scalar: Vec<ScalarMember>,
     settled: Vec<SettledEvent<'a>>,
-    page_events: Vec<LoweringEvent>,
+    page_events: Vec<EventCapture>,
     compact: PublishedPlanAdmissions,
 }
 
@@ -900,7 +910,9 @@ fn append_admitted_events<'a>(
     let mut page_events = Vec::new();
     let mut compact_notes = Vec::new();
     let mut compact_definitions = Vec::new();
+    let mut selected_pages = 0;
     let modules = admissions.modules();
+    let frames = admissions.staged(Path::new(products))?;
     let candidates = modules
         .values()
         .map(|module| module.members.note.functions.len())
@@ -911,20 +923,11 @@ fn append_admitted_events<'a>(
             note,
             products: settled,
         } = module.members.as_ref();
-        let path = module_page(products, &note.module);
+        let path = frames.module_page(&note.module)?;
         if path.to_string_lossy().ends_with(REPOSITION_MODULE_PAGE) && !note.inspected {
             return Err("inspected module lacks its placement report".into());
         }
-        let page = needs_products
-            .then(|| admitted_plan_page(&path))
-            .transpose()
-            .map_err(|error| format!("cannot read admitted plan module: {error}"))?;
-        let stored = page.as_ref().map(|page| {
-            page.functions
-                .iter()
-                .map(|function| (function.function.as_str(), function.event.as_slice()))
-                .collect::<HashMap<_, _>>()
-        });
+        let mut page = None;
         let compact = publish_settled_module_note(admission_output, report, module, &reported)?;
         if let Some(digest) = compact {
             compact_notes.push((note.module.as_str(), digest));
@@ -933,14 +936,20 @@ fn append_admitted_events<'a>(
             if reported.contains(&function.function) {
                 continue;
             }
-            let page_event = if let Some(stored) = &stored {
-                let encoded = stored.get(function.function.as_str()).ok_or_else(|| {
-                    format!(
-                        "admitted plan module {} holds no event for {}",
-                        note.module, function.function
-                    )
-                })?;
-                let mut event = decode_lowering_event(encoded)?;
+            let page_event = if needs_products {
+                let page = match &page {
+                    Some(page) => page,
+                    None => {
+                        let selected = frames
+                            .publication_page(&path, &note.module)
+                            .map_err(|error| format!("cannot read admitted plan module: {error}"))?;
+                        selected_pages += 1;
+                        page.insert(selected)
+                    }
+                };
+                let (mut event, captured) = page
+                    .open(&function.function)
+                    .map_err(|error| format!("cannot open admitted plan function {}: {error}", function.function))?;
                 if event.key != product.key {
                     return Err("admitted plan function key differs from its settled product".into());
                 }
@@ -948,7 +957,10 @@ fn append_admitted_events<'a>(
                 event.reused = true;
                 event.admitted = true;
                 let index = page_events.len();
-                page_events.push(event);
+                page_events.push(EventCapture {
+                    event,
+                    product: captured,
+                });
                 Some(index)
             } else {
                 None
@@ -978,7 +990,7 @@ fn append_admitted_events<'a>(
         let counts = serde_json::json!({
             "admitted_functions": restored.len(),
             "compact_modules": compact_notes.len(),
-            "full_page_selections": if needs_products { modules.len() } else { 0 },
+            "full_page_selections": selected_pages,
         });
         crate::trace_channel::emit("admitted_plan_publication", "", &counts.to_string());
     }

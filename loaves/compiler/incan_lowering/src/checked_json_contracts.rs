@@ -58,7 +58,7 @@ pub fn checked_owner_arguments(
             if instance.declaration.type_parameters != declaration.type_parameters {
                 return Err("unsupported Body IR checked Deserialize owner binder disagreement".into());
             }
-            return Ok(instance.arguments.clone());
+            return Ok(instance.arguments.to_vec());
         }
     }
     Err("unsupported Body IR checked Deserialize without exact owner arguments".into())

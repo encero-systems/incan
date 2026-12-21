@@ -659,15 +659,32 @@ pub(crate) fn selected_method_abi(
         }
         match &matched {
             Some((previous, _)) => {
-                // Duplicate publication is harmless if it selects the same checked body.
-                if *body != module.bodies[*previous] {
-                    return Err("unsupported Body IR conflicting selected method executable bodies".into());
+                if prefer_method_body(&module.bodies[*previous], body)? {
+                    matched = Some((index, receiver));
                 }
             }
             None => matched = Some((index, receiver)),
         }
     }
     Ok(matched)
+}
+
+/// Prefer the executable when an inherited instance retains both it and its exact declaration projection. Compare
+/// only this selected pair; declaration views copy bounded signature/local metadata, never executable statements.
+/// Two unequal executables or unequal declarations remain ambiguous rather than depending on publication order.
+pub(crate) fn prefer_method_body(previous: &Body, current: &Body) -> Result<bool, String> {
+    if previous == current {
+        return Ok(false);
+    }
+    let declaration =
+        |body: &Body| body.block.stmts.is_empty() && body.scopes.is_empty() && body.panic_facts.is_empty();
+    if declaration(previous) && *previous == current.declaration_view() {
+        return Ok(true);
+    }
+    if declaration(current) && previous.declaration_view() == *current {
+        return Ok(false);
+    }
+    Err("unsupported Body IR conflicting selected method executable bodies".into())
 }
 
 /// Match the declared receiver frame against the caller's checked concrete model or enum carrier.

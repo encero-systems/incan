@@ -1,11 +1,11 @@
-//! Declare and materialize an effect-free checked static collection.
+//! Declare and materialize an effect-free checked static text or collection.
 
 use incan_mir_plan_native::{
     EnumDeclaration, ExternalFunction, Function, Local, PlanType, RvalueKind, SourceSpan, StaticCell, TerminatorKind,
     assign as plan_assign, place as plan_place, source_span as plan_span,
 };
 use incan_semantics_core::IncanType;
-use incan_semantics_core::body_ir::{BodyIrModule, StaticInitializer};
+use incan_semantics_core::body_ir::{BodyIrModule, Constant, StaticInitializer};
 
 use super::static_initial_operand;
 use crate::builtins::list_declaration;
@@ -18,7 +18,7 @@ use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 
-/// Native guarded storage and the declaration of its effect-free collection initializer.
+/// Native guarded storage and the declaration of its effect-free owned literal initializer.
 pub(crate) struct LiteralStatic {
     cell: StaticCell,
     source: usize,
@@ -40,7 +40,7 @@ fn hashed_initializer(
 }
 
 impl LiteralStatic {
-    /// Resolve the native carrier and initializer name without copying the checked collection.
+    /// Resolve the native carrier and initializer name without copying the checked literal payload.
     pub(crate) fn declare(
         module: &BodyIrModule,
         program: &ProgramContext,
@@ -104,6 +104,12 @@ impl LiteralStatic {
         let ty = &self.cell.ty;
         let span = &self.cell.span;
         let initial = &module.static_declarations[self.source].initial;
+        if matches!(
+            (ty, initial),
+            (PlanType::String, StaticInitializer::Literal(Constant::Str(_)))
+        ) {
+            return Ok(vec![FrameRuntimeCall::CloneTextSlice.declare(span)]);
+        }
         let (empty, populated) = match (ty, initial) {
             (PlanType::List(leaf, depth), StaticInitializer::List(elements)) => {
                 let element = list_element(leaf, *depth);
@@ -151,7 +157,7 @@ impl LiteralStatic {
         .map_err(|why| why.to_string())
     }
 
-    /// Build the selected literal collection and return its initializer with the runtime calls it used.
+    /// Build the selected owned literal and return its initializer with the runtime calls it used.
     pub(crate) fn lower(
         self,
         module: &BodyIrModule,

@@ -10,7 +10,7 @@ use incan_lowering::{
     NamespaceExecutableSource, NativeFrameStores, OrdinaryDeclarationTables, PreparedOrdinaryFrames, RecordedLayouts,
     ResidentExecutables, SourceInputs,
 };
-use incan_mir_plan_native::PositionedFunction;
+use incan_mir_plan_native::{PositionedFunction, decode_lowering_event};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, DefaultComputation, LoafCallable, RuntimeCallableBinding};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::semantic_digest::body_semantic_digest;
@@ -335,5 +335,85 @@ fn a_changed_runtime_module_rebinds_stored_headers() -> TestResult<()> {
         declared[0], declared[1],
         "each runtime module declares its own function"
     );
+    Ok(())
+}
+
+/// Publish the fixture's issued products under their ordinary keys, as Oven does after accepting the report.
+fn retain_products(state: &Path) -> TestResult<usize> {
+    let mut retained = 0;
+    for entry in std::fs::read_dir(state.join("reports"))? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|extension| extension != "event") {
+            continue;
+        }
+        let event = decode_lowering_event(&std::fs::read(path)?)?;
+        std::fs::write(
+            state.join("products").join(format!("{}.incnfunction", event.key)),
+            event.product,
+        )?;
+        retained += 1;
+    }
+    Ok(retained)
+}
+
+/// Compare a retained build with an oracle that has neither headers nor native products, at the same source path.
+fn independent_rebuild(state: &Path, source: &str, kind: &str) -> TestResult<Build> {
+    let build = Build::declare(state, source, kind, check(source, kind)?)?;
+    let retained = tempfile::tempdir()?;
+    for directory in ["native", "products"] {
+        std::fs::rename(state.join(directory), retained.path().join(directory))?;
+    }
+    let fresh = Build::declare(state, source, kind, check(source, kind)?)?;
+    assert_eq!(
+        build.declarations()?,
+        fresh.declarations()?,
+        "independently fresh {kind} declarations"
+    );
+    fresh.claim_all()?;
+    for directory in ["native", "products"] {
+        std::fs::remove_dir_all(state.join(directory))?;
+        std::fs::rename(retained.path().join(directory), state.join(directory))?;
+    }
+    Ok(build)
+}
+
+/// Editing a default supplier's ordinary body leaves its callers' headers and products reusable. The supplier's
+/// unrelated locals are not inputs of the omitted argument, so the caller still declares exactly what a fresh build
+/// does.
+#[test]
+fn edited_callee_keeps_unchanged_frame_declarations() -> TestResult<()> {
+    let source = concat!(
+        "pub def caller() -> int:\n    return select()\n\n",
+        "pub def other(value: int) -> int:\n    return value + 1\n\n",
+        "pub def select(value: int = 4) -> int:\n    return value\n",
+    );
+    let directory = tempfile::tempdir()?;
+    let state = directory.path();
+    let first = Build::declare(state, source, "library", check(source, "library")?)?;
+    assert_eq!(
+        first.declared_from,
+        ["Callable caller", "Callable other", "Callable select"]
+    );
+    first.claim_all()?;
+    assert_eq!(retain_products(state)?, 3);
+
+    let edited = source.replace("return value\n", "unused = 7\n    return value\n");
+    let build = independent_rebuild(state, &edited, "library")?;
+    assert_eq!(
+        build.declared_from,
+        ["Callable select"],
+        "two unchanged headers must restore"
+    );
+    let (_, reads) = build.claim_all()?;
+    assert!(reads.is_empty(), "unchanged products must restore: {reads:?}");
+    assert_eq!(retain_products(state)?, 4);
+
+    let repeated = Build::declare(state, &edited, "library", check(&edited, "library")?)?;
+    assert!(
+        repeated.declared_from.is_empty(),
+        "all three unchanged headers must restore"
+    );
+    let (_, reads) = repeated.claim_all()?;
+    assert!(reads.is_empty(), "all three unchanged products must restore: {reads:?}");
     Ok(())
 }

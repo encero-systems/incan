@@ -111,7 +111,7 @@ fn source_identity(name: &str, kind: SemanticSourceTargetKind) -> CanonicalSymbo
 }
 
 /// One exact nongeneric source enum with one payload variant and its own identity map.
-fn source_enum(name: &str, fields: Vec<IncanType>) -> EnumDeclaration {
+pub(super) fn source_enum(name: &str, fields: Vec<IncanType>) -> EnumDeclaration {
     let canonical = source_identity(name, SemanticSourceTargetKind::Enum);
     let mut identities = BTreeMap::new();
     identities.insert(name.to_owned(), canonical.clone());

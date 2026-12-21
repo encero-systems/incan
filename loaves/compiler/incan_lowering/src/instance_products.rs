@@ -33,7 +33,9 @@ use crate::plan_product_inputs::{
     ProductInputs, graph_owner, ordinary_product_inputs, producer_generation, recorded_frame, signed_template,
 };
 use crate::program_context::ProgramContext;
-use crate::scalar_store::{ProductEvent, report_scalar, report_scalar_refusal, reported, retained_scalar};
+use crate::scalar_store::{
+    ProductEvent, report_retained_scalar, report_scalar_product, report_scalar_refusal, reported, restore_keyed_product,
+};
 use crate::trace_channel::frame_product;
 use crate::type_parameters::{Instance, request_instance_with_defaults};
 
@@ -398,7 +400,7 @@ pub fn reused_instance(
     // which, so the retry restores the same product and keeps that verdict.
     let settled = reported(products.report.as_deref(), &inputs.key)?;
     // A missing or stale product, or a generic it requests that is gone, is an ordinary miss.
-    let Some((function, runtime, references, frames, encoded)) = retained_scalar(
+    let Ok(((function, runtime, references, frames, encoded), capture)) = restore_keyed_product(
         &products.directory,
         &inputs.key,
         nominals,
@@ -425,7 +427,7 @@ pub fn reused_instance(
             positions: &inputs.positions,
             module: "",
         };
-        report_scalar(products.report.as_deref(), &event)?;
+        report_retained_scalar(products.report.as_deref(), &event, capture)?;
     }
     frame_product("reused", "instance", &function.name);
     Ok(Some(InstanceProduct {
@@ -467,7 +469,8 @@ pub fn retain_instance_product(
         frames,
         &encoded,
     ) {
-        Ok(references) => {
+        Ok((references, captured)) => {
+            let Some(report) = report else { return Ok(()) };
             let event = ProductEvent {
                 products: &products.directory,
                 inputs: &inputs.key,
@@ -479,7 +482,7 @@ pub fn retain_instance_product(
                 positions: &inputs.positions,
                 module: "",
             };
-            report_scalar(report, &event)
+            report_scalar_product(report, &event, captured)
         }
         Err(reason) => report_scalar_refusal(report, identity, &function.name, &reason),
     }

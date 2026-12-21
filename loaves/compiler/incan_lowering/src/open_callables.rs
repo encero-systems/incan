@@ -4,15 +4,16 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
-    CalleeKind, EnumDeclaration, ExternalFunction, Function, GenericLayoutType, OpenBound, OpenOwner, OpenParameter,
-    OpenTrait, PlanExport, PlanType, TerminatorKind, list_leaf_type, tuple_element_type,
+    CalleeKind, EnumDeclaration, ExternalFunction, Function, GenericLayoutType, OpenBound, OpenForwarder, OpenOwner,
+    OpenParameter, OpenTrait, PlanExport, PlanType, TerminatorKind, list_leaf_type, tuple_element_type,
 };
 use incan_semantics_core::body_ir::{Body, BodyIrModule, PrimitiveTraitAdapter};
-use incan_semantics_core::{CanonicalSymbolId, IncanType, encode_emitted_symbol};
+use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, IncanType, encode_emitted_symbol};
 
 use crate::decorator_caches::DecoratorFrame;
-use crate::frame_instances::{external_index, merge_indexed};
+use crate::derived_methods::clone_referent_type;
 use crate::function_frames::{LoweredFrame, lower_function};
+use crate::lists::parameter_storage_type;
 use crate::lowering::Inventories;
 use crate::open_method_calls::Header;
 use crate::open_source_traits::{NominalScope, OpenSourceBound};
@@ -84,6 +85,21 @@ pub(crate) struct OpenTraitBody {
     pub(crate) names: (String, String),
 }
 
+/// Prepare source-trait declarations and their checked adoptions together before open-callable reachability starts.
+/// Both phases share the same source-body index, so publication never selects a second body for an adoption.
+fn prepared_source_traits(
+    declarations: &BTreeMap<CanonicalSymbolId, crate::OpenSourceTrait>,
+    constructors: &crate::native_type_identity::ConstructorIndex,
+    templates: &Arc<BodyIrModule>,
+    modules: &[BodyIrModule],
+    bodies: &BTreeMap<&CanonicalSymbolId, Option<SourceBody<'_>>>,
+) -> Result<crate::open_source_traits::SourceTraitItems, String> {
+    let mut traits =
+        crate::open_source_traits::SourceTraitItems::checked(declarations, constructors, templates, bodies)?;
+    crate::open_trait_adoptions::retain(&mut traits, declarations, constructors, templates, modules, bodies)?;
+    Ok(traits)
+}
+
 /// Read each selected declaration once. Missing or unsupported native shapes stay available as checked bodies
 /// to Incan consumers and carry a separate refusal for the Rust projection.
 #[allow(clippy::too_many_arguments)]
@@ -101,20 +117,7 @@ pub(crate) fn publish(
     inventories: &mut Inventories,
 ) -> Result<BTreeMap<CanonicalSymbolId, String>, String> {
     let source_bodies = checked_open_bodies(modules, sources, files);
-    let mut traits = crate::open_source_traits::SourceTraitItems::checked(
-        source_traits,
-        template_constructors,
-        templates,
-        &source_bodies,
-    )?;
-    crate::open_trait_adoptions::retain(
-        &mut traits,
-        source_traits,
-        template_constructors,
-        templates,
-        modules,
-        &source_bodies,
-    )?;
+    let mut traits = prepared_source_traits(source_traits, template_constructors, templates, modules, &source_bodies)?;
     let private = private_helpers(declarations, &source_bodies, templates);
     let required = &traits.required;
     let OpenBindings {
@@ -189,6 +192,7 @@ pub(crate) fn publish(
             }
         };
         frame.name.clone_from(helper);
+        give_inputs_by_value(&mut frame, body, helper);
         pending.extend(open_calls(&frame).filter_map(|(path, _)| identities.get(path).copied()));
         if frame.open_owner.is_none() && declarations.contains_key(identity) {
             inventories.open_exports.push(PlanExport {
@@ -527,7 +531,34 @@ fn method_owner(
         receiver: method.receiver,
         public: method.public,
         default_docs: Vec::new(),
+        forwarder: None,
     }))
+}
+
+/// Give a public method whose body borrows an input that its caller gives away (RFC 164) a by-value method for Rust
+/// callers. The body stays private under `helper`, where other open bodies still lend it their own values.
+fn give_inputs_by_value(frame: &mut Function, body: &Body, helper: &str) {
+    let owned = body
+        .params
+        .iter()
+        .zip(&frame.parameters)
+        .enumerate()
+        .filter(|(_, (input, native))| {
+            input.input_access == IncanInputAccess::InferredShared
+                && clone_referent_type(&native.ty).is_some_and(|owned| parameter_storage_type(&owned, false) == owned)
+        })
+        .map(|(position, _)| position)
+        .collect::<Vec<_>>();
+    if owned.is_empty() || body.returned_view.is_some() {
+        return;
+    }
+    if let Some(method) = frame.open_owner.as_mut().filter(|method| method.public) {
+        method.public = false;
+        method.forwarder = Some(OpenForwarder {
+            method: std::mem::replace(&mut method.method, helper.to_owned()),
+            owned,
+        });
+    }
 }
 
 /// One checked substitution from a defining item's binders to a native reader's type arguments.
@@ -620,7 +651,9 @@ fn settle_forwarding(
             .strip_prefix("crate::")
             .is_none_or(|name| !rejected.contains(name))
     });
-    let unsettled = inventories.externals.split_off(first_external);
+    let unsettled = inventories
+        .external_index
+        .split_off(&mut inventories.externals, first_external);
     let additions = unsettled
         .into_iter()
         .filter(|external| {
@@ -630,7 +663,7 @@ fn settle_forwarding(
                 .is_none_or(|name| !rejected.contains(name))
         })
         .collect();
-    merge_indexed(&mut inventories.externals, &mut external_index(), additions)
+    inventories.merge_externals(additions)
 }
 
 /// Read only selected open call edges, leaving closed callee resolution independent.

@@ -13,10 +13,13 @@ use crate::array_views::borrow_array_slice;
 use crate::builtin_calls::assign_text_result;
 use crate::bytes_plan::bytes_literal;
 use crate::checked_values::{reference_value_read, scalar_operand, scalar_place};
-use crate::element_borrows::shared_element_place;
+use crate::element_borrows::{mutable_element_place, shared_element_place};
 use crate::element_places::is_element_place;
+use crate::explicit_arguments::reference_contract;
 use crate::formatting::{display_operand, display_plan_operand};
-use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, text_literal, value_type};
+use crate::frame::{
+    Builder, dereferenced_place, drop_owned, forget_owned, place_type, read_place, temporary, text_literal, value_type,
+};
 use crate::frame_runtime::ScalarFormatter;
 use crate::layout_types::{mutable_receiver_type, shared_receiver_type};
 use crate::list_values::value_operand;
@@ -24,6 +27,7 @@ use crate::list_values::{checked_list_argument, has_slice_projection, list_borro
 use crate::lists::is_list;
 use crate::lists::{list_element, require_list_shape};
 use crate::numerics::numeric_carrier;
+use crate::static_observations::StaticObservation;
 use crate::static_storage::{read_static, snapshot_owns, static_carrier};
 use crate::strings::CheckedTextHelper;
 use crate::text_ownership::drop_borrowed_text_temporaries;
@@ -248,6 +252,47 @@ pub(crate) fn lower_text_helper(
     if arguments.len() != helper.arity() {
         return Err("invalid Body IR string helper arity".into());
     }
+    if let Some(SourceOperand::Place(read)) = arguments.first().and_then(ArgumentElement::as_one)
+        && arguments.iter().skip(1).all(|argument| match argument.as_one() {
+            Some(SourceOperand::Constant(_)) => true,
+            Some(SourceOperand::Place(read)) => {
+                read.place.local_id().is_some()
+                    && !read.place.projection.iter().any(|step| {
+                        matches!(
+                            step,
+                            incan_semantics_core::body_ir::PlaceElem::Index(_)
+                                | incan_semantics_core::body_ir::PlaceElem::Slice { .. }
+                        )
+                    })
+            }
+            None => false,
+        })
+        && read.fact == OwnershipFact::Borrow
+        && let Some(observation) = StaticObservation::for_place(builder, &read.place, span)?
+        && observation.selected == PlanType::String
+    {
+        let incoming = builder.owned.clone();
+        let mut inputs = Vec::new();
+        for argument in arguments.iter().skip(1) {
+            let value = argument.as_one().ok_or("static text helper lost its ordinary input")?;
+            inputs.push((PlanType::StringRef, borrow_text_operand(builder, value, span)?));
+        }
+        let count = inputs.len();
+        let text = observation.emit(builder, helper.result().clone(), inputs, span, |frame, source| {
+            let mut inputs = vec![borrow_string(frame, source, span)];
+            for index in 0..count {
+                let slot = i64::try_from(index).map_err(|_| "static text helper input index exceeds native limits")?;
+                let slot = slot
+                    .checked_add(2)
+                    .ok_or("static text helper input index exceeds native limits")?;
+                inputs.push(read_place(incan_mir_plan_native::place(slot, span), false, span));
+            }
+            let answer = helper.emit(frame, inputs, span)?;
+            Ok(read_place(answer, snapshot_owns(helper.result()), span))
+        })?;
+        drop_borrowed_text_temporaries(builder, &incoming, text.local, span);
+        return assign_text_helper_result(builder, helper.result(), text, destination, span);
+    }
     let incoming = builder.owned.clone();
     let mut operands = Vec::with_capacity(arguments.len());
     for argument in arguments {
@@ -276,12 +321,22 @@ pub(crate) fn lower_text_helper(
     };
     // Literal arguments belong to this call, including when its source branch is skipped elsewhere.
     drop_borrowed_text_temporaries(builder, &incoming, text.local, span);
+    assign_text_helper_result(builder, helper.result(), text, destination, span)
+}
+
+/// Transfer one checked text helper's owned or scalar answer to its source destination, or drop a discarded owner.
+fn assign_text_helper_result(
+    builder: &mut Builder,
+    result: &PlanType,
+    text: Place,
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<(), String> {
     match destination {
         Some(place) => {
             let output = scalar_place(builder, place, span)?;
             forget_owned(builder, text.local);
             drop_owned(builder, output.local, span);
-            let result = helper.result();
             let owns_result = *result == PlanType::String || is_list(result);
             let local = output.local;
             builder.emit(plan_assign(
@@ -571,7 +626,9 @@ fn borrow_as_trait_object(
 }
 
 /// Retain a checked shared reference as the borrowed value when the native parameter expects that reference.
-/// A computed const of the exact copyable carrier lends its existing static load result.
+/// A computed const of the exact copyable carrier lends its existing static load result. Indexed storage uses the
+/// existing checked accessors and reborrows their referent, so native generic loans reach the stored value without
+/// copying it or asking structural field projection to interpret a list index.
 fn scalar_borrow_owner(
     builder: &mut Builder,
     read: &PlaceOperand,
@@ -595,10 +652,21 @@ fn scalar_borrow_owner(
     if mutable && let Some(place) = crate::open_trait_fields::project(builder, &read.place, true, span)? {
         return Ok(place);
     }
-    if !mutable
-        && matches!(referent, PlanType::Parameter(..))
-        && let Some(place) = shared_element_place(builder, &read.place, span)?
-    {
+    if is_element_place(builder, &read.place)? {
+        let place = if mutable {
+            mutable_element_place(builder, &read.place, span)?
+        } else {
+            shared_element_place(builder, &read.place, span)?
+                .ok_or("unsupported Body IR scalar borrow without retained indexed storage")?
+        };
+        let actual = place_type(&builder.locals, &place);
+        if actual != *referent
+            && let Ok((held, writable)) = reference_contract(&actual)
+            && held == *referent
+            && (!mutable || writable)
+        {
+            return dereferenced_place(&place, held, span);
+        }
         return Ok(place);
     }
     if !mutable && let Some(value) = reference_value_read(builder, &read.place, read.fact, span)? {

@@ -545,7 +545,7 @@ pub(super) fn computed_statics(
     let originals = module_original_positions(context);
     let mut selected = Vec::new();
     for (slot, storage) in context.static_declarations.iter().enumerate() {
-        if storage.initial.is_literal_collection() || !matches!(storage.initial, StaticInitializer::Computed(_)) {
+        if storage.initial.has_literal_guarded_storage() || !matches!(storage.initial, StaticInitializer::Computed(_)) {
             continue;
         }
         let source = static_source_position(

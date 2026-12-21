@@ -9,6 +9,7 @@ use incan_semantics_core::{IncanInputAccess, IncanType};
 
 use crate::call_arguments::call_argument_operand;
 use crate::collections::is_collection;
+use crate::default_storage::default_local_count;
 use crate::explicit_arguments::{argument_access, parameter_accesses, reference_contract};
 use crate::frame::{
     Builder, drop_owned, forget_moved_arguments, lend_invocation_storage, literal, read_place, temporary,
@@ -435,15 +436,24 @@ fn evaluate_computation<'a>(
     }
     let incoming = builder.owned.clone();
     let saved = builder.local_offset;
-    // Body IR owns these local types; reserve a distinct copy of that frame in the caller.
+    // A default owns only its referenced prefix, never the ordinary supplier body's later locals.
     let offset = plan_index(builder.locals.len());
     builder.locals.push(Local {
         ty: PlanType::Unit,
         span: span.clone(),
     });
-    for local in local_types {
+    let required = default_local_count(computation);
+    let mut supplied = 0;
+    for local in local_types.into_iter().take(required) {
         let ty = native(builder, local)?;
         builder.locals.push(Local { ty, span: span.clone() });
+        supplied += 1;
+    }
+    if supplied != required {
+        return Err(format!(
+            "default argument in {} at {}:{}:{} requires {required} checked local slots, but its supplier provides {supplied}; report this compiler error with the default's declaration",
+            builder.name, span.file, span.line, span.column,
+        ));
     }
     builder.local_offset = offset;
     // The computation runs for this construction or call, so its statements report that site.

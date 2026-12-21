@@ -9,7 +9,7 @@ use incan_semantics_core::body_ir::BodyIrModule;
 
 use crate::classes::body_module_identity;
 use crate::decorator_caches::DecoratorFrame;
-use crate::frame_instances::{lower_instances, merge_externals};
+use crate::frame_instances::lower_instances;
 use crate::function_frames::lower_function;
 use crate::lowering::{Inventories, PlanContexts, initial_plan_roots, layout_tables, plan_contexts, source_file_index};
 use crate::native_type_identity::{
@@ -215,7 +215,7 @@ fn ordinary_refusals(
                     merge_instance_requests(&mut inventories.instances, pending.instances);
                     inventories.functions.push(function.into());
                     inventories.functions.extend(synthesized.into_iter().map(Into::into));
-                    if let Err(error) = merge_externals(&mut inventories.externals, runtime) {
+                    if let Err(error) = inventories.merge_externals(runtime) {
                         refusals.push(format!("{}: {error}", body.name));
                     }
                 }

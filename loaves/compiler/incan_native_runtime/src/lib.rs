@@ -22,8 +22,13 @@ mod frozen_collections;
 mod frozen_text;
 mod generators;
 mod generic_decorators;
+mod initialization_claims;
 mod integer_helpers;
+mod list_views;
+#[cfg(test)]
+mod list_views_tests;
 mod lists;
+mod loop_views;
 mod model_values;
 mod newtype_hooks;
 mod numerics;
@@ -32,6 +37,7 @@ mod pattern_assertions;
 mod race;
 mod raises_assertions;
 mod static_collections;
+mod static_loans;
 mod statics;
 mod strings;
 mod text_codecs;
@@ -40,6 +46,11 @@ mod tuple_iterators;
 mod validation_errors;
 
 use std::io::Write;
+
+pub use loop_views::{
+    EnumeratedListView, SortedListView, ZippedListView, enumerate_list_view, sorted_list_view, zip_list_view,
+};
+pub use static_loans::{StaticReadGuard, static_cell_read, static_guard_value, static_loop_guard};
 
 pub use async_::{run_async_entry, run_future_entry, run_result_future_entry};
 pub use builtins::{
@@ -96,10 +107,12 @@ pub use integer_helpers::{
     checked_add_u8, checked_mul_u8, checked_pow_u8, checked_sub_u8, saturating_add_u8, saturating_mul_u8,
     saturating_pow_u8, saturating_sub_u8, wrapping_add_u8, wrapping_mul_u8, wrapping_pow_u8, wrapping_sub_u8,
 };
+pub use list_views::{ListSlice, borrow_list_slice, length_list_slice};
 pub use lists::{
     append_list, borrow_list_mut, clear_list, clone_list, concat_list, contains_list, count_list, empty_list,
-    equal_list, extend_list, get_list, index_list, length_list, pop_list, reborrow_list_mut, remove_list, repeat_list,
-    set_list, slice_list, slice_list_view, sorted_float, sorted_list, swap_list, unequal_list,
+    equal_list, extend_list, get_list, index_list, length_list, move_into_list, pop_list, reborrow_list_mut,
+    remove_list, repeat_list, set_list, slice_list, slice_list_view, sorted_float, sorted_list, swap_list,
+    unequal_list,
 };
 pub use model_values::{
     debug_model, debug_value, deserialize_model, display_type_parameter, display_value, equal_model,
@@ -133,9 +146,9 @@ pub use static_collections::{
     write_static_text_int_dict_in_unit,
 };
 pub use statics::{
-    begin_unit_module_initialization, end_unit_module_initialization, read_static_bool_in_unit,
-    read_static_float_in_unit, read_static_int_in_unit, read_static_text_in_unit, write_static_bool_in_unit,
-    write_static_float_in_unit, write_static_int_in_unit, write_static_text_in_unit,
+    begin_unit_module_initialization, end_unit_module_initialization, fail_unit_module_initialization,
+    read_static_bool_in_unit, read_static_float_in_unit, read_static_int_in_unit, read_static_text_in_unit,
+    write_static_bool_in_unit, write_static_float_in_unit, write_static_int_in_unit, write_static_text_in_unit,
 };
 pub use strings::{
     concat_text, contains_text, ends_text, equal_text, greater_equal_text, greater_text, index_text_cached, join_text,

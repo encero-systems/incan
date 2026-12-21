@@ -446,11 +446,12 @@ fn owned_target_read(
                 return Ok(read_place(target, false, span));
             }
             // A checked clone of an open parameter becomes Rust's copy-valued Clone on concrete scalar instances.
-            // A range value's four scalar fields own nothing, so its clone is a copy, as legacy's is.
+            // A range value's four scalar fields own nothing, so its clone is a copy, as legacy's is. An uninhabited
+            // instance has no value to clone, and its read is the same unreachable copy.
             if numeric_carrier(&selected)
                 || matches!(
                     selected,
-                    PlanType::Bool | PlanType::Unit | PlanType::Decimal | PlanType::RangeValue
+                    PlanType::Bool | PlanType::Unit | PlanType::Never | PlanType::Decimal | PlanType::RangeValue
                 )
             {
                 return Ok(Operand {
@@ -551,7 +552,12 @@ fn borrowed_target_read(
     }
     // A checked borrow of a value of an open type parameter, a field of a generic model say, reads a copy once the
     // instance makes it a concrete scalar, which owns nothing the borrow would protect.
-    if numeric_carrier(&selected) || matches!(selected, PlanType::Bool | PlanType::Unit | PlanType::Decimal) {
+    if numeric_carrier(&selected)
+        || matches!(
+            selected,
+            PlanType::Bool | PlanType::Unit | PlanType::Never | PlanType::Decimal
+        )
+    {
         return Ok(Operand {
             kind: OperandKind::Copy(target),
             span: span.clone(),

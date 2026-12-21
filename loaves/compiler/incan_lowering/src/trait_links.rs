@@ -1,6 +1,9 @@
 //! Validation of trait implementation records whose trait another module, the standard library or an SDK declares.
 
-use incan_semantics_core::body_ir::{BodyIrModule, TraitImplementation};
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
+
+use incan_semantics_core::body_ir::{Body, BodyIrModule, LoafCallable, TraitImplementation};
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
 
 use crate::nominal_frames::closed_arguments;
@@ -15,58 +18,66 @@ pub fn has_open_trait_arguments(implementation: &TraitImplementation) -> bool {
     !closed_arguments(&implementation.slot_arguments) || !closed_arguments(&inherited)
 }
 
-/// Validate one trait implementation record against the current module slice and retained joined project authority.
-pub fn validate_project_implementation(
-    module: &BodyIrModule,
-    implementation: &TraitImplementation,
-    modules: &[BodyIrModule],
-    retained: &BodyIrModule,
-) -> Result<(), String> {
-    if module.is_well_formed_trait_implementation(implementation) {
-        return Ok(());
+/// Checked evidence that one lowering activation offers to imported and inherited trait implementations.
+pub(crate) struct ProjectTraitLinks<'a> {
+    modules: &'a [BodyIrModule],
+    retained: &'a BodyIrModule,
+    index: OnceCell<TraitIndex<'a>>,
+}
+
+impl<'a> ProjectTraitLinks<'a> {
+    /// Borrow the active and previously retained module facts without indexing the local validation fast path.
+    pub(crate) fn new(modules: &'a [BodyIrModule], retained: &'a BodyIrModule) -> Self {
+        Self {
+            modules,
+            retained,
+            index: OnceCell::new(),
+        }
     }
-    if !module.trait_arguments_are_project_owner_bound(implementation, modules) {
-        return Err("invalid Body IR trait implementation arguments".into());
+
+    /// Build the cross-module index on the first implementation that asks for project evidence.
+    fn index(&self) -> &TraitIndex<'a> {
+        self.index.get_or_init(|| TraitIndex::new(self.modules, self.retained))
     }
-    let receiver = inherited_receiver_slot(module, implementation);
-    if !fills_its_slot(implementation, receiver) {
-        return Err("invalid Body IR trait implementation slot filling".into());
-    }
-    if !retains_owner(module, &implementation.owner, modules) {
-        return Err("invalid Body IR trait implementation owner".into());
-    }
-    let filled = &implementation.implementation;
-    let retained_body = |identity| {
-        retains_body(modules, identity)
-            || retained_body(retained, identity)
-            || receiver
-                && modules.iter().chain(std::iter::once(retained)).any(|scope| {
-                    scope
-                        .inherited_receiver_bodies
-                        .iter()
-                        .any(|body| body.canonical.as_ref() == Some(identity))
-                })
-    };
-    if is_imported_slot(&implementation.method) {
-        if implementation.implementation == implementation.method || retained_body(filled) {
+
+    /// Validate one trait implementation record against the current module slice and retained joined project authority.
+    pub(crate) fn validate(&self, module: &BodyIrModule, implementation: &TraitImplementation) -> Result<(), String> {
+        if module.is_well_formed_trait_implementation(implementation) {
             return Ok(());
         }
-        return Err("invalid Body IR trait implementation without a retained declaration".into());
-    }
-    // A Rust trait has no declaring project module; the adopter's own adoption record names its slots instead.
-    if adopted_rust_slot(module, implementation) {
-        if retained_body(filled) {
-            return Ok(());
+        if !module.trait_arguments_are_project_owner_bound(implementation, self.modules) {
+            return Err("invalid Body IR trait implementation arguments".into());
         }
-        return Err("invalid Body IR Rust trait implementation without a retained declaration".into());
+        let receiver = inherited_receiver_slot(module, implementation);
+        if !fills_its_slot(implementation, receiver) {
+            return Err("invalid Body IR trait implementation slot filling".into());
+        }
+        if !retains_owner(module, &implementation.owner, self.modules) {
+            return Err("invalid Body IR trait implementation owner".into());
+        }
+        let filled = &implementation.implementation;
+        let retained_body = |identity| self.index().retains_body(identity, self.modules, receiver);
+        if is_imported_slot(&implementation.method) {
+            if implementation.implementation == implementation.method || retained_body(filled) {
+                return Ok(());
+            }
+            return Err("invalid Body IR trait implementation without a retained declaration".into());
+        }
+        // A Rust trait has no declaring project module; the adopter's own adoption record names its slots instead.
+        if adopted_rust_slot(module, implementation) {
+            if retained_body(filled) {
+                return Ok(());
+            }
+            return Err("invalid Body IR Rust trait implementation without a retained declaration".into());
+        }
+        if !self.index().declares_slot(&implementation.method) {
+            return Err("invalid Body IR trait implementation without its declaring trait".into());
+        }
+        if !retained_body(filled) {
+            return Err("invalid Body IR trait implementation without a retained declaration".into());
+        }
+        Ok(())
     }
-    if !declares_slot(modules, &implementation.method) && !retained_declares_slot(retained, &implementation.method) {
-        return Err("invalid Body IR trait implementation without its declaring trait".into());
-    }
-    if !retained_body(filled) {
-        return Err("invalid Body IR trait implementation without a retained declaration".into());
-    }
-    Ok(())
 }
 
 /// Whether a slot belongs to a standard module or an authenticated package, by its checked provider identity.
@@ -147,76 +158,124 @@ fn retains_owner(module: &BodyIrModule, owner: &CanonicalSymbolId, modules: &[Bo
     })
 }
 
-/// Whether any of the modules declares, as its own trait, the trait whose span encloses the slot.
-fn declares_slot(modules: &[BodyIrModule], slot: &CanonicalSymbolId) -> bool {
-    modules.iter().any(|module| module_declares_slot(module, slot))
+/// Current bodies retain their originating module, so the first demand can validate direct-call authority there.
+#[derive(Default)]
+struct CurrentBodies<'a> {
+    candidates: Vec<(&'a BodyIrModule, &'a Body)>,
+    valid: OnceCell<bool>,
 }
 
-/// Whether one module declares, as its own trait, the trait whose span encloses the slot.
-fn module_declares_slot(module: &BodyIrModule, slot: &CanonicalSymbolId) -> bool {
-    module.trait_declarations.iter().any(|declaration| {
-        declaration.origin == slot.origin
-            && contains(declaration, slot)
-            && module
-                .declaration_id_for_canonical(
-                    declaration,
-                    SymbolNamespace::OrdinaryLexical,
-                    SemanticSourceTargetKind::Trait,
-                )
-                .is_some()
-    })
+/// The activation's authorized trait origins and exact body identities, borrowing their original checked allocations.
+#[derive(Default)]
+struct TraitIndex<'a> {
+    traits: HashMap<&'a SymbolOrigin, Vec<(usize, usize)>>,
+    current: HashMap<&'a CanonicalSymbolId, CurrentBodies<'a>>,
+    compiled_or_retained: HashSet<&'a CanonicalSymbolId>,
+    inherited: HashSet<&'a CanonicalSymbolId>,
 }
 
-/// Whether the retained context holds a trait from the slot's origin whose span encloses the slot; a retained trait
-/// needs no declaration id of its own.
-fn retained_declares_slot(retained: &BodyIrModule, slot: &CanonicalSymbolId) -> bool {
-    retained
-        .trait_declarations
-        .iter()
-        .any(|declaration| declaration.origin == slot.origin && contains(declaration, slot))
-}
-
-/// Whether any of the modules retains a checked body or compiled Loaf declaration that implements the slot.
-fn retains_body(modules: &[BodyIrModule], identity: &CanonicalSymbolId) -> bool {
-    modules
-        .iter()
-        .any(|module| module_retains_body(module, identity, modules))
-}
-
-/// Whether one module retains a checked body or the exact compiled Loaf declaration that implements the slot.
-fn module_retains_body(module: &BodyIrModule, identity: &CanonicalSymbolId, modules: &[BodyIrModule]) -> bool {
-    if module.bodies.iter().any(|body| {
-        body.canonical.as_ref() == Some(identity) && module.body_has_canonical_direct_call_id_in_project(body, modules)
-    }) {
-        return true;
-    }
-    for declaration in &module.loaf_callables {
-        if declaration.canonical != *identity {
-            continue;
+impl<'a> TraitIndex<'a> {
+    /// Visit each selected body and declaration once, keeping retained and inherited authority distinct.
+    fn new(modules: &'a [BodyIrModule], retained: &'a BodyIrModule) -> Self {
+        let mut index = Self::default();
+        for module in modules {
+            for body in &module.bodies {
+                if let Some(identity) = &body.canonical {
+                    index
+                        .current
+                        .entry(identity)
+                        .or_default()
+                        .candidates
+                        .push((module, body));
+                }
+            }
+            for trait_ in &module.trait_declarations {
+                if module
+                    .declaration_id_for_canonical(
+                        trait_,
+                        SymbolNamespace::OrdinaryLexical,
+                        SemanticSourceTargetKind::Trait,
+                    )
+                    .is_some()
+                {
+                    index
+                        .traits
+                        .entry(&trait_.origin)
+                        .or_default()
+                        .push((trait_.declaration_span.start, trait_.declaration_span.end));
+                }
+            }
         }
-        if declaration
+        for module in modules.iter().chain(std::iter::once(retained)) {
+            index
+                .compiled_or_retained
+                .extend(module.loaf_callables.iter().filter_map(compiled_body));
+            index.inherited.extend(
+                module
+                    .inherited_receiver_bodies
+                    .iter()
+                    .filter_map(|body| body.canonical.as_ref()),
+            );
+        }
+        index
+            .compiled_or_retained
+            .extend(retained.bodies.iter().filter_map(|body| body.canonical.as_ref()));
+        for trait_ in &retained.trait_declarations {
+            index
+                .traits
+                .entry(&trait_.origin)
+                .or_default()
+                .push((trait_.declaration_span.start, trait_.declaration_span.end));
+        }
+        // ---- Containment lookup by origin and maximum end among preceding starts ----
+        for ranges in index.traits.values_mut() {
+            ranges.sort_unstable_by_key(|&(start, _)| start);
+            let mut furthest = 0;
+            for (_, end) in ranges {
+                furthest = furthest.max(*end);
+                *end = furthest;
+            }
+        }
+        index
+    }
+
+    /// Confirm the selected method or getter is enclosed by a checked trait from its origin.
+    fn declares_slot(&self, slot: &CanonicalSymbolId) -> bool {
+        self.traits.get(&slot.origin).is_some_and(|ranges| {
+            let prefix = ranges.partition_point(|&(start, _)| start <= slot.declaration_span.start);
+            prefix > 0 && ranges[prefix - 1].1 >= slot.declaration_span.end
+        })
+    }
+
+    /// Validate a current body once, or recognize retained evidence that does not require a project call-ID check.
+    fn retains_body(&self, identity: &CanonicalSymbolId, modules: &[BodyIrModule], receiver: bool) -> bool {
+        self.compiled_or_retained.contains(identity)
+            || receiver && self.inherited.contains(identity)
+            || self.current.get(identity).is_some_and(|bodies| {
+                *bodies.valid.get_or_init(|| {
+                    bodies
+                        .candidates
+                        .iter()
+                        .any(|(module, body)| module.body_has_canonical_direct_call_id_in_project(body, modules))
+                })
+            })
+    }
+}
+
+/// A compiled Loaf declaration must name its exact checked, unscoped method or property.
+fn compiled_body(declaration: &LoafCallable) -> Option<&CanonicalSymbolId> {
+    let identity = &declaration.canonical;
+    (identity.namespace == SymbolNamespace::Member
+        && identity.scope_discriminant.is_none()
+        && matches!(
+            identity.kind,
+            SemanticSourceTargetKind::Method | SemanticSourceTargetKind::Property
+        )
+        && declaration
             .declaration_frame()
-            .and_then(incan_semantics_core::body_ir::LoafCallable::compiled_identity)
-            == Some(identity)
-            && identity.namespace == SymbolNamespace::Member
-            && identity.scope_discriminant.is_none()
-            && (identity.kind == SemanticSourceTargetKind::Method
-                || identity.kind == SemanticSourceTargetKind::Property)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether the retained context holds a body with this canonical identity, with or without a direct call id, or the
-/// compiled Loaf declaration that implements the slot.
-fn retained_body(retained: &BodyIrModule, identity: &CanonicalSymbolId) -> bool {
-    retained
-        .bodies
-        .iter()
-        .any(|body| body.canonical.as_ref() == Some(identity))
-        || module_retains_body(retained, identity, std::slice::from_ref(retained))
+            .and_then(LoafCallable::compiled_identity)
+            == Some(identity))
+    .then_some(identity)
 }
 
 /// Whether the owner's declaration span encloses the member's; callers compare origins, as spans of files nest.
