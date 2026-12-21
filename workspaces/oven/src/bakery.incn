@@ -658,6 +658,19 @@ pub def lookup(store: Path, name: str) -> Result[Option[str], str]:
             return Ok(Some(identity))
 
 
+pub def select_stored(store: Path, name: str, identity: str) -> Result[None, str]:
+    """Make a stored unit the latest result of its name, without writing the unit again. The caller holds its claim."""
+    if lookup(store, name)? == Some(identity):
+        return Ok(None)
+    current = snapshot(store).map_err(store_failure)?
+    selection = name_key(name)
+    transaction = put(begin(current), selection, encode_binding(selection, identity)?)
+    published = commit_group_receipt([transaction]).map_err(store_failure)?
+    if let Some(notice) = published.maintenance_notice():
+        trace(notice)
+    return Ok(None)
+
+
 # ---- Views ----
 
 
