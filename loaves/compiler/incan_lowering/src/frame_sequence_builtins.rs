@@ -182,7 +182,10 @@ pub(crate) fn declare_length(
         externals.push(crate::slice_inputs::slice_length_declaration(&element, span));
     } else if let Some(declaration) = crate::list_methods::collection_length_declaration(storage, span)? {
         externals.push(declaration);
-    } else if matches!(storage, PlanType::String | PlanType::StringRef | PlanType::FrozenStr) {
+    } else if matches!(
+        storage,
+        PlanType::String | PlanType::StringRef | PlanType::StringMutRef | PlanType::FrozenStr
+    ) {
         if *storage == PlanType::FrozenStr
             && let Some(formatter) = ScalarFormatter::for_type(storage)
         {
