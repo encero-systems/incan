@@ -667,10 +667,15 @@ pub(crate) fn emit_declared_external(
 
 /// The callee of a selected native declaration, monomorphic or instantiated with its declared type arguments.
 pub(crate) fn declared_callee(declaration: &ExternalFunction) -> CalleeKind {
-    if declaration.type_arguments.is_empty() {
-        CalleeKind::External(declaration.path.clone())
+    native_callee(&declaration.path, &declaration.type_arguments)
+}
+
+/// The callee of a native path held by a declared header, monomorphic or instantiated with its type arguments.
+pub(crate) fn native_callee(path: &str, type_arguments: &[PlanType]) -> CalleeKind {
+    if type_arguments.is_empty() {
+        CalleeKind::External(path.to_owned())
     } else {
-        CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone())
+        CalleeKind::Instantiated(path.to_owned(), type_arguments.to_vec())
     }
 }
 

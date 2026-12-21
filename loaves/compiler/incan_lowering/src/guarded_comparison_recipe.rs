@@ -206,13 +206,8 @@ fn close_comparison_body(
 
 /// An observer's declared external is owned by the unit roster. Store its exact target and source attribution.
 fn retain_external(external: ExternalFunction, externals: &mut Vec<ExternalFunction>) -> Callee {
-    let kind = if external.type_arguments.is_empty() {
-        CalleeKind::External(external.path.clone())
-    } else {
-        CalleeKind::Instantiated(external.path.clone(), external.type_arguments.clone())
-    };
     let callee = Callee {
-        kind,
+        kind: crate::frame::declared_callee(&external),
         span: external.span.clone(),
     };
     externals.push(external);

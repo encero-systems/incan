@@ -4,8 +4,8 @@
 //! operation address. Executable lowering claims that declared forwarder and emits it; it never selects one itself.
 
 use incan_mir_plan_native::{
-    Callee, CalleeKind, EnumDeclaration, ExternalFunction, Function, Local, Parameter, PlanType, SourceSpan,
-    TerminatorKind, Unwind, block as plan_block, place as plan_place,
+    Callee, EnumDeclaration, ExternalFunction, Function, Local, Parameter, PlanType, SourceSpan, TerminatorKind,
+    Unwind, block as plan_block, place as plan_place,
 };
 use incan_semantics_core::body_ir::{BodyIrModule, LoafCallable, StaticDeclaration};
 use incan_semantics_core::{CanonicalSymbolId, IncanType};
@@ -213,11 +213,7 @@ impl StaticSdkForwarder {
     /// Forward the receiver loan and move each ordinary input into the native method.
     pub(crate) fn lower(&self) -> Function {
         let span = &self.span;
-        let callee = if self.type_arguments.is_empty() {
-            CalleeKind::External(self.path.clone())
-        } else {
-            CalleeKind::Instantiated(self.path.clone(), self.type_arguments.clone())
-        };
+        let callee = crate::frame::native_callee(&self.path, &self.type_arguments);
         let mut locals = vec![local(&self.result, span)];
         let mut arguments = Vec::with_capacity(self.parameters.len());
         for (index, parameter) in self.parameters.iter().enumerate() {
