@@ -11,6 +11,7 @@ pub def invoke(
     project: Path,
     environment: list[str] = [],
     arg0: Option[str] = None,
+    stdin_file: Option[Path] = None,
 ) -> Result[Outcome, str]:
     """Run one command through the pool's capture, deadline and reaping contract, with any declared settings."""
     request = Invocation(
@@ -20,6 +21,7 @@ pub def invoke(
         selector=None,
         environment=environment,
         arg0=arg0,
+        stdin_file=stdin_file,
     )
     return invoke_many([request], 1)[0]
 

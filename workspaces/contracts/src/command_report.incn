@@ -1,0 +1,158 @@
+"""Case-owned command evidence, printed only when the case fails."""
+
+from rust::std::fs import File
+from rust::std::io import BufRead, BufReader
+from rust::std::process import ExitStatus
+from rust::std::string import String as RustString
+from std.collections import Deque
+from std.fs import Path
+from files import remove
+from header import lines_of
+
+const STREAM_LINES: int = 40
+
+
+pub model CommandReport:
+    """A command's display line, termination, and independently bounded captures."""
+
+    pub command: str
+    pub status: str
+    pub stdout: str
+    pub stderr: str
+    pub stdout_file: Option[Path] = None
+
+    pub def lines(self) -> list[str]:
+        """Render both streams under their command, including an explicit count for empty or truncated captures."""
+        if let Some(path) = self.stdout_file:
+            return [f"{self.command}: {self.status}", file_excerpt("stdout", path), self.stderr]
+        return [f"{self.command}: {self.status}", self.stdout, self.stderr]
+
+
+# Only the serial comparison of one case owns a scope in this process. Parallel cases have separate runner processes.
+static collecting: bool = false
+static commands: list[CommandReport] = []
+
+
+pub def begin_commands() -> None:
+    """Collect the invocations of the case about to compare its expectations."""
+    collecting = true
+
+
+pub def collecting_commands() -> bool:
+    """Whether the current caller's command belongs to an active case comparison."""
+    return collecting
+
+
+pub def remember_command(report: CommandReport) -> None:
+    """Keep bounded command evidence until the case has a verdict."""
+    commands.append(report)
+
+
+pub def end_commands(failed: bool) -> list[str]:
+    """Render the failed case's evidence and release every capture retained for this case."""
+    collecting = false
+    mut lines: list[str] = []
+    for report in commands:
+        if failed:
+            lines.extend(report.lines())
+        if let Some(path) = report.stdout_file:
+            match remove(path):
+                Err(reason) => lines.append(reason)
+                Ok(_) => pass
+    commands = []
+    return lines
+
+
+pub def command_line(program: str, arguments: list[str], arg0: Option[str] = None) -> str:
+    """Name the executable and delimit arguments whose spelling would otherwise be ambiguous."""
+    name = arg0.unwrap_or(program)
+    mut words = [quoted(name)]
+    words.extend([quoted(argument) for argument in arguments])
+    return " ".join(words)
+
+
+def quoted(word: str) -> str:
+    """Quote empty or nontrivial words and keep embedded newlines off the report's command line."""
+    plain = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-=:"
+    if word != "" and len([character for character in word if character not in plain]) == 0:
+        return word
+    mut escaped = word.replace("\\", "\\\\").replace("\"", "\\\"")
+    escaped = escaped.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    return f"\"{escaped}\""
+
+
+pub def excerpt(stream: str, text: str) -> str:
+    """Show at most the last 40 lines, with the number of earlier lines omitted."""
+    lines = lines_of(text)
+    omitted = max([0, len(lines) - STREAM_LINES])
+    return render(stream, lines[omitted:], omitted)
+
+
+pub def file_excerpt(stream: str, path: Path) -> str:
+    """Read a file-backed capture with one line of working memory beyond the retained tail."""
+    match read_tail(path):
+        Ok(tail) => return tail.render(stream)
+        Err(reason) => return f"{stream}: capture unavailable ({reason})"
+
+
+def read_tail(path: Path) -> Result[StreamTail, str]:
+    """Consume one line at a time, keeping only the portion the failure report can show."""
+    file = File.open(path.0).map_err((error) => str(error))?
+    mut reader = BufReader.new(file)
+    mut tail = StreamTail()
+    mut line = RustString.new()
+    while reader.read_line(line).map_err((error) => str(error))? > 0:
+        tail.append(str(line))
+        line.clear()
+    return Ok(tail)
+
+
+pub model StreamTail:
+    """Retain the last lines of a stream, accepting fragments that may end mid-line."""
+
+    lines: Deque[str] = Deque.from_iter([])
+    omitted: int = 0
+    pending: str = ""
+
+    pub def append(mut self, text: str) -> None:
+        """Complete lines as their line feeds arrive, including blank lines."""
+        parts = text.split("\n")
+        self.pending += parts[0]
+        for index in range(1, len(parts)):
+            self.push(self.pending)
+            self.pending = parts[index]
+
+    def push(mut self, line: str) -> None:
+        """Keep space for the newest line and count each displaced line once."""
+        if len(self.lines) == STREAM_LINES:
+            _ = self.lines.pop_front()
+            self.omitted += 1
+        if line.endswith("\r"):
+            self.lines.push_back(line[:len(line) - 1])
+        else:
+            self.lines.push_back(line)
+
+    pub def render(self, stream: str) -> str:
+        """Include a final partial line without adding a spurious empty line after a line feed."""
+        mut lines = self.lines.to_list()
+        if self.pending == "":
+            return render(stream, lines, self.omitted)
+        lines.append(self.pending)
+        omitted = max([0, len(lines) - STREAM_LINES])
+        return render(stream, lines[omitted:], self.omitted + omitted)
+
+
+def render(stream: str, lines: list[str], omitted: int) -> str:
+    """Attach the same limit and omission count to every captured stream."""
+    label = f"{stream} (last {STREAM_LINES} lines at most, {omitted} omitted)"
+    if len(lines) == 0:
+        return f"{label}: (empty)"
+    body = "\n".join([f"  {line}" for line in lines])
+    return f"{label}:\n{body}"
+
+
+pub def status_text(status: ExitStatus) -> str:
+    """Keep normal exit codes distinct from termination by a signal."""
+    if let Some(code) = status.code():
+        return f"exit {code}"
+    return "exit none (ended by a signal)"
