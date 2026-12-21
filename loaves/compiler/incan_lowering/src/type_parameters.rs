@@ -438,33 +438,36 @@ pub fn instantiate_parameter(
     Ok(result)
 }
 
-/// Whether a lent input whose type names a type parameter keeps its loan at `concrete`: a type still open, or one
-/// with a shared executable form that is not Copy. A Copy scalar or tuple is cheaper by value, and every other type
-/// (callable storage, an iterator, a reference, a frozen carrier) keeps the by-value input a nongeneric frame gives it.
+/// Whether a lent input whose type names a type parameter keeps its loan at `concrete`: a type still open, or one an
+/// instance lends ([`IncanType::lends_as_type_argument`]). Every other type keeps the by-value input a nongeneric frame
+/// gives it.
 fn lends_instantiated_input(formal: &IncanType, concrete: &IncanType) -> bool {
-    formal == concrete
-        || !crate::nominal_frames::closed_type(concrete)
-        || (concrete.has_shared_executable_form() && !concrete.abi_v0_facts().ownership.is_trivially_copy())
+    formal == concrete || !crate::nominal_frames::closed_type(concrete) || concrete.lends_as_type_argument()
 }
 
-/// Lend each inferred loan of a plain type parameter that closing `template` into `closed` gave a type lowering lends
-/// (RFC 164): text, or a named model or enum, which a loop or a match binds through its element's or payload's shared
-/// reference. Every other argument keeps the local's value: a Copy scalar is cheaper by value, a collection or tuple
-/// item has no element loan, and a Rust type can change behind a shared reference. A type parameter this step leaves
-/// open keeps its loan for the step that closes it.
+/// Lend each inferred loan of a plain type parameter that closing `template` into `closed` gave a type an instance
+/// lends (RFC 164). A loop or a match then binds the local through its element's or payload's shared reference, in the
+/// form a written `Borrowed` of that type has. A Rust type keeps the local's value, because it can change behind a
+/// shared reference while the local is still read. A type parameter this step leaves open keeps its loan for the step
+/// that closes it.
 pub(crate) fn settle_inferred_loans(template: &[LocalDecl], closed: &mut [LocalDecl]) {
     for (formal, local) in template.iter().zip(closed) {
-        if local.inferred_loan && matches!(formal.ty, IncanType::TypeVar(_)) && lends_instantiated_local(&local.ty) {
+        if local.inferred_loan
+            && matches!(formal.ty, IncanType::TypeVar(_))
+            && local.ty.lends_as_type_argument()
+            && !is_rust_item(&local.ty)
+        {
             local.ty = IncanType::Ref(Box::new(local.ty.clone()));
         }
     }
 }
 
-/// Whether an instance lends a local that a plain type parameter gave this type.
-fn lends_instantiated_local(concrete: &IncanType) -> bool {
-    match concrete {
-        IncanType::Primitive(primitive) => *primitive == incan_semantics_core::IncanPrimitiveType::Str,
-        IncanType::Named(name) => incan_semantics_core::body_ir::rust_item_identity(name).is_none(),
+/// Whether a checked type is a Rust item, plain or instantiated.
+fn is_rust_item(ty: &IncanType) -> bool {
+    match ty {
+        IncanType::Named(path) | IncanType::Generic { base: path, .. } => {
+            incan_semantics_core::body_ir::rust_item_identity(path).is_some()
+        }
         _ => false,
     }
 }

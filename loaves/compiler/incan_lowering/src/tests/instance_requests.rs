@@ -44,10 +44,19 @@ fn instance(body: incan_semantics_core::body_ir::Body) -> Instance {
     }
 }
 
+/// A project's generic model applied to an integer, named by its retained carrier key as checked frames name it.
+fn generic_model() -> IncanType {
+    let key = format!(
+        "{}model_3_617070_3_42696e",
+        incan_semantics_core::body_ir::NOMINAL_CARRIER_KEY_PREFIX
+    );
+    generic(key, vec![IncanType::Primitive(IncanPrimitiveType::Int)])
+}
+
 /// A generic model's method closed by the model's collection argument keeps a value parameter owned, as a generic
 /// callable's own collection argument does, so the argument it stores moves in. A `mut` parameter keeps borrowing the
-/// caller's collection, and a scalar argument changes nothing. A lent `V` stays lent at a collection or a model and is
-/// passed by value at a Copy scalar.
+/// caller's collection, and a scalar argument changes nothing. A lent `V` stays lent at a collection, a model or an
+/// instantiated generic model and is passed by value at a Copy scalar.
 #[test]
 fn owner_collection_arguments_keep_value_parameters_owned() -> Result<(), String> {
     use IncanInputAccess::{Inferred, InferredShared};
@@ -80,14 +89,17 @@ fn owner_collection_arguments_keep_value_parameters_owned() -> Result<(), String
     let scalar = close_owner_body_at(&body, &["V".into()], &[IncanType::Primitive(IncanPrimitiveType::Int)])?;
     assert!(!scalar.params[0].native_owned);
     assert_eq!(scalar.params[2].input_access, Inferred);
-    let model = close_owner_body_at(&body, &["V".into()], &[IncanType::Named("Held".into())])?;
-    assert_eq!(model.params[2].input_access, InferredShared);
+    for model in [IncanType::Named("Held".into()), generic_model()] {
+        let closed = close_owner_body_at(&body, &["V".into()], std::slice::from_ref(&model))?;
+        assert_eq!(closed.params[2].input_access, InferredShared);
+    }
     Ok(())
 }
 
-/// An instance lends an inferred loan of a type parameter where it closes at text or a model, and keeps the value at a
-/// Copy scalar, a collection, a Rust type or a parameter still open, whether a generic callable or its owner closes it
-/// (RFC 164). A local without the fact, a written loan and a loan already settled keep their type.
+/// An instance lends an inferred loan of a type parameter where it closes at text, a collection, a tuple or a model, an
+/// instantiated generic model included, and keeps the value at a Copy scalar, a Rust type or a parameter still open,
+/// whether a generic callable or its owner closes it (RFC 164). A local without the fact, a written loan and a loan
+/// already settled keep their type.
 #[test]
 fn inferred_loans_of_a_type_parameter_settle_at_their_argument() -> Result<(), String> {
     use incan_semantics_core::body_ir::{LocalDecl, LocalOrigin, ScopeId};
@@ -123,7 +135,12 @@ fn inferred_loans_of_a_type_parameter_settle_at_their_argument() -> Result<(), S
         (IncanType::Primitive(IncanPrimitiveType::Str), true),
         (held.clone(), true),
         (int.clone(), false),
-        (generic("List".into(), vec![int]), false),
+        (generic("List".into(), vec![int.clone()]), true),
+        (generic("Dict".into(), vec![int.clone(), int.clone()]), true),
+        (generic("Set".into(), vec![int.clone()]), true),
+        (IncanType::Tuple(vec![int.clone(), int.clone()]), true),
+        (generic_model(), true),
+        (generic("std::sync::Arc".into(), vec![int]), false),
         (IncanType::Named("std::time::Duration".into()), false),
         (IncanType::TypeVar("W".into()), false),
     ] {
