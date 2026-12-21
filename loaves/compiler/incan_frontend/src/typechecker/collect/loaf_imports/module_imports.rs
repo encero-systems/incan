@@ -143,6 +143,7 @@ impl TypeChecker {
             return Self::public_module_member_names(manifest, module);
         }
         let mut names = Self::manifest_export_names(manifest);
+        names.extend(Self::module_capability_names(manifest, module));
         names.extend(
             Self::manifest_public_module_paths(manifest)
                 .into_iter()
@@ -206,7 +207,6 @@ impl TypeChecker {
             return;
         }
         self.cache_transitive_pub_export_semantics(library);
-        let available_exports = Self::loaf_module_member_names(&manifest, path);
         let root = self.loaf_binding_root(library);
         let mut source_module = root.clone();
         source_module.extend(path.iter().cloned());
@@ -266,7 +266,7 @@ impl TypeChecker {
             self.errors.push(errors::pub_library_symbol_not_exported(
                 &item.name,
                 &format!("{}.{}", root.join("."), path.join(".")),
-                &available_exports,
+                &Self::loaf_module_member_names(&manifest, path),
                 span,
             ));
         }
@@ -291,7 +291,8 @@ impl TypeChecker {
         namespace_path.extend(child_module_path.iter().cloned());
         let flat_function = self.pub_library_function_symbol(manifest, &item.name);
         let flat_export = Self::find_manifest_export(manifest, &item.name);
-        if imports_namespace && (flat_function.is_some() || flat_export.is_some()) {
+        let capability = Self::public_capability_member(manifest, &[], &item.name);
+        if imports_namespace && (flat_function.is_some() || flat_export.is_some() || capability.is_some()) {
             self.errors.push(errors::pub_library_module_member_ambiguous(
                 library,
                 &[],
@@ -342,6 +343,10 @@ impl TypeChecker {
         }
 
         let Some(export) = flat_export else {
+            if let Some(capability) = capability {
+                self.define_pub_module_import_symbol(library, local_name, namespace_path, capability, span);
+                return;
+            }
             if let Some(feature_sets) = Self::inactive_pub_export_features(manifest, &item.name) {
                 self.errors.push(errors::pub_library_symbol_requires_features(
                     &item.name,

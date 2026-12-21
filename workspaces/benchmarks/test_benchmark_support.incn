@@ -1,6 +1,6 @@
 """The benchmark programs' converters report a failure as exactly the failure's own message."""
 
-from std.environ import get
+from std.environ import EnvironError, get
 from std.fs import Path
 from std.hash import file_digest
 from std.json import JsonValue
@@ -17,9 +17,11 @@ def test_converters_carry_exactly_the_failure_message() -> Result[None, str]:
     match JsonValue.int(1).expect_str():
         Ok(_) => fail("an integer read as a string")
         Err(error) => assert refusal(json_result(JsonValue.int(1).expect_str())) == error.message()
-    match get("INCAN_BENCHMARKS_UNSET_VARIABLE"):
+    unset = "INCAN_BENCHMARKS_UNSET_VARIABLE"
+    match get(unset):
         Ok(_) => fail("an unset variable was read")
-        Err(error) => assert refusal(environ_result(get("INCAN_BENCHMARKS_UNSET_VARIABLE"))) == error.message()
+        Err(EnvironError(error)) => assert refusal(environ_result(get(unset))) == error.message()
+        _ => fail("the environment provider refused the fixture capability")
     match file_digest(missing, "sha256"):
         Ok(_) => fail("a missing file was hashed")
         Err(error) => assert refusal(hash_result(file_digest(missing, "sha256"))) == error.message()

@@ -1,0 +1,101 @@
+# behavior: Provider calls retain their local function identity and check the selected address and method before reaching an owned listener.
+# cli-commands:
+#   run src/main.incn --mode observe
+#   run src/main.incn --mode permissive
+# expect-stdout:
+#   one request reached the listener
+# expect-exit: 0
+
+from rust::std::io import ErrorKind, Read, Write
+from rust::std::marker import Send
+from rust::std::net import TcpListener
+from rust::std::sync import Arc
+from rust::std::thread import sleep, spawn as spawn_thread
+from rust::std::time import Duration
+from rust::std::vec import Vec
+from std.async import spawn
+from std.http import HttpError, get
+from std.runtime import CapabilityDenied, Restriction, host
+
+const REQUEST: str = "GET /status HTTP/1.0\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+
+type SharedListener = rusttype Arc[TcpListener] with Send
+
+
+@provider_operation(host.http.request)
+def describe_request(host: str, method: str) -> Result[str, CapabilityDenied]:
+    """Describe the admitted request without contacting a peer."""
+    return Ok(f"{method} {host}")
+
+
+async def is_denied(url: str) -> bool:
+    """Require the typed denial that precedes connection establishment."""
+    match get(url):
+        Err(error) =>
+            match error:
+                CapabilityDenied(denial) => return denial.capability == "host.http.request"
+                HttpError(failure) =>
+                    println(failure.message())
+                    return false
+        Ok(_) => return false
+
+
+async def admitted(url: str) -> bool:
+    """Require the status and bytes sent by the listening peer."""
+    match get(url):
+        Ok(response) => return response.status == 200 and response.body == b"owned"
+        _ => return false
+
+
+def serve(listener: SharedListener) -> Result[None, str]:
+    """Serve exactly one loopback GET and bound the wait for the connection and request."""
+    address = str(listener.local_addr().map_err((error) => str(error))?)
+    for _ in range(500):
+        match listener.accept():
+            Ok(connection) =>
+                mut stream, _peer = connection
+                _ = stream.set_nonblocking(false).map_err((error) => str(error))?
+                _ = stream.set_read_timeout(Some(Duration.from_secs(5))).map_err((error) => str(error))?
+                _ = stream.set_write_timeout(Some(Duration.from_secs(5))).map_err((error) => str(error))?
+                expected = REQUEST.replace("{address}", address).encode()
+                mut request = b""
+                Vec.resize(request, len(expected).saturating_resize[usize](), 0u8)
+                _ = stream.read_exact(request).map_err((error) => str(error))?
+                assert request == expected
+                reply = b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nowned"
+                return stream.write_all(reply).map_err((error) => str(error))
+            Err(error) =>
+                if error.kind() != ErrorKind.WouldBlock:
+                    return Err(str(error))
+                sleep(Duration.from_millis(10))
+    return Err("the client never connected")
+
+
+async def main() -> Result[None, str]:
+    """Refuse a different host and a different method, then send one admitted request."""
+    match describe_request("127.0.0.1", "GET"):
+        Ok(description) => assert description == "GET 127.0.0.1"
+        Err(_) => return Err("the local provider call was denied")
+    listener: SharedListener = Arc.new(TcpListener.bind("127.0.0.1:0").map_err((error) => str(error))?)
+    _ = listener.set_nonblocking(true).map_err((error) => str(error))?
+    address = str(listener.local_addr().map_err((error) => str(error))?)
+    url = f"http://{address}/status"
+    wrong_host = spawn(is_denied(url), caps=Restriction(host.http.request, host="127.0.0.2", method="GET"))
+    wrong_method = spawn(is_denied(url), caps=Restriction(host.http.request, host="127.0.0.1", method="POST"))
+    match await wrong_host:
+        Ok(true) => pass
+        _ => return Err("host scope did not refuse the request")
+    match await wrong_method:
+        Ok(true) => pass
+        _ => return Err("method scope did not refuse the request")
+    assert listener.accept().is_err()
+    worker = spawn_thread(() => serve(listener).is_ok())
+    request = spawn(admitted(url), caps=Restriction(host.http.request, host="127.0.0.1", method="GET"))
+    match await request:
+        Ok(true) => pass
+        _ => return Err("the authorized request did not return the listener's reply")
+    match worker.join():
+        Ok(true) => pass
+        _ => return Err("the listener did not observe the authorized request")
+    println("one request reached the listener")
+    return Ok(None)

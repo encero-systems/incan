@@ -219,6 +219,7 @@ pub(super) fn public_statement_to_internal_with_spans(
             then_body,
             else_body,
         } => Ok(ast::Statement::If(ast::IfStmt {
+            with_context: false,
             condition: ast::Condition::Expr(ast::Spanned::new(
                 public_expr_to_internal_with_spans(condition, spans)?,
                 spans.next(),

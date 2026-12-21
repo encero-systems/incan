@@ -327,10 +327,32 @@ impl<'a> Parser<'a> {
         };
 
         Ok(Statement::If(IfStmt {
+            with_context: false,
             condition,
             then_body,
             elif_branches,
             else_body,
+        }))
+    }
+
+    /// Parse one context expression followed by its indented lexical suite.
+    fn with_stmt(&mut self) -> Result<Statement, CompileError> {
+        self.expect(&TokenKind::Keyword(KeywordId::With), "Expected 'with'")?;
+        let context = self.expression()?;
+        self.expect(
+            &TokenKind::Punctuation(PunctuationId::Colon),
+            "Expected ':' after the context manager",
+        )?;
+        self.expect(&TokenKind::Newline, "Expected newline after ':'")?;
+        self.expect_suite_indent("Expected indented block")?;
+        let then_body = self.block()?;
+        self.expect(&TokenKind::Dedent, "Expected dedent after with body")?;
+        Ok(Statement::If(IfStmt {
+            with_context: true,
+            condition: Condition::Expr(context),
+            then_body,
+            elif_branches: Vec::new(),
+            else_body: None,
         }))
     }
 

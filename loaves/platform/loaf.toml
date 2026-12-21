@@ -19,3 +19,7 @@ libc = { loaf = "crates-io/libc", version = "0.2" }
 rustix = { loaf = "crates-io/rustix", version = "1.1", features = ["fs"], default-features = true }
 serde = { loaf = "crates-io/serde", version = "1.0", features = ["derive"], default-features = true }
 serde_json = { loaf = "crates-io/serde_json", version = "1.0", default-features = true }
+
+# Platform tests start their own owned children to exercise native containment.
+[tool.incan.authority.environments.test]
+mode = "permissive"

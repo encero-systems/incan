@@ -82,6 +82,8 @@ pub(crate) struct RustcHandoff<NativePlan = Plan> {
     pub(crate) plan_record_products: Option<PlanRecordProducts>,
     /// A test unit's collected tests, written beside the executable once it links.
     pub(crate) tests: Option<Vec<u8>>,
+    /// Capability catalog written into the executable's authenticated output set after linking succeeds.
+    pub(crate) capability_catalog: Option<Vec<u8>>,
     /// A library unit's Loaf and the directory it is published in once the rlib exists (DD-0007).
     pub(crate) publication: Option<StagedLoafPublication>,
     /// The test files checked with generated case entries, each with the text it was checked as: the plan's spans
@@ -209,6 +211,11 @@ impl RustcHandoff {
         }
         if let Some(tests) = handoff.tests {
             std::fs::write(handoff.output.with_extension("tests.json"), tests)?;
+        }
+        if let Some(catalog) = handoff.capability_catalog {
+            let mut catalog_path = handoff.output.as_os_str().to_os_string();
+            catalog_path.push(incan_semantics_core::authority::AUTHORITY_CATALOG_SUFFIX);
+            std::fs::write(PathBuf::from(catalog_path), catalog)?;
         }
         if let Some(publication) = handoff.publication {
             let directory = handoff.output.parent().ok_or("library output has no directory")?;
@@ -384,6 +391,7 @@ impl<NativePlan> RustcHandoff<NativePlan> {
             plan_record_report: self.plan_record_report,
             plan_record_products: self.plan_record_products,
             tests: self.tests,
+            capability_catalog: self.capability_catalog,
             publication: self.publication,
             checked_sources: self.checked_sources,
             captured_sources: self.captured_sources,
@@ -695,6 +703,7 @@ mod tests {
                 compact_notes: None,
             }),
             tests: None,
+            capability_catalog: None,
             publication: None,
             checked_sources: Vec::new(),
             captured_sources: None,

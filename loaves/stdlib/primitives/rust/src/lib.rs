@@ -2,9 +2,11 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
+pub mod authority;
 pub mod channel;
 pub mod collections;
 pub mod crumb;
+pub mod directory;
 pub mod errors;
 pub mod file;
 pub mod frozen;

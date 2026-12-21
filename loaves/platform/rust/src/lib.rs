@@ -24,7 +24,7 @@ pub use process_boundary::{
     ProcessProbe, dial_nonblocking, peer_pid, read_socket, spawn_unmasked, wait_socket, write_socket,
 };
 
-pub use compiler_containment::{CompilerPipe, contained_compiler};
+pub use compiler_containment::{CompilerPipe, ProgramContainment, contained_compiler, contained_program};
 
 mod compiler_containment;
 mod process_boundary;
@@ -645,6 +645,25 @@ pub fn barrier_sync(path: &str) -> io::Result<()> {
 #[cfg(not(target_os = "macos"))]
 pub fn barrier_sync(path: &str) -> io::Result<()> {
     std::fs::File::open(path)?.sync_all()
+}
+
+/// Identify a writable local APFS mount through the filesystem record returned for the selected directory.
+///
+/// The Darwin filesystem type field is absent from the Linux ABI. Keep that target-specific projection at the
+/// platform boundary so the Incan admission policy can use the same signature on both hosts.
+#[cfg(target_os = "macos")]
+pub fn writable_local_apfs(path: &str) -> io::Result<bool> {
+    let status = rustix::fs::fstatfs(std::fs::File::open(path)?)?;
+    let flags = status.f_flags;
+    Ok(status.f_fstypename.starts_with(&[97, 112, 102, 115, 0])
+        && flags & libc::MNT_LOCAL as u32 != 0
+        && flags & libc::MNT_RDONLY as u32 == 0)
+}
+
+/// Other hosts have no APFS durability profile.
+#[cfg(not(target_os = "macos"))]
+pub fn writable_local_apfs(_path: &str) -> io::Result<bool> {
+    Ok(false)
 }
 
 /// Wait until one of `descriptors` can be read without blocking, has hung up or failed, or `timeout_ms` passes; a
