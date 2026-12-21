@@ -19,7 +19,7 @@ oven run [PATH] [UNIT OPTIONS] [--argv0 TEXT] [--program-entry PATH]... [-- ARGS
 oven check [PATH] [--format text|json] [--target TRIPLE] [UNIT OPTIONS]
 oven lint [PATH] [UNIT OPTIONS]
 oven test [PATH] [RUNNER OPTIONS] [UNIT OPTIONS]
-oven describe-unit PATH [--unattended] [UNIT OPTIONS]
+oven describe-unit PATH [--unattended] [--executable] [UNIT OPTIONS]
 oven build [PATH [OUTPUT_DIR]] [--codegraph] [--substitute NAME=DIR]... [--program-entry PATH]... [--target TRIPLE] [--report json [--report-output PATH]] [UNIT OPTIONS]
 oven owner stop
 oven bakery gc [--keep-days N] | status [--format text|json] | verify | repair-payload SHA256 FILE | rebind
@@ -315,7 +315,7 @@ Collected test functions return `None` or `Result[None, E]`, and each of their p
 
 An explicit source file selects that unit. A directory, or no `PATH`, selects the Loaf at or above it. A `PATH` that names neither a file nor a directory is refused with `PATH: no such source file or Loaf directory`. For that Loaf, `lib.incn` in the project's source root selects a library; otherwise `main.incn` there selects a program. The source root is `[build] source-root`, otherwise `src` when present, otherwise the project directory. Other project directories select the Rust facet build.
 
-A library source named `lib.incn` produces an rlib and checked library sidecars. Path dependency artifacts reside under `target/incan/loaves/<package>/<profile>/`. Program executables reside under `target/incan/<profile>/bin/<crate>`. `--substitute NAME=DIR` supplies local Rust dependency substitutions for a Rust-project build. `--program-entry` is accepted for Incan programs. `--argv0` is refused by builds. `OUTPUT_DIR`, after `PATH`, receives a copy of a program build's executable under the same name, replacing a file of that name; a library or Rust-project build refuses it. `--lib` is not accepted.
+A library source named `lib.incn` produces an rlib and checked library sidecars. Path dependency artifacts reside under `target/incan/loaves/<package>/<profile>/`. Program executables reside under `target/incan/<profile>/bin/<crate>`. In a project whose `[project.scripts]` declares more than one program, each program but `main` is named after its own declaration instead, so no two programs of one project share an executable. `--substitute NAME=DIR` supplies local Rust dependency substitutions for a Rust-project build. `--program-entry` is accepted for Incan programs. `--argv0` is refused by builds. `OUTPUT_DIR`, after `PATH`, receives a copy of a program build's executable under the same name, replacing a file of that name; a library or Rust-project build refuses it. `--lib` is not accepted.
 
 `--codegraph` also publishes a library's checked graph as an `.incngraph` file in its artifact directory, for inspection without its sources. It requires a build that selects a `lib.incn` library; any other build exits `2` with `--codegraph requires an Incan library build`.
 
@@ -327,7 +327,7 @@ A library source named `lib.incn` produces an rlib and checked library sidecars.
 
 ## `oven describe-unit`
 
-Writes the selected source's unit description as a JSON object. Execution-only options are refused. `--unattended` prevents preparation from running compile-time code unless user or organization trust covers its Loaf; the command writes `INCAN-T0134` to standard error when trust is missing and retains the code-free description on standard output.
+Writes the selected source's unit description as a JSON object. Execution-only options are refused. `--unattended` prevents preparation from running compile-time code unless user or organization trust covers its Loaf; the command writes `INCAN-T0134` to standard error when trust is missing and retains the code-free description on standard output. `--executable` writes only the path of the executable a build of the selected program writes, one line, instead of the description.
 
 | Fields | JSON type | Contract |
 | --- | --- | --- |

@@ -4,6 +4,7 @@ use super::{
     CanonicalSymbolId, NodeBindingError, Positions, Rows, SemanticSourceTargetKind, Span, next, parameter_fields,
     read_bool, read_number, read_parameters, read_type, stable_member_identity, type_fields,
 };
+use internal_models_native::OperatorKind;
 use std::collections::{BTreeSet, HashMap};
 
 use crate::symbols::{ImplementationTraitBoundInfo, ImplementationTraitBoundOriginInfo, ImplementationTypeParamInfo};
@@ -12,39 +13,41 @@ use crate::typechecker::type_info::{
     ResolvedMethodCall, ResolvedMethodDispatch, ResolvedOperatorKind,
 };
 
-/// Spell a resolved operator kind as its stable artifact tag; `read_operator_kind` is the inverse.
-pub(super) fn operator_kind(kind: ResolvedOperatorKind) -> &'static str {
+/// The record schema's kind for a resolved operator, whose spelling the schema owns; `read_operator_kind` is the
+/// inverse. Both matches are exhaustive, so a kind the schema can't admit doesn't compile.
+pub(super) fn operator_kind(kind: ResolvedOperatorKind) -> OperatorKind {
     match kind {
-        ResolvedOperatorKind::Binary => "binary",
-        ResolvedOperatorKind::Unary => "unary",
-        ResolvedOperatorKind::Index => "index",
-        ResolvedOperatorKind::Slice => "slice",
-        ResolvedOperatorKind::IndexAssign => "index-assign",
-        ResolvedOperatorKind::Truthiness => "truthiness",
-        ResolvedOperatorKind::Len => "len",
-        ResolvedOperatorKind::Contains => "contains",
-        ResolvedOperatorKind::Call => "call",
-        ResolvedOperatorKind::ConsumingCall => "consuming-call",
-        ResolvedOperatorKind::MutableCall => "mutable-call",
+        ResolvedOperatorKind::Binary => OperatorKind::Binary,
+        ResolvedOperatorKind::Unary => OperatorKind::Unary,
+        ResolvedOperatorKind::Index => OperatorKind::Index,
+        ResolvedOperatorKind::Slice => OperatorKind::Slice,
+        ResolvedOperatorKind::IndexAssign => OperatorKind::IndexAssign,
+        ResolvedOperatorKind::Truthiness => OperatorKind::Truthiness,
+        ResolvedOperatorKind::Len => OperatorKind::Len,
+        ResolvedOperatorKind::Contains => OperatorKind::Contains,
+        ResolvedOperatorKind::Call => OperatorKind::Call,
+        ResolvedOperatorKind::ConsumingCall => OperatorKind::ConsumingCall,
+        ResolvedOperatorKind::MutableCall => OperatorKind::MutableCall,
     }
 }
 
 /// Decode an operator-kind tag, refusing any tag outside the closed set as a missing node.
 pub(super) fn read_operator_kind(value: &str) -> Result<ResolvedOperatorKind, NodeBindingError> {
-    Ok(match value {
-        "binary" => ResolvedOperatorKind::Binary,
-        "unary" => ResolvedOperatorKind::Unary,
-        "index" => ResolvedOperatorKind::Index,
-        "slice" => ResolvedOperatorKind::Slice,
-        "index-assign" => ResolvedOperatorKind::IndexAssign,
-        "truthiness" => ResolvedOperatorKind::Truthiness,
-        "len" => ResolvedOperatorKind::Len,
-        "contains" => ResolvedOperatorKind::Contains,
-        "call" => ResolvedOperatorKind::Call,
-        "consuming-call" => ResolvedOperatorKind::ConsumingCall,
-        "mutable-call" => ResolvedOperatorKind::MutableCall,
-        _ => return Err(NodeBindingError::MissingNode),
-    })
+    Ok(
+        match OperatorKind::from_value(value).ok_or(NodeBindingError::MissingNode)? {
+            OperatorKind::Binary => ResolvedOperatorKind::Binary,
+            OperatorKind::Unary => ResolvedOperatorKind::Unary,
+            OperatorKind::Index => ResolvedOperatorKind::Index,
+            OperatorKind::Slice => ResolvedOperatorKind::Slice,
+            OperatorKind::IndexAssign => ResolvedOperatorKind::IndexAssign,
+            OperatorKind::Truthiness => ResolvedOperatorKind::Truthiness,
+            OperatorKind::Len => ResolvedOperatorKind::Len,
+            OperatorKind::Contains => ResolvedOperatorKind::Contains,
+            OperatorKind::Call => ResolvedOperatorKind::Call,
+            OperatorKind::ConsumingCall => ResolvedOperatorKind::ConsumingCall,
+            OperatorKind::MutableCall => ResolvedOperatorKind::MutableCall,
+        },
+    )
 }
 
 /// Encode a fixed unpack plan as its kind and count, followed by the positional types or the keyword names.

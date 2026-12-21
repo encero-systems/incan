@@ -46,6 +46,7 @@ from loaf.store.releases import recover_releases
 from loaf.store.release_readers import exact_reader_path
 from loaf.store.relocated_frames import fragment_path, frame_key
 from loaf.store.retention_roots import RetainedRoot, selected_root
+from loaf.store.segment_data import DIRECTORY_ROW_BYTES
 from loaf.store.view_layers import layer_parent
 from loaf.store.work_budget import COLLECTION_WORK_BYTES, WorkBudget, inventory_bytes
 
@@ -65,6 +66,9 @@ pub model Reclaimed:
     pub revisions: list[ReclaimedRevision] = []
     pub holders: list[HistoryHolder] = []
     pub mark_peak_bytes: int = 0
+    # The retained segment files' bytes, and the bytes of the frames the marked indexes select in them.
+    pub segment_bytes: int = 0
+    pub live_segment_bytes: int = 0
 
 
 pub model StoredPayload:
@@ -159,6 +163,7 @@ model Marked:
     logical: set[str] = set()
     holders: list[HistoryHolder] = []
     leased: LeaseManifests = LeaseManifests()
+    live_bytes: dict[str, int] = {}
 
 
 model LeaseManifest:
@@ -633,7 +638,20 @@ def mark_index_pages(
                                 if not original.is_file():
                                     continue
                         retain_name(marked.work, marked.files, original.value)?
+                        count_live(marked, location)?
         marked.work.release(scratch)?
+    return Ok(None)
+
+
+def count_live(mut marked: Marked, location: Location) -> Result[None, StoreError]:
+    """
+    Add a selected frame and its directory row to its segment's live bytes. A frame two marked pages select counts
+    twice, which only overstates what is live.
+    """
+    if location.segment not in marked.live_bytes:
+        marked.work.reserve(inventory_bytes(location.segment), "collection live segment bytes")?
+        marked.live_bytes[location.segment] = 0
+    marked.live_bytes[location.segment] += location.length + DIRECTORY_ROW_BYTES
     return Ok(None)
 
 
@@ -774,6 +792,8 @@ def sweep_layouts(root: Path, marked: Marked, managed: bool) -> Result[Reclaimed
         mut paths = CollectionDirectory.open(directory, marked.work)?
         while let Some(path) = paths.next()?:
             if path.value in marked.files:
+                if name == "segments":
+                    retained_segment(result, marked, path)?
                 continue
             mut suffix = ".seg"
             if name == "indexes":
@@ -796,6 +816,18 @@ def sweep_layouts(root: Path, marked: Marked, managed: bool) -> Result[Reclaimed
         sync_directory(directory)?
     result.revisions = [removed[key] for key in sorted([key for key in removed.keys()])]
     return Ok(result)
+
+
+def retained_segment(mut result: Reclaimed, marked: Borrowed[Marked], path: Path) -> Result[None, StoreError]:
+    """Count a retained segment's bytes and the live bytes marking found in it, never more than the file holds."""
+    size = path.store_stat().map_err((error) => io_failure(path, error))?.store_size().map_err(
+        (error) => io_failure(path, error),
+    )?
+    name = path.name()
+    live = marked.live_bytes.get(name[:len(name) - len(".seg")], 0)
+    result.segment_bytes += size
+    result.live_segment_bytes += min([live, size])
+    return Ok(None)
 
 
 def describe_removed_manifest(

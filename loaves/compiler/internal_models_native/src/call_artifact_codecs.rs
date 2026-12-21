@@ -1,7 +1,8 @@
 //! Grammar for plain values emitted by generated checker call-artifact projections.
 
-/// A generated call-artifact row's grammar: one checked type, one `true` flag, one checked identity, or one resolved
-/// operator call. Method rows use their own grammar, so the method codec admits no plain values.
+/// A generated call-artifact row's grammar: one checked type, one `true` flag, one checked identity, one collection
+/// or one resolved operator call. A codec whose values have structure of their own admits no plain values: its row is
+/// read by the grammar in `input_fields::call_artifacts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallArtifactCodec {
     SpanType,
@@ -13,6 +14,13 @@ pub enum CallArtifactCodec {
     StoredCallableSupply,
     StoredCallableReturn,
     StoredCallableInvocation,
+    Collection,
+    ReexportCall,
+    ConstructorBinding,
+    IsInstanceTarget,
+    FixedUnpack,
+    GeneratedMembers,
+    ErrorDisplays,
 }
 
 impl CallArtifactCodec {
@@ -28,6 +36,13 @@ impl CallArtifactCodec {
             Self::StoredCallableReturn => "stored-callable-return",
             Self::StoredCallableInvocation => "stored-callable-invocation",
             Self::Method => "method",
+            Self::Collection => "collection",
+            Self::ReexportCall => "reexport-call",
+            Self::ConstructorBinding => "constructor-binding",
+            Self::IsInstanceTarget => "isinstance-target",
+            Self::FixedUnpack => "fixed-unpack",
+            Self::GeneratedMembers => "generated-members",
+            Self::ErrorDisplays => "error-displays",
         }
         .to_owned()
     }
@@ -44,15 +59,23 @@ impl CallArtifactCodec {
             "stored-callable-return" => Some(Self::StoredCallableReturn),
             "stored-callable-invocation" => Some(Self::StoredCallableInvocation),
             "method" => Some(Self::Method),
+            "collection" => Some(Self::Collection),
+            "reexport-call" => Some(Self::ReexportCall),
+            "constructor-binding" => Some(Self::ConstructorBinding),
+            "isinstance-target" => Some(Self::IsInstanceTarget),
+            "fixed-unpack" => Some(Self::FixedUnpack),
+            "generated-members" => Some(Self::GeneratedMembers),
+            "error-displays" => Some(Self::ErrorDisplays),
             _ => None,
         }
     }
 
-    /// Type rows use the checked-type grammar; the other codecs admit these exact flat shapes.
+    /// Whether these flat values are what a plain codec writes.
     pub fn admits_plain_values(&self, values: &[String]) -> bool {
         match (self, values) {
             (Self::SpanSet, [flag]) => flag == "true",
             (Self::SpanIdentity, [identity]) => !identity.is_empty(),
+            (Self::Collection, [name]) => incan_lang::lang::types::collections::from_str(name).is_some(),
             (Self::StoredCallableCall, [slot, caller, mutable]) => {
                 !slot.is_empty() && !caller.is_empty() && matches!(mutable.as_str(), "true" | "false")
             }
@@ -93,9 +116,11 @@ macro_rules! operator_kinds {
 operator_kinds! {
     Binary = "binary", Unary = "unary", Index = "index", Slice = "slice", IndexAssign = "index-assign",
     Truthiness = "truthiness", Len = "len", Contains = "contains", Call = "call",
+    ConsumingCall = "consuming-call", MutableCall = "mutable-call",
 }
 
-/// Identify the generated projection for one field; hand-coded composite fields have no entry.
+/// Identify the grammar of one field's rows. The checker writes a row for every field of its call-artifact schema that
+/// another record family doesn't carry, and its generated codec test requires each of them to have an entry here.
 pub fn call_artifact_codec(selector: &str) -> Option<CallArtifactCodec> {
     match selector {
         "body_ir_factory_owner_types"
@@ -113,6 +138,8 @@ pub fn call_artifact_codec(selector: &str) -> Option<CallArtifactCodec> {
         | "body_ir_async_call_targets"
         | "body_ir_native_argument_identities"
         | "body_ir_native_codec_members"
+        | "body_ir_stored_callable_fields"
+        | "body_ir_generic_newtype_constructors"
         | "source_display_methods"
         | "stored_callable_places"
         | "stored_callable_producers" => Some(CallArtifactCodec::SpanIdentity),
@@ -121,6 +148,15 @@ pub fn call_artifact_codec(selector: &str) -> Option<CallArtifactCodec> {
         "stored_callable_returns" => Some(CallArtifactCodec::StoredCallableReturn),
         "stored_callable_return_invocations" => Some(CallArtifactCodec::StoredCallableInvocation),
         "resolved_method_calls" => Some(CallArtifactCodec::Method),
+        "resolved_collection_constructors" => Some(CallArtifactCodec::Collection),
+        "body_ir_reexport_calls" => Some(CallArtifactCodec::ReexportCall),
+        "body_ir_native_constructor_bindings" | "body_ir_module_constructor_bindings" => {
+            Some(CallArtifactCodec::ConstructorBinding)
+        }
+        "isinstance_targets" => Some(CallArtifactCodec::IsInstanceTarget),
+        "fixed_unpack_plans" => Some(CallArtifactCodec::FixedUnpack),
+        "compiler_generated_member_identities" => Some(CallArtifactCodec::GeneratedMembers),
+        "error_message_display_types" => Some(CallArtifactCodec::ErrorDisplays),
         "resolved_operator_calls" => Some(CallArtifactCodec::Operator),
         _ => None,
     }

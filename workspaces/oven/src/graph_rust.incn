@@ -224,7 +224,7 @@ def checked_mixed_graph(unit: UnitDescription, toolchain: Toolchain, include_inc
         if let Some(fact) = find(store, key.digest)?:
             filename = match unit.kind:
                 "library" => f"lib{crate_name(unit)}.rlib"
-                _ => program_binary(unit).name()
+                _ => program_binary(unit)?.name()
             native = baked_mixed_graph(store, fact, unit, filename)?
             if let Some(graph) = native:
                 if not include_incan:

@@ -394,10 +394,11 @@ fn analyzed_attempt(
     }
     let mut observers = AttemptObservers {
         callable_products: callable_products::CallableProducts::prepare(unit, &mut session),
+        // A library compiled with records publishes the full output a program does; without them, its owner census.
         graph_body_output: graph_body_output::GraphBodyOutput::prepare(
             request.graph_body_output.clone(),
             unit.project_root.clone(),
-            library,
+            library && graph_body_records.is_empty(),
         )?,
         publication,
         signature_documentation: SignatureDocumentation::new(),

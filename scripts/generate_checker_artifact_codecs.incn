@@ -155,7 +155,7 @@ def project_field(field: ArtifactField) -> str:
 """.replace("__NAME__", name)
     if field.codec == "operator":
         return """    for (span, value) in &calls.__NAME__ {
-        fields.push(vec!["artifact-call".into(), positions.nodes.anchor(*span)?.path, "__NAME__".into(), artifact_admission::operator_kind(value.kind).into(), value.method.clone()]);
+        fields.push(vec!["artifact-call".into(), positions.nodes.anchor(*span)?.path, "__NAME__".into(), artifact_admission::operator_kind(value.kind).value(), value.method.clone()]);
     }
 """.replace("__NAME__", name)
     if field.codec == "fixed-unpack":
@@ -327,7 +327,11 @@ __ARMS__        _ => return Ok(false),
 
 
 def generated_tests_source(field_count: int) -> str:
-    """Render the codec tests with the expected count taken from the authoritative field list."""
+    """
+    Render the codec tests with the expected count taken from the authoritative field list. Every field that writes
+    call-artifact rows must have a grammar in the record schema: without one the schema refuses the owner's record, and
+    each build checks an unchanged owner again.
+    """
     return """
 #[cfg(test)]
 mod generated_tests {
@@ -340,7 +344,26 @@ mod generated_tests {
             let encoded = format!("{}|{}", field.name, field.codec);
             let (name, codec) = encoded.split_once('|').ok_or("generated schema row has no separator")?;
             assert_eq!((name, codec), (field.name, field.codec));
+            // A legacy field travels in another record family; every other field writes a row the schema must admit.
+            assert_eq!(
+                internal_models_native::call_artifact_codec(field.name).is_some(),
+                field.codec != "legacy",
+                "the record schema and the checker disagree about whether `{}` writes a call-artifact row",
+                field.name,
+            );
         }
+        Ok(())
+    }
+
+    /// Admit one projected row as the record schema does when a build publishes it.
+    fn admitted(row: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+        let field = internal_models_native::CanonicalField {
+            family: row[0].clone(),
+            node: row[1].clone(),
+            selector: row[2].clone(),
+            values: row[3..].to_vec(),
+        };
+        internal_models_native::validate_field(&field).map_err(|fault| format!("{} is refused: {fault:?}", row[2]))?;
         Ok(())
     }
 
@@ -380,6 +403,7 @@ mod generated_tests {
             &positions, &generated, &mut fields,
         )?;
         let row = fields.first().ok_or("missing generated-member row")?;
+        admitted(row)?;
         let span = positions.span(row.get(1).ok_or("missing generated-member path")?)?;
         let mut values = row[3..].iter();
         let mut restored_generated = std::collections::HashMap::new();
@@ -400,6 +424,7 @@ mod generated_tests {
         let mut fields = Vec::new();
         super::super::artifact_admission::project_error_message_display_types(&positions, &displays, &mut fields)?;
         let row = fields.first().ok_or("missing error-display row")?;
+        admitted(row)?;
         let span = positions.span(row.get(1).ok_or("missing error-display path")?)?;
         let mut values = row[3..].iter();
         let mut restored = std::collections::HashMap::new();

@@ -9,7 +9,7 @@ from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.records import encode_record_key
 from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.resident_processes import remove_resident_scratch
-from benchmark_graph_frames import required_graph_frames
+from benchmark_graph_frames import require_graph_read_budget
 from json_fields import required_items, required_text
 from compiler_graph_records import OutputSlots, reusable_family_records
 from compiler_plan_values import LOWERING_PROFILE
@@ -248,36 +248,6 @@ def require_carried_demand_read(proof: JsonValue) -> Result[None, str]:
         if len(key) == 6 and key[0] == "lowering-demand" and key[4] == "main":
             found += proof_count(frame, "reads")?
     assert found == 1, f"main lowering demand read {found} times"
-    return Ok(None)
-
-
-def require_graph_read_budget(proof: JsonValue, store: Path, profile: str) -> Result[None, str]:
-    """Resolve required Bakery frames from pinned selectors and compare the build's measured reads and bytes."""
-    required = required_graph_frames(proof, store)?
-    assert required.unknown == [], f"{profile}: unresolved graph reads: {required.unknown}"
-    mut needed: set[str] = set()
-    mut bytes = 0
-    for identity in required.lengths.keys():
-        if identity not in required.installed:
-            needed.add(identity)
-            bytes += required.lengths[identity]
-    frames = len(needed)
-    assert frames > 0, f"{profile}: no Bakery frames selected"
-    read_frames = proof_count(proof, "store_frames_read")?
-    read_bytes = proof_count(proof, "store_frame_bytes")?
-    totals = f"{profile}: needed {frames} frames/{bytes} bytes, observed {read_frames} frames/{read_bytes} bytes"
-    assert frames == read_frames and bytes == read_bytes, totals
-    mut observed: set[str] = set()
-    for frame in required_items(proof, "store_reads")?:
-        identity = required_text(frame, "revision")? + "\t" + required_text(frame, "key")?
-        if identity in required.installed:
-            continue
-        assert identity in needed and identity not in observed, f"{profile}: unexpected graph read {identity}"
-        assert proof_count(frame, "reads")? == 1, f"{profile}: repeated graph read {identity}"
-        assert proof_count(frame, "frame_bytes")? == required.lengths[identity], f"{profile}: wrong width {identity}"
-        observed.add(identity)
-    assert observed == needed, f"{profile}: selected graph frames are missing from the measured reads"
-    println(totals)
     return Ok(None)
 
 

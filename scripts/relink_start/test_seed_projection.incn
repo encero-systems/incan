@@ -56,15 +56,19 @@ def test_seed_projection_reuses_the_locator_and_admits_changed_inputs() -> Resul
 
 
 def test_bootstrap_projects_only_the_selected_local_support_closure() -> Result[None, str]:
-    """Include transitive bindings from the seed and link shipped Platform without staging its Git tree."""
+    """
+    Include transitive bindings from the seed and link shipped Platform without staging its Git tree. The bootstrap is
+    the projection's one program, so it links no shared library of the seed's Oven project.
+    """
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     repo = root.joinpath("repo")
     lane = root.joinpath("lane")
     installed = root.joinpath("installed/platform")
     fixture_file(repo.joinpath("loaf.toml"), "[workspace]\nmembers = []\n")?
+    scripts = '[project.scripts]\nmain = "src/main.incn"\ntoolchain-native = "src/toolchain_native.incn"\n'
     fixture_file(repo.joinpath("workspaces/oven/loaf.toml"),
-        '[project]\nname = "oven"\n[dependencies]\nhelper = { path = "../../loaves/helper" }\n'
+        '[project]\nname = "oven"\n' + scripts + '[dependencies]\nhelper = { path = "../../loaves/helper" }\n'
         + 'platform = { path = "../../loaves/platform" }\n')?
     fixture_file(repo.joinpath("workspaces/oven/src/toolchain_native.incn"), "def main() -> Result[None, str]:\n")?
     fixture_file(repo.joinpath("scripts/relink_bootstrap/main.incn.in"), "bootstrap entry\n")?
@@ -76,7 +80,10 @@ def test_bootstrap_projects_only_the_selected_local_support_closure() -> Result[
     git(repo, ["add", "."])?
     git(repo, ["commit", "--quiet", "-m", "committed fixture"])?
     location = RelinkLocation(repo=repo, home=root, lane=lane, builder=root, helper_home=root)
-    _ = prepare_bootstrap(location, installed, "HEAD")?
+    project = prepare_bootstrap(location, installed, "HEAD")?
+    manifest = read(project.joinpath("loaf.toml"))?
+    one_program = '[project]\nname = "incan_relink_bootstrap"\n[project.scripts]\nmain = "src/main.incn"\n['
+    assert manifest.startswith(one_program), manifest
     projected = lane.joinpath("relink-bootstrap/loaves")
     assert read(projected.joinpath("binding/src/lib.rs"))? == "binding source\n"
     assert read(projected.joinpath("platform/loaf.toml"))? == "# platform\n"

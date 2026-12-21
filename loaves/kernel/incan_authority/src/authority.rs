@@ -9,7 +9,6 @@
 //! asked, where it asked, and with what scope — and receives a decision. It never inspects a grant set, never
 //! intersects a ceiling, and never decides what a mode means; those belong to whoever implements this trait.
 
-mod directory;
 mod grants;
 mod invocation;
 mod launch;
@@ -17,7 +16,6 @@ mod policy;
 
 use std::collections::BTreeSet;
 
-pub use directory::program_current_dir;
 pub use grants::{AuthorityGrantSet, AuthorityRestrictions, ScopeConstraint, ScopeMatch, ScopedGrant};
 pub use invocation::{
     AUTHORITY_CATALOG_SUFFIX, AUTHORITY_CEILING_FILE, INVOCATION_AUTHORITY_CHANNEL, InvocationAuthority,

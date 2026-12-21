@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use incan_publication_codec::{Metadata, MetadataEntry};
+use incan_crumb_codec::crumb::rows::Meta;
 
 use super::{ExecutableRepresentationError, malformed};
 
@@ -31,29 +31,29 @@ struct Table {
 
 impl Table {
     /// Assign a stable slot after selecting all children. Traversal order fixes the slots before hashing.
-    fn select(&mut self, value: Metadata) -> Result<u32, ExecutableRepresentationError> {
+    fn select(&mut self, value: Meta) -> Result<u32, ExecutableRepresentationError> {
         let node = match value {
-            Metadata::Null => Node::Null,
-            Metadata::Boolean(flag) => Node::Boolean(flag),
-            Metadata::Integer(number) => Node::Integer(number),
-            Metadata::Text(text) => Node::Text(text),
-            Metadata::Binary(bytes) => Node::Binary(bytes),
-            Metadata::Symbol(name) => Node::Symbol(name),
-            Metadata::List(items) => Node::List(
+            Meta::Null => Node::Null,
+            Meta::Boolean(flag) => Node::Boolean(flag),
+            Meta::Integer(number) => Node::Integer(number),
+            Meta::Text(text) => Node::Text(text),
+            Meta::Binary(bytes) => Node::Binary(bytes),
+            Meta::Symbol(name) => Node::Symbol(name),
+            Meta::List(items) => Node::List(
                 items
                     .into_iter()
                     .map(|item| self.select(item))
                     .collect::<Result<_, _>>()?,
             ),
-            Metadata::Map(mut fields) => {
-                fields.sort_unstable_by(|left, right| left.key.cmp(&right.key));
-                if fields.windows(2).any(|pair| pair[0].key == pair[1].key) {
+            Meta::Map(mut fields) => {
+                fields.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+                if fields.windows(2).any(|pair| pair[0].0 == pair[1].0) {
                     return Err(malformed("duplicate checked field"));
                 }
                 let mut slots = Vec::with_capacity(fields.len());
-                for field in fields {
-                    let key = self.select(Metadata::Text(field.key))?;
-                    let value = self.select(field.value)?;
+                for (name, value) in fields {
+                    let key = self.select(Meta::Text(name))?;
+                    let value = self.select(value)?;
                     slots.push((key, value));
                 }
                 Node::Map(slots)
@@ -66,51 +66,48 @@ impl Table {
 
 impl Node {
     /// Move the distinct node once into the record's Crumb value table.
-    fn into_metadata(self) -> Metadata {
+    fn into_meta(self) -> Meta {
         match self {
-            Self::Null => Metadata::Null,
-            Self::Boolean(flag) => Metadata::Boolean(flag),
-            Self::Integer(number) => Metadata::Integer(number),
-            Self::Text(text) => Metadata::Text(text),
-            Self::Binary(bytes) => Metadata::Binary(bytes),
-            Self::Symbol(name) => Metadata::Symbol(name),
-            Self::List(slots) => Metadata::List(slots.into_iter().map(reference).collect()),
-            Self::Map(fields) => Metadata::Map(vec![MetadataEntry {
-                key: FIELDS.into(),
-                value: Metadata::List(
-                    fields
-                        .into_iter()
-                        .flat_map(|(key, value)| [reference(key), reference(value)])
-                        .collect(),
-                ),
-            }]),
+            Self::Null => Meta::Null,
+            Self::Boolean(flag) => Meta::Boolean(flag),
+            Self::Integer(number) => Meta::Integer(number),
+            Self::Text(text) => Meta::Text(text),
+            Self::Binary(bytes) => Meta::Binary(bytes),
+            Self::Symbol(name) => Meta::Symbol(name),
+            Self::List(slots) => Meta::List(slots.into_iter().map(reference).collect()),
+            Self::Map(fields) => {
+                let slots = fields
+                    .into_iter()
+                    .flat_map(|(key, value)| [reference(key), reference(value)]);
+                Meta::Map(vec![(FIELDS.into(), Meta::List(slots.collect()))])
+            }
         }
     }
 }
 
 /// Write one Crumb table in dependency order, followed by its root slot.
-pub(super) fn write(value: Metadata) -> Result<Metadata, ExecutableRepresentationError> {
+pub(super) fn write(value: Meta) -> Result<Meta, ExecutableRepresentationError> {
     let mut table = Table::default();
     let root = table.select(value)?;
-    let mut values = (0..table.nodes.len()).map(|_| Metadata::Null).collect::<Vec<_>>();
+    let mut values = (0..table.nodes.len()).map(|_| Meta::Null).collect::<Vec<_>>();
     for (node, slot) in table.nodes {
         let slot = usize::try_from(slot).map_err(|error| malformed(error.to_string()))?;
-        values[slot] = node.into_metadata();
+        values[slot] = node.into_meta();
     }
-    Ok(Metadata::List(vec![Metadata::List(values), reference(root)]))
+    Ok(Meta::List(vec![Meta::List(values), reference(root)]))
 }
 
 /// A Crumb integer that identifies a local value rather than carrying an authored number.
-fn reference(slot: u32) -> Metadata {
-    Metadata::Integer(i128::from(slot))
+fn reference(slot: u32) -> Meta {
+    Meta::Integer(i128::from(slot))
 }
 
 /// Read the root through earlier slots only and charge expanded values, even when many edges share a slot.
-pub(super) fn read(value: Metadata) -> Result<Metadata, ExecutableRepresentationError> {
-    let Metadata::List(fields) = value else {
+pub(super) fn read(value: Meta) -> Result<Meta, ExecutableRepresentationError> {
+    let Meta::List(fields) = value else {
         return Err(malformed("expected checked value table"));
     };
-    let Ok([Metadata::List(values), root]) = <[Metadata; 2]>::try_from(fields) else {
+    let Ok([Meta::List(values), root]) = <[Meta; 2]>::try_from(fields) else {
         return Err(malformed("invalid checked value table"));
     };
     let root = slot(&root, values.len())?;
@@ -122,9 +119,9 @@ pub(super) fn read(value: Metadata) -> Result<Metadata, ExecutableRepresentation
 }
 
 /// Admit an address within the portion of the table already produced.
-fn slot(value: &Metadata, limit: usize) -> Result<usize, ExecutableRepresentationError> {
+fn slot(value: &Meta, limit: usize) -> Result<usize, ExecutableRepresentationError> {
     match value {
-        Metadata::Integer(slot) => usize::try_from(*slot).ok().filter(|&slot| slot < limit),
+        Meta::Integer(slot) => usize::try_from(*slot).ok().filter(|&slot| slot < limit),
         _ => None,
     }
     .ok_or_else(|| malformed("invalid checked value slot"))
@@ -137,23 +134,18 @@ struct Expansion {
 
 impl Expansion {
     /// Reconstruct one owned value for the existing typed serde reader.
-    fn value(
-        &mut self,
-        table: &[Metadata],
-        index: usize,
-        depth: usize,
-    ) -> Result<Metadata, ExecutableRepresentationError> {
+    fn value(&mut self, table: &[Meta], index: usize, depth: usize) -> Result<Meta, ExecutableRepresentationError> {
         if depth >= MAX_DEPTH || self.remaining_values == 0 {
             return Err(malformed("checked value exceeds its expanded depth or member budget"));
         }
         self.remaining_values -= 1;
         match &table[index] {
-            Metadata::List(values) => values
+            Meta::List(values) => values
                 .iter()
                 .map(|value| self.value(table, slot(value, index)?, depth + 1))
                 .collect::<Result<Vec<_>, _>>()
-                .map(Metadata::List),
-            Metadata::Map(fields) => self.fields(table, index, depth, fields),
+                .map(Meta::List),
+            Meta::Map(fields) => self.fields(table, index, depth, fields),
             value => self.scalar(value),
         }
     }
@@ -161,47 +153,38 @@ impl Expansion {
     /// Restore a map and keep the original Crumb requirement for strictly ordered field names.
     fn fields(
         &mut self,
-        table: &[Metadata],
+        table: &[Meta],
         index: usize,
         depth: usize,
-        fields: &[MetadataEntry],
-    ) -> Result<Metadata, ExecutableRepresentationError> {
-        let [
-            MetadataEntry {
-                key,
-                value: Metadata::List(members),
-            },
-        ] = fields
-        else {
+        fields: &[(String, Meta)],
+    ) -> Result<Meta, ExecutableRepresentationError> {
+        let [(key, Meta::List(members))] = fields else {
             return Err(malformed("invalid checked value field table"));
         };
         if key != FIELDS || members.len() % 2 != 0 {
             return Err(malformed("invalid checked value fields"));
         }
-        let mut fields = Vec::<MetadataEntry>::with_capacity(members.len() / 2);
+        let mut fields = Vec::<(String, Meta)>::with_capacity(members.len() / 2);
         for pair in members.chunks_exact(2) {
             let key = slot(&pair[0], index)?;
             let value = slot(&pair[1], index)?;
-            let Metadata::Text(key) = &table[key] else {
+            let Meta::Text(key) = &table[key] else {
                 return Err(malformed("invalid checked value field name"));
             };
-            if fields.last().is_some_and(|last| last.key >= *key) {
+            if fields.last().is_some_and(|(last, _)| last >= key) {
                 return Err(malformed("unordered or duplicate checked field"));
             }
             self.charge_text(key.len())?;
-            fields.push(MetadataEntry {
-                key: key.clone(),
-                value: self.value(table, value, depth + 1)?,
-            });
+            fields.push((key.clone(), self.value(table, value, depth + 1)?));
         }
-        Ok(Metadata::Map(fields))
+        Ok(Meta::Map(fields))
     }
 
     /// Bind owned text and binary bytes to the expansion budget before copying them out of the table.
-    fn scalar(&mut self, value: &Metadata) -> Result<Metadata, ExecutableRepresentationError> {
+    fn scalar(&mut self, value: &Meta) -> Result<Meta, ExecutableRepresentationError> {
         match value {
-            Metadata::Text(value) | Metadata::Symbol(value) => self.charge_text(value.len())?,
-            Metadata::Binary(value) => self.charge_text(value.len())?,
+            Meta::Text(value) | Meta::Symbol(value) => self.charge_text(value.len())?,
+            Meta::Binary(value) => self.charge_text(value.len())?,
             _ => {}
         }
         Ok(value.clone())

@@ -1,0 +1,19 @@
+"""The models every module of the case shares."""
+
+
+pub model Config:
+    """A configuration the activating function only reads."""
+
+    pub triple: str
+
+
+pub model Manifest:
+    """One staged source."""
+
+    pub root: str
+
+
+pub model Graph:
+    """The sources an activation keeps."""
+
+    pub sources: Dict[str, Manifest]

@@ -604,6 +604,35 @@ pub def test_superseded_and_orphaned_registrations_expire() -> Result[None, str]
     return Ok(None)
 
 
+pub def test_a_standalone_index_stays_while_its_unit_is_registered() -> Result[None, str]:
+    """
+    Collection keeps a standalone index while its unit is registered, though the warning unit it names, which a later
+    request looks for, was never stored. Once the unit expires, its index leaves with it.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    identity = digest_of("e1")
+    warnings = digest_of("e2")
+    assert bake(store, identity, "indexed program", [], "app")?
+    project = scratch.path().joinpath("project")
+    make_directory(project)?
+    label = "unit-v2\tprogram\tapp\tvariant"
+    register_root(store, project.0, label, [identity, warnings])?
+    key = STANDALONE_PROGRAM_PREFIX + digest_of("e3")
+    unit = NativeUnit(identity=identity, payload="", binary="", warnings=warnings)
+    match index_program(store, Some(key), unit, None, false)?:
+        Some(transaction) => _ = store_result(commit(transaction))?
+        None => return Err("a standalone index staged nothing")
+    _ = collect(store, 0)?
+    kept = store_result(keys_with_prefix(store_result(snapshot(store))?, STANDALONE_PROGRAM_PREFIX))?
+    assert kept == [key], "collection removed the index of a registered unit whose warnings were never stored"
+    register_root(store, project.0, label, [])?
+    _ = collect(store, 0)?
+    left = store_result(keys_with_prefix(store_result(snapshot(store))?, STANDALONE_PROGRAM_PREFIX))?
+    assert len(left) == 0 and not found(find(store, identity)?), "the index or its unit outlived its registration"
+    return Ok(None)
+
+
 def retain_removed_selection(store: Path, project: Path, identity: str) -> Result[str, str]:
     """Publish a legacy capture, project selection and standalone cache entry for the same unit."""
     view = "project-" + digest_of("deca")
@@ -744,6 +773,48 @@ pub def test_a_running_program_keeps_its_leased_unit_through_collection() -> Res
     assert after.removed == 1 and not found(find(store, third)?), "an exited program's superseded unit was kept"
     assert found(find(store, fourth)?), "the current unit expired"
     assert len(leased_units(store)?) == 0, "an ended lease is still listed"
+    return Ok(None)
+
+
+pub def test_superseded_library_generations_expire_from_test_slots() -> Result[None, str]:
+    """
+    A test slot whose executable or selected Rust records, transient or not, reach an older generation of its project's
+    library is not a root once the library slot names a newer one, and its units and that generation expire. A test
+    slot built on the current generation stays. The replaced slot's registration stays, so its next run takes its place.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    library = "app\t0.1.0\tlibrary\tdebug\t"
+    older = digest_of("c1")
+    newer = digest_of("c2")
+    stale = digest_of("c3")
+    current = digest_of("c4")
+    stale_records = digest_of("c5")
+    session_records = digest_of("c6")
+    assert bake(store, older, "older library", [], library)?
+    assert bake(store, newer, "newer library", [], library)?
+    assert bake(store, stale, "stale test", [older], "app-test-stale")?
+    assert bake(store, current, "current test", [newer], "app-test-current")?
+    assert bake(store, stale_records, "stale test records", [older], "app-test-stale-records")?
+    assert bake(store, session_records, "session test records", [older], "app-test-session-records")?
+    project = scratch.path().joinpath("project")
+    make_directory(project)?
+    register_root(store, project.0, "unit-v2\tlibrary\tapp\tlibrary-variant", [newer])?
+    register_root(store, project.0, "unit-v2\ttest\tapp\tstale-variant", [stale])?
+    register_root(store, project.0, "unit-v2\ttest\tapp\tcurrent-variant", [current])?
+    register_root(store, project.0, "selected-rust-records\tunit-v2\ttest\tapp\tstale-variant", [stale_records])?
+    session = "selected-rust-records\tunit-v2\ttest\tapp\tstale-variant\ttransient"
+    register_root(store, project.0, session, [session_records])?
+    collected = collect(store, 0)?
+    observed = f"superseded {collected.tests_superseded}, removed {collected.removed}"
+    assert collected.tests_superseded == 3 and collected.removed == 4, observed
+    assert not found(find(store, stale)?) and not found(find(store, older)?), "a replaced library generation was kept"
+    assert not found(find(store, stale_records)?), "the stale slot's selected Rust records were kept"
+    assert not found(find(store, session_records)?), "the stale slot's transient Rust records were kept"
+    assert found(find(store, current)?) and found(find(store, newer)?), "the current test or library expired"
+    for root in project_roots(store)?:
+        if root.project == project.0:
+            assert root.registrations["unit-v2\ttest\tapp\tstale-variant"] == [stale]
     return Ok(None)
 
 

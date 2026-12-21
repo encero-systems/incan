@@ -499,7 +499,8 @@ fn assert_callable_environments(plan: &crate::plan::Plan) -> Result<(), Box<dyn 
 
 /// Two builds of one program compile to the same private output whatever output each was asked for, so rustc's
 /// output filenames, an input of every codegen unit, are the same between edits; one compilation holds it at a
-/// time.
+/// time. Two builds of one library whose plans differ, as after an edit, keep one crate identity and one session:
+/// the library's whole-plan metadata stays out of rustc's crate identity.
 #[test]
 fn a_program_with_native_reuse_compiles_to_one_private_output() -> Result<(), Box<dyn std::error::Error>> {
     let units = tempfile::tempdir()?;
@@ -536,6 +537,38 @@ fn a_program_with_native_reuse_compiles_to_one_private_output() -> Result<(), Bo
     let _again = prepare(&mut second)?.ok_or("the private output is free again")?;
     assert_eq!(first, second);
     assert!(Path::new(&first[2]).starts_with(units.path()));
+    let library = |plan: &str| {
+        let mut args = arguments("/staging/library/liboven_project_library.rlib");
+        args.push(format!("-Cmetadata=incan-library-plan-{plan}"));
+        args
+    };
+    let (mut before, mut after) = (library("before-edit"), library("after-edit"));
+    let libraries = units.path().join("library").join("native-report");
+    drop(native_incremental(
+        &mut before,
+        "oven_project_library",
+        "pinned-rustc",
+        "target",
+        &libraries,
+        &[],
+    )?);
+    drop(native_incremental(
+        &mut after,
+        "oven_project_library",
+        "pinned-rustc",
+        "target",
+        &libraries,
+        &[],
+    )?);
+    assert_eq!(before, after, "an edited library changed its crate identity or session");
+    assert!(!before.iter().any(|argument| argument.starts_with("-Cmetadata=incan-")));
+    assert_eq!(
+        before
+            .iter()
+            .filter(|argument| argument.starts_with("metadata="))
+            .count(),
+        1
+    );
     Ok(())
 }
 

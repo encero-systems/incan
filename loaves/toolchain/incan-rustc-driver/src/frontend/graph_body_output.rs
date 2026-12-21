@@ -39,7 +39,7 @@ pub(super) fn requests_exact_project_modules(output: &Path) -> bool {
 }
 
 /// The ranked executable sidecar keeps the typed name already used by the installed seed Oven.
-fn ranked_executable_suffix() -> String {
+pub(super) fn ranked_executable_suffix() -> String {
     format!(
         "{}.published{}",
         internal_models::executable_graph_output_marker(),
@@ -201,10 +201,11 @@ impl GraphBodyOutput {
         self.enabled() && !self.library_owner_census
     }
 
-    /// Prepare an inert collector unless Oven explicitly requested one output path.
-    pub(super) fn prepare(path: Option<PathBuf>, project_root: PathBuf, library: bool) -> Result<Self, String> {
+    /// Prepare an inert collector unless Oven explicitly requested one output path. `census` selects a library's
+    /// owner census, which a library compiled without records writes; every other output is the full ranked one.
+    pub(super) fn prepare(path: Option<PathBuf>, project_root: PathBuf, census: bool) -> Result<Self, String> {
         let library_owner_census = if let Some(output) = &path {
-            let suffix = if library {
+            let suffix = if census {
                 library_executable_suffix()
             } else {
                 ranked_executable_suffix()
@@ -218,7 +219,7 @@ impl GraphBodyOutput {
                     output.display()
                 ));
             }
-            library
+            census
         } else {
             false
         };

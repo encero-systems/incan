@@ -326,8 +326,10 @@ pub model ProgramOutcome:
     pub sealed: Option[SealedProgram] = None
     # Why the records producer gave this unit no per-declaration records, when the engine compiled it whole.
     pub whole_unit: str = ""
-    # A library build, which succeeds with no native descriptor to select.
+    # A library build, which succeeds with no native descriptor to select. A library compiled with records carries its
+    # prepared Fact in `sealed`, viewed after the commit, and the Bakery identities its project then retains.
     pub library: bool = false
+    pub retained: list[str] = []
     pub restored_selection: Option[RestoredProgramSelection] = None
     # A retained record the compile was handed that no longer satisfied the build; the engine runs the request again.
     pub stale: Option[StaleRetention] = None

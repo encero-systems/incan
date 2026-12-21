@@ -35,7 +35,7 @@ use crate::instance_products::{InstanceProducts, instance_transport};
 use crate::library_exports::loaf_exports;
 use crate::native_type_identity::{
     ConstructorIndex, constructor_index_with_packages as index_constructors, extend_constructor_authority,
-    extend_constructor_index, extend_generic_constructor_arities, with_generic_constructor_arities,
+    extend_constructor_index, extend_enum_index, extend_generic_constructor_arities, with_generic_constructor_arities,
 };
 use crate::nominal_frames::ClosedCallable;
 use crate::nominal_instances::{NominalInstance, specialize_nominals_with_instances};
@@ -940,7 +940,8 @@ pub(crate) fn layout_tables(
     closed_carrier_signatures: Option<&mut ClosedCarrierSignatures>,
     recorded: &crate::RecordedLayouts,
 ) -> Result<(ConstructorIndex, BodyIndex, Vec<IncanType>, Vec<EnumDeclaration>), String> {
-    let constructors = index_constructors(&context.nominal_declarations, source_files, package_versions);
+    let mut constructors = index_constructors(&context.nominal_declarations, source_files, package_versions);
+    extend_enum_index(&mut constructors, &context.enum_declarations);
     let body_indices = body_index(context);
     let unions = collect_unions(context);
     let intrinsics = intrinsic_declarations(
@@ -1112,10 +1113,11 @@ fn specialize_plan_context(
     let mut source_context = BodyIrModule::declarations_only(context.module_id.path().to_owned());
     source_context.nominal_declarations = context.nominal_declarations.clone();
     source_context.enum_declarations = context.enum_declarations.clone();
-    let constructors = with_generic_constructor_arities(
+    let mut constructors = with_generic_constructor_arities(
         index_constructors(&source_context.nominal_declarations, source_files, package_versions),
         retained_templates,
     );
+    extend_enum_index(&mut constructors, &source_context.enum_declarations);
     let template_references = referenced_templates(context);
     trace_lowering_footprint(footprint_trace, "retained source templates");
     // A closed enum payload can name a nominal instance no frame uses, and a closed nominal field or method frame can

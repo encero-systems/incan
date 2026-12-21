@@ -82,19 +82,58 @@ pub def selects_shared_executable(root: Path, source: str, scripts: list[str]) -
         return false
     mut programs: set[str] = set()
     for script in scripts:
-        path = root.joinpath(script)
-        if path.0.endswith(".incn") and path.is_file():
-            if let Ok(resolved) = path.resolve():
-                # The conventional library can be named by a tolerated legacy script or reached through an alias.
-                if resolved.name() != "lib.incn":
-                    if let Some(owner) = project_root_of(resolved):
-                        if owner.0 == root.0:
-                            programs.add(resolved.0)
+        if let Some(program) = declared_program(root, script):
+            programs.add(program)
     if len(programs) < 2:
         return false
     if let Ok(entry) = Path(source).resolve():
         return entry.0 in programs
     return false
+
+
+pub def program_executable_name(unit: UnitDescription) -> Result[Option[str], str]:
+    """
+    The executable name a program's `[project.scripts]` declaration gives it in a project that declares more than one
+    executable source, so no two of its programs share one executable; None keeps the package's name. The `main`
+    declaration keeps it, as do an undeclared entry, a project with one program and a source outside any project. A
+    source declared under several names takes the first of them in byte order.
+    """
+    if unit.kind != "program":
+        return Ok(None)
+    root = Path(unit.project_root)
+    if not root.joinpath("loaf.toml").is_file():
+        return Ok(None)
+    entry = match Path(unit.source).resolve():
+        Ok(found) => found.0
+        Err(_) => return Ok(None)
+    scripts = intake_result(read_project(root, unit.manifests))?.intent.scripts
+    mut programs: set[str] = set()
+    mut names: list[str] = []
+    for name in scripts.keys():
+        if let Some(program) = declared_program(root, scripts[name]):
+            programs.add(program)
+            if program == entry:
+                names.append(name)
+    if len(programs) < 2 or len(names) == 0 or "main" in names:
+        return Ok(None)
+    return Ok(Some(sorted(names)[0]))
+
+
+def declared_program(root: Path, script: str) -> Option[str]:
+    """The resolved executable source a script declaration of the project at `root` names, if it names one."""
+    path = root.joinpath(script)
+    if not path.0.endswith(".incn") or not path.is_file():
+        return None
+    resolved = match path.resolve():
+        Ok(found) => found
+        Err(_) => return None
+    # The conventional library can be named by a tolerated legacy script or reached through an alias.
+    if resolved.name() == "lib.incn":
+        return None
+    if let Some(owner) = project_root_of(resolved):
+        if owner.0 == root.0:
+            return Some(resolved.0)
+    return None
 
 
 pub def library_key(package: str) -> str:
@@ -131,6 +170,20 @@ pub def shared_library(unit: UnitDescription, key: str) -> Result[UnitDescriptio
     library.active_features = [feature for feature in unit.active_features if feature not in unit.testing_features]
     library.testing_features = []
     return Ok(library)
+
+
+pub def tested_library(unit: UnitDescription, captured: Option[list[str]] = None) -> Result[UnitDescription, str]:
+    """
+    The shared library a test module's unit links, described from that module as `oven test` describes it, so the
+    records engine compiles exactly the library the test unit then reuses. `unit` is the module described for the Test
+    purpose; `captured` lists its project's captured sources.
+    """
+    mut tested = unit.clone()
+    tested.kind = "test"
+    linked = with_project_library(tested, captured)?
+    match linked.project_library:
+        Some(key) => return shared_library(linked, key)
+        None => return Err(f"{unit.source} links no shared project library")
 
 
 pub def library_output(unit: UnitDescription, key: str, native_name: str) -> Path:

@@ -54,7 +54,7 @@ incan run scripts/relink_driver.incn --profile release -- --seed-scripts check s
 incan run scripts/relink_driver.incn --profile release -- --seed-scripts check scripts/oven_tests.incn
 ```
 
-Set `INCAN_DRIVER_INSTALL=0` for a build-only measurement, which may leave `--standard` out. `INCAN_RELINK_TRACE=1` prints phase durations; `INCAN_RELINK_LOG` selects the retained build log.
+Set `INCAN_DRIVER_INSTALL=0` for a build-only measurement, which may leave `--standard` out. Every relink, build-only too, ends by printing its phase durations as `relink timing PHASE: SECONDS` lines; `INCAN_RELINK_LOG` selects the retained build log.
 
 A relink builds the home's next generation in a candidate home beside the installation, as a release builds its own from its seed, and commits it last. It leaves the home's Oven and compiler of one generation:
 

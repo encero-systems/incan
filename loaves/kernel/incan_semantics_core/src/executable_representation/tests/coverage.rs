@@ -323,6 +323,29 @@ fn publishes_every_owned_body() -> Result<(), Box<dyn std::error::Error>> {
     drop(index);
     spool[0] ^= 0x80;
     assert!(CheckedBodySpool::open(std::io::Cursor::new(&spool), issued).is_err());
+    // Bodies released to a spool are published under the digests it verified, giving the same archive and catalog.
+    let mut released = Vec::new();
+    let lease = write_checked_body_spool(&mut released, &module.bodies)?.ok_or("missing released body lease")?;
+    let released = CheckedBodySpool::open(std::io::Cursor::new(released), lease)?;
+    let from_spool = super::super::prepare_surface_fragments(
+        std::slice::from_ref(&module),
+        "probe",
+        &public,
+        &std::collections::BTreeSet::new(),
+        true,
+    )?
+    .encode(
+        "probe",
+        "1.2.3",
+        &public,
+        None,
+        &std::collections::BTreeMap::new(),
+        Some(super::super::CompiledSurfaceBodies {
+            modules: std::slice::from_ref(&module),
+            archived: &|body| released.select(body)?.map(|frame| frame.encoded()).transpose(),
+        }),
+    )?;
+    assert_eq!(&from_spool.checked_bodies, contents);
     let mut empty = Vec::new();
     assert!(write_checked_body_spool(&mut empty, [])?.is_none());
     assert!(empty.is_empty());

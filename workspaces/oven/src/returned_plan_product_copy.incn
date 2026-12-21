@@ -21,11 +21,11 @@ from pub::incan_mir_plan import (
     decode_lowering_event, decode_plan_module, encode_lowering_event, encode_module_note, encode_plan_module,
     encode_whole_module_admission,
 )
-from std.encoding.hex import hexlify
 from pub::incan_platform.store import (
     FrameRead,
     Snapshot, begin, commit, finish_frame_reads, locate_value, measure_frame_reads, put, read_counts, snapshot,
 )
+from pub::incan_platform.store.codec import binding_revision
 from pub::incan_platform.store.disk import root as disk_root
 from pub::internal_models import ProducerRank, ProducerStage
 from pub::internal_models.records import ReadReceipt, ReadScope, RecordKey, encode_record_key
@@ -98,7 +98,8 @@ pub def verify_returned_plan_product_copy() -> Result[None, str]:
     scalar_location = match store_result(locate_value(current, scalar_key))?:
         Some(location) => location
         None => return Err("the partial scalar fixture has no current frame")
-    scalar_revision = hexlify(scalar_location.digest)
+    # An inline value frame authenticates its value alone, so its revision binds the key in as well.
+    scalar_revision = binding_revision(scalar_key, scalar_location)
     scalar_eval = evaluation_record_key(LOWERING_PROFILE, scalar_key)
     scalar_receipt = match evaluation_authority(current, scalar, LOWERING_PROFILE)?:
         Some((evaluation, _)) => "incan.engine.receipt\t" + evaluation.receipt_root

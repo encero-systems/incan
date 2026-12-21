@@ -18,6 +18,7 @@ from local_admission import admit_local
 from lock_format import lock_path, read_lock_text
 from loaf_sources import source_root_for
 from observation import ObservationClock, observe
+from rust::incan_loaf_names import native_crate_name
 from rust::std::rc import Rc
 from rust::std::cell import RefCell
 from rust::std::ops import Deref, DerefMut
@@ -542,6 +543,8 @@ pub def load_project(
             .map_err(
                 (error) => refusal(manifest.0, ["project", "scripts", script], IntakeErrorKind.Invalid, error.message()),
             )?
+    require_distinct_executables(root, intent, manifest.0)
+        .map_err((error) => error.with_source(source))?
     if declares_no_entry(root, intent):
         return Err(
             refusal(
@@ -552,6 +555,33 @@ pub def load_project(
             ),
         )
     return Ok(project)
+
+
+def require_distinct_executables(root: Path, intent: ProjectIntent, manifest: str) -> Result[None, IntakeError]:
+    """
+    Refuse a declaration named after the package's executable beside a `main` that declares another program. In a
+    project of several programs `main` keeps the package's executable name and every other declaration takes its
+    own (`project_library.program_executable_name`), so both would build `bin/<package>`.
+    """
+    executable = native_crate_name(crate_name(intent.name))
+    if executable == "main" or "main" not in intent.scripts or executable not in intent.scripts:
+        return Ok(None)
+    main = intent.scripts["main"]
+    named = intent.scripts[executable]
+    if not main.endswith(".incn") or not named.endswith(".incn"):
+        return Ok(None)
+    field = ["project", "scripts", executable]
+    main_source = root.joinpath(main).resolve().map_err(
+        (error) => refusal(manifest, ["project", "scripts", "main"], IntakeErrorKind.Invalid, error.message()),
+    )?
+    named_source = root.joinpath(named).resolve().map_err(
+        (error) => refusal(manifest, field, IntakeErrorKind.Invalid, error.message()),
+    )?
+    if main_source.0 == named_source.0:
+        return Ok(None)
+    both = f"`{executable} = \"{named}\"` and `main = \"{main}\"` both build the executable `{executable}`"
+    reason = f"{both}: `main` keeps the package's executable name; rename `{executable}`"
+    return Err(refusal(manifest, field, IntakeErrorKind.Invalid, reason))
 
 
 def declares_no_entry(root: Path, intent: ProjectIntent) -> bool:
