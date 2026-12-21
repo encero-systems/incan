@@ -305,9 +305,11 @@ fn append_native_linkage(
     Ok(())
 }
 
-/// Use a stable crate identity for a program whose every function has a record input. Only the holder of its
-/// private output uses the associated incremental session. A contender still compiles to its requested output.
-/// The session is named by the crates the program links (`linked`) as well, see [`incremental_session`].
+/// Use a stable crate identity for a program or library whose every function has a record input: the content
+/// metadata a unit otherwise carries (`incan-unit-`, or a library's whole-plan `incan-library-plan-` digest that the
+/// archive-reuse receipt keeps) would make rustc start a new incremental crate directory on every edit. Only the
+/// holder of its private output uses the associated incremental session. A contender still compiles to its requested
+/// output. The session is named by the crates the unit links (`linked`) as well, see [`incremental_session`].
 fn native_incremental(
     args: &mut Vec<String>,
     crate_name: &str,
@@ -316,7 +318,7 @@ fn native_incremental(
     report: &Path,
     linked: &[(String, PathBuf)],
 ) -> Result<Option<PrivateOutput>, DriverError> {
-    args.retain(|argument| !argument.starts_with("-Cmetadata=incan-unit-"));
+    args.retain(|argument| !argument.starts_with("-Cmetadata=incan-"));
     let parent = report
         .parent()
         .ok_or_else(|| DriverError::Invocation("native plan report has no private unit directory".into()))?;

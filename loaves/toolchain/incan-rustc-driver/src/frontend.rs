@@ -454,6 +454,16 @@ impl ParsedNativeOptions<'_> {
         if plan_module_selection.is_some() && (plan_record_products.is_none() || plan_record_report.is_none()) {
             return Err("plan module selection requires both native report and products directories".into());
         }
+        // A library is compiled with records as a whole or not at all: its graph output reads the body records, its
+        // plan pages and incremental session the products, so the two name one fact. A report alone only observes.
+        let recorded = plan_record_products.is_some();
+        if (library || unit.kind == UnitKind::Library)
+            && (graph_body_directory.is_some() != recorded || recorded && plan_record_report.is_none())
+        {
+            return Err(
+                "a library takes its graph body records, plan record products and plan record report together".into(),
+            );
+        }
         if caller_activation.is_some() && (open_native_callables || !library && unit.kind != UnitKind::Library) {
             return Err("caller activation requires an Incan library whose native identity is still open".into());
         }
@@ -565,15 +575,13 @@ fn exact_unit_externs(unit: &UnitDescription, cross: bool) -> Result<Vec<(String
 mod plan_record_option_tests {
     use super::{UnitDescription, dependencies};
 
-    /// The independent digest is a single canonical capability option on a native report and products request.
-    #[test]
-    fn plan_selection_digest_requires_one_canonical_option_and_a_report() -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempfile::tempdir()?;
-        let unit: UnitDescription = serde_json::from_value(serde_json::json!({
+    /// A program unit with no inputs beyond its options.
+    fn probe_unit(root: &std::path::Path) -> Result<UnitDescription, serde_json::Error> {
+        serde_json::from_value(serde_json::json!({
             "schema": "incan.unit/1",
-            "source": root.path().join("main.incn"),
-            "project_root": root.path(),
-            "source_root": root.path(),
+            "source": root.join("main.incn"),
+            "project_root": root,
+            "source_root": root,
             "package": "selection_probe",
             "version": "0.1.0",
             "profile": "debug",
@@ -586,7 +594,14 @@ mod plan_record_option_tests {
             "externs": [],
             "search": [],
             "rust_abi": [],
-        }))?;
+        }))
+    }
+
+    /// The independent digest is a single canonical capability option on a native report and products request.
+    #[test]
+    fn plan_selection_digest_requires_one_canonical_option_and_a_report() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let unit = probe_unit(root.path())?;
         let products = root.path().join("products");
         let report = root.path().join("report");
         let scalar = [
@@ -630,8 +645,46 @@ mod plan_record_option_tests {
         }
         Ok(())
     }
+
+    /// A library is compiled with records as a whole: neither its graph body records nor its plan record products
+    /// come without the other and the report, so its gates read one fact. A report alone observes a compile without
+    /// records, of a library as of a program. `--library` compiles the probe as a library.
+    #[test]
+    fn a_library_takes_its_record_inputs_together() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let unit = probe_unit(root.path())?;
+        let directory = |name: &str| root.path().join(name).to_string_lossy().into_owned();
+        let report = ["--plan-record-report".to_owned(), directory("report")];
+        let products = ["--plan-record-products".to_owned(), directory("products")];
+        let bodies = ["--graph-body-records".to_owned(), directory("products")];
+        std::fs::create_dir(root.path().join("products"))?;
+        let library = ["--library".to_owned()];
+        assert!(dependencies(&unit, &report).is_ok());
+        for complete in [
+            library.to_vec(),
+            [&library[..], &report].concat(),
+            [&library[..], &report, &products, &bodies].concat(),
+        ] {
+            dependencies(&unit, &complete).map_err(|refusal| format!("{complete:?}: {refusal}"))?;
+        }
+        for partial in [
+            [&library[..], &products].concat(),
+            [&library[..], &bodies].concat(),
+            [&library[..], &report, &products].concat(),
+            [&library[..], &report, &bodies].concat(),
+            [&library[..], &products, &bodies].concat(),
+        ] {
+            let refused = dependencies(&unit, &partial)
+                .err()
+                .ok_or("a library took part of its records")?;
+            assert!(refused.contains("together"), "{partial:?}: {refused}");
+        }
+        Ok(())
+    }
 }
 
+#[cfg(test)]
+mod library_record_tests;
 #[cfg(test)]
 mod provider_count_tests;
 
