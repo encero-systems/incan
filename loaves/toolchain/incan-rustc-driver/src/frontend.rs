@@ -111,6 +111,16 @@ impl RefusalReceipt {
         failure.render_human()
     }
 
+    /// Report, certify and name the one refusal a program without a selected main receives on every lowering route. A
+    /// report that cannot be written is its own failure, which certifies nothing.
+    fn missing_entrypoint(&self, source: &Path) -> Box<dyn std::error::Error> {
+        if let Err(error) = report_missing_entrypoint(source) {
+            return error;
+        }
+        self.deterministic();
+        SourceFailure::MissingEntrypoint.into()
+    }
+
     /// Append the warnings of a successful stage to this invocation's private companion. An empty companion
     /// certifies silent stages. The caller admits it only after normal compilation and input validation.
     fn checked_warnings<T, E>(&self, check: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
@@ -947,9 +957,7 @@ fn lower_compilation_plan(
             }
         }
     }
-    report_missing_entrypoint(source)?;
-    receipt.deterministic();
-    Err(SourceFailure::MissingEntrypoint.into())
+    Err(receipt.missing_entrypoint(source))
 }
 
 /// Prepare one previously recorded runtime batch while leaving the active resolver in the program unchanged.
