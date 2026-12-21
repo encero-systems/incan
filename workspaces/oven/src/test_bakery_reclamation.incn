@@ -1,0 +1,40 @@
+"""Collection reclaims the Bakery's dead frames."""
+
+from bakery_roots import collect
+from pub::incan_platform.store import begin, commit, delete, get, put
+from store_path_conversion import snapshot
+from scratch import scratch_directory
+from pub::incan_platform.error_text import store_result
+
+
+pub def test_collection_compacts_once_dead_frames_reach_half_the_live_ones() -> Result[None, str]:
+    """
+    Collection leaves retained segments whose dead frames are under half the live ones, and rewrites the live frames
+    once the dead ones reach that, removing the segments they leave.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    large = "".join(list.repeat("x", 4096)).encode("utf-8")
+    mut writing = begin(store_result(snapshot(store))?)
+    for index in range(6):
+        writing = put(writing, f"frame-{index}", large)
+    _ = store_result(commit(writing))?
+    _ = store_result(commit(delete(begin(store_result(snapshot(store))?), "frame-0")))?
+    light = collect(store, 0)?
+    held = f"held {light.segment_bytes} bytes, {light.live_segment_bytes} live"
+    assert light.compacted_frames == 0 and light.segment_bytes - light.live_segment_bytes >= 4096, held
+    mut deleting = begin(store_result(snapshot(store))?)
+    for index in range(1, 4):
+        deleting = delete(deleting, f"frame-{index}")
+    _ = store_result(commit(deleting))?
+    heavy = collect(store, 0)?
+    observed = (
+        f"held {heavy.segment_bytes} bytes, {heavy.live_segment_bytes} live, compacted {heavy.compacted_frames} "
+        + f"frames into {heavy.compacted_segment_bytes} bytes"
+    )
+    assert heavy.compacted_frames > 0 and heavy.compacted_segments > 0, observed
+    assert heavy.compacted_segment_bytes < heavy.live_segment_bytes + 4096, observed
+    current = store_result(snapshot(store))?
+    for index in range(4, 6):
+        assert store_result(get(current, f"frame-{index}"))? == Some(large), "compaction lost a live frame"
+    return Ok(None)

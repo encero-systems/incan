@@ -980,7 +980,11 @@ pub def bakery_command(request: int, installed: list[Path] = []) -> Result[i32, 
         + f"reclaimed {collected.layouts_removed} layouts and {collected.payloads_removed} payloads "
         + f"({collected.bytes_reclaimed} bytes)",
     )
-    println(f"superseded {collected.tests_superseded} test slots")
+    println(
+        f"superseded {collected.tests_superseded} test slots, segments held {collected.segment_bytes} bytes "
+        + f"({collected.live_segment_bytes} live), compacted {collected.compacted_frames} frames into "
+        + f"{collected.compacted_segments} segments ({collected.compacted_segment_bytes} bytes)",
+    )
     return Ok(0)
 
 

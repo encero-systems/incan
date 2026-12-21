@@ -25,13 +25,16 @@ from pub::incan_platform.store import (
     owned, read_frame, stage_delete,
 )
 from pub::incan_platform.store.collection import (
-    PayloadMarking, PayloadWitnesses, StoredPayload, collect_selected_records, inspect_payloads, payload_frame,
+    PayloadMarking, PayloadWitnesses, Reclaimed, StoredPayload, collect_selected_records, inspect_payloads,
+    payload_frame,
 )
+from pub::incan_platform.store.compaction import compact_bounded
 from pub::incan_platform.store.index import IndexCursor
 from pub::incan_platform.store.pending import stage_remove_binding
 from pub::incan_platform.store.segment_reads import begin_segment_reads, end_segment_reads
 from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import StoreError, failure, index_failure
+from pub::incan_platform.store.work_budget import COLLECTION_WORK_BYTES
 from store_path_conversion import claim as claim_key, snapshot, store_path
 from storage_admission import Collectable, read_reservations, release, tree_bytes
 from bakery_registration import (
@@ -43,8 +46,8 @@ pub from bakery_registration import lease_unit, register_root, leased_units
 
 pub model Collected:
     """
-    Unit, root and staging counts, obsolete layout files and their logical bytes removed, and the test slots a newer
-    library replaced.
+    Unit, root and staging counts, obsolete layout files and their logical bytes removed, the test slots a newer library
+    replaced, and the retained segments' bytes and live bytes before any compaction.
     """
 
     pub kept: int
@@ -57,6 +60,11 @@ pub model Collected:
     pub payloads_removed: int = 0
     pub payload_bytes_reclaimed: int = 0
     pub tests_superseded: int = 0
+    pub segment_bytes: int = 0
+    pub live_segment_bytes: int = 0
+    pub compacted_frames: int = 0
+    pub compacted_segments: int = 0
+    pub compacted_segment_bytes: int = 0
 
 
 pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Result[Collected, str]:
@@ -64,7 +72,8 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
     Reclaim unreachable immutable storage and abandoned unit staging without invalidating readers or producers.
 
     1. Trace live registrations, leases, installed libraries and saved selections, then expire unreachable units.
-    2. Retire editor views whose owners ended, then reclaim storage without a current record or live lease.
+    2. Retire editor views whose owners ended, then reclaim storage without a current record or live lease. When the
+       dead frames in retained segments reach half their live frames, rewrite the live frames and collect again.
     3. Clear abandoned staging and report the count retained by expiry.
 
     Current views and live snapshots retain their unit and sealed-set payloads. Preparation descriptors protect
@@ -85,22 +94,45 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
         references=Some((key, value) => payload_references(key, value)),
     )
     collected = collect_selected_records(store_path(store), marking).map_err(store_failure)?
+    mut result = Collected(
+        kept=expired.kept,
+        removed=expired.records,
+        roots_dropped=expired.roots,
+        staging_cleared=0,
+        layouts_removed=collected.files - collected.payloads,
+        bytes_reclaimed=collected.bytes,
+        payloads_removed=collected.payloads,
+        payload_bytes_reclaimed=collected.payload_bytes,
+        tests_superseded=expired.tests_superseded,
+        segment_bytes=collected.segment_bytes,
+        live_segment_bytes=collected.live_segment_bytes,
+    )
+    compact_dead_frames(store, collected, result)?
     # 3. Staging is cleared only under its producer's free claim.
     staging_cleared, staging_bytes = collect_staging(store)?
-    return Ok(
-        Collected(
-            kept=expired.kept,
-            removed=expired.records,
-            roots_dropped=expired.roots,
-            staging_cleared=staging_cleared,
-            staging_bytes=staging_bytes,
-            layouts_removed=collected.files - collected.payloads,
-            bytes_reclaimed=collected.bytes,
-            payloads_removed=collected.payloads,
-            payload_bytes_reclaimed=collected.payload_bytes,
-            tests_superseded=expired.tests_superseded,
-        ),
-    )
+    result.staging_cleared = staging_cleared
+    result.staging_bytes = staging_bytes
+    return Ok(result)
+
+
+def compact_dead_frames(store: Path, collected: Borrowed[Reclaimed], mut result: Collected) -> Result[None, str]:
+    """
+    Rewrite the live frames once the dead frames in retained segments reach half the live ones, then remove the
+    replaced segments and index packs. Compaction writes at most two bytes per byte it reclaims, and the dead bytes stay
+    under a third of the segments. Payloads were swept already, so the second collection marks layouts alone.
+    """
+    dead = collected.segment_bytes - collected.live_segment_bytes
+    if dead <= 0 or 2 * dead < collected.live_segment_bytes:
+        return Ok(None)
+    rewritten = compact_bounded(store_path(store), COLLECTION_WORK_BYTES).map_err(store_failure)?
+    again = collect_selected_records(store_path(store), PayloadMarking()).map_err(store_failure)?
+    trace(f"bakery {store.0}: compacted {rewritten.frames} frames into {rewritten.segments} segments")
+    result.compacted_frames = rewritten.frames
+    result.compacted_segments = rewritten.segments
+    result.compacted_segment_bytes = again.segment_bytes
+    result.layouts_removed += again.files
+    result.bytes_reclaimed += again.bytes
+    return Ok(None)
 
 
 pub model Expired:
