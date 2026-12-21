@@ -78,6 +78,7 @@ mod c_abi_facts;
 mod call_facts;
 mod declaration_artifacts;
 mod fact_accessors;
+mod owned_facts;
 mod registry_and_layout_facts;
 mod rust_interop_facts;
 mod semantic_artifacts;
@@ -107,6 +108,7 @@ pub use declaration_artifacts::{
     BodyIrDerivedMethod, CapabilityDeclarationInfo, CheckedSourceBinding, DeclarationArtifacts,
     MethodDecoratorReceiverRole, MethodDecoratorReceiverSlot, ProviderOperationDeclarationInfo,
 };
+pub(in crate::typechecker) use owned_facts::{OwnedFact, OwnedFacts};
 pub use registry_and_layout_facts::{
     ClassFieldDefaultInfo, ClassFieldLayoutInfo, ClassLayoutInfo, ImportedRegistryDefinitionInfo,
     NewtypeConstructionInfo, RegistryArtifacts, RegistryDefinitionInfo, RegistryDescriptionInfo,

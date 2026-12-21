@@ -96,16 +96,15 @@ impl TypeChecker {
                 .type_info
                 .protocols
                 .explicit_input_calls
-                .values()
-                .any(|call| call.owner.as_ref() == Some(identity) && call.kind == super::InputCallKind::Explicit);
+                .of(identity)
+                .any(|(_, call)| call.kind == super::InputCallKind::Explicit);
         if !owns_flow {
             self.deferred_callable = previous;
             let parent = self.current_body_identity().cloned();
-            for call in self.type_info.protocols.explicit_input_calls.values_mut() {
-                if call.owner.as_ref() == Some(identity) {
-                    call.owner.clone_from(&parent);
-                }
-            }
+            self.type_info
+                .protocols
+                .explicit_input_calls
+                .reassign(identity, parent.as_ref());
             for bodies in [
                 (|checker: &mut TypeChecker| &mut checker.native_borrow_bodies) as fn(&mut TypeChecker) -> &mut _,
                 |checker| &mut checker.lazy_result_bodies,

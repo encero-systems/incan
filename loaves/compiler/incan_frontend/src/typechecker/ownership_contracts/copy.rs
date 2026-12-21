@@ -61,9 +61,9 @@ impl TypeChecker {
             .type_info
             .protocols
             .explicit_input_calls
-            .values()
-            .filter(|call| !call.prospective_only && call.owner.as_ref() == Some(owner))
-            .flat_map(|call| {
+            .of(owner)
+            .filter(|(_, call)| !call.prospective_only)
+            .flat_map(|(_, call)| {
                 call.parameters.iter().map(|parameter| {
                     if call.kind == super::InputCallKind::Indirect {
                         self.function_input_mode(&parameter.ty)
@@ -77,9 +77,8 @@ impl TypeChecker {
             .type_info
             .protocols
             .explicit_local_modes
-            .values()
-            .filter(|mode| &mode.owner == owner)
-            .map(|mode| &mode.value_type);
+            .of(owner)
+            .map(|(_, mode)| &mode.value_type);
         let decisions: HashMap<_, _> = expressions
             .chain(parameters)
             .chain(locals)

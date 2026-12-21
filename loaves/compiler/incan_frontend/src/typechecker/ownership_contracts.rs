@@ -41,6 +41,7 @@ pub(super) use admission::{direct_function_boundary, method_input_header};
 pub(crate) use builtins::{byte_slice_view, carried_view_binding};
 pub(super) use source::{CallableSource, Unavailable};
 
+use super::type_info::OwnedFact;
 use super::{ResolvedOperatorKind, TypeCheckInfo, TypeChecker};
 use crate::ast::{AssertKind, Expr, Pattern, PatternArg, Span, Spanned, Statement, Type};
 use crate::diagnostics::CompileError;
@@ -76,7 +77,7 @@ fn assertion_observation(kind: &AssertKind) -> Option<&Spanned<Expr>> {
 pub(super) enum InputFlow {
     Checked {
         graph: flow::Graph,
-        analysis: flow::Analysis,
+        analysis: flow::SettledAnalysis,
     },
     Unavailable(source::Unavailable),
     Invalid {
@@ -108,6 +109,13 @@ impl LocalMode {
     }
 }
 
+impl OwnedFact for LocalMode {
+    /// A local belongs to the body that declares it.
+    fn owner(&self) -> Option<&incan_semantics_core::CanonicalSymbolId> {
+        Some(&self.owner)
+    }
+}
+
 impl TypeCheckInfo {
     /// Resolve a checked record field to its declaration or a native variant payload to its exact storage slot.
     fn pattern_field_projection(&self, constructor: Span, field: &Spanned<String>) -> Option<flow::Projection> {
@@ -121,9 +129,10 @@ impl TypeCheckInfo {
 
     /// An implicit place mode is anchored at its binding. An authored ownership contract keeps its annotation span.
     fn place_mode_span(&self, owner: &CanonicalSymbolId) -> Option<Span> {
-        self.protocols.explicit_local_modes.iter().find_map(|(local, mode)| {
-            (&mode.owner == owner && mode.annotation == local.declaration_span).then_some(mode.annotation)
-        })
+        self.protocols
+            .explicit_local_modes
+            .of(owner)
+            .find_map(|(local, mode)| (mode.annotation == local.declaration_span).then_some(mode.annotation))
     }
 
     /// Ordinary place aliases use the checked graph without giving the whole callable an explicit input ABI.
@@ -133,13 +142,13 @@ impl TypeCheckInfo {
             && !self
                 .protocols
                 .explicit_local_modes
-                .iter()
-                .any(|(local, mode)| &mode.owner == owner && mode.annotation != local.declaration_span)
+                .of(owner)
+                .any(|(local, mode)| mode.annotation != local.declaration_span)
             && !self
                 .protocols
                 .explicit_input_calls
-                .values()
-                .any(|call| call.owner.as_ref() == Some(owner) && call.kind == InputCallKind::Explicit)
+                .of(owner)
+                .any(|(_, call)| call.kind == InputCallKind::Explicit)
     }
 }
 
@@ -177,6 +186,13 @@ pub(super) struct InputCall {
     pub receiver: Option<crate::ast::Receiver>,
     /// Input whose stored loan survives through a generic binder shared with the selected result.
     pub generic_result_source: Option<crate::ownership_metadata::SourceSlot>,
+}
+
+impl OwnedFact for InputCall {
+    /// A call belongs to the body that makes it. One in a declaration or default has no body.
+    fn owner(&self) -> Option<&incan_semantics_core::CanonicalSymbolId> {
+        self.owner.as_ref()
+    }
 }
 
 impl InputCall {
@@ -387,12 +403,7 @@ impl TypeChecker {
         identity: CanonicalSymbolId,
     ) {
         let requires_declared_flow = self.type_info.declarations.ownership_contracts.contains_key(&identity)
-            || self
-                .type_info
-                .protocols
-                .explicit_local_modes
-                .values()
-                .any(|mode| mode.owner == identity);
+            || self.type_info.protocols.explicit_local_modes.has_owner(&identity);
         let checked_environment = body.is_some_and(|body| {
             self.type_info.protocols.explicit_input_flow.keys().any(|nested| {
                 nested.declaration_span.start >= body.start
@@ -405,9 +416,13 @@ impl TypeChecker {
         });
         let requires_explicit_flow = requires_declared_flow
             || checked_environment
-            || self.type_info.protocols.explicit_input_calls.values().any(|call| {
-                call.owner.as_ref() == Some(&identity)
-                    && ((call.kind == InputCallKind::Explicit
+            || self
+                .type_info
+                .protocols
+                .explicit_input_calls
+                .of(&identity)
+                .any(|(_, call)| {
+                    ((call.kind == InputCallKind::Explicit
                         && !self.refused_ownership_authorities.contains(&call.callee))
                         || (call.kind == InputCallKind::Indirect
                             && (self
@@ -419,7 +434,7 @@ impl TypeChecker {
                                         access == incan_semantics_core::IncanInputAccess::Owned
                                     })
                                 }))))
-            });
+                });
         let may_retain_lazy_result = self.lazy_result_bodies.remove(&identity);
         let may_replace_borrowed_iteration = self.iteration_replacement_bodies.remove(&identity);
         let may_classify_dictionary_lookup = self.dictionary_lookup_bodies.remove(&identity);
@@ -557,15 +572,12 @@ impl TypeChecker {
     /// Drop non-explicit call facts for a body without an executable proof, including native signature projections.
     fn drop_ordinary_input_calls(&mut self, identity: &CanonicalSymbolId) {
         let protocols = &mut self.type_info.protocols;
-        protocols.explicit_input_calls.retain(|_, call| {
-            if call.owner.as_ref() != Some(identity) || call.kind == InputCallKind::Explicit {
-                return true;
-            }
-            if call.kind == InputCallKind::Native {
-                protocols.native_input_contracts.remove(&call.callee);
-            }
-            false
-        });
+        let dropped = protocols
+            .explicit_input_calls
+            .remove_of(identity, |call| call.kind != InputCallKind::Explicit);
+        for call in dropped.iter().filter(|call| call.kind == InputCallKind::Native) {
+            protocols.native_input_contracts.remove(&call.callee);
+        }
     }
 
     /// Preserve the source graph's established executable admission when a selected concrete instantiation adds
@@ -574,7 +586,7 @@ impl TypeChecker {
         self.type_info
             .protocols
             .explicit_input_calls
-            .retain(|_, call| call.owner.as_ref() != Some(identity) || !call.prospective_only);
+            .remove_of(identity, |call| call.prospective_only);
     }
 
     /// Settle a built source graph into its recorded flow. A graph whose returned view was refused has no proof; an
@@ -611,7 +623,7 @@ impl TypeChecker {
                             self.type_info.record_read_only_dict_lookup(lookup);
                         }
                         let errors = if borrow_conflicts_only {
-                            let mut loans = analysis.clone();
+                            let mut loans = flow::Analysis::clone(&analysis);
                             loans
                                 .conflicts
                                 .retain(|conflict| native_borrow_conflict(&graph, conflict));
