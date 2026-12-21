@@ -53,6 +53,24 @@ fn an_owned_model_hands_its_field_over_at_its_last_read() -> Result<(), Box<dyn 
     Ok(())
 }
 
+/// An explicit owned local takes a stored field out of a model the frame owns: the field moves, and the model keeps
+/// only its other fields for its scope-exit drop.
+#[test]
+fn an_explicit_owned_local_takes_a_field_out_of_its_owner() -> Result<(), Box<dyn std::error::Error>> {
+    for take in [
+        "def take[K with Clone, V with Clone](mut entries: list[Entry[K, V]]) -> V:\n    removed = entries.pop()\n    let value: Owned[V] = removed.value\n    return value\n",
+        "def take(mut entries: list[Entry[int, str]]) -> str:\n    removed = entries.pop()\n    let value: Owned[str] = removed.value\n    return value\n",
+    ] {
+        let reads = field_reads(take)?;
+        assert_eq!(
+            reads.first(),
+            Some(&(bir::OwnershipFact::Move, true)),
+            "{take}: {reads:?}"
+        );
+    }
+    Ok(())
+}
+
 /// A field read before its owner is read again is copied, text included.
 #[test]
 fn a_field_stays_until_the_last_read() -> Result<(), Box<dyn std::error::Error>> {
