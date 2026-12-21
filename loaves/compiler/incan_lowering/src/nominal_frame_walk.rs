@@ -291,7 +291,8 @@ fn visit_leaf<'a>(
         | StatementKind::Race { .. }
         | StatementKind::Await { .. }
         | StatementKind::Drop { .. }
-        | StatementKind::Expr { .. } => visit(statement, Some(reached_statement(position, inside_unsafe, reached))),
+        | StatementKind::Expr { .. }
+        | StatementKind::Yield { .. } => visit(statement, Some(reached_statement(position, inside_unsafe, reached))),
         StatementKind::TryPropagate {
             error_routing:
                 TryErrorRouting::SameType { .. }

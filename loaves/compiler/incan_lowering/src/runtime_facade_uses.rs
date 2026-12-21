@@ -68,6 +68,14 @@ pub(crate) fn visit_checked_call_facades(
             visit_text_borrow_facade(body, value, &mut retain);
         }
     }
+    // A positioned call takes owned text, so each literal argument is first copied into its own allocation.
+    if calls.iter().any(|&path| FrameRuntimeCall::positioned_call(path).is_some())
+        && arguments
+            .iter()
+            .any(|argument| matches!(argument.as_one(), Some(Operand::Constant(Constant::Str(_)))))
+    {
+        retain(FrameRuntimeCall::ConcatText.path());
+    }
     for &path in calls {
         let position = FrameRuntimeCall::positioned_call(path).map(|_| OperationInput::Primary);
         emit(path, position);

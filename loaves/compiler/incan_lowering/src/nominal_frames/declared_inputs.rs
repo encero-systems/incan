@@ -22,6 +22,13 @@ pub(super) fn visit_statement_storage<'a>(
     visit: &mut impl FnMut(DeclaredFrameInput<'a>, usize),
 ) {
     let start = statement.span.start;
+    // A yielded text literal becomes the generator's owned element through its own allocation.
+    if let StatementKind::Yield {
+        value: incan_semantics_core::body_ir::Operand::Constant(incan_semantics_core::body_ir::Constant::Str(_)),
+    } = &statement.kind
+    {
+        visit(DeclaredFrameInput::Runtime(FrameRuntimeCall::ConcatText.path()), start);
+    }
     if let Some(frame_walk::ReachedStatement { position, branches, .. }) = site
         && let StatementKind::Race { destination, arms } = &statement.kind
         && let Ok(race) = crate::frame_races::RaceSelection::checked(destination.as_ref(), arms)

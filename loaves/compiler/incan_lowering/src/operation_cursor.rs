@@ -431,7 +431,7 @@ impl crate::frame::Builder {
         };
         cursor
             .claim_target(path, None)?
-            .ok_or_else(|| self.missing_recipe(format_args!("native call `{path}`")))?
+            .ok_or_else(|| self.missing_recipe(format_args!("native call `{path}` ({})", cursor.issued(path))))?
             .call(span)
     }
 

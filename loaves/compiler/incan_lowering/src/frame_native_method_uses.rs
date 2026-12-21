@@ -135,6 +135,10 @@ impl FrameSelection<'_> {
                     &span,
                 )
             } else if crate::reflection::has_reflected_lookup(&member.target, declaration) {
+                // Each field name is copied into owned text before the key is compared with it.
+                dependencies
+                    .externals
+                    .push(crate::frame_runtime::FrameRuntimeCall::ConcatText.declare(&span));
                 crate::frame_runtime::FrameRuntimeCall::EqualText.declare(&span)
             } else {
                 return Ok(false);

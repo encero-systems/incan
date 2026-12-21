@@ -505,6 +505,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 (VALIDATE_RANGE, 19, None),
+                (crate::frame_runtime::CONCAT_TEXT, 40, None),
                 (super::MAKE_CODED_VALIDATION_ERROR, 40, None)
             ],
         );
