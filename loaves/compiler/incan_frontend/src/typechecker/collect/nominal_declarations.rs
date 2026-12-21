@@ -122,6 +122,9 @@ impl TypeChecker {
                 traits: model.traits.iter().map(|t| t.node.name.clone()).collect(),
                 trait_adoptions,
                 derives,
+                stored_borrows: None,
+                builtin_derives: Vec::new(),
+                derive_list_complete: false,
                 fields,
                 field_order,
                 properties,
@@ -133,7 +136,7 @@ impl TypeChecker {
             scope: 0,
         });
         if self.symbols.is_active_lookup_binding(symbol_id) {
-            self.record_local_rust_derive_paths(&model.name, &model.decorators);
+            self.record_local_derives(symbol_id, &model.name, &model.decorators);
         }
     }
 
@@ -206,6 +209,9 @@ impl TypeChecker {
                 traits: class.traits.iter().map(|t| t.node.name.clone()).collect(),
                 trait_adoptions,
                 derives,
+                stored_borrows: None,
+                builtin_derives: Vec::new(),
+                derive_list_complete: false,
                 fields,
                 field_defaults: Box::new(field_defaults),
                 field_default_metadata: Box::new(field_default_metadata),
@@ -220,7 +226,7 @@ impl TypeChecker {
             scope: 0,
         });
         if self.symbols.is_active_lookup_binding(symbol_id) {
-            self.record_local_rust_derive_paths(&class.name, &class.decorators);
+            self.record_local_derives(symbol_id, &class.name, &class.decorators);
         }
     }
 
@@ -359,7 +365,8 @@ impl TypeChecker {
                 traits: nt.traits.iter().map(|trait_ref| trait_ref.node.name.clone()).collect(),
                 trait_adoptions,
                 derives,
-                rust_builtin_derives: Vec::new(),
+                stored_borrows: None,
+                builtin_derives: Vec::new(),
                 derive_list_complete: false,
                 method_aliases: HashMap::new(),
                 methods: HashMap::new(), // Empty for now
@@ -371,7 +378,7 @@ impl TypeChecker {
         if !self.symbols.is_active_lookup_binding(symbol_id) {
             return;
         }
-        self.record_local_rust_derive_paths(&nt.name, &nt.decorators);
+        self.record_local_derives(symbol_id, &nt.name, &nt.decorators);
 
         // Now collect methods - they can reference the newtype name
         let members_private = crate::symbols::members_are_type_private(false, nt.visibility);
@@ -382,19 +389,9 @@ impl TypeChecker {
         let method_aliases = collect_method_aliases(&nt.method_aliases, self, &mut methods, &mut method_overloads);
         self.collect_method_partials(&nt.name, &nt.method_partials, &mut methods, &mut method_overloads);
 
-        // Store the declaring module's derive evidence with the type used by importers.
-        let derive_facts = self.local_derive_facts.get(&nt.name);
-        let rust_builtin_derives = derive_facts
-            .into_iter()
-            .flat_map(|facts| &facts.rust_builtin_derives)
-            .map(|derive| incan_lang::lang::derives::as_str(*derive).to_owned())
-            .collect();
-        let derive_list_complete = derive_facts.is_some_and(|facts| !facts.has_unclassified_rust_derive);
         if let Some(sym) = self.symbols.get_mut(symbol_id)
             && let SymbolKind::Type(TypeInfo::Newtype(info)) = &mut sym.kind
         {
-            info.rust_builtin_derives = rust_builtin_derives;
-            info.derive_list_complete = derive_list_complete;
             info.methods = methods;
             info.method_aliases = method_aliases;
             info.method_overloads = method_overloads;
@@ -538,6 +535,9 @@ impl TypeChecker {
                 variant_aliases: variant_aliases.clone(),
                 value_enum,
                 derives,
+                stored_borrows: None,
+                builtin_derives: Vec::new(),
+                derive_list_complete: false,
                 methods: HashMap::new(),
                 method_overloads: HashMap::new(),
             })),
@@ -547,7 +547,7 @@ impl TypeChecker {
         if !self.symbols.is_active_lookup_binding(symbol_id) {
             return;
         }
-        self.record_local_rust_derive_paths(&en.name, &en.decorators);
+        self.record_local_derives(symbol_id, &en.name, &en.decorators);
 
         let members_private = crate::symbols::members_are_type_private(false, en.visibility);
         let method_overloads = self.with_signature_binders(ScopeKind::Block, &en.type_params, |checker| {

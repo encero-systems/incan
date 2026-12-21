@@ -45,7 +45,7 @@ type ImportedFunctionSignatures =
     HashMap<CanonicalSymbolId, Result<Option<incan_semantics_core::stable_identity::DeclarationSignature>, ()>>;
 
 /// Schema version for the complete dependency-interface snapshot compared by the shadow oracle.
-pub const MODULE_DEPENDENCY_INTERFACE_SNAPSHOT_VERSION: u32 = 6;
+pub const MODULE_DEPENDENCY_INTERFACE_SNAPSHOT_VERSION: u32 = 7;
 
 /// One immutable preparation per Loaf key. The entry handle keeps the map lock outside the preparation itself.
 type LoafPreparations<T> = Arc<std::sync::Mutex<HashMap<String, Arc<std::sync::OnceLock<Arc<T>>>>>>;
@@ -261,6 +261,8 @@ pub struct ModuleDependencyInterface {
     method_read_decorators: Option<Arc<HashMap<CanonicalSymbolId, Vec<MethodReadDecorator>>>>,
     /// Closed ownership defaults include any private constructor reached by a public declaration.
     constructor_defaults: Arc<HashMap<CanonicalSymbolId, Vec<Option<ownership_contracts::defaults::DefaultValue>>>>,
+    /// What the provider's private nominal declarations store, by the carrier key a public signature names them with.
+    private_borrows: Arc<std::collections::BTreeMap<String, crate::ownership_metadata::StoredBorrows>>,
     /// Source re-export links published by the provider.
     member_reexports: Arc<HashMap<String, DependencyMemberReexport>>,
     /// Public-library re-export links needed only by Body IR checking.
@@ -402,6 +404,7 @@ impl TypeChecker {
             map_table("retained_nominal_carriers", &self.retained_nominal_carriers),
             map_table("declaration_callables", &self.declaration_callables),
             map_table("constructor_defaults", &self.constructor_defaults.0),
+            shared_map_table("private_borrows", &self.private_storage.dependencies),
             map_table("input_contracts", &self.dependency_input_contracts),
             nested_table("member_reexports", &self.dependency_member_reexports),
             nested_table("body_ir_pub_reexports", &self.body_ir_dependency_pub_reexports),
@@ -644,6 +647,7 @@ impl TypeChecker {
             retained_nominal_carriers: Arc::new(facts.retained_nominal_carriers),
             declaration_callables: Arc::new(facts.declaration_callables),
             constructor_defaults: Arc::new(facts.constructor_defaults),
+            private_borrows: cached_entry(self.private_storage.dependencies.get(module_name)),
             input_contracts: Arc::new(facts.input_contracts),
             method_read_decorators: (!facts.method_read_decorators.is_empty())
                 .then(|| Arc::new(facts.method_read_decorators)),
@@ -697,6 +701,8 @@ impl TypeChecker {
             .filter(|(identity, _)| provider_input_contract(identity, &module_path))
             .map(|(identity, contract)| (identity.clone(), contract.clone()));
         self.dependency_input_contracts.extend(provided);
+        let own = Arc::clone(&self.private_storage.own);
+        self.private_storage.install(module_name, own);
         module_path
     }
 
@@ -737,6 +743,7 @@ impl TypeChecker {
         self.nominal_scope_index = Default::default();
         self.declaration_callables.clear();
         self.constructor_defaults.clear();
+        self.private_storage.clear_dependencies();
         self.dependency_input_contracts.clear();
         self.dependency_method_read_decorators.clear();
         self.dependency_member_reexports.clear();
@@ -822,6 +829,8 @@ impl TypeChecker {
                 .iter()
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
+        self.private_storage
+            .install(&name, Arc::clone(&interface.private_borrows));
         self.dependency_input_contracts.extend(
             interface
                 .input_contracts
@@ -978,6 +987,9 @@ impl TypeChecker {
             }),
             filtered_map_table("constructor_defaults", &self.constructor_defaults.0, |identity| {
                 identity_owned_by(identity, &module_path)
+            }),
+            filtered_shared_map_table("private_borrows", &self.private_storage.dependencies, |module| {
+                module == module_name
             }),
             filtered_map_table("input_contracts", &self.dependency_input_contracts, |identity| {
                 provider_input_contract(identity, &module_path)

@@ -5,6 +5,7 @@ use super::{
     NewtypeInfo, ParamKind, PropertyInfo, Receiver, ResolvedType, RustItemMetadata, Span, TraitInfo, TypeBoundInfo,
     VariantInfo,
 };
+use crate::ownership_metadata::StoredBorrows;
 
 /// Kind of scope
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,4 +301,28 @@ pub enum TypeInfo {
     TypeAlias,
     Newtype(NewtypeInfo),
     Enum(EnumInfo),
+}
+
+impl TypeInfo {
+    /// What the declaring module answered about the borrows its values hold, once it has.
+    pub fn stored_borrows(&self) -> Option<&StoredBorrows> {
+        match self {
+            Self::Class(info) => info.stored_borrows.as_ref(),
+            Self::Model(info) => info.stored_borrows.as_ref(),
+            Self::Newtype(info) => info.stored_borrows.as_ref(),
+            Self::Enum(info) => info.stored_borrows.as_ref(),
+            Self::Builtin | Self::TypeAlias => None,
+        }
+    }
+
+    /// The slot of that answer; `None` for a type that no nominal declaration declares.
+    pub(crate) fn stored_borrows_mut(&mut self) -> Option<&mut Option<StoredBorrows>> {
+        match self {
+            Self::Class(info) => Some(&mut info.stored_borrows),
+            Self::Model(info) => Some(&mut info.stored_borrows),
+            Self::Newtype(info) => Some(&mut info.stored_borrows),
+            Self::Enum(info) => Some(&mut info.stored_borrows),
+            Self::Builtin | Self::TypeAlias => None,
+        }
+    }
 }

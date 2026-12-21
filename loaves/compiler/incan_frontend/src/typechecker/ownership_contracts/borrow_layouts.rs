@@ -11,6 +11,9 @@ use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map}
 use crate::symbols::{ResolvedType, TypeInfo, split_module_qualified_nominal_name};
 use crate::typechecker::split_canonical_public_library_type_name;
 
+/// A type parameter name no source can write. It stands for a view type given as a type argument.
+pub(super) const VIEW_ARGUMENT: &str = "<view>";
+
 /// Mutation witnesses for the lookup routes read by storage classification. The source-owned nominal context and
 /// lexical scope select source spellings, and the admitted dependency inventories select qualified layouts.
 #[derive(PartialEq, Eq)]
@@ -22,6 +25,8 @@ struct BorrowLayoutInputs {
     dependency_paths: InventoryRevision,
     installed_loaves: InventoryRevision,
     compiled_layouts: InventoryRevision,
+    private_answers: InventoryRevision,
+    private_layouts: InventoryRevision,
 }
 
 impl BorrowLayoutInputs {
@@ -35,6 +40,8 @@ impl BorrowLayoutInputs {
             dependency_paths: checker.dependency_module_path_segments.revision(),
             installed_loaves: checker.cached_pub_libraries.revision(),
             compiled_layouts: checker.transitive_pub_types.revision(),
+            private_answers: checker.private_storage.dependencies.revision(),
+            private_layouts: checker.private_storage.collected.revision(),
         }
     }
 }
@@ -57,6 +64,14 @@ impl BorrowLayoutCache {
     }
 }
 
+/// What the lookup of one nominal instantiation proves about its storage.
+enum StoredMembers {
+    /// Its values hold a borrow.
+    Borrow,
+    /// Its values hold a borrow when one of these types does.
+    Types(Vec<ResolvedType>),
+}
+
 /// Return whether `name` can only spell one declaration; a type parameter or a builtin has no such spelling.
 fn names_declaration(name: &str) -> bool {
     name.starts_with(NOMINAL_CARRIER_KEY_PREFIX)
@@ -75,7 +90,7 @@ impl TypeChecker {
     /// Return whether the complete result is one user-defined nominal whose stored layout carries a borrow. Builtin
     /// carriers keep their recursive ownership modes; class, model, enum and newtype values own their aggregate
     /// storage even when one of its fields retains the declared source.
-    pub(super) fn direct_nominal_view_type(&self, ty: &ResolvedType) -> bool {
+    pub(in crate::typechecker) fn direct_nominal_view_type(&self, ty: &ResolvedType) -> bool {
         self.answer_type(TypeQuestion::NominalView, ty, || self.nominal_stores_borrow(ty))
     }
 
@@ -86,13 +101,12 @@ impl TypeChecker {
             ResolvedType::Generic(name, _) if self.explicit_ownership_mode(name).is_none() => name.as_str(),
             _ => return false,
         };
-        if !matches!(
-            self.stored_nominal_info(name),
-            Some(TypeInfo::Class(_) | TypeInfo::Model(_) | TypeInfo::Enum(_) | TypeInfo::Newtype(_))
-        ) {
-            return false;
-        }
-        self.borrow_layout_query(ty, true)
+        let declared = self.private_storage.declares(name)
+            || matches!(
+                self.stored_nominal_info(name),
+                Some(TypeInfo::Class(_) | TypeInfo::Model(_) | TypeInfo::Enum(_) | TypeInfo::Newtype(_))
+            );
+        declared && self.borrow_layout_query(ty, true)
     }
 
     /// Classify one concrete type against the current program's immutable nominal storage graph.
@@ -192,6 +206,8 @@ impl TypeChecker {
                 let children = [key.as_ref().clone(), value.as_ref().clone()];
                 self.any_type_holds_borrow(&children, visiting, completed, seen)
             }
+            ResolvedType::TypeVar(name) => (name == VIEW_ARGUMENT, true),
+            // A stored Rust type holds no borrow: INCAN-T0120 refuses a member whose Rust type has lifetime parameters.
             ResolvedType::Function(_, _)
             | ResolvedType::Never
             | ResolvedType::Int
@@ -203,7 +219,6 @@ impl TypeChecker {
             | ResolvedType::FrozenStr
             | ResolvedType::FrozenBytes
             | ResolvedType::Unit
-            | ResolvedType::TypeVar(_)
             | ResolvedType::SelfType
             | ResolvedType::Trait(_)
             | ResolvedType::RustPath(_)
@@ -264,50 +279,82 @@ impl TypeChecker {
         if !visiting.insert(concrete.clone()) {
             return (false, false);
         }
-        let stored = match self.stored_nominal_info(name) {
-            Some(TypeInfo::Model(info)) => {
-                let substitution = type_param_subst_map(&info.type_params, arguments);
-                info.field_order
-                    .iter()
-                    .filter_map(|field_name| info.fields.get(field_name))
-                    .map(|field| substitute_resolved_type(&field.ty, &substitution))
-                    .collect()
-            }
-            Some(TypeInfo::Class(info)) => {
-                let substitution = type_param_subst_map(&info.type_params, arguments);
-                info.field_order
-                    .iter()
-                    .filter_map(|field_name| info.fields.get(field_name))
-                    .map(|field| substitute_resolved_type(&field.ty, &substitution))
-                    .collect()
-            }
-            Some(TypeInfo::Enum(info)) => {
-                let substitution = type_param_subst_map(&info.type_params, arguments);
-                info.variants
-                    .iter()
-                    .filter_map(|variant| info.variant_fields.get(variant))
-                    .flatten()
-                    .map(|field| substitute_resolved_type(field, &substitution))
-                    .collect()
-            }
-            Some(TypeInfo::Newtype(info)) => {
-                let substitution = type_param_subst_map(&info.type_params, arguments);
-                vec![substitute_resolved_type(&info.underlying, &substitution)]
-            }
-            Some(_) => Vec::new(),
-            // A spelling that names a declaration without giving its layout proves nothing about what it stores.
-            None if names_declaration(name) => {
-                visiting.remove(concrete);
-                completed.insert(key, true);
-                return (true, true);
-            }
-            None => Vec::new(),
+        let result = match self.stored_members(name, arguments) {
+            StoredMembers::Borrow => (true, true),
+            StoredMembers::Types(stored) => self.any_type_holds_borrow(&stored, visiting, completed, seen),
         };
-        let result = self.any_type_holds_borrow(&stored, visiting, completed, seen);
         visiting.remove(concrete);
         if result.0 || result.1 {
             completed.insert(key, result.0);
         }
         result
+    }
+
+    /// The types that decide whether `name` with these type arguments holds a borrow. The declaring module's answer
+    /// leaves only the arguments its values store. A declaration without one is read by its stored types.
+    fn stored_members(&self, name: &str, arguments: &[ResolvedType]) -> StoredMembers {
+        // While a dependency is collected its private names bind types without fields, so its collected layouts go
+        // first.
+        let private = self.private_storage.answer(name);
+        let collected = self.private_storage.collected.get(name);
+        let info = if private.is_some() || collected.is_some() {
+            None
+        } else {
+            self.stored_nominal_info(name)
+        };
+        if let Some(answer) = private.or_else(|| info.and_then(TypeInfo::stored_borrows)) {
+            if answer.holds {
+                return StoredMembers::Borrow;
+            }
+            let stored = answer.arguments.iter();
+            return StoredMembers::Types(
+                stored
+                    .filter_map(|index| arguments.get(usize::try_from(*index).ok()?).cloned())
+                    .collect(),
+            );
+        }
+        let parent;
+        let (type_params, stored): (_, Vec<_>) = match info {
+            Some(TypeInfo::Model(info)) => (
+                &info.type_params,
+                info.field_order
+                    .iter()
+                    .filter_map(|field| info.fields.get(field))
+                    .map(|field| &field.ty)
+                    .collect(),
+            ),
+            Some(TypeInfo::Class(info)) => {
+                // An inherited field can name a type that only the parent's module resolves, so the parent answers too.
+                parent = info.extends.clone().map(ResolvedType::Named);
+                let fields = info.field_order.iter().filter_map(|field| info.fields.get(field));
+                (
+                    &info.type_params,
+                    fields.map(|field| &field.ty).chain(&parent).collect(),
+                )
+            }
+            Some(TypeInfo::Enum(info)) => (
+                &info.type_params,
+                info.variants
+                    .iter()
+                    .filter_map(|variant| info.variant_fields.get(variant))
+                    .flatten()
+                    .collect(),
+            ),
+            Some(TypeInfo::Newtype(info)) => (&info.type_params, vec![&info.underlying]),
+            Some(TypeInfo::Builtin | TypeInfo::TypeAlias) => return StoredMembers::Types(Vec::new()),
+            None => match collected {
+                Some(layout) => (&layout.type_params, layout.stored.iter().collect()),
+                // A spelling that names a declaration without giving its layout proves nothing about what it stores.
+                None if names_declaration(name) => return StoredMembers::Borrow,
+                None => return StoredMembers::Types(Vec::new()),
+            },
+        };
+        let substitution = type_param_subst_map(type_params, arguments);
+        StoredMembers::Types(
+            stored
+                .into_iter()
+                .map(|ty| substitute_resolved_type(ty, &substitution))
+                .collect(),
+        )
     }
 }

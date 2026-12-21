@@ -8,7 +8,7 @@ use super::{
 use std::sync::Arc;
 
 /// Parse one module's source.
-fn parsed(source: &str) -> Result<crate::ast::Program, Box<dyn std::error::Error>> {
+pub(super) fn parsed(source: &str) -> Result<crate::ast::Program, Box<dyn std::error::Error>> {
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     Ok(crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?)
 }
@@ -26,7 +26,7 @@ fn consumer_errors(
 }
 
 /// Check both authentic dependency routes while retaining their complete source-flow facts for ownership tests.
-pub(super) fn consumer_checkers(
+pub(in crate::typechecker) fn consumer_checkers(
     provider: &str,
     consumer: &str,
 ) -> Result<Vec<(&'static str, TypeChecker)>, Box<dyn std::error::Error>> {
@@ -818,7 +818,7 @@ fn imported_explicit_input_takes_its_value_type() -> Result<(), Box<dyn std::err
 /// iteration and comparison act as on that value (shape B2).
 #[test]
 fn imported_explicit_result_reads_as_its_value_type() -> Result<(), Box<dyn std::error::Error>> {
-    let provider = "pub model Entry:\n    pub name: str\n    pub count: int\n\n    pub def label(self) -> str:\n        return self.name\n\npub def borrowed_table[T](values: Borrowed[list[T]]) -> Borrowed[list[T]] from values:\n    return values\n";
+    let provider = "@derive(Eq)\npub model Entry:\n    pub name: str\n    pub count: int\n\n    pub def label(self) -> str:\n        return self.name\n\npub def borrowed_table[T](values: Borrowed[list[T]]) -> Borrowed[list[T]] from values:\n    return values\n";
     let consumer = "from views import Entry, borrowed_table\n\ndef main() -> int:\n    entries = [Entry(name=\"a\", count=1)]\n    table = borrowed_table(entries)\n    mut total = len(table)\n    for entry in table:\n        total += entry.count\n    if table[0].label() == \"a\" and table == entries:\n        total += table[0].count\n    return total\n";
     for (route, errors) in consumer_errors(provider, consumer)? {
         assert!(errors.is_empty(), "{route}: {errors:?}");
@@ -928,6 +928,7 @@ fn borrow_layout_cache_matches_the_active_storage_revision() -> Result<(), Box<d
             return Err("Packet has no newtype layout".into());
         };
         layout.underlying = borrowed;
+        layout.stored_borrows = None;
     }
     assert!(checker.type_holds_borrow(&name));
     let owned_layout = {
@@ -937,6 +938,7 @@ fn borrow_layout_cache_matches_the_active_storage_revision() -> Result<(), Box<d
         };
         let owned_layout = TypeInfo::Newtype(layout.clone());
         layout.underlying = ResolvedType::Int;
+        layout.stored_borrows = None;
         owned_layout
     };
     assert!(!checker.type_holds_borrow(&name));
@@ -960,6 +962,11 @@ fn borrow_layout_cache_matches_the_active_storage_revision() -> Result<(), Box<d
         .insert("other".into(), Arc::new(symbols));
     assert!(!checker.type_holds_borrow(&remote));
     Ok(())
+}
+
+/// The stable codes of a checker's errors, in the order it reported them.
+pub(super) fn error_codes(checker: &TypeChecker) -> Vec<Option<&'static str>> {
+    checker.errors.iter().map(|error| error.stable_code()).collect()
 }
 
 /// A view type that a signature brings into a module keeps its loan there, whether or not the module imports the type:
@@ -1014,24 +1021,17 @@ pub def same[T](value: T) -> T:
             &[],
         ),
     ];
-    let codes = |checker: &TypeChecker| {
-        checker
-            .errors
-            .iter()
-            .map(|error| error.stable_code())
-            .collect::<Vec<_>>()
-    };
     for (name, body, expected) in cases {
         let caller = format!("def echo[T](value: T) -> T:\n    return value\n\ndef main() -> int:\n{body}");
         let mut declaring = TypeChecker::default();
         if let Err(errors) = declaring.check_test_program(&parsed(&format!("{provider}\n{caller}"))?) {
             declaring.errors = errors;
         }
-        assert_eq!(codes(&declaring), expected, "{name}: in the declaring module");
+        assert_eq!(error_codes(&declaring), expected, "{name}: in the declaring module");
         for types in ["Pair, Reader, Selection", "Reader"] {
             let consumer = format!("from views import {types}, consume, pair, same, select, size\n\n{caller}");
             for (route, checker) in consumer_checkers(provider, &consumer)? {
-                assert_eq!(codes(&checker), expected, "{name}: {route}, importing {types}");
+                assert_eq!(error_codes(&checker), expected, "{name}: {route}, importing {types}");
             }
         }
     }

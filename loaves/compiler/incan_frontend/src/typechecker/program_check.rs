@@ -292,6 +292,7 @@ impl TypeChecker {
                 .clone_from(&self.dependency_const_witnesses);
         } else {
             self.constructor_defaults.clear();
+            self.private_storage.clear_dependencies();
             self.dependency_input_contracts.clear();
         }
         self.type_info.declarations.record_package_identity = self.record_package_identity.clone();
@@ -370,6 +371,7 @@ impl TypeChecker {
         self.finalize_supertrait_graph();
         self.merge_supertrait_requires_into_traits();
         self.settle_method_scopes(&program.declarations);
+        self.settle_stored_borrows(&program.declarations);
         self.collect_testing_fixture_names(program);
         // Every signature is collected, so the function-typed parameters and returns that hold capturing closures
         // can be decided before any call or body is checked (#1561).
