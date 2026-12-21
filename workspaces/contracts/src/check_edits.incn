@@ -1,7 +1,8 @@
 """
 A check case's replay contract: unchanged content replays the same report, a copy of the project at another path
-replays it in the copy's own paths, and a new content identity checks again before its own unchanged repeat replays,
-whether the bakery was already populated or not.
+replays it in the copy's own paths, and an edit the program can observe checks again before its own unchanged repeat
+replays, whether the bakery was already populated or not. A dependency edit that keeps the published surface checks
+nothing again.
 """
 
 from std.fs import Path
@@ -14,6 +15,7 @@ from files import io_result
 
 const REPLAYED: str = " check: replayed"
 const CHECKED: str = " check: checked"
+const DEPENDENCIES: str = "deps/"
 
 
 model Traced:
@@ -36,7 +38,8 @@ pub def compare_check_edits(
     1. Check once and compare the report with the case's expectations.
     2. Check again unchanged: the same streams and status, replayed rather than checked.
     3. Check a copy of the project at another path: replayed, and byte for byte a fresh check of the copy.
-    4. Give each edit a new identity: the same report, checked once then replayed; restore the original file.
+    4. Edit each listed file: the same report, checked once then replayed; restore the original file. A comment in a
+       dependency leaves the check alone; a new public name there is checked.
     """
     # 1. The first check is the case's ordinary comparison.
     first = traced(incan, command, project)?
@@ -50,9 +53,13 @@ pub def compare_check_edits(
     failures = failures + relocated_check(incan, command, project, fixture)?
     # 4. A fresh directory name makes edited content new even in a bakery populated by earlier contract runs.
     nonce = io_result(TemporaryDirectory.try_new())?
-    edit = f"\n# check-edits {nonce.path().0}\n"
+    comment = f"\n# check-edits {nonce.path().0}\n"
+    surface = f"\n\npub const CHECK_EDIT: str = \"{nonce.path().0}\"\n"
     for item in header.items("check-edits"):
-        failures = failures + edited_check(incan, command, project, item, first.outcome, edit)?
+        dependency = item.startswith(DEPENDENCIES)
+        failures = failures + edited_check(incan, command, project, item, first.outcome, comment, not dependency)?
+        if dependency:
+            failures = failures + edited_check(incan, command, project, item, first.outcome, surface, true)?
     return Ok(failures)
 
 
@@ -98,8 +105,12 @@ def edited_check(
     item: str,
     first: Outcome,
     edit: str,
+    observed: bool,
 ) -> Result[list[str], str]:
-    """Check and replay a new content identity, restoring the original file even when either invocation fails."""
+    """
+    Check and replay a new content identity, restoring the original file even when either invocation fails. Only an
+    edit the program can observe is checked; any other replays the stored report.
+    """
     path = project.joinpath(item)
     original = path.read_text("utf-8", "strict").map_err((error) => f"{item}: {error.message()}")?
     path.write_text(original + edit, "utf-8", "strict", None).map_err((error) => f"{item}: {error.message()}")?
@@ -109,8 +120,10 @@ def edited_check(
     result = checked?
     label = f"the check after editing {item}"
     mut failures = differences(label, first, result.outcome)
-    if noted(result.notes, REPLAYED) or not noted(result.notes, CHECKED):
+    if observed and (noted(result.notes, REPLAYED) or not noted(result.notes, CHECKED)):
         failures.append(f"{label} did not check the unit again; Oven noted: {listing(result.notes)}")
+    if not observed and not noted(result.notes, REPLAYED):
+        failures.append(f"{label} was checked although its surface is unchanged; Oven noted: {listing(result.notes)}")
     repeat = replayed?
     failures = failures + differences(f"{label}'s unchanged repeat", result.outcome, repeat.outcome)
     if not noted(repeat.notes, REPLAYED):
