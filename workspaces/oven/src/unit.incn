@@ -54,6 +54,8 @@ pub model UnitLoaf:
     pub toolchain_provided: bool = false
     # The authored source root supplied by Oven, never inferred from the consumer's artifact layout.
     pub source_root: Option[str] = None
+    # The selected package's registry authority for Oven's checked-reader receipts.
+    pub registry_id: Option[str] = None
 
     pub def is_dependency(self) -> bool:
         """Identify a project-authored dependency rather than a standard provider or compiler facade."""
@@ -400,9 +402,9 @@ def standard_loaves(
         if found.name != package:
             directory = standard_artifact_dir(found.name, profile)?
             loaves.append(UnitLoaf(key=found.name, name=found.name, dir=directory.0, standard=true))
-            if found.name == "incan_stdlib_db" and package != "incan_platform":
+            if found.name == "std/db" and package != "incan_platform":
                 # The database's checked export resolves types in the platform's public package namespace.
-                interface = directory.joinpath("incan_stdlib_db.incnlib")
+                interface = directory.joinpath(f'{artifact_stem(found.name)}.incnlib')
                 if (
                     "incan_platform" not in [dependency.name for dependency in dependencies]
                     and (frozen_observation(interface).is_some() or interface.is_file())
@@ -614,6 +616,7 @@ def project_loaves(
                 dir=directory.0,
                 standard=false,
                 source_root=Some(source_root_of(dependency)?),
+                registry_id=dependency.intent.registry_id,
             ),
         )
         direct.append(edge.dependency_root)
@@ -630,6 +633,7 @@ def project_loaves(
                 dir=directory.0,
                 standard=false,
                 source_root=Some(source_root_of(projects[root])?),
+                registry_id=projects[root].intent.registry_id,
             ),
         )
     # 4. Every standard package is available, except the one the unit is.

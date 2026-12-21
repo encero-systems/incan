@@ -832,7 +832,7 @@ def case_failures(
     header = program.header
     mut failures: list[str] = []
     if fixture.family == "project" and header.declares("cli-commands"):
-        match compare_cli(incan, project, header, locks):
+        match compare_cli(incan, project, header, locks, fixture.launch_environment(project)):
             Err(reason) => failures.append(reason)
             Ok(found) => failures = found
     elif fixture.family == "check" and header.declares("check-edits"):

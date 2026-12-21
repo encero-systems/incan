@@ -20,7 +20,7 @@ from compiler_lowering_order import LoweringOrder, LoweringOrders
 from compiler_plan_reads import PlanReads
 from compiler_prepared_records import PreparedBodyRecordSource, member_plan_inputs, prepared_product_request
 from compiler_source_projection import SourceProjection, scope_key, signature_scope_key
-from selected_provider_call_shapes import ProviderCallShapeSelection, dependency_call_shape_key
+from selected_provider_call_shapes import ProviderCallShapeSelection, dependency_provider_keys
 from unit import UnitDescription, dependency_source_roots
 
 
@@ -73,8 +73,7 @@ pub def add_fresh_lowering_witnesses(
             signatures.append(feature.key)
         for dependency in value.dependency_reads:
             signatures.extend(dependency_read_keys(projections, unit, origin, dependency, editable_packages)?)
-            if let Some(key) = dependency_call_shape_key(provider_shapes, origin, dependency)?:
-                signatures.append(key)
+            signatures.extend(dependency_provider_keys(provider_shapes, origin, dependency)?)
             signatures.extend(dependency_span_keys(projections, dependency, editable_packages)?)
             match dependency_signature_key(projections, project_sources, dependency)?:
                 Some(key) =>

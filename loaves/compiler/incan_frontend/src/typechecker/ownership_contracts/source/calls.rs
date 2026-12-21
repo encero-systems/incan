@@ -819,7 +819,7 @@ impl Builder<'_> {
             return false;
         };
         let expected_origin = SymbolOrigin::Package {
-            library: "incan_stdlib_system".to_string(),
+            library: "std/system".to_string(),
             module_path: vec!["fs".to_string(), "path".to_string()],
         };
         let canonical_member = call.callee.namespace == SymbolNamespace::Member

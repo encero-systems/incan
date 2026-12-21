@@ -1,5 +1,6 @@
 //! Check empty source marker adoptions; serde derives supply their native supertrait obligations.
 
+use incan_lang::lang::stdlib::STDLIB_DATA_LOAF;
 use incan_semantics_core::body_ir::NominalDeclaration;
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
 
@@ -52,7 +53,7 @@ fn standard_marker(identity: &CanonicalSymbolId) -> Option<MarkerTrait> {
     let SymbolOrigin::Package { library, module_path } = &identity.origin else {
         return None;
     };
-    if library != "incan_stdlib_data" || module_path.len() != 1 || module_path[0] != "toml" {
+    if library != STDLIB_DATA_LOAF || module_path.len() != 1 || module_path[0] != "toml" {
         return None;
     }
     match identity.declaration_name.as_str() {

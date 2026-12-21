@@ -5,7 +5,7 @@ use incan_semantics_core::{IncanInputAccess, SymbolOrigin};
 
 use super::{InputFlow, TypeChecker};
 
-const DATA: &str = "incan_stdlib_data";
+const DATA: &str = "std/data";
 const SELECT: &str = r#"
 enum TomlError:
     InvalidPath

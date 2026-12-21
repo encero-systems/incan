@@ -1,4 +1,5 @@
 # behavior: A standard Loaf's tests bind its public std imports to its own source declarations (#4068)
+# standard-library-source:
 # cli-commands:
 #   test tests/test_local_date.incn --profile release --fail-on-empty -j 1
 # expect-exit: 0

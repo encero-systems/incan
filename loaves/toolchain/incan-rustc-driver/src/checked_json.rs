@@ -6,6 +6,7 @@ use crate::{
     error::PlanError,
     plan::{Carrier, ModelDeclaration, Plan, PlanType},
 };
+use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 use incan_lang::lang::surface::constructors::{self, ConstructorId};
 use incan_lang::lang::traits::{self, TraitId};
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin, decode_incan_symbol_identity};
@@ -134,7 +135,7 @@ fn is_source_conversion_trait(path: &str) -> bool {
         && identity.scope_discriminant.is_none()
         && identity.declaration_name == traits::as_str(TraitId::TryFrom)
         && matches!(&identity.origin, SymbolOrigin::Package { library, module_path }
-            if library == "incan_stdlib_primitives" && module_path == &["traits", "convert"])
+            if library == STDLIB_PRIMITIVES_LOAF && module_path == &["traits", "convert"])
         && incan_semantics_core::body_ir::loaf_item_path(&identity).as_deref() == Some(path)
 }
 
