@@ -281,9 +281,10 @@ pub(crate) fn declare_format_carrier(
             None
         }
         PlanType::Model(owner, name) | PlanType::ModelRef(owner, name) | PlanType::ModelMutRef(owner, name) => {
+            // The executable reads the program's nominal table, which also carries other Loaves' checked display.
             let declaration = usize::try_from(*owner)
                 .ok()
-                .and_then(|owner| frame.module.nominal_declarations.get(owner))
+                .and_then(|owner| frame.program.nominals.get(owner))
                 .ok_or("format declaration lost its checked model")?;
             if !debug && declaration.display_method.is_some() {
                 if let Some(crate::program_context::DisplaySelection::Native(path)) =
