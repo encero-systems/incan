@@ -961,3 +961,95 @@ fn borrow_layout_cache_matches_the_active_storage_revision() -> Result<(), Box<d
     assert!(!checker.type_holds_borrow(&remote));
     Ok(())
 }
+
+/// A view type that a signature brings into a module keeps its loan there, whether or not the module imports the type:
+/// each caller sees what a caller in the declaring module sees.
+#[test]
+fn imported_signatures_keep_the_loans_of_their_view_types() -> Result<(), Box<dyn std::error::Error>> {
+    let provider = r#"pub class Reader:
+    pub values: list[int]
+
+pub class Selection:
+    pub reader: Borrowed[Reader]
+
+pub class Pair:
+    pub first: Selection
+
+pub def select(reader: Borrowed[Reader]) -> Selection from reader:
+    return Selection(reader=reader)
+
+pub def pair(reader: Borrowed[Reader]) -> Pair from reader:
+    return Pair(first=Selection(reader=reader))
+
+pub def consume(reader: Owned[Reader]) -> int:
+    return len(reader.values)
+
+pub def size(selection: Borrowed[Selection]) -> int:
+    return len(selection.reader.values)
+
+pub def same[T](value: T) -> T:
+    return value
+"#;
+    let moved_while_borrowed = [Some("INCAN-T0126"), Some("INCAN-T0126")];
+    let selected = "    reader = Reader(values=[1])\n    selection = select(reader)\n";
+    let cases: [(&str, String, &[Option<&str>]); 4] = [
+        (
+            "a generic call returns its view",
+            format!("{selected}    kept = same(selection)\n    gone = consume(reader)\n    return gone + size(kept)\n"),
+            &moved_while_borrowed,
+        ),
+        (
+            "the caller's own generic call returns its view",
+            format!("{selected}    kept = echo(selection)\n    gone = consume(reader)\n    return gone + size(kept)\n"),
+            &moved_while_borrowed,
+        ),
+        (
+            "a field of a call's result is a view",
+            "    reader = Reader(values=[1])\n    kept = pair(reader).first\n    gone = consume(reader)\n    return gone + size(kept)\n".into(),
+            &moved_while_borrowed,
+        ),
+        (
+            "the last use of a view precedes the move",
+            format!("{selected}    kept = same(selection)\n    seen = size(kept)\n    return seen + consume(reader)\n"),
+            &[],
+        ),
+    ];
+    let codes = |checker: &TypeChecker| {
+        checker
+            .errors
+            .iter()
+            .map(|error| error.stable_code())
+            .collect::<Vec<_>>()
+    };
+    for (name, body, expected) in cases {
+        let caller = format!("def echo[T](value: T) -> T:\n    return value\n\ndef main() -> int:\n{body}");
+        let mut declaring = TypeChecker::default();
+        if let Err(errors) = declaring.check_test_program(&parsed(&format!("{provider}\n{caller}"))?) {
+            declaring.errors = errors;
+        }
+        assert_eq!(codes(&declaring), expected, "{name}: in the declaring module");
+        for types in ["Pair, Reader, Selection", "Reader"] {
+            let consumer = format!("from views import {types}, consume, pair, same, select, size\n\n{caller}");
+            for (route, checker) in consumer_checkers(provider, &consumer)? {
+                assert_eq!(codes(&checker), expected, "{name}: {route}, importing {types}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A declaration whose layout the checker doesn't have can store a borrow; a type parameter's spelling is none.
+#[test]
+fn a_declaration_without_a_layout_may_hold_a_borrow() {
+    let checker = TypeChecker::default();
+    for unknown in [
+        "__incan_carrier_class_5_7669657773_9_53656c656374696f6e",
+        "pub::views::Selection",
+    ] {
+        assert!(
+            checker.type_holds_borrow(&ResolvedType::Named(unknown.into())),
+            "{unknown}"
+        );
+    }
+    assert!(!checker.type_holds_borrow(&ResolvedType::Named("T".into())));
+}

@@ -212,13 +212,7 @@ impl CheckedInputBody<'_> {
     /// non-Copy owner may transfer, and so may a field of a local the frame owns, whose other fields keep their
     /// scope-exit drop (DD-0018). Any other projected transfer is refused.
     fn validate_local_storage(&self) -> Result<(), &'static str> {
-        for (local, mode) in self
-            .facts
-            .protocols
-            .explicit_local_modes
-            .iter()
-            .filter(|(_, mode)| &mode.owner == self.canonical_owner())
-        {
+        for (local, mode) in self.facts.protocols.explicit_local_modes.of(self.canonical_owner()) {
             if mode.mode == incan_lang::lang::types::ownership::OwnershipMode::Owned {
                 let initializer = self
                     .graph

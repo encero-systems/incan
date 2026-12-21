@@ -654,16 +654,8 @@ impl TypeCheckInfo {
         // ---- Owning declaration and explicit obligations ----
         let required = self.declarations.ownership_contracts.contains_key(owner)
             || self.protocols.explicit_input_flow.contains_key(owner)
-            || self
-                .protocols
-                .explicit_local_modes
-                .values()
-                .any(|mode| &mode.owner == owner)
-            || self
-                .protocols
-                .explicit_input_calls
-                .values()
-                .any(|call| call.owner.as_ref() == Some(owner));
+            || self.protocols.explicit_local_modes.has_owner(owner)
+            || self.protocols.explicit_input_calls.has_owner(owner);
         if !required {
             return Ok(None);
         }
@@ -697,14 +689,14 @@ impl TypeCheckInfo {
         if &graph.owner != owner {
             return Err("explicit input graph belongs to another callable");
         }
-        if graph.ordinary_place_aliases != self.ordinary_place_body(owner) {
+        let ordinary_places = self.ordinary_place_body(owner);
+        if graph.ordinary_place_aliases != ordinary_places {
             return Err("input body profile differs from its checked declaration");
         }
-        let recomputed = flow::analyze(graph).map_err(|_| "input body has an invalid source graph")?;
-        if &recomputed != analysis || !analysis.conflicts.is_empty() {
-            return Err("explicit input body has conflicting or stale source flow evidence");
+        if !analysis.settles(graph) || !analysis.conflicts.is_empty() {
+            return Err("explicit input body has conflicting or foreign source flow evidence");
         }
-        if !self.ordinary_place_body(owner) {
+        if !ordinary_places {
             self.validate_input_invocations(owner, graph)?;
         }
 
@@ -898,12 +890,7 @@ impl TypeCheckInfo {
     /// Each local ownership annotation of this body names its checked value declaration, and its borrow or owned
     /// mode has the loan destination or retained initializer it requires.
     fn validate_local_modes(&self, owner: &CanonicalSymbolId, graph: &flow::Graph) -> Result<(), &'static str> {
-        for (local, mode) in self
-            .protocols
-            .explicit_local_modes
-            .iter()
-            .filter(|(_, mode)| &mode.owner == owner)
-        {
+        for (local, mode) in self.protocols.explicit_local_modes.of(owner) {
             if local.kind != SemanticSourceTargetKind::Local
                 || self.resolved_write_identity(local.declaration_span, &local.declaration_name) != Some(local)
                 || !mode.declares(self.resolved_write_type(local.declaration_span, &local.declaration_name))

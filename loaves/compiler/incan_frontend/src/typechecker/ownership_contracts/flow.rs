@@ -426,6 +426,30 @@ pub(in crate::typechecker) struct Analysis {
     pub handed_over: BTreeSet<usize>,
 }
 
+/// The analysis that [`analyze`] settled for one body. Only it creates one, and nothing changes it later, so its
+/// readers check whose body it settled instead of analyzing the graph again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::typechecker) struct SettledAnalysis {
+    owner: CanonicalSymbolId,
+    analysis: Analysis,
+}
+
+impl SettledAnalysis {
+    /// Whether this is the analysis of the body that `graph` belongs to.
+    pub(super) fn settles(&self, graph: &Graph) -> bool {
+        self.owner == graph.owner
+    }
+}
+
+impl std::ops::Deref for SettledAnalysis {
+    type Target = Analysis;
+
+    /// Read the settled facts.
+    fn deref(&self) -> &Self::Target {
+        &self.analysis
+    }
+}
+
 /// Refuse a malformed checker graph instead of treating missing identities or edges as safe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::typechecker) struct InvalidGraph(pub &'static str);
@@ -462,7 +486,15 @@ impl Graph {
 
 /// Analyze resolved edges with backward loan liveness and forward may-move facts. These monotone finite sets
 /// converge over loop back-edges without a timeout or a textual last-use approximation.
-pub(in crate::typechecker) fn analyze(graph: &Graph) -> Result<Analysis, InvalidGraph> {
+pub(in crate::typechecker) fn analyze(graph: &Graph) -> Result<SettledAnalysis, InvalidGraph> {
+    Ok(SettledAnalysis {
+        owner: graph.owner.clone(),
+        analysis: analyze_profile(graph)?,
+    })
+}
+
+/// Analyze every place of an explicit input body, or the local aliases of an ordinary one.
+fn analyze_profile(graph: &Graph) -> Result<Analysis, InvalidGraph> {
     if graph.ordinary_place_aliases {
         validate_local_destinations(graph)?;
         if graph

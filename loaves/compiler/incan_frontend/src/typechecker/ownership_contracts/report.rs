@@ -124,16 +124,12 @@ pub(super) fn conflicts(graph: &Graph, analysis: &Analysis, facts: &TypeCheckInf
 /// the precise iteration refusal and the general graph conflict, so consolidation preserves both projections.
 fn explicit_flow_required(graph: &Graph, facts: &TypeCheckInfo) -> bool {
     facts.declarations.ownership_contracts.contains_key(&graph.owner)
-        || facts
-            .protocols
-            .explicit_local_modes
-            .values()
-            .any(|mode| mode.owner == graph.owner)
+        || facts.protocols.explicit_local_modes.has_owner(&graph.owner)
         || facts
             .protocols
             .explicit_input_calls
-            .values()
-            .any(|call| call.owner.as_ref() == Some(&graph.owner) && call.kind == super::InputCallKind::Explicit)
+            .of(&graph.owner)
+            .any(|(_, call)| call.kind == super::InputCallKind::Explicit)
 }
 
 /// One emitted diagnostic and the lazy-reader identity used to collapse graph-level duplicates and cascades.

@@ -2,11 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 
+use incan_semantics_core::body_ir::NOMINAL_CARRIER_KEY_PREFIX;
+
 use super::TypeChecker;
 use super::type_answers::TypeQuestion;
 use crate::nominal_inventory::InventoryRevision;
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
-use crate::symbols::{ResolvedType, TypeInfo};
+use crate::symbols::{ResolvedType, TypeInfo, split_module_qualified_nominal_name};
+use crate::typechecker::split_canonical_public_library_type_name;
 
 /// Mutation witnesses for the lookup routes read by storage classification. The source-owned nominal context and
 /// lexical scope select source spellings, and the admitted dependency inventories select qualified layouts.
@@ -54,6 +57,13 @@ impl BorrowLayoutCache {
     }
 }
 
+/// Return whether `name` can only spell one declaration; a type parameter or a builtin has no such spelling.
+fn names_declaration(name: &str) -> bool {
+    name.starts_with(NOMINAL_CARRIER_KEY_PREFIX)
+        || split_canonical_public_library_type_name(name).is_some()
+        || split_module_qualified_nominal_name(name).is_some()
+}
+
 impl TypeChecker {
     /// Return whether a value of `ty` stores an explicit or transitive borrow. Nominal declarations are the single
     /// source of their storage shape: generic arguments are substituted into fields, variant payloads or a newtype's
@@ -77,7 +87,7 @@ impl TypeChecker {
             _ => return false,
         };
         if !matches!(
-            self.lookup_type_info(name),
+            self.stored_nominal_info(name),
             Some(TypeInfo::Class(_) | TypeInfo::Model(_) | TypeInfo::Enum(_) | TypeInfo::Newtype(_))
         ) {
             return false;
@@ -225,6 +235,13 @@ impl TypeChecker {
         (false, complete)
     }
 
+    /// The declaration that `name` selects, whether or not this module imports it: a signature of another module names
+    /// its types by carrier key, by exporting Loaf or by declaring module.
+    fn stored_nominal_info(&self, name: &str) -> Option<&TypeInfo> {
+        self.lookup_semantic_type_info(name)
+            .or_else(|| self.module_qualified_nominal_type_info(name))
+    }
+
     /// Traverse the stored members of one concrete nominal instantiation with its declaration parameters substituted.
     fn nominal_type_holds_borrow(
         &self,
@@ -247,7 +264,7 @@ impl TypeChecker {
         if !visiting.insert(concrete.clone()) {
             return (false, false);
         }
-        let stored = match self.lookup_type_info(name) {
+        let stored = match self.stored_nominal_info(name) {
             Some(TypeInfo::Model(info)) => {
                 let substitution = type_param_subst_map(&info.type_params, arguments);
                 info.field_order
@@ -277,7 +294,14 @@ impl TypeChecker {
                 let substitution = type_param_subst_map(&info.type_params, arguments);
                 vec![substitute_resolved_type(&info.underlying, &substitution)]
             }
-            _ => Vec::new(),
+            Some(_) => Vec::new(),
+            // A spelling that names a declaration without giving its layout proves nothing about what it stores.
+            None if names_declaration(name) => {
+                visiting.remove(concrete);
+                completed.insert(key, true);
+                return (true, true);
+            }
+            None => Vec::new(),
         };
         let result = self.any_type_holds_borrow(&stored, visiting, completed, seen);
         visiting.remove(concrete);

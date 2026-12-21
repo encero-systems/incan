@@ -372,7 +372,12 @@ const BODY_PROJECTION_CHECKED_CASES: &[SourceRow<TypeChecker>] = &[
                         };
                         match corruption {
                             5 => graph.local_loans.clear(),
-                            6 => analysis.live_before.clear(),
+                            // An analysis cannot be changed, so substitute the one settled for another body.
+                            6 => {
+                                let mut other = graph.clone();
+                                other.owner.declaration_name = "foreign".into();
+                                *analysis = flow::analyze(&other).map_err(|error| format!("{error:?}"))?;
+                            }
                             _ => graph.owner.declaration_name = "foreign".into(),
                         }
                     }
@@ -443,9 +448,14 @@ const BODY_PROJECTION_CHECKED_CASES: &[SourceRow<TypeChecker>] = &[
                     8 => graph.loans[dependency.loan.0].parent = None,
                     _ => graph.loans[dependency.loan.0].kind = flow::LoanKind::Exclusive,
                 }
-                // Recompute when structurally possible; retained analysis alone must not be the refusal mechanism.
-                if let Ok(recomputed) = flow::analyze(graph) {
-                    *analysis = recomputed;
+                // Settle the altered graph as the checker does: one that cannot be analyzed is retained as invalid.
+                match flow::analyze(graph) {
+                    Ok(recomputed) => *analysis = recomputed,
+                    Err(fault) => {
+                        let graph = graph.clone();
+                        let invalid = InputFlow::Invalid { graph, fault };
+                        facts.protocols.explicit_input_flow.insert(owner.clone(), invalid);
+                    }
                 }
                 assert!(
                     facts.direct_input_admission(&owner, function).is_err(),

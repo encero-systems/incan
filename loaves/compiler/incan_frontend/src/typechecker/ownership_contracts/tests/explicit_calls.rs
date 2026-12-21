@@ -866,13 +866,9 @@ const EXPLICIT_CALLS_CHECKED_CASES: &[SourceRow<TypeChecker>] = &[
             let mut explicit = checked(
                 "def read(value: Borrowed[int], proof: Owned[int] = 0) -> int:\n    return value\ndef use(value: int) -> int:\n    return read(value)\n",
             )?;
-            let call = explicit
-                .type_info
-                .protocols
-                .explicit_input_calls
-                .values_mut()
-                .next()
-                .ok_or("missing explicit call")?;
+            let calls = &mut explicit.type_info.protocols.explicit_input_calls;
+            let site = *calls.keys().next().ok_or("missing explicit call")?;
+            let call = calls.get_mut(&site).ok_or("missing explicit call")?;
             call.kind = InputCallKind::Ordinary;
             let owner = call.owner.clone().ok_or("missing caller")?;
             assert!(explicit.type_info.checked_input_body(&owner).is_err());
