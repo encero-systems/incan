@@ -97,8 +97,8 @@ fn owner_collection_arguments_keep_value_parameters_owned() -> Result<(), String
     Ok(())
 }
 
-/// An instance lends an inferred loan of a type parameter where it closes at text, a collection, a tuple or a model, an
-/// instantiated generic model included, and keeps the value at a Copy scalar, a Rust type or a parameter still open,
+/// An instance lends an inferred loan of a type parameter where it closes at text, a collection, a tuple, a Rust type
+/// or a model, an instantiated generic model included, and keeps the value at a Copy scalar or a parameter still open,
 /// whether a generic callable or its owner closes it (RFC 164). A local without the fact, a written loan and a loan
 /// already settled keep their type.
 #[test]
@@ -141,8 +141,8 @@ fn inferred_loans_of_a_type_parameter_settle_at_their_argument() -> Result<(), S
         (generic("Set".into(), vec![int.clone()]), true),
         (IncanType::Tuple(vec![int.clone(), int.clone()]), true),
         (generic_model(), true),
-        (generic("std::sync::Arc".into(), vec![int]), false),
-        (IncanType::Named("std::time::Duration".into()), false),
+        (generic("std::sync::Arc".into(), vec![int]), true),
+        (IncanType::Named("std::time::Duration".into()), true),
         (IncanType::TypeVar("W".into()), false),
     ] {
         let item = if lent {

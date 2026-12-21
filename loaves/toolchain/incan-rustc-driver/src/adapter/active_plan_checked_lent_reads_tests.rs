@@ -544,6 +544,58 @@ def main() -> int:
     return 0
 "#;
 
+/// Generic frames that only format or compare a payload or an item, called with a text and with a model.
+const READ_PAYLOADS: &str = r#"
+@derive(Clone, Eq)
+model Held:
+    pub name: str
+
+    def __str__(self) -> str:
+        return self.name
+
+def failed[T, E with Display](result: Result[T, E]) -> int:
+    match result:
+        Ok(_) => return 0
+        Err(error) => return len(f"{error}")
+
+def filled[T with Display](slot: Option[T]) -> int:
+    match slot:
+        Some(value) => return len(f"{value}") + len(f"{value}")
+        None => return 0
+
+def paired[E with Display](result: Result[int, tuple[E, int]]) -> int:
+    match result:
+        Ok(value) => return value
+        Err((error, code)) => return len(f"{error}") + code
+
+def listed[E with Display](errors: list[E]) -> int:
+    mut found = 0
+    for error in errors:
+        found += len(f"{error}")
+    return found
+
+def equal[T with Eq](slot: Option[T], other: T) -> bool:
+    match slot:
+        Some(value) => return value == other
+        None => return false
+
+def main() -> int:
+    held = Held(name="abc")
+    texts: Result[int, str] = Err("ab")
+    models: Result[int, Held] = Err(held.clone())
+    assert failed(texts) + failed(texts) == 4
+    assert failed(models) + failed(models) == 6
+    assert filled(Some("ab")) == 4
+    assert filled(Some(held.clone())) == 6
+    assert paired(Err(("ab", 7))) == 9
+    assert paired(Err((held.clone(), 7))) == 10
+    assert listed(["ab", "c"]) == 3
+    assert listed([held.clone(), held.clone()]) == 6
+    assert equal(Some("ab"), "ab")
+    assert equal(Some(held.clone()), held)
+    return 0
+"#;
+
 /// A text item, payload, input or field handed to a reader by a frame without type parameters.
 const TEXT_READERS: &str = r#"
 model Held:
@@ -775,6 +827,23 @@ fn a_payload_handed_to_a_callback_is_no_copy() -> Result<(), Box<dyn std::error:
             ("filled", 2, 0),
             ("through_methods", 2, 0),
             ("handed_on", 1, 0),
+        ],
+    )
+}
+
+/// A generic frame that only reads a payload or an item copies neither. An interpolation asks for two texts, the
+/// value's own and the whole, and a comparison for none.
+#[test]
+fn a_payload_that_a_generic_frame_reads_is_no_copy() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(READ_PAYLOADS, "read-payloads")?;
+    assert_owned_answers(
+        READ_PAYLOADS,
+        &[
+            ("failed", 2, 2),
+            ("filled", 2, 4),
+            ("paired", 2, 2),
+            ("listed", 2, 2),
+            ("equal", 2, 0),
         ],
     )
 }
