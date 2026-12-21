@@ -157,6 +157,19 @@ impl BodyLocal {
         self.shared_input_tables().move_into(enclosing.shared_input_tables());
     }
 
+    /// Keep each generated member this body reads in its own record. The shared table it was checked against went
+    /// back to the enclosing writer, and a restored body must still prove that the member is its nominal's own.
+    fn retain_generated_member_reads(&mut self, enclosing: &Self) {
+        let generated = &enclosing.calls.compiler_generated_member_identities;
+        for member in self.references.resolved_identities.values() {
+            if let Some(owner) = generated.get(member) {
+                self.calls
+                    .compiler_generated_member_identities
+                    .insert(member.clone(), owner.clone());
+            }
+        }
+    }
+
     /// Borrow the active body's artifact owners for the shared input transfer.
     fn shared_input_tables(&mut self) -> SharedInputTables<'_> {
         SharedInputTables {
@@ -269,6 +282,7 @@ impl BodyLocal {
         let open = checker.errors.split_off(start);
         let mut local = Self::take(checker);
         local.restore_shared_inputs(&mut enclosing);
+        local.retain_generated_member_reads(&enclosing);
         enclosing.install(checker);
         local.owner = owner;
         local.kind = kind;
