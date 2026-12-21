@@ -1,0 +1,75 @@
+# behavior: a callable value takes a list, a set or a dictionary of its caller through functions, generic methods and recursive calls, and the caller keeps it (RFC 164)
+# expect-stdout:
+#   2
+#   5
+#   2
+#   1
+#   2
+#   ["a", "b", "c"]
+#   3
+#   5
+#   6
+#   6
+
+class Stack[T]:
+    pub items: list[T]
+
+    pub def own(self, measure: Callable[(list[T]) -> int]) -> int:
+        return measure(self.items)
+
+    pub def each(self, items: list[T], measure: Callable[(list[T]) -> int]) -> int:
+        return measure(items) + measure(self.items)
+
+
+def seen[T](value: T) -> int:
+    return 1
+
+
+def handed(items: list[str]) -> int:
+    return seen(items) + seen(items)
+
+
+def tabled(table: dict[str, int], measure: Callable[(dict[str, int]) -> int]) -> int:
+    return measure(table)
+
+
+def noted(names: set[str], measure: Callable[(set[str]) -> int]) -> int:
+    return measure(names)
+
+
+def kept(items: list[str], keep: Callable[(list[str]) -> list[str]]) -> list[str]:
+    return keep(items)
+
+
+def ranged(measure: Callable[(list[int]) -> int]) -> int:
+    return measure([1, 2]) + measure(range(3))
+
+
+def recursive(items: list[str], depth: int, measure: Callable[(list[str]) -> int]) -> int:
+    if depth == 0:
+        return measure(items)
+    return recursive(items, depth - 1, measure)
+
+
+def outer(items: list[str], measure: Callable[(list[str]) -> int]) -> int:
+    return recursive(items, 2, measure) + len(items)
+
+
+def item(value: list[str]) -> int:
+    return len(value)
+
+
+def main() -> None:
+    items = ["a", "b", "c"]
+    stack = Stack(items=["x", "y"])
+    println(stack.own((values) => len(values)))
+    println(stack.each(items, (values) => len(values)))
+    println(handed(items))
+    println(tabled({"a": 1}, (values) => len(values)))
+    println(noted({"a", "b"}, (values) => len(values)))
+    held = kept(items, (values) => values.clone())
+    println(held)
+    println(len(items))
+    println(ranged((values) => len(values)))
+    println(outer(items, (values) => len(values)))
+    println(outer(items, item))

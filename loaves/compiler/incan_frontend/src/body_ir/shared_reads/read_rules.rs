@@ -140,6 +140,7 @@ fn argument_proof(
         || ((read_only_callee(callee) || observed_argument(callee, index) || standard_comparison(callee))
             && !through_payload(value))
         || builtin_collection_read(callee, value, context)
+        || lent_to_function_value(callee, value, context)
     {
         return true.into();
     }
@@ -177,6 +178,13 @@ fn builtin_collection_read(callee: &bir::Callee, value: &bir::Operand, context: 
                 ))
             )
         })
+}
+
+/// A call of a function value whose settled input takes a reference (`callable_slots`) reads the argument it lends.
+fn lent_to_function_value(callee: &bir::Callee, value: &bir::Operand, context: &ReadContext<'_>) -> bool {
+    matches!(callee, bir::Callee::Function(bir::CallableTarget::Local(_)))
+        && borrowed(value, context)
+        && !through_payload(value)
 }
 
 /// Admit observations and independent copies of selected parts. Aggregate and capture operations that take the

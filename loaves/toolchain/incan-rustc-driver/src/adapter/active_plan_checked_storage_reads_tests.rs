@@ -260,6 +260,102 @@ fn a_dictionary_lookup_lends_the_value_it_finds() -> Result<(), Box<dyn std::err
     )
 }
 
+/// Frames that hand a list on whole: to a callable value, to a parameter of a type variable, or to a search for it.
+const HANDED_LISTS: &str = r#"
+model Runner:
+    pub measure: Callable[(list[str]) -> int]
+
+    pub def run(self, items: list[str]) -> int:
+        return self.measure(items) + self.measure(items)
+
+class Stack[T]:
+    pub items: list[T]
+
+    pub def each(self, items: list[T], measure: Callable[(list[T]) -> int]) -> int:
+        return measure(items) + measure(self.items)
+
+def called(items: list[str], measure: Callable[(list[str]) -> int]) -> int:
+    return measure(items) + measure(items)
+
+def twice(items: list[str], measure: Callable[(list[str]) -> int]) -> int:
+    again = items
+    return called(again, measure) + called(items, measure) + len(items)
+
+def walked(rows: list[list[str]], measure: Callable[(list[str]) -> int]) -> int:
+    mut total = 0
+    for row in rows:
+        total += measure(row)
+    return total
+
+def picked(items: list[str], handlers: list[Callable[(list[str]) -> int]]) -> int:
+    mut total = 0
+    for handler in handlers:
+        total += handler(items)
+    return total
+
+def captured(items: list[str], measure: Callable[(list[str]) -> int]) -> int:
+    run = () => measure(items) + len(items)
+    return run() + run()
+
+def generic[T](items: list[T], measure: Callable[(list[T]) -> int]) -> int:
+    return measure(items)
+
+def seen[T](value: T) -> int:
+    return 1
+
+def shown(items: list[str]) -> int:
+    return seen(items) + seen(items)
+
+def found(rows: list[list[str]], row: list[str]) -> bool:
+    return row in rows and rows.index(row) + 1 == rows.count(row)
+
+def keyed(table: dict[str, int], measure: Callable[(dict[str, int]) -> int]) -> int:
+    return measure(table)
+
+def part(items: list[str], measure: Callable[(list[str]) -> int]) -> int:
+    return called(items[1:], measure)
+
+def callers(items: list[str]) -> int:
+    count: Callable[(list[str]) -> int] = (values) => len(values)
+    return called(items, count) + twice(items, count) + generic(items, count) + captured(items, count)
+
+def main() -> int:
+    items = ["a", "b", "c"]
+    assert callers(items) == 6 + 15 + 3 + 12
+    assert part(items, (values) => len(values)) == 4
+    assert walked([["a"], ["b", "c"]], (values) => len(values)) == 3
+    assert picked(items, [(values) => len(values)]) == 3
+    assert shown(items) == 2
+    assert found([["a"], ["b"]], ["a"])
+    assert keyed({"a": 1}, (values) => len(values)) == 1
+    assert Runner(measure=(values) => len(values)).run(items) == 6
+    assert Stack(items=["x"]).each(items, (values) => len(values)) == 4
+    return 0
+"#;
+
+/// A list that a frame hands on whole is its caller's list, so neither the frame nor its callers copy it. The control
+/// hands on a part of a list, which is a list of its own.
+#[test]
+fn a_list_that_is_handed_on_is_not_copied() -> Result<(), Box<dyn std::error::Error>> {
+    verify_checked_program(HANDED_LISTS, "lent-handed-lists")?;
+    assert_owned_answers(
+        HANDED_LISTS,
+        &[
+            ("called", 1, 0),
+            ("twice", 1, 0),
+            ("walked", 1, 0),
+            ("picked", 1, 0),
+            ("captured", 1, 0),
+            ("generic", 1, 0),
+            ("shown", 1, 0),
+            ("found", 1, 0),
+            ("keyed", 1, 0),
+            ("callers", 1, 0),
+            ("part", 1, 1),
+        ],
+    )
+}
+
 /// Check, compile and run `source`, then plan it eagerly.
 fn checked_plan(source: &str, name: &str) -> Result<Plan, Box<dyn std::error::Error>> {
     verify_checked_program(source, name)?;

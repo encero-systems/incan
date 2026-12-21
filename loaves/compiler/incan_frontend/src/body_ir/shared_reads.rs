@@ -35,6 +35,7 @@ mod read_rules;
 mod settlement;
 mod stored_walker;
 mod string_parameter_reads;
+mod whole_lists;
 
 use closure_reads::FrameClosures;
 use derived_reads::{
@@ -229,6 +230,8 @@ struct SignatureParameter {
     /// An ordinary ABI may already lend a collection even without an inferred-shared tag.
     transfers: bool,
     callback_does_not_escape: bool,
+    /// Whether the callable takes a list here as a reference to the list, never as a slice of it.
+    whole_list: bool,
     /// Whether the callable's result may hold a loan of this input: a declared returned view or result dependency
     /// names it, the callable is deferred, or no checked frame says otherwise.
     result_holds_loan: bool,
@@ -345,6 +348,12 @@ pub(super) fn retain_modules_with_namespaces(
         &closures,
         &candidates,
     );
+    whole_lists::keep_whole_lists(modules, &signatures, &candidates, &|index, body| {
+        restored.get(index) != Some(&true)
+            && !super::body_is_selected(body, selected)
+            && !body.is_async
+            && fixed.get(index).is_some_and(|fixed| fixed.owns_inputs(body))
+    });
     for (index, module) in modules.iter_mut().enumerate() {
         if restored.get(index) == Some(&true) {
             continue;
@@ -744,6 +753,7 @@ fn loaf_signature(callable: &bir::LoafCallable) -> Signature {
                     transfers: crate::typechecker::settled_call_access(frame, index)
                         == Some(incan_semantics_core::IncanInputAccess::Owned),
                     callback_does_not_escape: only_called_parameter(frame, parameter),
+                    whole_list: parameter.native_vector,
                     result_holds_loan: result_holds_loan(frame, index),
                 })
                 .collect()
@@ -758,6 +768,7 @@ fn loaf_signature(callable: &bir::LoafCallable) -> Signature {
                     candidate: None,
                     transfers: !matches!(ty, IncanType::Ref(_) | IncanType::RefMut(_)),
                     callback_does_not_escape: false,
+                    whole_list: false,
                     result_holds_loan: true,
                 })
                 .collect()
@@ -798,6 +809,7 @@ fn body_signature(body: &bir::Body, owner: Option<(usize, usize)>) -> Option<Sig
                 transfers: crate::typechecker::settled_call_access(body, parameter_index)
                     == Some(incan_semantics_core::IncanInputAccess::Owned),
                 callback_does_not_escape: only_called_parameter(body, parameter),
+                whole_list: parameter.native_vector,
                 result_holds_loan: result_holds_loan(body, parameter_index),
             })
             .collect(),
