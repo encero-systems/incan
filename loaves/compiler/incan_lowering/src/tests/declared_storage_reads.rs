@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use incan_mir_plan_native::{CalleeKind, Function, TerminatorKind};
+use incan_mir_plan_native::{CalleeKind, Function, ListLeaf, PlanType, TerminatorKind, TupleElement, source_span};
 use incan_semantics_core::body_ir::{
     AggregateKind, ArgumentBinding, ArgumentElement, Block, Body, BodyIrModule, BoundArgument, CallableParam,
     CallableParamDefault, CallableTarget, Callee, DictEntry, GlobalPlace, GlobalWritePolicy, IterProtocol, LocalDecl,
@@ -20,9 +20,11 @@ use super::enum_layouts::source_enum;
 use super::model_types::nominal;
 use crate::decorator_caches::DecoratorFrame;
 use crate::function_frames::FrameSelection;
+use crate::list_iteration::is_shared_item;
 use crate::namespace_executable::NamespaceBodyDemand;
 use crate::native_type_identity::constructor_index;
 use crate::program_context::synthetic_program_context;
+use crate::slice_inputs::slice_element_declaration;
 
 fn integer() -> IncanType {
     IncanType::Primitive(IncanPrimitiveType::Int)
@@ -205,6 +207,28 @@ fn a_changing_loop_declares_the_borrow_of_each_item() -> Result<(), String> {
             "{kind}"
         );
         assert_eq!(calls_of(&function, "incan_native_runtime::get_list"), 0, "{kind}");
+    }
+    Ok(())
+}
+
+/// A loop item is lent in the form the list accessor returns, in a closed frame and in a generic callable's open
+/// template alike, and an item of the element's own type is a copy.
+#[test]
+fn a_lent_loop_item_has_the_form_its_list_accessor_returns() -> Result<(), String> {
+    let parameter = PlanType::Parameter(0, "T".into());
+    let elements = [
+        PlanType::Applied("crate::MapEntry".into(), vec![parameter.clone(), PlanType::Int]),
+        parameter,
+        PlanType::Model(0, "Entry".into()),
+        PlanType::Enum(0, "Shape".into()),
+        PlanType::String,
+        PlanType::List(ListLeaf::Int, 1),
+        PlanType::Tuple(vec![TupleElement::Int, TupleElement::Int]),
+    ];
+    for element in elements {
+        let lent = slice_element_declaration(&element, &source_span("app.incn", 1, 1))?.return_type;
+        assert!(is_shared_item(&lent, &element), "{element:?} lent as {lent:?}");
+        assert!(!is_shared_item(&element, &element), "{element:?} copied");
     }
     Ok(())
 }
