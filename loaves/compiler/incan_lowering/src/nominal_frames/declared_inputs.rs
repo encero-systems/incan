@@ -304,6 +304,9 @@ pub(super) fn visit_call_inputs<'a>(
     for (kind, local) in TypedRuntimeCall::checked_bridge(callee, args) {
         visit(DeclaredFrameInput::TypedRuntime(kind.path(), local), start);
     }
+    for path in crate::bytes_plan::span_literal_runtime(callee, args) {
+        visit(DeclaredFrameInput::Runtime(path), start);
+    }
     if let Some((json, value)) = JsonOperand::checked(callee, args) {
         crate::runtime_calls::visit_text_borrow_facade(body, value, &mut |path| {
             visit(DeclaredFrameInput::Runtime(path), start);
