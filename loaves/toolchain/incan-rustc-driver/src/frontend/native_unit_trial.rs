@@ -124,11 +124,13 @@ impl CheckedUnit<'_> {
         mut publication_surface: Option<LoafSurfaceFragments>,
     ) -> Result<PreparedCheckedNative, Box<dyn std::error::Error>> {
         // rustc reuses this unit's MIR from its previous build under the same reports, so the frames' headers join it.
+        // A library compiled without records only reports what it did, and keeps nothing for a next build.
+        let keeps_state = self.kind != UnitKind::Library || self.dependencies.plan_record_products.is_some();
         let incremental = self
             .dependencies
             .plan_record_report
             .as_deref()
-            .filter(|_| self.overflow_checks)
+            .filter(|_| self.overflow_checks && keeps_state)
             .map(|report| crate::adapter::native_state_directory(report, &arguments[1], &self.identity.toolchain))
             .transpose()?
             .flatten();
