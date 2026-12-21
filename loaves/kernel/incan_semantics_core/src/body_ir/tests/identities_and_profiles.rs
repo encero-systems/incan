@@ -410,7 +410,7 @@ fn explicit_calls_require_persisted_caller_authority() -> Result<(), Box<dyn std
 /// Bodies built from the same module-wide bindings end up sharing one identity map, while a body whose map differs
 /// keeps its own, and every map keeps its contents.
 #[test]
-fn equal_identity_maps_share_one_map() {
+fn equal_identity_maps_share_one_map() -> Result<(), Box<dyn std::error::Error>> {
     let point = crate::CanonicalSymbolId::module_declaration(
         vec!["m".to_string()],
         "Point",
@@ -434,4 +434,135 @@ fn equal_identity_maps_share_one_map() {
     ));
     assert_eq!(bodies[1].named_type_identities.to_owned_bindings(), module_wide);
     assert!(bodies[2].named_type_identities.is_empty());
+    assert_nominal_overlays_preserve_flat_readers()?;
+    assert_pooled_dependency_bindings()?;
+    Ok(())
+}
+
+/// Distinct dependency sets and module overlays share equal complete rows, while a changed owner stays distinct.
+fn assert_pooled_dependency_bindings() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::body_ir::{IdentityScope, NominalBindingPool};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    let identity = |name| {
+        crate::CanonicalSymbolId::module_declaration(
+            vec!["provider".into()],
+            name,
+            SemanticSourceTargetKind::Model,
+            HirSourceSpan::new(0, 4),
+        )
+    };
+    let left = BTreeMap::from([("item".to_owned(), identity("Item")), ("left".into(), identity("Left"))]);
+    let right = BTreeMap::from([
+        ("item".to_owned(), identity("Item")),
+        ("right".into(), identity("Right")),
+    ]);
+    let pool = NominalBindingPool::default();
+    let first = Arc::new(pool.collect(left.iter().map(|(name, identity)| (name.as_str(), identity))));
+    let second = Arc::new(pool.collect(right.iter().map(|(name, identity)| (name.as_str(), identity))));
+    assert!(std::ptr::eq(
+        first.get("item").ok_or("left item")?,
+        second.get("item").ok_or("right item")?
+    ));
+    let changed = identity("Changed");
+    let local = pool.collect(std::iter::once(("item", &changed)));
+    let scope = IdentityScope::overlay(Arc::clone(&first), local, BTreeSet::new());
+    assert_eq!(scope.get("item"), Some(&changed));
+    assert_eq!(first.get("item"), left.get("item"));
+    let unchanged = IdentityScope::overlay(second, BTreeMap::new(), BTreeSet::new());
+    assert!(std::ptr::eq(
+        unchanged.get("item").ok_or("scope item")?,
+        first.get("item").ok_or("base item")?
+    ));
+    let expected = BTreeMap::from([("item".to_owned(), changed), ("left".into(), identity("Left"))]);
+    assert_eq!(postcard::to_stdvec(&scope)?, postcard::to_stdvec(&expected)?);
+    Ok(())
+}
+
+/// Ordered layered reads, native fallback, mutation and wire encoding keep the flat-map contract, while
+/// unchanged payloads have one allocation shared by separate module scopes.
+fn assert_nominal_overlays_preserve_flat_readers() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::body_ir::{IdentityScope, NominalLookup};
+    use crate::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind};
+    use std::collections::{BTreeMap as Bindings, BTreeSet};
+    use std::sync::Arc;
+
+    // ---- Shared source bindings and the module overlay ----
+    let identity = |name| {
+        CanonicalSymbolId::module_declaration(
+            vec!["provider".into()],
+            name,
+            SemanticSourceTargetKind::Model,
+            HirSourceSpan::new(0, 4),
+        )
+    };
+    let base = Arc::new(Bindings::from([
+        ("a".into(), identity("A")),
+        ("c".into(), identity("C")),
+        ("e".into(), identity("E")),
+    ]));
+    let source = IdentityScope::overlay(
+        Arc::clone(&base),
+        Bindings::from([("b".into(), identity("B")), ("c".into(), identity("Shadow"))]),
+        BTreeSet::from(["e".into()]),
+    );
+    let second = IdentityScope::overlay(Arc::clone(&base), Bindings::new(), BTreeSet::new());
+    let mut local = source.clone();
+    assert!(std::ptr::eq(
+        source.get("b").ok_or("source b")?,
+        local.get("b").ok_or("local b")?
+    ));
+    let rebound = identity("Rebound");
+    let new_name = rebound.declaration_name.as_ptr();
+    local.insert("b".into(), rebound);
+    assert_eq!(new_name, local.get("b").ok_or("rebound b")?.declaration_name.as_ptr());
+    assert_eq!(source.get("b").ok_or("source b")?.declaration_name, "B");
+
+    assert!(std::ptr::eq(
+        source.get("a").ok_or("source a")?,
+        second.get("a").ok_or("second a")?
+    ));
+    let mut expected = Bindings::from([
+        ("a".into(), identity("A")),
+        ("b".into(), identity("B")),
+        ("c".into(), identity("Shadow")),
+    ]);
+    assert_eq!(
+        format!("{source:#?}"),
+        format!("{:#?}", IdentityScope::from(expected.clone()))
+    );
+    assert!(source.entries().eq(expected.iter()));
+    assert_eq!(source.len(), expected.len());
+    assert_eq!(postcard::to_stdvec(&source)?, postcard::to_stdvec(&expected)?);
+    // ---- Native fallback preserves checked precedence and wire bytes ----
+    let native = Arc::new(Bindings::from([
+        ("a".into(), identity("NativeA")),
+        ("d".into(), identity("D")),
+        ("e".into(), identity("NativeE")),
+    ]));
+    let extended = IdentityScope::with_native(&Arc::new(source), Arc::clone(&native));
+    for (name, value) in native.iter() {
+        expected.entry(name.clone()).or_insert_with(|| value.clone());
+    }
+    assert_eq!(extended.as_ref(), &expected);
+    assert_eq!(extended.len(), expected.len());
+    assert!(extended.entries().eq(expected.iter()));
+    assert_eq!(postcard::to_stdvec(extended.as_ref())?, postcard::to_stdvec(&expected)?);
+    let decoded: IdentityScope = postcard::from_bytes(&postcard::to_stdvec(extended.as_ref())?)?;
+    assert_eq!(decoded, *extended);
+    // ---- Genuine mutations preserve the other module and effective sizes ----
+    let mut changed = extended.as_ref().clone();
+    changed.insert("f".into(), identity("F"));
+    expected.insert("f".into(), identity("F"));
+    assert_eq!(changed, expected);
+    changed.make_mut().remove("a");
+    expected.remove("a");
+    assert_eq!(changed, expected);
+    changed.insert("g".into(), identity("G"));
+    expected.insert("g".into(), identity("G"));
+    assert_eq!(changed, expected);
+    assert_eq!(second.get("c"), base.get("c"));
+    assert_eq!(second.len(), 3);
+    Ok(())
 }

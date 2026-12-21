@@ -1,20 +1,16 @@
 //! The execution boundary of an admitted namespace's declaration projection.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
-use std::io::{Read, Seek, Write};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::body_ir::{
     Block, Body, BodyIrModule, CallableParamDefault, DefaultComputation, PanicFact, ScopeInfo, SharedIdentities,
 };
-use incan_semantics_core::executable_representation::{
-    CheckedBodyRole, CheckedBodySpool, CheckedBodySpoolLease, SpooledBody, write_checked_body_roles,
-};
-use serde::{Deserialize, Serialize};
+use incan_semantics_core::executable_representation::CheckedBodyRole;
+use serde::Serialize;
 
+use crate::body_index::BodyIndex;
 use crate::classes::body_module_identity;
 use crate::nominal_records::RecordedLayouts;
 
@@ -57,17 +53,35 @@ impl NamespaceBodyDemand {
             Self::DecoratorInitializer => CheckedBodyRole::DecoratorInitializer,
         }
     }
+}
 
-    /// Keep the original executable for independent callable or owner instantiations that share its checked role.
-    pub fn shares_template(self, frame: &Body) -> bool {
-        match self {
-            Self::GenericInstance | Self::DecoratorInitializer => true,
-            Self::DecoratorOriginal => !frame.type_parameters.is_empty(),
-            Self::OrdinaryFrame { .. } => {
-                frame.trait_default_instantiation.is_some() || !frame.nominal_instantiation.is_empty()
-            }
-            Self::StaticInitializer => false,
+/// Who can still read one body. The unit counts its frames before the first of them reads a body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BodyReaders {
+    /// The unit's own frames that have still to read it: its declaration's, and one for each class that inherits it.
+    pub frames: usize,
+    /// Whether an instance can still read it.
+    pub instances: bool,
+}
+
+impl Default for BodyReaders {
+    /// Expect any number of readers, until the unit counts them.
+    fn default() -> Self {
+        Self {
+            frames: 0,
+            instances: true,
         }
+    }
+}
+
+impl BodyReaders {
+    /// Count one read, and tell whether another reader still needs the body.
+    pub fn read(&mut self, demand: NamespaceBodyDemand) -> bool {
+        use NamespaceBodyDemand::{DecoratorInitializer, GenericInstance};
+        if !matches!(demand, GenericInstance | DecoratorInitializer) {
+            self.frames = self.frames.saturating_sub(1);
+        }
+        self.instances || self.frames > 0
     }
 }
 
@@ -94,11 +108,16 @@ pub trait NamespaceExecutableSource: std::fmt::Debug + Send + Sync {
         }
     }
 
+    /// Learn who reads a body in this unit, before the first of them does. A source that keeps its bodies ignores it.
+    fn count_readers(&self, _frame: &Body, _role: CheckedBodyRole, _readers: BodyReaders) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Materialize a selected callable while keeping its current prepared signature and specialization.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String>;
 
-    /// Drop the decoded templates that generic instances share, once the unit declared every instance. A source that
-    /// can read each implementation only once keeps them.
+    /// Drop the bodies that only instances still held, once the unit declared every instance. A source whose bodies
+    /// have a later reader keeps them.
     fn release_templates(&self) -> Result<(), String> {
         Ok(())
     }
@@ -110,8 +129,6 @@ pub trait NamespaceExecutableSource: std::fmt::Debug + Send + Sync {
 /// Exact checked execution identity offered under its declaration scope.
 #[derive(Serialize)]
 pub enum CheckedExecutableIdentity<'a> {
-    /// Authenticated member position in the unit's checked spool.
-    Spool([u8; 32]),
     /// Checked input witness from the declaring namespace's authenticated graph header.
     Namespace(&'a str),
     /// The exact checked implementation range in an independently admitted Loaf generation.
@@ -134,41 +151,20 @@ pub struct BodyExecution {
 }
 
 impl From<Body> for BodyExecution {
-    /// Move the executable fields out of an authenticated body and release the duplicate declaration data.
+    /// Move the executable fields and the source defaults out of an authenticated body and release the duplicate
+    /// declaration data.
     fn from(body: Body) -> Self {
-        Self::take(body, true)
-    }
-}
-
-impl BodyExecution {
-    /// Move the selected executable fields, retaining source defaults only when the declaration did not already own
-    /// them.
-    fn take(body: Body, retain_defaults: bool) -> Self {
         Self {
             block: body.block,
             panic_facts: body.panic_facts,
             scopes: body.scopes,
-            defaults: if retain_defaults {
-                body.params.into_iter().map(|parameter| parameter.default).collect()
-            } else {
-                Vec::new()
-            },
+            defaults: body.params.into_iter().map(|parameter| parameter.default).collect(),
             named_type_identities: body.named_type_identities,
         }
     }
+}
 
-    /// Rejoin a shared spool template at the point a consumer needs its owned Body IR slots.
-    fn rejoin_template(&self, frame: &Body) -> Body {
-        Self {
-            block: Arc::clone(&self.block),
-            panic_facts: self.panic_facts.clone(),
-            scopes: self.scopes.clone(),
-            defaults: Vec::new(),
-            named_type_identities: Arc::clone(&self.named_type_identities),
-        }
-        .rejoin(frame, false)
-    }
-
+impl BodyExecution {
     /// Move executable storage out of a resident frame, leaving its declaration and its source defaults available.
     pub fn detach(frame: &mut Body) -> Self {
         Self {
@@ -178,6 +174,24 @@ impl BodyExecution {
             defaults: Vec::new(),
             named_type_identities: Arc::clone(&frame.named_type_identities),
         }
+    }
+
+    /// Copy a frame's executable fields, sharing its statements, for a frame that stays complete.
+    pub(crate) fn copy(frame: &Body) -> Self {
+        Self {
+            block: Arc::clone(&frame.block),
+            panic_facts: frame.panic_facts.clone(),
+            scopes: frame.scopes.clone(),
+            defaults: Vec::new(),
+            named_type_identities: Arc::clone(&frame.named_type_identities),
+        }
+    }
+
+    /// Give the executable fields back to the frame that they were detached from.
+    pub(crate) fn reattach(self, frame: &mut Body) {
+        frame.block = self.block;
+        frame.panic_facts = self.panic_facts;
+        frame.scopes = self.scopes;
     }
 
     /// Rejoin only executable fields, keeping the prepared declaration's types and scope extensions.
@@ -204,149 +218,25 @@ impl BodyExecution {
     }
 }
 
-/// A checked template is decoded once per archive, independently of other templates' demands.
-type SpooledTemplate = Arc<OnceLock<Result<BodyExecution, String>>>;
-
-/// One transferred checked archive, admitted against the unit's independently issued authority.
-pub struct SpooledExecutables<R> {
-    spool: CheckedBodySpool<R>,
-    templates: Mutex<BTreeMap<CheckedBodyRole, BTreeMap<CanonicalSymbolId, SpooledTemplate>>>,
-}
-
-impl<R> fmt::Debug for SpooledExecutables<R> {
-    /// Name the source without opening checked records.
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("SpooledExecutables").finish_non_exhaustive()
-    }
-}
-
-impl<R: Read + Seek> SpooledExecutables<R> {
-    /// Reopen the unit's immutable archive without decoding any executable frames.
-    pub fn open(backing: R, lease: CheckedBodySpoolLease) -> Result<Self, String> {
-        Ok(Self {
-            spool: CheckedBodySpool::open(backing, lease).map_err(|why| why.to_string())?,
-            templates: Mutex::default(),
-        })
-    }
-
-    /// Authorize exactly one checked owner and lend its digest ahead of executable decoding.
-    pub fn select<'a>(&'a self, frame: &'a Body) -> Result<SpooledBody<'a, R>, String> {
-        self.spool
-            .select(frame)
-            .map_err(|why| why.to_string())?
-            .ok_or_else(|| format!("checked spool omits its selected frame {}", frame.direct_call_id))
-    }
-
-    /// Read the verified original encoding of one compiled callable for the Loaf archive.
-    pub fn encoded_callable(
-        &self,
-        frame: &Body,
-    ) -> Result<Option<Vec<u8>>, incan_semantics_core::executable_representation::ExecutableRepresentationError> {
-        self.spool.select(frame)?.map(|selected| selected.encoded()).transpose()
-    }
-
-    /// Admit a non-callable role by its original source identity and a separate archive address.
-    fn select_role<'a>(&'a self, frame: &'a Body, role: CheckedBodyRole) -> Result<SpooledBody<'a, R>, String> {
-        if role == CheckedBodyRole::Callable {
-            return self.select(frame);
-        }
-        self.spool
-            .select_role(frame, role)
-            .map_err(|why| why.to_string())?
-            .ok_or_else(|| {
-                format!(
-                    "checked spool omits its selected role {}",
-                    role.record_owner(&frame.direct_call_id)
-                )
-            })
-    }
-
-    /// Share a selected template's own cache cell and release the roster lock before decoding or assembling a body.
-    fn template(&self, role: CheckedBodyRole, owner: &CanonicalSymbolId) -> Result<SpooledTemplate, String> {
-        let mut roles = self.templates.lock().map_err(|why| why.to_string())?;
-        let templates = roles.entry(role).or_default();
-        if let Some(cell) = templates.get(owner) {
-            return Ok(Arc::clone(cell));
-        }
-        Ok(Arc::clone(templates.entry(owner.clone()).or_default()))
-    }
-}
-
-impl<R: Read + Seek + Send> NamespaceExecutableSource for SpooledExecutables<R> {
-    /// An admitted catalog can supply only the exact owner and role it recorded.
-    fn includes(&self, frame: &Body, role: CheckedBodyRole) -> Result<bool, String> {
-        self.spool
-            .select_role(frame, role)
-            .map(|body| body.is_some())
-            .map_err(|why| why.to_string())
-    }
-
-    /// Bind an input digest to the selected spool declaration without decoding the frame.
-    fn identity(&self, frame: &Body) -> Result<Option<CheckedExecutableIdentity<'_>>, String> {
-        Ok(Some(CheckedExecutableIdentity::Spool(*self.select(frame)?.digest())))
-    }
-
-    /// Lend the exact selected role's archive digest ahead of executable decoding.
-    fn identity_for_role<'a>(
-        &'a self,
-        frame: &Body,
-        role: CheckedBodyRole,
-    ) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
-        Ok(Some(CheckedExecutableIdentity::Spool(
-            *self.select_role(frame, role)?.digest(),
-        )))
-    }
-
-    /// Restore the selected executable against the prepared declaration. Repeated generic instance consumers
-    /// share the decoded template; an ordinary frame retains no checked executable after lowering.
-    fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
-        let role = demand.role();
-        let selected = self.select_role(frame, role)?;
-        let read = || {
-            selected
-                .read()
-                .map(|body| BodyExecution::take(body, false))
-                .map_err(|why| why.to_string())
-        };
-        if !demand.shares_template(frame) {
-            return Ok(read()?.rejoin(frame, false));
-        }
-        let owner = frame
-            .canonical
-            .as_ref()
-            .ok_or("checked spool template has no canonical owner")?;
-        let template = self.template(role, owner)?;
-        let executable = template.get_or_init(read).as_ref().map_err(Clone::clone)?;
-        Ok(executable.rejoin_template(frame))
-    }
-
-    /// The archive can decode a template again, so none outlives the instances that share it.
-    fn release_templates(&self) -> Result<(), String> {
-        self.templates.lock().map_err(|why| why.to_string())?.clear();
-        Ok(())
-    }
-
-    /// A spool's declaration roster retains all source default computations independently of body demand.
-    fn source_default<'a>(&'a self, frame: &'a Body, slot: usize) -> Result<Cow<'a, DefaultComputation>, String> {
-        match frame.params.get(slot).map(|param| &param.default) {
-            Some(CallableParamDefault::Source(default)) => Ok(Cow::Borrowed(default)),
-            _ => Err("retained frame has no source default".into()),
-        }
-    }
-}
-
 /// The published and authored contributions can share a declaration roster, with one authority per body role.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct NamespaceExecutableSources {
     pub(crate) published: Option<Arc<dyn NamespaceExecutableSource>>,
-    spool: Option<Arc<dyn NamespaceExecutableSource>>,
+    pub(crate) authored: Option<Arc<dyn NamespaceExecutableSource>>,
 }
 
 impl NamespaceExecutableSources {
     /// Route an exact checked address without choosing between competing authorities.
-    fn select(&self, frame: &Body, role: CheckedBodyRole) -> Result<Option<&dyn NamespaceExecutableSource>, String> {
+    pub(crate) fn select(
+        &self,
+        frame: &Body,
+        role: CheckedBodyRole,
+    ) -> Result<Option<&dyn NamespaceExecutableSource>, String> {
         let mut selected = None;
-        for source in [self.published.as_deref(), self.spool.as_deref()].into_iter().flatten() {
+        for source in [self.published.as_deref(), self.authored.as_deref()]
+            .into_iter()
+            .flatten()
+        {
             if source.includes(frame, role)? && selected.replace(source).is_some() {
                 return Err(format!(
                     "multiple checked executable authorities for {}",
@@ -358,79 +248,54 @@ impl NamespaceExecutableSources {
     }
 }
 
-/// One checked unit's spool authority and the declaration rosters that select it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct UnitBodySpool {
-    #[serde(with = "crate::receipt_fields")]
-    modules: Arc<BTreeSet<String>>,
-    lease: CheckedBodySpoolLease,
-}
-
-/// Exact unpublished checked bodies selected under one unit's declaration rosters.
-pub struct UnitBodySpoolInputs<'a> {
-    modules: BTreeSet<String>,
-    selected: Vec<(&'a Body, CheckedBodyRole)>,
-}
-
-impl UnitBodySpoolInputs<'_> {
-    /// Write one immutable checked archive after every selected role has been authorized.
-    pub fn write(self, writer: impl Write) -> Result<UnitBodySpool, String> {
-        let lease = write_checked_body_roles(writer, self.selected)
-            .map_err(|why| why.to_string())?
-            .ok_or("checked spool selection contains no executable roles")?;
-        Ok(UnitBodySpool {
-            modules: Arc::new(self.modules),
-            lease,
-        })
-    }
-}
-
-impl UnitBodySpool {
-    /// Open the exact checked spool while retaining its independent module admission.
-    fn open<R: Read + Seek>(self, backing: R) -> Result<(Arc<BTreeSet<String>>, SpooledExecutables<R>), String> {
-        Ok((self.modules, SpooledExecutables::open(backing, self.lease)?))
-    }
-
-    /// Admit the same archive for each selected module, rejecting conflicts before replacing any supplier.
-    pub fn install<R: Read + Seek + Send + 'static>(
-        self,
-        layouts: &mut RecordedLayouts,
-        backing: R,
-    ) -> Result<Arc<SpooledExecutables<R>>, String> {
-        if layouts.spool_installed || !self.modules.iter().all(|module| layouts.has_source_roster(module)) {
-            return Err("checked spool has no unique selected planning roster".into());
-        }
-        let (modules, source) = self.open(backing)?;
-        let source = Arc::new(source);
-        for module in modules.iter() {
-            layouts.executables.entry(module.clone()).or_default().spool = Some(source.clone());
-        }
-        layouts.spool_installed = true;
-        Ok(source)
-    }
-}
-
 impl RecordedLayouts {
-    /// Lend the selected body's independently authenticated input when its declarations have an executable lease.
-    pub(crate) fn executable_identity<'a>(
-        &'a self,
+    /// Select the source that lowering opens a role's body from. A body that its declaration still holds has none.
+    pub(crate) fn executable_source(
+        &self,
         body: &Body,
         role: CheckedBodyRole,
-    ) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
-        let Some(sources) = self.executable_sources(body)? else {
-            return Ok(None);
-        };
-        match sources.select(body, role)? {
-            Some(source) => source.identity_for_role(body, role),
+    ) -> Result<Option<&dyn NamespaceExecutableSource>, String> {
+        match self.executable_sources(body)? {
+            Some(sources) => sources.select(body, role),
             None => Ok(None),
         }
     }
 
-    /// Drop every selected source's shared templates once no undeclared instance is left.
+    /// Tell the source of each body how many of the unit's own `frames` read it. Instances can also read a body that
+    /// closes a receiver, a trait default or a type parameter in any of its declarations in `context`.
+    pub(crate) fn count_readers<'a>(
+        &self,
+        context: &BodyIrModule,
+        positions: &BodyIndex,
+        frames: impl IntoIterator<Item = (&'a Body, CheckedBodyRole)>,
+    ) -> Result<(), String> {
+        let mut counted = BTreeMap::<_, (&Body, usize)>::new();
+        for (frame, role) in frames {
+            if let Some(identity) = &frame.canonical {
+                counted.entry((identity, role)).or_insert((frame, 0)).1 += 1;
+            }
+        }
+        for ((identity, role), (frame, frames)) in counted {
+            let Some(source) = self.executable_source(frame, role)? else {
+                continue;
+            };
+            let declared = positions.positions(identity);
+            let closes = |&position: &usize| {
+                let body = &context.bodies[position];
+                body.trait_default_instantiation.is_some() || !body.nominal_instantiation.is_empty()
+            };
+            let instances =
+                role == CheckedBodyRole::Callable && (declared.len() > frames || declared.iter().any(closes));
+            source.count_readers(frame, role, BodyReaders { frames, instances })?;
+        }
+        Ok(())
+    }
+
+    /// Drop every selected source's instance templates once no undeclared instance is left.
     pub(crate) fn release_templates(&self) -> Result<(), String> {
         self.executables
             .values()
-            .flat_map(|sources| [&sources.published, &sources.spool])
+            .flat_map(|sources| [&sources.published, &sources.authored])
             .flatten()
             .try_for_each(|source| source.release_templates())
     }
@@ -443,69 +308,6 @@ impl RecordedLayouts {
         Ok(self.executables.get(&body_module_identity(body)?))
     }
 
-    /// Issue one spool lease for selected authored bodies without an installed executable source.
-    ///
-    /// The caller lends only the original authored bodies for this unit. Loaf implementations and already
-    /// selected namespace executables keep their own published addresses.
-    pub fn spool_selected_authored<'a>(
-        &self,
-        writer: impl Write,
-        bodies: impl IntoIterator<Item = &'a Body>,
-    ) -> Result<Option<UnitBodySpool>, String> {
-        self.select_spool_roles(bodies.into_iter().map(|body| (body, CheckedBodyRole::Callable)))?
-            .map(|selected| selected.write(writer))
-            .transpose()
-    }
-
-    /// Issue the unit's authored callable, decorator, and computed storage bodies under the same module selection.
-    pub fn spool_selected_modules<'a>(
-        &self,
-        writer: impl Write,
-        modules: impl IntoIterator<Item = &'a BodyIrModule>,
-    ) -> Result<Option<UnitBodySpool>, String> {
-        self.select_authored_spool(modules)?
-            .map(|selected| selected.write(writer))
-            .transpose()
-    }
-
-    /// Select only the unit's authored bodies without an authenticated published executable address.
-    /// The caller can acquire storage after verifying that at least one frame requires a spool.
-    pub fn select_authored_spool<'a>(
-        &self,
-        modules: impl IntoIterator<Item = &'a BodyIrModule>,
-    ) -> Result<Option<UnitBodySpoolInputs<'a>>, String> {
-        self.select_spool_roles(modules.into_iter().flat_map(BodyIrModule::executable_roles))
-    }
-
-    /// Select each exact checked role before writing any file bytes. Published executables retain their own lease.
-    fn select_spool_roles<'a>(
-        &self,
-        bodies: impl IntoIterator<Item = (&'a Body, CheckedBodyRole)>,
-    ) -> Result<Option<UnitBodySpoolInputs<'a>>, String> {
-        let mut modules = BTreeSet::new();
-        let mut selected = Vec::new();
-        for (body, role) in bodies {
-            let module = body_module_identity(body)?;
-            if let Some(sources) = self.executables.get(&module)
-                && sources.select(body, role)?.is_some()
-            {
-                continue;
-            }
-            if self.spool_installed {
-                return Err("checked unit already has an authored spool".into());
-            }
-            if !self.has_source_roster(&module) || self.namespace_role(body, role)?.is_none() {
-                return Err(format!(
-                    "cannot spool {} without its checked declaration",
-                    body.direct_call_id
-                ));
-            }
-            modules.insert(module);
-            selected.push((body, role));
-        }
-        Ok((!selected.is_empty()).then_some(UnitBodySpoolInputs { modules, selected }))
-    }
-
     /// Whether a checked frame is represented by a declaration projection in this invocation.
     pub(crate) fn is_deferred(&self, body: &Body) -> Result<bool, String> {
         self.is_deferred_role(body, CheckedBodyRole::Callable)
@@ -516,10 +318,7 @@ impl RecordedLayouts {
         if body.canonical.is_none() {
             return Ok(false);
         }
-        let Some(sources) = self.executable_sources(body)? else {
-            return Ok(false);
-        };
-        Ok(sources.select(body, role)?.is_some())
+        Ok(self.executable_source(body, role)?.is_some())
     }
 
     /// Lend a live checked body, or request exactly the selected executable contribution on a product miss.
@@ -531,7 +330,7 @@ impl RecordedLayouts {
         let Some(sources) = self.executable_sources(body)? else {
             return Ok(Cow::Borrowed(body));
         };
-        if live_initializer && sources.spool.is_none() {
+        if live_initializer && sources.authored.is_none() {
             return Ok(Cow::Borrowed(body));
         }
         let role = demand.role();
@@ -555,10 +354,7 @@ impl RecordedLayouts {
         if body.canonical.is_none() {
             return Ok(Cow::Borrowed(inline));
         }
-        let Some(sources) = self.executable_sources(body)? else {
-            return Ok(Cow::Borrowed(inline));
-        };
-        match sources.select(body, CheckedBodyRole::Callable)? {
+        match self.executable_source(body, CheckedBodyRole::Callable)? {
             Some(source) => source.source_default(body, slot),
             None => Ok(Cow::Borrowed(inline)),
         }

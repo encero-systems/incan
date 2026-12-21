@@ -2,6 +2,8 @@
 
 from std.encoding.hex import unhexlify
 from checker_record_models import SettledCallContract
+from canonical_record_fixture import checked_fixture, encoded_record
+from canonical_input_controls import input_protocol_controls
 from checker_records import (
     CHECKER_PROFILE,
     CanonicalField,
@@ -18,7 +20,6 @@ from checker_records import (
     SettledCallRead,
     decode_graph_body_values,
     decode_graph_namespace_value,
-    encode_record,
     encode_graph_body_values,
     encode_graph_checking_pair,
     decode_graph_checking_inputs,
@@ -26,12 +27,18 @@ from checker_records import (
     decode_record,
     content_digest,
     semantic_digest,
-    from_native_final_fields,
-    from_native_fields,
+    checker_fields,
+    from_checker_fields,
     from_native_local_fields,
-    native_fields,
 )
-from record_scope import MAX_CHECKER_ROW_BYTES, RecordKey, RecordRequest, RecordSelection, checked_row_request, valid_request
+from record_scope import (
+    MAX_CHECKER_ROW_BYTES,
+    RecordKey,
+    RecordRequest,
+    RecordSelection,
+    checked_row_request,
+    valid_request,
+)
 from compiled_body_rows import (
     CompiledBodyOutput,
     decode_compiled_body_row,
@@ -51,16 +58,6 @@ from rust::incan_frontend::checker_records import (
 from error_text import encoding_result
 
 
-def encoded_record(record: CheckedRecord) -> Result[bytes, CodecFault]:
-    """
-    Encode one record through the production codec.
-
-    The codec borrows its record, so a body that calls it is proven whole. The controls build their records with
-    ordinary Incan and call this body, which only lends the record it was given.
-    """
-    return encode_record(record)
-
-
 def encoded_body_rows(outputs: CompiledBodyOutputs) -> Result[list[bytes], CodecFault]:
     """Encode compiled body outputs through the production codec, lending the outputs this body was given."""
     return encode_compiled_body_rows(outputs)
@@ -69,7 +66,8 @@ def encoded_body_rows(outputs: CompiledBodyOutputs) -> Result[list[bytes], Codec
 def scalar_wire_boundary() -> Result[None, str]:
     """An exact wire limit admits repeated logical fields and refuses a one-byte overflow."""
     selector = b"limits\x00"
-    description = model_description(selector, "test/limits", [ModelField(identity=b"fields", name="fields", storage="list<string>")])
+    schema = ModelField(identity=b"fields", name="fields", storage="list<string>")
+    description = model_description(selector, "test/limits", [schema])
     fields = [Value.Text("node/Function/body/statement/" + str(index)) for index in range(1000)]
     value = Value.Record([required_value(b"fields", Value.List(fields))])
     records = [RowRecord(key=selector, value=value)]
@@ -97,7 +95,10 @@ def checked_row_capacity() -> Result[None, str]:
         fields=[CanonicalField(family="identifier", node=node, selector="kind", values=["value"])])
     wire = encoded_record(record).map_err((_) => "large checked row encoding failed")?
     assert len(wire) > 65536 and len(wire) <= MAX_CHECKER_ROW_BYTES
-    assert decode_record(wire, CHECKER_PROFILE, key.identity, root).map_err((_) => "large checked row decoding failed")? == record
+    decoded = decode_record(wire, CHECKER_PROFILE, key.identity, root).map_err(
+        (_) => "large checked row decoding failed",
+    )?
+    assert decoded == record
     request = checked_row_request(key, len(wire))?
     assert request.byte_limit == len(wire) and valid_request(request)
     assert checked_row_request(key, 1)?.byte_limit == 65536
@@ -112,8 +113,9 @@ def checked_row_capacity() -> Result[None, str]:
 
 def scope_fixture(layout: list[str]) -> Result[CheckedRecord, CodecFault]:
     """Place the supplied lexical layout into a real native Local producer record."""
+    root = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     return from_native_local_fields([
-        ["header", "function:scope::read", "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", CHECKER_PROFILE],
+        ["header", "function:scope::read", root, CHECKER_PROFILE],
         ["binding", "node/name_span", "declaration", "local:scope::value", "2"],
         [field for field in layout],
         ["status", "", "pending", "true"],
@@ -129,7 +131,8 @@ def invalid_scope_fixture(layout: list[str]) -> bool:
 
 def lexical_scope_rows() -> Result[None, str]:
     """Scope parents precede their children and a retained binding must refer to an allocated scope."""
-    record = scope_fixture(["scope", "", "allocation", "2", "0", "block", "1", "function"]).map_err((_) => "valid scope tree")?
+    layout = ["scope", "", "allocation", "2", "0", "block", "1", "function"]
+    record = scope_fixture(layout).map_err((_) => "valid scope tree")?
     wire = encoded_record(record).map_err((_) => "scope tree encoding")?
     assert len(wire) > 0
     assert invalid_scope_fixture(["scope", "", "allocation", "1", "1", "block"])
@@ -161,21 +164,33 @@ pub def canonical_record_controls() -> Result[None, str]:
         decoded = decode_record(before, CHECKER_PROFILE, changed.owner, changed.root).map_err((_) => "decode")?
         assert decoded == base
         if declaration:
-            rows = native_fields(decoded).map_err((_) => "native fields")?
+            rows = checker_fields(decoded).map_err((_) => "native fields")?
             assert rows == fixture_record(moved, "main", declaration).map_err((error) => error.to_string())?
             verify_fixture(moved, "main", rows).map_err((error) => "hello: " + error.to_string())?
         println(f"canonical-record declaration={declaration} fields={len(base.fields)} bytes={len(before)} stable=true")
         codec_fault_controls(before, base)
     local_record_controls(source, moved).map_err((reason) => f"local_record_controls: {reason}")?
-    member_source = "model LockDependency:\n    key: str\n    loaf: str\n    version: str\n    domain: str\n    target: str\n    entry: str\n\ndef edge_order(edge: LockDependency) -> str:\n    return edge.key + edge.domain + edge.target + edge.loaf + edge.version + edge.entry\n"
+    member_source = (
+        "model LockDependency:\n"
+        + "    key: str\n"
+        + "    loaf: str\n"
+        + "    version: str\n"
+        + "    domain: str\n"
+        + "    target: str\n"
+        + "    entry: str\n"
+        + "\n"
+        + "def edge_order(edge: LockDependency) -> str:\n"
+        + "    return edge.key + edge.domain + edge.target + edge.loaf + edge.version + edge.entry\n"
+    )
     member_rows = fixture_record(member_source, "edge_order", false).map_err((error) => error.to_string())?
-    member_record = match from_native_final_fields(member_rows):
+    member_record = match from_checker_fields(member_rows, CheckedFamily.Final):
         Ok(record) => record
         Err(CodecFault.Unsupported(name)) => return Err("unsupported member field: " + name)
         Err(fault) => return Err(f"refused member field: {fault:?}")
 
     assert len([field for field in member_record.fields if field.family == "identity-context"]) == 6
-    verify_fixture(member_source, "edge_order", native_fields(member_record).map_err((_) => "member context fields")?).map_err(
+    member_fields = checker_fields(member_record).map_err((_) => "member context fields")?
+    verify_fixture(member_source, "edge_order", member_fields).map_err(
         (error) => "member context restore: " + error.to_string(),
     )?
     compiled_output_controls(source).map_err((reason) => f"compiled_output_controls: {reason}")?
@@ -197,15 +212,18 @@ def compiled_output_controls(source: str) -> Result[None, str]:
     local_rows = produce_local_record(
         source,
         "main",
-        native_fields(declaration).map_err((_) => "compiled declaration fields")?,
+        checker_fields(declaration).map_err((_) => "compiled declaration fields")?,
         [],
     ).map_err((error) => error.to_string())?
-    local = from_native_local_fields(local_rows).map_err((_) => "compiled local record")?
+    local = from_checker_fields(local_rows, CheckedFamily.Local).map_err((_) => "compiled local record")?
     local_bytes = encoded_record(local).map_err((_) => "compiled local encode")?
-    final_rows = produce_final_record(source, "main", native_fields(local).map_err((_) => "compiled local fields")?, []).map_err(
+    local_fields = checker_fields(local).map_err((_) => "compiled local fields")?
+    final_rows = produce_final_record(source, "main", local_fields, []).map_err(
         (error) => error.to_string(),
     )?
-    final_bytes = encoded_record(from_native_final_fields(final_rows).map_err((_) => "compiled final record")?).map_err(
+    final_bytes = encoded_record(
+        from_checker_fields(final_rows, CheckedFamily.Final).map_err((_) => "compiled final record")?,
+    ).map_err(
         (_) => "compiled final encode",
     )?
     value = CompiledBodyValue(
@@ -239,16 +257,27 @@ def compiled_output_controls(source: str) -> Result[None, str]:
     namespace = CompiledNamespaceValue(
         module="src/main.incn",
         interface=b"checked-interface",
-        identity_proof=encode_namespace_proof("src/main.incn", 7u32, "main", ["main"], sha256.digest(b"checked-interface"))?,
+        identity_proof=encode_namespace_proof(
+            "src/main.incn",
+            7u32,
+            "main",
+            ["main"],
+            sha256.digest(b"checked-interface"),
+        )?,
         body_ir=b"whole-module-frame",
         dependencies=["src/helper.incn", "src/provider.incn"],
         lowering_inputs=[["main#decl.0..10", "witness"]],
         semantic_interface=b"0123456789abcdef0123456789abcdef",
         member_witnesses=[["event", "stable", "witness"]],
         package_roots=["alpha", "provider"],
-        call_reads=[SettledCallRead(reader="invoke", target="provider", digest="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")],
+        call_reads=[SettledCallRead(
+            reader="invoke",
+            target="provider",
+            digest="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )],
     )
-    legacy = encoded_body_rows(CompiledBodyOutputs(namespaces=[namespace], values=[], fallbacks=[])).map_err((_) => "legacy namespace encode")?
+    legacy_outputs = CompiledBodyOutputs(namespaces=[namespace], values=[], fallbacks=[])
+    legacy = encoded_body_rows(legacy_outputs).map_err((_) => "legacy namespace encode")?
     match decode_compiled_body_row(legacy[0].clone()).map_err((_) => "legacy namespace decode")?:
         CompiledBodyOutput.Namespace(decoded) => assert decoded.call_contracts is None
         _ => return Err("legacy namespace row lost")
@@ -256,7 +285,8 @@ def compiled_output_controls(source: str) -> Result[None, str]:
     scoped.scope_names = ["main", "str"]
     assert encoded_body_rows(CompiledBodyOutputs(values=[scoped], fallbacks=[])).is_err()
     scoped.dependency_reads = []
-    scoped_rows = encoded_body_rows(CompiledBodyOutputs(values=[scoped], fallbacks=[])).map_err((_) => "scope name encode")?
+    scoped_outputs = CompiledBodyOutputs(values=[scoped], fallbacks=[])
+    scoped_rows = encoded_body_rows(scoped_outputs).map_err((_) => "scope name encode")?
     match decode_compiled_body_row(scoped_rows[0].clone()).map_err((_) => "scope name decode")?:
         CompiledBodyOutput.Value(decoded) => assert decoded.scope_names == ["main", "str"]
         _ => return Err("scoped scalar value lost")
@@ -265,13 +295,35 @@ def compiled_output_controls(source: str) -> Result[None, str]:
     scoped.scope_names = ["main", "str\talias"]
     assert encoded_body_rows(CompiledBodyOutputs(values=[scoped], fallbacks=[])).is_err()
     mut supplied = namespace.clone()
-    supplied.call_contracts = Some([SettledCallContract(target="provider", digest="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", reader="supplier#1", owner="stable/supplier")])
+    supplied.call_contracts = Some([SettledCallContract(
+        target="provider",
+        digest="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        reader="supplier#1",
+        owner="stable/supplier",
+    )])
     encoded = encoded_body_rows(
         CompiledBodyOutputs(namespaces=[supplied], values=[value], fallbacks=[fallback, identityless]),
     ).map_err((_) => "compiled output encode")?
     assert len(encoded) == 4
     for row in encoded:
         assert row[:4] == b"CRMB"
+    check_compiled_output_rows(encoded, namespace, supplied, value, fallback, identityless)?
+    compiled_fallback_reason_controls()?
+    compiled_output_size_controls(
+        declaration, local, from_checker_fields(final_rows, CheckedFamily.Final).map_err((_) => "final")?,
+    )?
+    return Ok(None)
+
+
+def check_compiled_output_rows(
+    encoded: list[bytes],
+    namespace: CompiledNamespaceValue,
+    supplied: CompiledNamespaceValue,
+    value: CompiledBodyValue,
+    fallback: CompiledBodyFallback,
+    identityless: CompiledBodyFallback,
+) -> Result[None, str]:
+    """Restore the four sidecar rows and check their typed payloads in publication order."""
     match decode_compiled_body_row(encoded[0].clone()).map_err((_) => "compiled value decode")?:
         CompiledBodyOutput.Namespace(decoded) =>
             assert decoded.module == namespace.module and decoded.interface == namespace.interface
@@ -281,7 +333,8 @@ def compiled_output_controls(source: str) -> Result[None, str]:
             assert decoded.call_contracts == supplied.call_contracts
             assert decoded.package_roots == namespace.package_roots
             assert decoded.lowering_inputs == namespace.lowering_inputs
-            assert decoded.semantic_interface == namespace.semantic_interface and decoded.member_witnesses == namespace.member_witnesses
+            assert decoded.semantic_interface == namespace.semantic_interface
+            assert decoded.member_witnesses == namespace.member_witnesses
         _ => return Err("compiled namespace decoded as another output kind")
     match decode_compiled_body_row(encoded[1].clone()).map_err((_) => "compiled value decode")?:
         CompiledBodyOutput.Value(decoded) =>
@@ -303,8 +356,6 @@ def compiled_output_controls(source: str) -> Result[None, str]:
         CompiledBodyOutput.Fallback(decoded) =>
             assert decoded == identityless
         _ => return Err("identityless fallback decoded as another output kind")
-    compiled_fallback_reason_controls()?
-    compiled_output_size_controls(declaration, local, from_native_final_fields(final_rows).map_err((_) => "final")?)?
     return Ok(None)
 
 
@@ -432,30 +483,23 @@ def projected_owner_controls() -> Result[None, str]:
     environment = fixture_record(complete, "second", true).map_err(
         (error) => "projected environment declaration: " + error.to_string(),
     )?
-    local_rows = produce_local_record(header + owner, "first", declaration, [("second", environment[0][1], environment)]).map_err(
+    imported = [("second", environment.rows[0][1], environment)]
+    local_rows = produce_local_record(header + owner, "first", declaration, imported).map_err(
         (error) => "projected local: " + error.to_string(),
     )?
-    local = from_native_local_fields(local_rows).map_err((_) => "projected local producer")?
+    local = from_checker_fields(local_rows, CheckedFamily.Local).map_err((_) => "projected local producer")?
     final_rows = produce_final_record(
         header + owner,
         "first",
-        native_fields(local).map_err((_) => "projected local fields")?,
-        [("second", environment[0][1], environment)],
+        checker_fields(local).map_err((_) => "projected local fields")?,
+        [("second", environment.rows[0][1], environment)],
     ).map_err((error) => "projected final: " + error.to_string())?
-    projected = from_native_final_fields(final_rows).map_err((_) => "projected final producer")?
+    projected = from_checker_fields(final_rows, CheckedFamily.Final).map_err((_) => "projected final producer")?
     direct = checked_fixture(complete, "first", false)?
     assert encoded_record(projected).map_err((_) => "projected final encode")? == encoded_record(direct).map_err(
         (_) => "direct projected final encode",
     )?
     return Ok(None)
-
-
-def checked_fixture(source: str, name: str, declaration: bool) -> Result[CheckedRecord, str]:
-    """Attach the schema-owned family to one native producer's owner, root, profile and canonical field rows."""
-    rows = fixture_record(source, name, declaration).map_err((error) => error.to_string())?
-    if declaration:
-        return from_native_fields(rows).map_err((_) => "declaration record")
-    return from_native_final_fields(rows).map_err((_) => "final record")
 
 
 def codec_fault_controls(encoded: bytes, record: CheckedRecord) -> None:
@@ -499,7 +543,12 @@ def codec_fault_controls(encoded: bytes, record: CheckedRecord) -> None:
         owner=record.owner,
         root=record.root,
         family=record.family,
-        fields=[CanonicalField(family="constructor", node="root", selector="field-binding", values=["1", "1", "0", "0"])],
+        fields=[CanonicalField(
+            family="constructor",
+            node="root",
+            selector="field-binding",
+            values=["1", "1", "0", "0"],
+        )],
     )
     match encoded_record(constructor):
         Ok(_) => pass
@@ -557,21 +606,24 @@ def local_record_controls(source: str, moved: str) -> Result[None, str]:
     """Pending local fields have their own stage and never masquerade as settled checked-body evidence."""
     declaration = fixture_record(source, "main", true).map_err((error) => error.to_string())?
     moved_declaration = fixture_record(moved, "main", true).map_err((error) => error.to_string())?
-    before = from_native_local_fields(
+    before = from_checker_fields(
         produce_local_record(source, "main", declaration, []).map_err((error) => error.to_string())?,
+        CheckedFamily.Local,
     ).map_err((_) => "local producer")?
-    after = from_native_local_fields(
+    after = from_checker_fields(
         produce_local_record(moved, "main", moved_declaration, []).map_err((error) => error.to_string())?,
+        CheckedFamily.Local,
     ).map_err((_) => "moved local producer")?
     encoded = encoded_record(before).map_err((_) => "local encode")?
     assert encoded == encoded_record(after).map_err((_) => "moved local encode")?
     decoded = decode_record(encoded, CHECKER_PROFILE, after.owner, after.root).map_err((_) => "local decode")?
     assert decoded.family == CheckedFamily.Local
-    assert native_fields(decoded).map_err((_) => "local fields")? == native_fields(before).map_err((_) => "local fields")?
-    final_rows = produce_final_record(source, "main", native_fields(before).map_err((_) => "local fields")?, []).map_err(
+    local_fields = checker_fields(before).map_err((_) => "local fields")?
+    assert checker_fields(decoded).map_err((_) => "local fields")? == local_fields
+    final_rows = produce_final_record(source, "main", local_fields, []).map_err(
         (error) => error.to_string(),
     )?
-    final_record = from_native_final_fields(final_rows).map_err((_) => "final producer")?
+    final_record = from_checker_fields(final_rows, CheckedFamily.Final).map_err((_) => "final producer")?
     direct = checked_fixture(source, "main", false)?
     assert encoded_record(final_record).map_err((_) => "final encode")? == encoded_record(direct).map_err(
         (_) => "direct final encode",
@@ -592,10 +644,12 @@ def graph_transport_controls(local: CheckedRecord, final: CheckedRecord) -> Resu
     selected = decode_graph_body_values(transport).map_err((_) => "graph transport decode")?
     assert len(selected) == 1
     assert selected[0].identity == local.owner
-    assert selected[0].local == native_fields(local).map_err((_) => "graph local fields")?
-    assert selected[0].final_fields == native_fields(final).map_err((_) => "graph final fields")?
+    assert selected[0].local == checker_fields(local).map_err((_) => "graph local fields")?
+    assert selected[0].final_fields == checker_fields(final).map_err((_) => "graph final fields")?
     assert selected[0].body_ir == b"owner-frame"
-    pair = encode_graph_checking_pair(local.owner, local_bytes, final_bytes).map_err((_) => "graph checking pair encode")?
+    pair = encode_graph_checking_pair(local.owner, local_bytes, final_bytes).map_err(
+        (_) => "graph checking pair encode",
+    )?
     assert decode_graph_body_values(pair).is_err()
     checked = decode_graph_checking_inputs(pair).map_err((_) => "graph checking pair decode")?
     assert len(checked) == 1 and len(checked[0].body_ir) == 0
@@ -608,8 +662,12 @@ def graph_transport_controls(local: CheckedRecord, final: CheckedRecord) -> Resu
     ).map_err((_) => "large graph transport encode")?
     large_selected = decode_graph_body_values(large_transport).map_err((_) => "large graph transport decode")?
     assert large_selected[0].body_ir == large_body_ir
-    selected_local = from_native_local_fields(selected[0].local.clone()).map_err((_) => "selected local re-encode")?
-    selected_final = from_native_final_fields(selected[0].final_fields.clone()).map_err((_) => "selected final re-encode")?
+    selected_local = from_checker_fields(selected[0].local, CheckedFamily.Local).map_err(
+        (_) => "selected local re-encode",
+    )?
+    selected_final = from_checker_fields(selected[0].final_fields, CheckedFamily.Final).map_err(
+        (_) => "selected final re-encode",
+    )?
     assert encoded_record(selected_local).map_err((_) => "selected local bytes")? == local_bytes
     assert encoded_record(selected_final).map_err((_) => "selected final bytes")? == final_bytes
     match encode_graph_body_values(
@@ -652,7 +710,11 @@ def graph_namespace_controls() -> Result[None, str]:
         body_ir=b"module-body-ir",
         lowering_inputs=[["main#decl.0..10", "witness"]],
         package_roots=["alpha", "provider"],
-        call_reads=[SettledCallRead(reader="invoke", target="provider", digest="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")],
+        call_reads=[SettledCallRead(
+            reader="invoke",
+            target="provider",
+            digest="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )],
     )
     encoded = encode_graph_namespace_value(value).map_err((_) => "graph namespace encode")?
     assert encoded[:4] == b"CRMB"
@@ -680,7 +742,14 @@ def graph_namespace_controls() -> Result[None, str]:
 
 def edited_owner_controls() -> Result[None, str]:
     """A changed-length private body leaves both sibling records equal and rebound to their current positions."""
-    source = "def changed() -> int:\n    return 1\ndef sibling() -> int:\n    return 2\ndef main() -> None:\n    println(sibling())\n"
+    source = (
+        "def changed() -> int:\n"
+        + "    return 1\n"
+        + "def sibling() -> int:\n"
+        + "    return 2\n"
+        + "def main() -> None:\n"
+        + "    println(sibling())\n"
+    )
     moved = source.replace("return 1", "return 100001")
     for name in ["changed", "sibling", "main"]:
         for declaration in [true, false]:
@@ -691,7 +760,7 @@ def edited_owner_controls() -> Result[None, str]:
             encoded = encoded_record(before).map_err((_) => "sibling encode")?
             assert encoded == encoded_record(after).map_err((_) => "sibling moved encode")?
             decoded = decode_record(encoded, CHECKER_PROFILE, after.owner, after.root).map_err((_) => "sibling decode")?
-            verify_fixture(moved, name, native_fields(decoded).map_err((_) => "sibling fields")?).map_err(
+            verify_fixture(moved, name, checker_fields(decoded).map_err((_) => "sibling fields")?).map_err(
                 (error) => f"sibling {name} declaration={declaration}: " + error.to_string(),
             )?
     return Ok(None)
@@ -711,7 +780,7 @@ def diagnostic_record_controls() -> Result[None, str]:
             (_) => "diagnostic moved digest",
         )?
         decoded = decode_record(encoded, CHECKER_PROFILE, after.owner, after.root).map_err((_) => "diagnostic decode")?
-        rows = native_fields(decoded).map_err((_) => "diagnostic fields")?
+        rows = checker_fields(decoded).map_err((_) => "diagnostic fields")?
         first = verify_fixture(source, "main", rows).map_err((error) => "diagnostic before: " + error.to_string())?
         second = verify_fixture(moved, "main", rows).map_err((error) => "diagnostic after: " + error.to_string())?
         assert len(first) > 0
@@ -729,7 +798,7 @@ def default_record_controls() -> Result[None, str]:
         encoded = encoded_record(before).map_err((_) => "default encode")?
         assert encoded == encoded_record(after).map_err((_) => "default moved encode")?
         decoded = decode_record(encoded, CHECKER_PROFILE, after.owner, after.root).map_err((_) => "default decode")?
-        verify_fixture(moved, "value", native_fields(decoded).map_err((_) => "default fields")?).map_err(
+        verify_fixture(moved, "value", checker_fields(decoded).map_err((_) => "default fields")?).map_err(
             (error) => "default: " + error.to_string(),
         )?
     return Ok(None)
@@ -754,7 +823,7 @@ def final_value_controls() -> Result[None, str]:
     encoded = encoded_record(before).map_err((_) => "empty-list encode")?
     assert encoded == encoded_record(after).map_err((_) => "empty-list moved encode")?
     decoded = decode_record(encoded, CHECKER_PROFILE, after.owner, after.root).map_err((_) => "empty-list decode")?
-    verify_fixture(moved, "values", native_fields(decoded).map_err((_) => "empty-list fields")?).map_err(
+    verify_fixture(moved, "values", checker_fields(decoded).map_err((_) => "empty-list fields")?).map_err(
         (error) => "empty-list: " + error.to_string(),
     )?
     return Ok(None)
@@ -768,7 +837,7 @@ def ownership_record_controls() -> Result[None, str]:
         record = checked_fixture(source, "view", declaration)?
         encoded = encoded_record(record).map_err((_) => "ownership encode")?
         decoded = decode_record(encoded, CHECKER_PROFILE, record.owner, record.root).map_err((_) => "ownership decode")?
-        verify_fixture(moved, "view", native_fields(decoded).map_err((_) => "ownership native fields")?).map_err(
+        verify_fixture(moved, "view", checker_fields(decoded).map_err((_) => "ownership native fields")?).map_err(
             (error) => error.to_string(),
         )?
         obsolete = CheckedRecord(
@@ -781,505 +850,4 @@ def ownership_record_controls() -> Result[None, str]:
         match encoded_record(obsolete):
             Err(CodecFault.ProfileMismatch) => pass
             _ => return Err("old ownership profile accepted")
-    return Ok(None)
-
-
-def input_protocol_controls() -> Result[None, str]:
-    """Execute the real Incan codec on checked loans, source conflicts and unsupported-flow refusals."""
-    cases = [("def phantom[T](value: int) -> int:\n    return value\ndef use(value: Borrowed[int]) -> int:\n    return phantom[int](value)\n", "use"), ("def add(left: int, right: int) -> int:\n    return left + right\ndef use(value: Borrowed[int]) -> int:\n    return add(right=2, left=value)\n", "use"), ("def add(left: int, right: int) -> int:\n    return left + right\ndef use(value: int) -> int:\n    first = add(value, 2)\n    return read(first)\ndef read(value: Borrowed[int]) -> int:\n    return value\n", "use"), ("def assert_width(value: Borrowed[str]) -> int:\n    assert len(value) > 0, f\"Empty input: {value}\"\n    return len(value)\n", "assert_width"), ("def observe_direct(value: Borrowed[str]) -> int:\n    return len(value)\n", "observe_direct"), ("def observe_exclusive(mut value: BorrowedMut[str]) -> int:\n    return len(value)\n", "observe_exclusive"), ("def observe(value: Borrowed[str]) -> int:\n    let view: Borrowed[str] = value\n    return len(view)\n", "observe"), ("def compare(value: Borrowed[str]) -> bool:\n    let view: Borrowed[str] = value\n    return view == \"yes\"\n", "compare"), ("def read(value: Borrowed[int]) -> int:\n    return value\ndef use() -> int:\n    value = 3\n    return read(value)\n", "use"), ("def replace(mut value: BorrowedMut[int]) -> int:\n    mut alias: BorrowedMut[int] = value\n    alias = 7\n    return value\n", "replace"), ("def consume(value: Owned[str]) -> bool:\n    return value == \"yes\"\ndef use() -> int:\n    value = \"yes\"\n    consume(value)\n    return len(value)\n", "use"), ("def branch(value: Borrowed[int], flag: bool) -> int:\n    if flag:\n        return value\n    return 0\n", "branch"), ("def looping(value: Borrowed[int], mut remaining: int) -> int:\n    while remaining > 0:\n        remaining -= 1\n    return value\n", "looping"), ("def fresh() -> int:\n    value: Owned[int] = 3\n    return value\n", "fresh"), ("def copy(value: Owned[int]) -> int:\n    first: Owned[int] = value\n    second: Owned[int] = first\n    return second\n", "copy"), ("def transfer(value: Owned[str]) -> int:\n    retained: Owned[str] = value\n    return len(retained)\n", "transfer"), ("def invocation_key(arguments: list[str]) -> str:\n    return \" \".join(arguments[:2])\n", "invocation_key"), ("def view(value: Borrowed[str]) -> Borrowed[str] from value:\n    return value\ndef use(value: Borrowed[str]) -> int:\n    retained = view(value)\n    values = [retained]\n    return len(values)\n", "use"), ("def width(value: Borrowed[str]) -> Owned[int] from value:\n    return len(value)\ndef use(value: Borrowed[str]) -> int:\n    retained = width(value)\n    return retained\n", "use")]
-    for source, owner in cases:
-        moved = "# ownership anchors moved\n" + source
-        rows = fixture_record(source, owner, false).map_err((error) => error.to_string())?
-        record = input_record(rows, owner)?
-        encoded = encoded_record(record).map_err((_) => "input encode")?
-        decoded = decode_record(encoded, CHECKER_PROFILE, record.owner, record.root).map_err((_) => "input decode")?
-        assert decoded == record
-        owned_initializer_grammar(record)?
-        operation_dependency_grammar(record)?
-        invocation_evaluation_grammar(record)?
-        invocation_receiver_grammar(record)?
-        closure_capture_grammar(record)?
-        input_call_classification(record, source, owner)?
-        parameter_requirement_grammar(record)?
-        input_copy_grammar(record)?
-        input_graph_refusals(record)?
-        current = checked_fixture(moved, owner, false)?
-        assert encoded == encoded_record(current).map_err((_) => "input moved encode")?
-        verify_fixture(moved, owner, native_fields(decoded).map_err((_) => "input native fields")?).map_err(
-            (error) => error.to_string(),
-        )?
-        for field in record.fields:
-            if field.family in ["input-call", "input-local", "input-flow", "input-copy"]:
-                input_field_refusals(record, field)?
-        obsolete = CheckedRecord(
-            profile="incan.checker-free-functions/7",
-            owner=record.owner,
-            root=record.root,
-            family=record.family,
-            fields=record.fields,
-        )
-        match encoded_record(obsolete):
-            Err(CodecFault.ProfileMismatch) => pass
-            _ => return Err("profile 7 accepted ordinary call facts")
-    return Ok(None)
-
-
-def input_call_classification(record: CheckedRecord, source: str, owner: str) -> Result[None, str]:
-    """Unknown classifications fail grammar; a valid but substituted classification fails native replay."""
-    for field in record.fields:
-        if field.family != "input-call":
-            continue
-        mut opposite = "explicit"
-        if field.values[1] == "explicit":
-            opposite = "ordinary"
-        for replacement in ["missing", opposite]:
-            altered = CanonicalField(
-                family=field.family,
-                node=field.node,
-                selector=field.selector,
-                values=[field.values[0], replacement] + field.values[2:],
-            )
-            mut fields: List[CanonicalField] = []
-            for item in record.fields:
-                if item == field:
-                    fields.append(altered)
-                else:
-                    fields.append(item)
-            changed = CheckedRecord(
-                profile=record.profile,
-                owner=record.owner,
-                root=record.root,
-                family=record.family,
-                fields=fields,
-            )
-            if replacement == "missing":
-                match encoded_record(changed):
-                    Err(_) => pass
-                    Ok(_) => return Err("unknown input call classification accepted")
-            else:
-                encoded = encoded_record(changed).map_err((_) => "classification encode")?
-                decoded = decode_record(encoded, CHECKER_PROFILE, record.owner, record.root).map_err(
-                    (_) => "classification decode",
-                )?
-                match verify_fixture(source, owner, native_fields(decoded).map_err((_) => "classification fields")?):
-                    Err(_) => pass
-                    Ok(_) => return Err("substituted input call classification accepted")
-    return Ok(None)
-
-
-def parameter_requirement_grammar(record: CheckedRecord) -> Result[None, str]:
-    """A known conflict retains a None token; missing, malformed or duplicate requirements refuse encoding."""
-    for field in record.fields:
-        if field.family != "binding-type" or field.selector != "parameter-requirement":
-            continue
-        conflict = CanonicalField(
-            family=field.family,
-            node=field.node,
-            selector=field.selector,
-            values=[field.values[0], "none"],
-        )
-        changed = CheckedRecord(
-            profile=record.profile,
-            owner=record.owner,
-            root=record.root,
-            family=record.family,
-            fields=[conflict],
-        )
-        encoded = encoded_record(changed).map_err((_) => "parameter conflict encode")?
-        decoded = decode_record(encoded, CHECKER_PROFILE, record.owner, record.root).map_err(
-            (_) => "parameter conflict decode",
-        )?
-        assert decoded == changed
-        for values in [[field.values[0]], [field.values[0], "missing"], [field.values[0], "some"], [field.values[0], "none", "int"]]:
-            broken = CanonicalField(family=field.family, node=field.node, selector=field.selector, values=values)
-            malformed = CheckedRecord(
-                profile=record.profile,
-                owner=record.owner,
-                root=record.root,
-                family=record.family,
-                fields=[broken],
-            )
-            match encoded_record(malformed):
-                Err(_) => pass
-                Ok(_) => return Err("malformed parameter requirement accepted")
-        duplicate = CheckedRecord(
-            profile=record.profile,
-            owner=record.owner,
-            root=record.root,
-            family=record.family,
-            fields=[conflict, conflict],
-        )
-        match encoded_record(duplicate):
-            Err(_) => pass
-            Ok(_) => return Err("duplicate parameter requirement accepted")
-    return Ok(None)
-
-
-def input_field_refusals(record: CheckedRecord, field: CanonicalField) -> Result[None, str]:
-    """Truncated, unversioned and trailing ownership payloads cannot pass the persistent boundary."""
-    bad_payloads = [[], ["99"] + field.values[1:], field.values[:len(field.values) - 1], field.values + ["trailing"]]
-    for payload in bad_payloads:
-        broken = CanonicalField(family=field.family, node=field.node, selector=field.selector, values=payload)
-        changed = CheckedRecord(
-            profile=record.profile,
-            owner=record.owner,
-            root=record.root,
-            family=record.family,
-            fields=[broken],
-        )
-        match encoded_record(changed):
-            Err(_) => pass
-            Ok(_) => return Err("malformed ownership field accepted")
-    duplicate = CheckedRecord(
-        profile=record.profile,
-        owner=record.owner,
-        root=record.root,
-        family=record.family,
-        fields=[field, field],
-    )
-    match encoded_record(duplicate):
-        Err(CodecFault.Malformed) => pass
-        _ => return Err("duplicate ownership field accepted")
-    mut legacy_versions: list[str] = []
-    if field.family == "input-flow":
-        legacy_versions = ["1", "2", "3", "4"]
-    elif field.family == "input-copy":
-        legacy_versions = ["1"]
-    for version in legacy_versions:
-        legacy = CanonicalField(
-            family=field.family,
-            node=field.node,
-            selector=field.selector,
-            values=[version] + field.values[1:],
-        )
-        changed = CheckedRecord(
-            profile=record.profile,
-            owner=record.owner,
-            root=record.root,
-            family=record.family,
-            fields=[legacy],
-        )
-        match encoded_record(changed):
-            Err(CodecFault.Malformed) => pass
-            _ => return Err("legacy ownership schema accepted")
-    return Ok(None)
-
-
-def owned_initializer_grammar(record: CheckedRecord) -> Result[None, str]:
-    """Owned destinations keep exact initializer links; malformed checked links cannot cross the codec."""
-    prefix = ["5", "checked", "owner", "0", "0", "0", "0", "0", "0"]
-    suffix = ["0", "0", "0", "1", "nothing", "0", "node"]
-    first = ["a", "initializer-a", "none", "none"]
-    second = ["b", "initializer-b", "none", "none"]
-    valid = prefix + ["2"] + first + second + suffix
-    field = CanonicalField(family="input-flow", node="owner-node", selector="graph", values=valid)
-    retained = CheckedRecord(
-        profile=record.profile,
-        owner=record.owner,
-        root=record.root,
-        family=record.family,
-        fields=[field],
-    )
-    encoded = encoded_record(retained).map_err((_) => "owned initializer grammar encode")?
-    decoded = decode_record(encoded, CHECKER_PROFILE, retained.owner, retained.root).map_err(
-        (_) => "owned initializer grammar decode",
-    )?
-    assert decoded == retained
-    malformed = [prefix + ["2"] + second + first + suffix, prefix + ["2"] + first + first + suffix, prefix + ["1", "a", "initializer", "none", "some", "0"] + suffix, prefix + ["1", "a", "initializer", "some", "binding", "source", "0", "none"] + suffix, prefix + ["1", "a", "initializer", "some", "binding", "source", "0", "some", "1"] + suffix]
-    for values in malformed:
-        broken = CheckedRecord(
-            profile=record.profile,
-            owner=record.owner,
-            root=record.root,
-            family=record.family,
-            fields=[CanonicalField(family="input-flow", node="owner-node", selector="graph", values=values)],
-        )
-        match encoded_record(broken):
-            Err(CodecFault.Malformed) => pass
-            _ => return Err("malformed checked owned initializer accepted")
-    return Ok(None)
-
-
-def operation_dependency_grammar(record: CheckedRecord) -> Result[None, str]:
-    """Retain operation completion and exact operand dependencies, bounding their graph-local references."""
-    # One shared loan; its borrower remains live through the operation's completion and final read.
-    place = ["binding", "source", "0"]
-    mut prefix = ["5", "checked", "owner", "0", "1", "binding", "source", "false", "false", "false"]
-    prefix += ["1"] + place + ["shared", "false", "none", "loan-anchor", "1", "alias", "0", "0", "0", "0"]
-    operand = ["operand-anchor"] + place + ["0", "2"]
-    operation = ["operation-anchor", "1", "1"] + operand
-    mut suffix = ["0", "0", "3", "borrow", "0", "1", "1", "loan-anchor"]
-    suffix += ["nothing", "1", "2", "operation-anchor", "access"] + place
-    suffix += ["read", "some", "0", "0", "operand-anchor"]
-    field = CanonicalField(
-        family="input-flow",
-        node="owner-node",
-        selector="graph",
-        values=prefix + ["1"] + operation + suffix,
-    )
-    retained = CheckedRecord(
-        profile=record.profile,
-        owner=record.owner,
-        root=record.root,
-        family=record.family,
-        fields=[field],
-    )
-    encoded = encoded_record(retained).map_err((_) => "operation dependency grammar encode")?
-    decoded = decode_record(encoded, CHECKER_PROFILE, retained.owner, retained.root).map_err(
-        (_) => "operation dependency grammar decode",
-    )?
-    assert decoded == retained
-    malformed = [prefix + ["1", "operation-anchor", "3", "1"] + operand + suffix, prefix + ["1", "operation-anchor", "1", "1", "operand-anchor"] + place + ["1", "2"] + suffix, prefix + ["1", "operation-anchor", "1", "1", "operand-anchor"] + place + ["0", "3"] + suffix, prefix + ["2"] + operation + operation + suffix, prefix + ["2", "z-operation", "1", "1"] + operand + ["a-operation", "1", "1"] + operand + suffix]
-    for values in malformed:
-        broken = CheckedRecord(
-            profile=record.profile,
-            owner=record.owner,
-            root=record.root,
-            family=record.family,
-            fields=[CanonicalField(family="input-flow", node="owner-node", selector="graph", values=values)],
-        )
-        match encoded_record(broken):
-            Err(CodecFault.Malformed) => pass
-            _ => return Err("malformed checked operation dependency accepted")
-    return Ok(None)
-
-
-def input_graph_refusals(record: CheckedRecord) -> Result[None, str]:
-    """Checked indices are bounded; an explicitly invalid graph retains its fault instead of acquiring authority."""
-    # One no-op node, no storage permissions, loans, local destinations, operations, invocations or closures.
-    graph = ["owner", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "1", "nothing", "0", "node"]
-    malformed = [["5", "checked", "owner", "1"] + graph[2:], ["5", "checked"] + graph[:12] + ["borrow", "0", "0", "node"], ["5", "checked"] + graph[:13] + ["1", "1", "node"], ["5", "checked", "owner", "00"] + graph[2:]]
-    for values in malformed:
-        field = CanonicalField(family="input-flow", node="owner-node", selector="graph", values=values)
-        broken = CheckedRecord(
-            profile=record.profile,
-            owner=record.owner,
-            root=record.root,
-            family=record.family,
-            fields=[field],
-        )
-        match encoded_record(broken):
-            Err(CodecFault.Malformed) => pass
-            _ => return Err("invalid checked graph reference accepted")
-    first = ["binding", "a", "false", "false", "false"]
-    second = ["binding", "b", "false", "false", "false"]
-    for permissions in [second + first, first + first]:
-        values = ["5", "checked", "owner", "0", "2"] + permissions + graph[3:]
-        field = CanonicalField(family="input-flow", node="owner-node", selector="graph", values=values)
-        broken = CheckedRecord(
-            profile=record.profile,
-            owner=record.owner,
-            root=record.root,
-            family=record.family,
-            fields=[field],
-        )
-        match encoded_record(broken):
-            Err(CodecFault.Malformed) => pass
-            _ => return Err("noncanonical ownership map accepted")
-    # The native adapter must recompute and verify this exact refusal before restoring InputFlow.Invalid.
-    invalid = CanonicalField(
-        family="input-flow",
-        node="owner-node",
-        selector="graph",
-        values=["5", "invalid", "owner", "1"] + graph[2:] + ["missing entry node"],
-    )
-    refusal = CheckedRecord(
-        profile=record.profile,
-        owner=record.owner,
-        root=record.root,
-        family=record.family,
-        fields=[invalid],
-    )
-    encoded = encoded_record(refusal).map_err((_) => "invalid graph refusal encode")?
-    decoded = decode_record(encoded, CHECKER_PROFILE, refusal.owner, refusal.root).map_err(
-        (_) => "invalid graph refusal decode",
-    )?
-    assert decoded == refusal
-    prefix = graph[:12] + ["access", "binding", "source", "1"]
-    cases = [("5", "field", "member", true), ("5", "tuple-slot", "0", false), ("6", "tuple-slot", "00", false), ("6", "tuple-slot", "100000", false), ("6", "tuple-slot", "1", true)]
-    for version, projection, value, accepted in cases:
-        projection_field = CanonicalField(
-            family="input-flow",
-            node="owner-node",
-            selector="graph",
-            values=[version, "checked"] + prefix + [projection, value, "read", "none", "0", "node"],
-        )
-        projection_record = CheckedRecord(
-            profile=record.profile,
-            owner=record.owner,
-            root=record.root,
-            family=record.family,
-            fields=[projection_field],
-        )
-        match encoded_record(projection_record):
-            Ok(wire) =>
-                assert accepted
-                restored = decode_record(wire, CHECKER_PROFILE, record.owner, record.root).map_err(
-                    (_) => "input graph projection decode",
-                )?
-                assert restored == projection_record
-            Err(CodecFault.Malformed) => assert not accepted, f"graph {version} refused {projection} {value}"
-            Err(fault) => return Err(f"wrong input graph projection fault: {fault:?}")
-    return Ok(None)
-
-
-def input_record(rows: list[list[str]], owner: str) -> Result[CheckedRecord, str]:
-    """Name the exact refused primitive row when the native and Incan grammars disagree."""
-    match from_native_final_fields(rows):
-        Ok(record) => return Ok(record)
-        Err(refusal) =>
-            for row in rows[1:]:
-                match from_native_final_fields([rows[0], row]):
-                    Ok(_) => pass
-                    Err(fault) => println(f"input record {owner}: {row}: {fault:?}")
-            return Err(f"input fields for {owner}: {refusal:?}")
-
-
-def invocation_evaluation_grammar(record: CheckedRecord) -> Result[None, str]:
-    """Keep exact argument evaluation, source access, completion and final loan-use indices."""
-    place = ["binding", "source", "0"]
-    prefix = ["5", "checked", "owner", "0", "1", "binding", "source", "true", "true", "true", "0", "0", "0", "0", "0", "0", "1"]
-    argument = ["argument", "0", "0", "inferred_shared", "none", "some"] + place + ["true"]
-    call = ["call", "callee", "none", "none", "false", "none", "0", "1"] + argument
-    mut nodes = ["0", "5", "nothing", "1", "1", "owner", "nothing", "1", "2", "argument", "access"]
-    nodes += place + ["move", "none", "1", "3", "argument", "nothing", "1", "4", "argument", "nothing", "0", "call"]
-    valid = prefix + call + ["1", "3", "some", "2", "none", "4", "0"] + nodes
-    retained = CheckedRecord(
-        profile=record.profile,
-        owner=record.owner,
-        root=record.root,
-        family=record.family,
-        fields=[CanonicalField(family="input-flow", node="owner-node", selector="graph", values=valid)],
-    )
-    encoded = encoded_record(retained).map_err((_) => "invocation evaluation grammar encode")?
-    decoded = decode_record(encoded, CHECKER_PROFILE, retained.owner, retained.root).map_err(
-        (_) => "invocation evaluation grammar decode",
-    )?
-    assert decoded == retained
-    malformed = [prefix + call + ["5", "3", "some", "2", "none", "4", "0"] + nodes, prefix + call + ["1", "5", "some", "2", "none", "4", "0"] + nodes, prefix + call + ["1", "3", "some", "5", "none", "4", "0"] + nodes, prefix + call + ["1", "3", "some", "2", "none", "5", "0"] + nodes, prefix + call + ["1", "3", "some", "2", "none", "4", "1", "5"] + nodes, prefix + call + ["1", "3", "some", "2", "some", "5", "3", "none", "4", "0"] + nodes, prefix + call + ["1", "3", "some", "2", "none", "4", "0"] + nodes[:-1]]
-    for values in malformed:
-        broken = CheckedRecord(
-            profile=record.profile,
-            owner=record.owner,
-            root=record.root,
-            family=record.family,
-            fields=[CanonicalField(family="input-flow", node="owner-node", selector="graph", values=values)],
-        )
-        match encoded_record(broken):
-            Err(CodecFault.Malformed) => pass
-            _ => return Err("malformed checked invocation evaluation accepted")
-    mut invalid_values = ["5", "invalid"] + prefix[2:] + call + ["5", "3", "some", "2", "none", "4", "0"] + nodes
-    invalid_values += ["invocation event link is outside callable"]
-    invalid = CheckedRecord(
-        profile=record.profile,
-        owner=record.owner,
-        root=record.root,
-        family=record.family,
-        fields=[CanonicalField(family="input-flow", node="owner-node", selector="graph", values=invalid_values)],
-    )
-    encoded_invalid = encoded_record(invalid).map_err((_) => "invalid invocation grammar encode")?
-    decoded_invalid = decode_record(encoded_invalid, CHECKER_PROFILE, invalid.owner, invalid.root).map_err(
-        (_) => "invalid invocation grammar decode",
-    )?
-    assert decoded_invalid == invalid
-    return Ok(None)
-
-
-def invocation_receiver_grammar(record: CheckedRecord) -> Result[None, str]:
-    """The current schema retains result requirements, receiver dependencies and callback-observer facts."""
-    source = ["binding", "source", "0"]
-    receiver = ["binding", "receiver", "0"]
-    mut values = ["5", "checked", "owner", "0", "2"]
-    # Canonical map framing sorts the six-byte source key before the eight-byte receiver key.
-    values += ["binding", "source", "false", "false", "false", "binding", "receiver", "false", "false", "false"]
-    values += ["2"] + receiver + ["shared", "false", "none", "receiver"]
-    values += source + ["shared", "false", "none", "argument", "0", "0", "0", "0", "0", "1"]
-    values += ["call", "callee", "none", "some", "0", "false", "none", "1", "0", "1", "argument", "0", "0", "shared", "some", "1", "some"] + source
-    values += ["false", "4", "6", "some", "5", "some", "1", "3", "some", "2", "7", "2", "8", "9", "0", "10"]
-    values += ["nothing", "1", "1", "owner", "nothing", "1", "2", "receiver", "borrow", "0", "1", "3", "receiver"]
-    values += ["nothing", "1", "4", "receiver", "nothing", "1", "5", "argument", "borrow", "1", "1", "6", "argument"]
-    values += ["nothing", "1", "7", "argument", "nothing", "1", "8", "call", "access"] + receiver
-    values += ["read", "some", "0", "1", "9", "call", "access"] + source + ["read", "some", "1", "0", "call"]
-    retained = CheckedRecord(
-        profile=record.profile,
-        owner=record.owner,
-        root=record.root,
-        family=record.family,
-        fields=[CanonicalField(family="input-flow", node="owner-node", selector="graph", values=values)],
-    )
-    encoded = encoded_record(retained).map_err((_) => "invocation receiver grammar encode")?
-    decoded = decode_record(encoded, CHECKER_PROFILE, retained.owner, retained.root).map_err(
-        (_) => "invocation receiver grammar decode",
-    )?
-    assert decoded == retained
-    return Ok(None)
-
-
-def closure_capture_grammar(record: CheckedRecord) -> Result[None, str]:
-    """A closure bound to a local keeps its captures, its loan and the bounded nodes reading its Copy captures."""
-    # One permission, no loans or other inventories, and one closure whose one Copy capture node 1 reads.
-    mut prefix = ["5", "checked", "owner", "0", "1", "binding", "source", "false", "false", "false"]
-    prefix += ["0", "0", "0", "0", "0", "0", "0"]
-    closure = ["closure-anchor", "add", "1", "source", "none", "1", "1"]
-    mut nodes = ["2", "nothing", "1", "1", "owner", "access", "binding", "source", "0", "read", "none"]
-    nodes += ["0", "closure-anchor"]
-    retained = CheckedRecord(
-        profile=record.profile,
-        owner=record.owner,
-        root=record.root,
-        family=record.family,
-        fields=[CanonicalField(
-            family="input-flow",
-            node="owner-node",
-            selector="graph",
-            values=prefix + ["1"] + closure + nodes,
-        )],
-    )
-    encoded = encoded_record(retained).map_err((_) => "closure capture grammar encode")?
-    decoded = decode_record(encoded, CHECKER_PROFILE, retained.owner, retained.root).map_err(
-        (_) => "closure capture grammar decode",
-    )?
-    assert decoded == retained
-    malformed = [prefix + ["1", "closure-anchor", "add", "1", "source", "none", "1", "2"] + nodes, prefix + ["1", "closure-anchor", "add", "1", "source", "some", "0", "1", "1"] + nodes, prefix + ["2"] + closure + closure + nodes, prefix + ["2", "z-closure", "add", "0", "none", "0", "a-closure", "add", "0", "none", "0"] + nodes]
-    for values in malformed:
-        broken = CheckedRecord(
-            profile=record.profile,
-            owner=record.owner,
-            root=record.root,
-            family=record.family,
-            fields=[CanonicalField(family="input-flow", node="owner-node", selector="graph", values=values)],
-        )
-        match encoded_record(broken):
-            Err(CodecFault.Malformed) => pass
-            _ => return Err("malformed checked closure capture accepted")
-    return Ok(None)
-
-
-def input_copy_grammar(record: CheckedRecord) -> Result[None, str]:
-    """Copy decisions are retained by exact checked type, never inferred from graph event tags."""
-    values = ["2", "owner", "4", "int", "true", "str", "false", "list", "int", "false", "callable", "0", "int", "false"]
-    retained = CheckedRecord(
-        profile=record.profile,
-        owner=record.owner,
-        root=record.root,
-        family=record.family,
-        fields=[CanonicalField(family="input-copy", node="owner-node", selector="types", values=values)],
-    )
-    encoded = encoded_record(retained).map_err((_) => "checked Copy grammar encode")?
-    decoded = decode_record(encoded, CHECKER_PROFILE, retained.owner, retained.root).map_err(
-        (_) => "checked Copy grammar decode",
-    )?
-    assert decoded == retained
-    malformed = [["2", "owner", "2", "str", "false", "int", "true"], ["2", "owner", "2", "int", "true", "int", "false"], ["2", "owner", "1", "int", "maybe"], ["2", "owner", "1", "callable", "00", "int", "false"], ["2", "", "1", "int", "true"], ["2", "owner", "2", "int", "true"], ["2", "owner", "1", "list", "int"]]
-    for payload in malformed:
-        broken = CheckedRecord(
-            profile=record.profile,
-            owner=record.owner,
-            root=record.root,
-            family=record.family,
-            fields=[CanonicalField(family="input-copy", node="owner-node", selector="types", values=payload)],
-        )
-        match encoded_record(broken):
-            Err(CodecFault.Malformed) => pass
-            _ => return Err("malformed checked Copy decisions accepted")
     return Ok(None)

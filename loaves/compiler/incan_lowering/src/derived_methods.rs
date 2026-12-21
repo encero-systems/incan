@@ -281,7 +281,7 @@ fn clone_builtin_place(
 
 /// Recognize `clone` of the standard library's Clone in source and compiled SDK identities, never a same-name method.
 pub fn is_derived_clone(target: &MethodTarget) -> bool {
-    is_std_derive_method(target, "copying", "clone")
+    target.has_source_owned_clone_selection() || is_std_derive_method(target, "copying", "clone")
 }
 
 /// Recognize `__str__` of the standard library's Display, never a same-name method.

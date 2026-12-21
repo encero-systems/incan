@@ -11,6 +11,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use internal_models_native::manifest_cache::{
+    encode_source_witness, lock_manifest_cache, manifest_cache_directory, source_witness,
+};
 use sha2::{Digest, Sha256};
 
 use crate::numeric_conversions::recorded_length;
@@ -96,7 +99,7 @@ pub(super) fn read_bytes(path: &Path) -> io::Result<(Vec<u8>, String)> {
     }
     let digest = format!("sha256:{:x}", Sha256::digest(&content));
     if let (Some(state), Some(path)) = (before, cache) {
-        let _ = store(&path, &key, state, &digest);
+        let _ = store(&path, &canonical, &key, state, &digest);
     }
     Ok((content, digest))
 }
@@ -166,10 +169,7 @@ pub(super) fn cache_path(key: &str) -> Option<PathBuf> {
         let root = bin.parent()?;
         (bin.file_name()? == "bin" && root.join("toolchain.json").is_file()).then(|| root.to_owned())
     })?;
-    Some(
-        root.join("cache/loaf-manifest-identities")
-            .join(format!("{key}.identity.crumb")),
-    )
+    Some(manifest_cache_directory(&root).join(format!("{key}.identity.crumb")))
 }
 
 /// An optional private Crumb is selected only by current observations. Legacy filenames are independent.
@@ -188,7 +188,14 @@ pub(super) fn read_cache(path: &Path, kind: &str, guard: [u8; 32], maximum: u64)
 }
 
 /// The Incan codec owns verification and framing. Failed optional publication leaves full admission available.
-pub(super) fn write_cache(path: &Path, kind: &str, guard: [u8; 32], digest: &str, payload: Vec<u8>) -> io::Result<()> {
+pub(super) fn write_cache(
+    path: &Path,
+    source: &Path,
+    kind: &str,
+    guard: [u8; 32],
+    digest: &str,
+    payload: Vec<u8>,
+) -> io::Result<()> {
     let raw = hex::decode(
         digest
             .strip_prefix("sha256:")
@@ -197,6 +204,22 @@ pub(super) fn write_cache(path: &Path, kind: &str, guard: [u8; 32], digest: &str
     .map_err(io::Error::other)?;
     let bytes = internal_models::encode_manifest_cache(&kind.to_owned(), &guard.to_vec(), &raw, &payload)
         .map_err(io::Error::other)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing manifest cache directory"))?;
+    let key = path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .and_then(|name| name.split_once('.'))
+        .map(|(key, _)| key)
+        .ok_or_else(|| io::Error::other("missing manifest cache key"))?;
+    fs::create_dir_all(parent)?;
+    let _lock = lock_manifest_cache(parent)?;
+    let witness = source_witness(parent, key);
+    if !witness.is_file() {
+        let source = encode_source_witness(source).map_err(io::Error::other)?;
+        super::publish_private_record(&witness, &source, "pending")?;
+    }
     super::publish_private_record(path, &bytes, "pending")
 }
 
@@ -214,6 +237,49 @@ fn retained_digest(path: &Path, key: &str, generation: Generation) -> Option<Str
 
 /// Retain `digest` for the artifact keyed `key` under its current file generation, as an identity record with no
 /// payload.
-fn store(path: &Path, key: &str, generation: Generation, digest: &str) -> io::Result<()> {
-    write_cache(path, "identity", generation.guard(key.as_bytes()), digest, Vec::new())
+fn store(path: &Path, source: &Path, key: &str, generation: Generation, digest: &str) -> io::Result<()> {
+    write_cache(
+        path,
+        source,
+        "identity",
+        generation.guard(key.as_bytes()),
+        digest,
+        Vec::new(),
+    )
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{read_bytes, select_test_home};
+    use internal_models_native::manifest_cache::{collect_manifest_cache, manifest_cache_directory};
+    use std::fs;
+
+    /// A home collection removes the private facts of a deleted path and preserves live paths' retained digests.
+    #[test]
+    fn manifest_cache_collects_disappeared_paths() -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let source = tempfile::tempdir()?;
+        let _selected = select_test_home(home.path());
+        let ephemeral = source.path().join("moved.incnlib");
+        let live = source.path().join("live.incnlib");
+        fs::write(&ephemeral, b"old location")?;
+        fs::write(&live, b"still here")?;
+        read_bytes(&ephemeral)?;
+        let (_, expected) = read_bytes(&live)?;
+        let collect = || collect_manifest_cache(home.path().to_str().ok_or("test home is not UTF-8")?);
+        assert_eq!(collect()?, (2, 0));
+        fs::remove_file(ephemeral)?;
+        assert_eq!(collect()?, (1, 2));
+        let cache = manifest_cache_directory(home.path());
+        let identity = fs::read_dir(cache)?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .find(|entry| entry.file_name().to_string_lossy().ends_with(".identity.crumb"))
+            .ok_or("live identity was removed")?;
+        let before = identity.metadata()?.modified()?;
+        assert_eq!(read_bytes(&live)?.1, expected);
+        assert_eq!(identity.metadata()?.modified()?, before);
+        assert_eq!(collect()?, (1, 0));
+        Ok(())
+    }
 }

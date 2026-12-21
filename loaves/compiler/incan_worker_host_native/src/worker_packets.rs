@@ -150,7 +150,7 @@ pub fn read_packet(encoded: &[u8]) -> Result<Packet, String> {
         .iter()
         .map(|key| description(key))
         .collect::<Result<Vec<_>, _>>()?;
-    let rows = admit_rows(encoded, &choices, MAX_FRAME, &mut budget)?;
+    let rows = admit_rows(encoded, choices, MAX_FRAME, &mut budget)?;
     let dictionary = row_descriptions(&rows, &mut budget).map_err(|error| binary_message(&error))?;
     if row_count(&rows) != 1 || dictionary.len() != 1 {
         return Err("compiler worker frame requires one referenced schema and row".to_owned());

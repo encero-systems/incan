@@ -432,9 +432,9 @@ trait Named:
         name: "test_parse_top_level_partial_declarations",
         source: r#"
 BronzeReader = partial readers.TableReader(layer="bronze", format="delta")
-pub JsonRoute = partial web::route(method="GET", content_type="json")
+pub JsonRoute = partial web::route(method="GET", content_type=default_content_type())
 "#,
-        check: |_source, program| {
+        check: |source, program| {
             let Declaration::Partial(bronze) = &program.declarations[0].node else {
                 return Err(test_failure(format!(
                     "expected partial declaration, got {:?}",
@@ -459,6 +459,10 @@ pub JsonRoute = partial web::route(method="GET", content_type="json")
             assert_eq!(route.name, "JsonRoute");
             assert_eq!(route.target.segments, vec!["web", "route"]);
             assert_eq!(route.args[1].name, "content_type");
+            assert!(crate::ast_walk::any_spanned_expr_in_program(program, |expr, span| {
+                matches!(expr, Expr::Call(_, _, _))
+                    && source.get(span.start..span.end) == Some("default_content_type()")
+            }));
             Ok(())
         },
     },
@@ -467,27 +471,27 @@ pub JsonRoute = partial web::route(method="GET", content_type="json")
         source: r#"
 model Cell:
   alive: bool
-  set_alive = partial set_state(state=true)
+  set_alive = partial set_state(state=model_default())
 
   def set_state(mut self, state: bool) -> None:
     self.alive = state
 
 class Reader:
-  json = partial open(format="json")
+  json = partial open(format=class_default())
   def open(self, format: str) -> None:
     pass
 
 type UserId = newtype int:
-  one = partial from_underlying(value=1)
+  one = partial from_underlying(value=newtype_default())
 
   def from_underlying(value: int) -> UserId:
     return UserId(value)
 
 trait Named:
-  display = partial name(prefix="name")
+  display = partial name(prefix=trait_default())
   def name(self, prefix: str) -> str
 "#,
-        check: |_source, program| {
+        check: |source, program| {
             let model = require_model_decl(&program.declarations[0])?;
             assert_eq!(model.method_partials.len(), 1);
             assert_eq!(model.method_partials[0].node.name, "set_alive");
@@ -505,6 +509,23 @@ trait Named:
             let tr = require_trait_decl(&program.declarations[3])?;
             assert_eq!(tr.method_partials.len(), 1);
             assert_eq!(tr.method_partials[0].node.name, "display");
+            let mut visits = Vec::new();
+            crate::ast_walk::any_spanned_expr_in_program(program, |expr, span| {
+                if matches!(expr, Expr::Call(_, _, _)) {
+                    visits.extend(source.get(span.start..span.end));
+                }
+                false
+            });
+            assert_eq!(
+                visits,
+                [
+                    "model_default()",
+                    "class_default()",
+                    "newtype_default()",
+                    "UserId(value)",
+                    "trait_default()"
+                ]
+            );
             Ok(())
         },
     },
@@ -512,9 +533,9 @@ trait Named:
         name: "test_parse_local_partial_expression_preserves_callable_target",
         source: r#"
 def reader_for(layer: str) -> Reader:
-  return partial make_factory().reader(layer=layer, options={"format": "delta"})
+  return partial make_factory().reader(layer=layer, options={"format": default_format()})
 "#,
-        check: |_source, program| {
+        check: |source, program| {
             let func = require_function_decl(&program.declarations[0])?;
             let Statement::Return(Some(expr)) = &func.body[0].node else {
                 return Err(test_failure("expected return partial expression"));
@@ -529,6 +550,14 @@ def reader_for(layer: str) -> Reader:
             assert_eq!(partial.args[0].name, "layer");
             assert!(matches!(partial.args[1].value.node, Expr::Dict(_)));
             assert!(matches!(partial.target.node, Expr::Field(_, ref name) if name == "reader"));
+            let mut visits = Vec::new();
+            crate::ast_walk::any_spanned_expr_in_program(program, |expr, span| {
+                if matches!(expr, Expr::Call(_, _, _)) {
+                    visits.extend(source.get(span.start..span.end));
+                }
+                false
+            });
+            assert_eq!(visits, ["make_factory()", "default_format()"]);
             Ok(())
         },
     },

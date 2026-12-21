@@ -1,6 +1,6 @@
 //! Labels and shape checks behind every explicit lowering refusal.
 
-use std::collections::BTreeMap;
+use incan_semantics_core::body_ir::NominalLookup;
 
 use crate::symbols::diagnostic_nominal_name;
 use incan_semantics_core::write_rust_type_with_nominal_names;
@@ -184,7 +184,7 @@ pub(super) fn surface_expr_label(payload: &ast::SurfaceExprPayload) -> String {
 pub(super) fn unsupported_tuple_destructure(
     value_ty: &IncanType,
     arity: usize,
-    identities: &BTreeMap<String, CanonicalSymbolId>,
+    identities: &dyn NominalLookup,
 ) -> Option<String> {
     if matches!(value_ty, IncanType::Unknown | IncanType::Never) {
         return None;
@@ -301,7 +301,7 @@ pub(super) fn match_pattern_is_supported(pattern: &ast::Pattern) -> bool {
 pub(super) fn unsupported_for_pattern(
     pattern: &ast::Pattern,
     item_ty: &IncanType,
-    identities: &BTreeMap<String, CanonicalSymbolId>,
+    identities: &dyn NominalLookup,
 ) -> Option<String> {
     match pattern {
         ast::Pattern::Binding(_) | ast::Pattern::MutBinding(_) | ast::Pattern::Wildcard => None,

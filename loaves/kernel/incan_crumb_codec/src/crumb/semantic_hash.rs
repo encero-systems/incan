@@ -427,7 +427,7 @@ fn selector_node(spelling: &str) -> Option<Node> {
     } else {
         return SCALARS.contains(&spelling).then(|| Node::Scalar(spelling.to_string()));
     };
-    let identity = hex_text(rest.get(..12)?)?;
+    let identity = super::columns::hex(rest.get(..12)?)?;
     let tail = &rest[12..];
     let mut arguments = Vec::new();
     if !tail.is_empty() {
@@ -470,20 +470,9 @@ fn split_arguments(contents: &str) -> Option<Vec<&str>> {
     Some(parts)
 }
 
-/// Decode strict lowercase hexadecimal from a JSON string.
+/// Decode hexadecimal octets from a JSON string.
 fn hex(value: &Json) -> Option<Vec<u8>> {
-    hex_text(value.as_str()?)
-}
-
-/// Decode strict hexadecimal octets.
-fn hex_text(value: &str) -> Option<Vec<u8>> {
-    if !value.len().is_multiple_of(2) {
-        return None;
-    }
-    (0..value.len())
-        .step_by(2)
-        .map(|index| u8::from_str_radix(value.get(index..index + 2)?, 16).ok())
-        .collect()
+    super::columns::hex(value.as_str()?)
 }
 
 /// Widen binary32 exactly and normalize every NaN while retaining signed zero and infinities.
@@ -1217,4 +1206,26 @@ fn charge_encoded(
 ) -> Result<(), super::columns::Refused> {
     budget.bytes(encoded.byte_charge)?;
     budget.elements(encoded.element_charge)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{Node, hex, selector_node};
+
+    /// Field octets and nominal selector identities share the same hexadecimal framing.
+    #[test]
+    fn nominal_and_json_hex_keep_the_same_octets() -> Result<(), &'static str> {
+        let expected: [u8; 6] = [0x00, 0x1a, 0xb2, 0xfe, 0x7f, 0x19];
+        let Some(Node::Nominal(_, identity, _)) = selector_node("record@001ab2fe7f19") else {
+            return Err("the closed record selector was refused");
+        };
+        assert_eq!(identity.as_slice(), expected.as_slice());
+        assert_eq!(hex(&json!("001ab2fe7f19")).as_deref(), Some(expected.as_slice()));
+        assert!(selector_node("record@z01ab2fe7f19").is_none());
+        assert!(hex(&json!("z01ab2fe7f19")).is_none());
+        assert!(hex(&json!("001")).is_none());
+        Ok(())
+    }
 }

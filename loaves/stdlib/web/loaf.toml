@@ -18,3 +18,7 @@ inventory = { loaf = "crates-io/inventory", version = "0.3", features = [], defa
 tokio = { loaf = "crates-io/tokio", version = "1", features = ["net", "rt-multi-thread"], default-features = true }
 incan_std_primitives = { loaf = "std/primitives", path = "../primitives", version = "0.5.0" }
 incan_web_macros = { loaf = "std/web-macros", path = "../derive/incan_web_macros" }
+
+# The bind-error fixture holds a real local listener while the server tries the same port.
+[tool.incan.authority.environments.test]
+mode = "permissive"

@@ -201,7 +201,8 @@ pub(super) fn bounded_count(cursor: &mut Span, budget: &mut Budget) -> Positione
 pub(super) fn read_text(cursor: &mut Span, budget: &mut Budget) -> Positioned<String> {
     let offset = cursor.absolute();
     let raw = cursor.frame(budget)?;
-    budget.bytes(raw.len().saturating_mul(2)).place(offset)?;
+    // One charge copies the frame and one decodes it.
+    (0..2).try_for_each(|_| budget.bytes(raw.len())).place(offset)?;
     String::from_utf8(raw.to_vec()).map_err(|_| at("invalid_utf8", offset))
 }
 

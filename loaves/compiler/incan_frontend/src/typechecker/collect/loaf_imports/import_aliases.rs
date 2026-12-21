@@ -32,7 +32,7 @@ impl ImportAliases for HashMap<String, String> {
 
 /// A checked namespace can look up its nominal scope directly.
 struct CheckedNamespaceAliases<'scope> {
-    scope: &'scope std::collections::BTreeMap<String, CanonicalSymbolId>,
+    scope: &'scope incan_semantics_core::body_ir::IdentityScope,
     foreign: &'scope HashMap<String, String>,
 }
 
@@ -57,7 +57,7 @@ impl TypeChecker {
     pub(in crate::typechecker) fn remap_checked_namespace_aliases(
         &self,
         kind: &mut SymbolKind,
-        scope: &std::collections::BTreeMap<String, CanonicalSymbolId>,
+        scope: &incan_semantics_core::body_ir::IdentityScope,
         foreign: &HashMap<String, String>,
     ) {
         self.remap_symbol_kind_with_import_aliases(kind, &CheckedNamespaceAliases { scope, foreign });

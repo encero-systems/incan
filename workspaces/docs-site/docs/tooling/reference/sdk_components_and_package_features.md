@@ -6,6 +6,8 @@ Standard packages are compiled Loaves. Source imports use `std.*`. `INCAN_STDLIB
 
 A unit can use the standard packages available in that installation. The unit's own package is excluded from its standard dependencies. Missing compiled artifacts fail compilation.
 
+`INCAN-I0101` and `INCAN-I0102` are retired SDK component diagnostics. Their explanations remain available through `incan explain CODE`.
+
 ## Package features
 
 Features are declared under `[project.features]`. The accepted edge forms, defaults and refusals are specified in [Project configuration](project_configuration.md#projectfeatures).
@@ -17,3 +19,5 @@ Features are declared under `[project.features]`. The accepted edge forms, defau
 | `--all-features` | Selects every declared root-package feature. |
 
 These flags apply to `run`, `check`, `test`, `build` and `describe-unit`. Selected features condition `when feature("NAME"):` declarations and active dependency edges. Multiple active edges union their requested dependency features.
+
+An import of a package-root export that requires an inactive dependency feature fails with `INCAN-I0103`.

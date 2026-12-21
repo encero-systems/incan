@@ -191,6 +191,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
                     file_path: path.to_path_buf(),
                     physical_import_path: None,
                     native_trivia: Vec::new(),
+                    document_tokens: None,
                     source_positions,
                     source,
                     ast,

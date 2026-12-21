@@ -862,7 +862,7 @@ pub fn published_namespace_body(view: &MappedView) -> Result<MappedView, CodecFa
         graph_namespace_description(4),
         graph_namespace_description(3),
     ];
-    let rows = admit_rows_view(view, &descriptions, MAX_CHECKER_ROW_BYTES, &mut budget).map_err(|_| Malformed)?;
+    let rows = admit_rows_view(view, descriptions, MAX_CHECKER_ROW_BYTES, &mut budget).map_err(|_| Malformed)?;
     let width = match row_key(&rows, 0).as_slice() {
         STORED_GRAPH_NAMESPACE_SELECTOR => 9,
         GRAPH_NAMESPACE_SELECTOR => 8,
@@ -886,7 +886,7 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
         graph_namespace_description(3),
         graph_namespace_description(2),
     ];
-    let rows = admit_rows_view(view, &descriptions, MAX_CHECKER_ROW_BYTES, &mut budget).map_err(|_| Malformed)?;
+    let rows = admit_rows_view(view, descriptions, MAX_CHECKER_ROW_BYTES, &mut budget).map_err(|_| Malformed)?;
     if row_count(&rows) != 1 {
         return Err(Malformed);
     }

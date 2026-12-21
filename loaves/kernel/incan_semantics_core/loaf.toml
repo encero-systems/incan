@@ -1,9 +1,10 @@
 [dependencies]
+incan_crumb_codec = { loaf = "incan_crumb_codec", path = "../incan_crumb_codec" }
 incan_authority = { loaf = "incan_authority", path = "../incan_authority" }
 incan_loaf_names = { loaf = "incan_loaf_names", path = "../incan_loaf_names" }
 hex = { loaf = "crates-io/hex", version = "0.4.3" }
 incan_lang = { loaf = "incan_lang", path = "../incan_lang" }
-internal_models_bindings = { loaf = "internal_models_bindings", path = "../../compiler/internal_models_bindings" }
+incan_publication_codec = { path = "../incan_publication_codec" }
 serde = { features = ["derive"], loaf = "crates-io/serde", version = "1.0" }
 sha2 = { loaf = "crates-io/sha2", version = "0.10.9" }
 thiserror = { loaf = "crates-io/thiserror", version = "2.0" }
@@ -22,5 +23,6 @@ type = "lib"
 
 # Wire-format tests exercise standard serde consumers outside the production dependency closure.
 [envs.test.dependencies]
+incan_test_rows = { path = "../incan_test_rows" }
 postcard = { default-features = false, features = ["use-std"], loaf = "crates-io/postcard", version = "1.1" }
 serde_json = { loaf = "crates-io/serde_json", version = "1.0" }

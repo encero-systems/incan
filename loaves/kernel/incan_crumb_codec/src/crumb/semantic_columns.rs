@@ -78,6 +78,16 @@ impl Budget {
         Ok(())
     }
 
+    /// Spend `count` elements one at a time, as work charged step by step does: an allowance that runs out part-way is
+    /// spent to nothing before the refusal.
+    pub fn steps(&mut self, count: u64) -> Result<(), Refused> {
+        if self.elements(count).is_err() {
+            self.elements = 0;
+            return Err("limit_exceeded");
+        }
+        Ok(())
+    }
+
     /// The remaining nesting depth at the current cursor boundary.
     pub fn depth(&self) -> u64 {
         self.depth

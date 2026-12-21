@@ -223,7 +223,7 @@ impl<R: Read + Seek> CheckedBodySpool<R> {
         }
 
         let ranges: BTreeMap<CanonicalSymbolId, (PublishedBodyRange, bool)> =
-            crumb_projection::read(Kind::BodyCatalog, &catalog)?;
+            crumb_projection::read(Kind::BodyCatalog, catalog)?;
         if ranges.is_empty() || ranges.len() != lease.owners.len() {
             return Err(malformed("checked body spool lease does not cover its catalog"));
         }
@@ -304,8 +304,7 @@ impl<R: Read + Seek> SpooledBody<'_, R> {
 
     /// Read and decode just this frame. Its canonical identity and direct-call owner must both match.
     pub fn read(self) -> Result<Body, ExecutableRepresentationError> {
-        let bytes = self.encoded()?;
-        let body: Body = crumb_projection::read(Kind::CheckedBody, &bytes)?;
+        let body: Body = crumb_projection::read(Kind::CheckedBody, self.encoded()?.bytes)?;
         if body.canonical.as_ref() != Some(self.identity) || body.direct_call_id != *self.owner {
             return Err(malformed("checked body spool frame differs from its selected owner"));
         }
@@ -313,7 +312,7 @@ impl<R: Read + Seek> SpooledBody<'_, R> {
     }
 
     /// Lend the same checked frame encoding to a publisher that needs the original bytes of this leased owner.
-    pub fn encoded(&self) -> Result<Vec<u8>, ExecutableRepresentationError> {
+    pub fn encoded(&self) -> Result<EncodedBody, ExecutableRepresentationError> {
         let bytes = {
             let mut file = self.backing.lock().map_err(|why| malformed(why.to_string()))?;
             file.seek(SeekFrom::Start(self.range.offset)).map_err(read_failure)?;
@@ -322,8 +321,18 @@ impl<R: Read + Seek> SpooledBody<'_, R> {
         if <[u8; 32]>::from(Sha256::digest(&bytes)) != self.range.digest {
             return Err(malformed("checked body spool frame differs from its selected range"));
         }
-        Ok(bytes)
+        Ok(EncodedBody {
+            bytes,
+            digest: self.range.digest,
+        })
     }
+}
+
+/// One checked frame's exact encoding with the digest its reader verified it against, so a second archive addresses
+/// it without hashing the same bytes again.
+pub struct EncodedBody {
+    bytes: Vec<u8>,
+    digest: [u8; 32],
 }
 
 /// Read exactly one bounded archive section, with a refusal if its backing has fewer bytes.
@@ -435,7 +444,7 @@ impl<'a> CheckedBodies<'a> {
     /// The catalog is a footer so a reader can open an authenticated range without loading the inventory.
     pub(super) fn finish(
         mut self,
-        archived: impl Fn(&Body) -> Result<Option<Vec<u8>>, ExecutableRepresentationError>,
+        archived: impl Fn(&Body) -> Result<Option<EncodedBody>, ExecutableRepresentationError>,
     ) -> Result<(), ExecutableRepresentationError> {
         let bodies = std::mem::take(&mut self.bodies);
         if bodies.is_empty() && self.projected.is_empty() {
@@ -447,7 +456,7 @@ impl<'a> CheckedBodies<'a> {
                 Some(range) => (range, true),
                 None => {
                     let range = match archived(body)? {
-                        Some(bytes) => self.archive.append(&bytes)?,
+                        Some(body) => self.archive.append_digested(&body.bytes, body.digest)?,
                         None => self.archive.append_body(body)?,
                     };
                     (range, false)
@@ -478,11 +487,20 @@ impl<W: Write> BodyArchive<W> {
 
     /// Append one checked record and bind its address to its exact encoding.
     fn append(&mut self, bytes: &[u8]) -> Result<PublishedBodyRange, ExecutableRepresentationError> {
+        self.append_digested(bytes, Sha256::digest(bytes).into())
+    }
+
+    /// Append one checked record under the digest already established for exactly these bytes.
+    fn append_digested(
+        &mut self,
+        bytes: &[u8],
+        digest: [u8; 32],
+    ) -> Result<PublishedBodyRange, ExecutableRepresentationError> {
         let length = wire_length(bytes.len())?;
         let range = PublishedBodyRange {
             offset: self.offset,
             length,
-            digest: Sha256::digest(bytes).into(),
+            digest,
         };
         let next = self
             .offset

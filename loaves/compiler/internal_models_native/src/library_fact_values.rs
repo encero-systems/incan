@@ -20,8 +20,8 @@ static SCHEMA: LazyLock<Result<Vec<u8>, String>> = LazyLock::new(|| {
 });
 
 pub use incan_semantics_core::executable_representation::project_named_record as project;
+pub use internal_models_bindings::{LibraryDesugarer, LibraryHeader, encode_library_header, select_library_header};
 pub use internal_models_bindings::{Metadata, MetadataEntry};
-pub use internal_models_bindings::{decode_library_header, encode_library_header};
 
 /// Return the registered reference schema used for the generic checked facts in a library archive.
 pub fn library_fact_value_schema() -> Result<(&'static [u8], &'static [u8]), String> {

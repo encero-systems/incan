@@ -40,6 +40,9 @@ pub(super) const BIDIRECTIONAL_CONTROL_IN_SOURCE: DiagnosticCatalogEntry = Diagn
     docs_url: Some("https://encero-systems.github.io/incan/language/reference/source_security/"),
 };
 
+/// Stable identity shared by source-wide lexer diagnostics and parser reconciliation.
+pub(in crate::diagnostics) const BIDIRECTIONAL_CONTROL_IN_SOURCE_CODE: &str = BIDIRECTIONAL_CONTROL_IN_SOURCE.code;
+
 pub(super) const MALFORMED_UNICODE_SCALAR_ESCAPE: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
     code: "INCAN-P0102",
     title: "Malformed Unicode scalar escape",
@@ -571,7 +574,7 @@ pub(super) const IMPORT: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
     examples: &["from missing import value", "from pub::unknown import helper"],
     common_causes: &[
         "The imported module does not exist relative to the source root.",
-        "A dependency library has not been built with `incan build --lib`.",
+        "A dependency library has not been built with `incan build src/lib.incn`.",
         "The symbol exists but is not exported publicly.",
     ],
     fixes: &[
@@ -583,11 +586,11 @@ pub(super) const IMPORT: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
 
 pub(super) const SDK_COMPONENT_DISABLED: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
     code: "INCAN-I0101",
-    title: "SDK component disabled",
+    title: "SDK component disabled (retired)",
     severity: "error",
     phase: "import",
     summary: "A known SDK provider owns the imported module, but the project did not enable its component.",
-    explanation: "The active SDK knows which component owns the module, but the resolved project profile and component refinements exclude that component. Imports report use; they do not change project SDK composition.",
+    explanation: "This code is retired and no longer emitted. It described a project profile that excluded the SDK component owning an imported module. The examples, causes, and fixes below describe the former SDK component system.",
     examples: &["from std.web import App  # with the minimal SDK profile"],
     common_causes: &[
         "The project selected `minimal` without adding the required component.",
@@ -602,11 +605,11 @@ pub(super) const SDK_COMPONENT_DISABLED: DiagnosticCatalogEntry = DiagnosticCata
 
 pub(super) const SDK_COMPONENT_UNAVAILABLE: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
     code: "INCAN-I0102",
-    title: "SDK component unavailable",
+    title: "SDK component unavailable (retired)",
     severity: "error",
     phase: "import",
     summary: "The project enabled an SDK component whose provider payload is absent from the active installation.",
-    explanation: "Project enablement and installed availability are separate. Compilation never downloads a missing component, so the active SDK installation must already contain the named provider payload.",
+    explanation: "This code is retired and no longer emitted. It described an enabled SDK component whose provider payload was missing from the active installation. The examples, causes, and fixes below describe the former SDK component system.",
     examples: &["from std.fs import Path  # with a minimal SDK installation that omits stdlib-system"],
     common_causes: &[
         "The installed SDK distribution does not contain the selected component.",

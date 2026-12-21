@@ -163,6 +163,7 @@ impl crate::body_ir::PrimitiveTraitAdapter {
             TraitCapabilityType::Str => Some(IncanType::Primitive(IncanPrimitiveType::Str)),
             TraitCapabilityType::Int => Some(IncanType::Primitive(IncanPrimitiveType::Int)),
             TraitCapabilityType::Bool => Some(IncanType::Primitive(IncanPrimitiveType::Bool)),
+            TraitCapabilityType::Bytes => Some(IncanType::Primitive(IncanPrimitiveType::Bytes)),
             TraitCapabilityType::Numeric(numeric) => Some(IncanType::Primitive(IncanPrimitiveType::Numeric(numeric))),
             TraitCapabilityType::Decimal => Some(IncanType::Decimal {
                 precision: 38,

@@ -1,3 +1,6 @@
+/// Contextual declaration head for the inline test module.
+pub(crate) const INLINE_TEST_MODULE_HEAD: &str = "module";
+
 /// Declaration entrypoints and visibility handling.
 impl<'a> Parser<'a> {
     // ========================================================================
@@ -322,7 +325,7 @@ impl<'a> Parser<'a> {
 
     /// Return `true` when the current declaration starts the reserved RFC 018 inline test module.
     fn is_module_tests_header(&self) -> bool {
-        matches!(&self.peek().kind, TokenKind::Ident(name) if name == "module")
+        matches!(&self.peek().kind, TokenKind::Ident(name) if name == INLINE_TEST_MODULE_HEAD)
             && matches!(&self.peek_next().kind, TokenKind::Ident(name) if name == "tests")
             && matches!(
                 self.tokens.get(self.pos + 2).map(|token| &token.kind),
