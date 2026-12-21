@@ -1,0 +1,40 @@
+"""Structured host failures exposed by a filesystem handle."""
+
+from std.tempfile import TemporaryDirectory
+
+
+def test_invalid_seek_preserves_kind_and_cursor() -> Result[None, str]:
+    """A rejected absolute seek reports its kind and leaves the cursor able to read."""
+    directory = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    path = directory.path() / "seek.bin"
+    path.write_bytes(b"abcdef").map_err((error) => error.message())?
+    file = path.open("rb").map_err((error) => error.message())?
+    match file.seek(-1, 0):
+        Ok(_) => return Err("a negative absolute offset was accepted")
+        Err(error) =>
+            assert error.kind == "invalid_input", error.message()
+            assert error.operation == "seek"
+            assert error.path == Some(path.0)
+    bytes_read = file.read_bytes(3).map_err((error) => error.message())?
+    assert bytes_read == b"abc"
+    return Ok(None)
+
+
+def test_open_preserves_missing_and_existing_kinds() -> Result[None, str]:
+    """Failed open calls retain both their host kind and the requested path."""
+    directory = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    path = directory.path() / "open.bin"
+    match path.open("rb"):
+        Ok(_) => return Err("a missing file was opened")
+        Err(error) =>
+            assert error.kind == "not_found", error.message()
+            assert error.operation == "open"
+            assert error.path == Some(path.0)
+    path.write_bytes(b"existing").map_err((error) => error.message())?
+    match path.open("xb"):
+        Ok(_) => return Err("exclusive creation replaced an existing file")
+        Err(error) =>
+            assert error.kind == "already_exists", error.message()
+            assert error.operation == "open"
+            assert error.path == Some(path.0)
+    return Ok(None)
