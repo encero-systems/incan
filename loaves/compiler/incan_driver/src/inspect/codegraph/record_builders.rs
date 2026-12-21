@@ -593,7 +593,7 @@ pub(super) fn source_span(module: &ParsedModule, span: Span) -> CodegraphSourceS
     let (start_line, start_column) = (start_position.line, start_position.column);
     let (end_line, end_column) = (end_position.line, end_position.column);
     CodegraphSourceSpan {
-        file: path_string(&module.file_path),
+        file: path_string(module.source_anchor()),
         start,
         end,
         start_line,

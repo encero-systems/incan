@@ -3,10 +3,8 @@
 from pub::internal_models import CompiledBodyFallback
 from rust::incan_authority import SymbolNamespace, SymbolOrigin
 from rust::incan_semantics_core import decode_incan_symbol_identity
-from std.fs import Path
 from cfg_predicate import identifier
 from unit import UnitDescription
-from pub::incan_platform.error_text import io_result
 
 
 pub def fallback_reasons(fallbacks: list[CompiledBodyFallback]) -> list[str]:
@@ -25,7 +23,7 @@ pub def fallback_lowering_event(
         Some(value) => value
 
     for fallback in fallbacks:
-        if source_module_of(unit, fallback.module)? == Some(owner.module) and fallback.name == owner.name:
+        if source_module_of(unit, fallback.module) == Some(owner.module) and fallback.name == owner.name:
             return Ok(true)
     return Ok(false)
 
@@ -42,7 +40,7 @@ pub def retained_namespace_event(unit: UnitDescription, rechecked: list[str], id
         Some(value) => value
 
     for module in rechecked:
-        if source_module_of(unit, module)? == Some(owner.module):
+        if source_module_of(unit, module) == Some(owner.module):
             return Ok(false)
     return Ok(true)
 
@@ -66,24 +64,31 @@ def event_owner(identity: str) -> Result[Option[EventOwner], str]:
         _ => return Ok(None)
 
 
-def source_module_of(unit: UnitDescription, module: str) -> Result[Option[str], str]:
-    """Name a project-relative module file as a canonical module origin does, when it lies under the source root."""
-    source_root = io_result(Path(unit.source_root).resolve())?.0 + "/"
-    path = io_result(Path(unit.project_root).joinpath(module).resolve())?.0
-    if not path.startswith(source_root):
-        return Ok(None)
-    return Ok(Some(source_module(path[len(source_root):])))
+def source_module_of(unit: UnitDescription, module: str) -> Option[str]:
+    """Name a project-relative source as the compiler does, retaining the authored path under the source root."""
+    if let Some(relative) = source_root_relative(unit, module):
+        return Some(source_module(relative))
+    return None
+
+
+def source_root_relative(unit: UnitDescription, module: str) -> Option[str]:
+    """Project a module's authored locator into the unit's authored source root."""
+    root = unit.source_root + "/"
+    file = unit.project_root + "/" + module
+    if file.startswith(root):
+        return Some(file[len(root):])
+    return None
 
 
 pub def plan_module_origins(unit: UnitDescription, modules: list[str]) -> Option[set[str]]:
     """Name plain source-root-relative modules in the stable top-level function identity's spelling."""
-    root = unit.source_root + "/"
     mut names: set[str] = set()
     for module in modules:
-        file = unit.project_root + "/" + module
-        if not file.startswith(root) or not file.endswith(".incn"):
+        relative = match source_root_relative(unit, module):
+            Some(path) => path
+            None => return None
+        if not relative.endswith(".incn"):
             return None
-        relative = file[len(root):]
         # For these components, the compiler's file-stem normalization leaves the directory names intact.
         for part in relative[:len(relative) - 5].split("/"):
             if not identifier(part):
@@ -136,6 +141,6 @@ pub def member_namespace(unit: UnitDescription, namespaces: list[str], identity:
         Some(value) => value
 
     for module in namespaces:
-        if source_module_of(unit, module)? == Some(owner.module):
+        if source_module_of(unit, module) == Some(owner.module):
             return Ok(Some(module))
     return Ok(None)
