@@ -1278,4 +1278,3 @@ pub def relink_timings(prepared: float, compiled: float, ended: float, installed
         timings.append(("install", ended - compiled))
     timings.append(("total", ended))
     return timings
-
