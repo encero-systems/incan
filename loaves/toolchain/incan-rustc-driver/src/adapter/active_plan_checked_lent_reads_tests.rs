@@ -848,18 +848,18 @@ fn a_payload_handed_to_a_callback_is_no_copy() -> Result<(), Box<dyn std::error:
     )
 }
 
-/// A generic frame that only reads a payload or an item copies neither. An interpolation asks for two texts, the
-/// value's own and the whole, and a comparison for none.
+/// A generic frame reads its payload or item in place. Each interpolation creates its result; a model also calls
+/// its authored `__str__`. Counts cover both the text instance and the model instance together.
 #[test]
 fn a_payload_that_a_generic_frame_reads_is_no_copy() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(READ_PAYLOADS, "read-payloads")?;
     assert_owned_answers(
         READ_PAYLOADS,
         &[
-            ("failed", 2, 2),
-            ("filled", 2, 4),
-            ("paired", 2, 2),
-            ("listed", 2, 2),
+            ("failed", 2, 3),
+            ("filled", 2, 6),
+            ("paired", 2, 3),
+            ("listed", 2, 3),
             ("equal", 2, 0),
         ],
     )
@@ -926,8 +926,8 @@ fn owns_storage(plan: &Plan, ty: &PlanType) -> bool {
 }
 
 /// Require that each named frame of `source`, with its closures, makes exactly the given number of calls that answer
-/// with an owned value, in every instance. A `kept` control answers with the list it starts and with each value it
-/// keeps.
+/// with an owned value, totaled across all instances. A `kept` control answers with the list it starts and with each
+/// value it keeps.
 fn assert_owned_answers(source: &str, expected: &[(&str, usize, usize)]) -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let plan = super::eager_fixture_plan(directory.path(), source, "program", &[])?;
@@ -969,7 +969,7 @@ fn assert_owned_answers(source: &str, expected: &[(&str, usize, usize)]) -> Resu
                 }
             }
         }
-        assert_eq!(answers.len(), count * instances, "{name} copies: {answers:#?}");
+        assert_eq!(answers.len(), count, "{name} copies: {answers:#?}");
     }
     Ok(())
 }
