@@ -169,6 +169,16 @@ pub def test_rust_unit_key_follows_its_crate_manifest_how_it_is_built_and_what_i
     scratch = scratch_directory()?
     verify_equal_linked_content(scratch.path().joinpath("equal-content"))?
     setup = rust_crate(scratch.path())?
+    # A home may supply another archive for the same producer; rustc still requires its exact crate metadata.
+    producer = verified_payload(setup.dependency)?.identity
+    previous_payload = rust_pass(setup, "compiler", "std")?.key
+    write(setup.dependency, "another payload from the same producer")?
+    record_payload(setup.dependency, producer)?
+    assert rust_pass(setup, "compiler", "std")?.key != previous_payload, (
+        "iteration reused a Rust consumer against another linked payload of the same producer"
+    )
+    write(setup.dependency, "core one")?
+    record_payload(setup.dependency, producer)?
     sources = setup.facet.joinpath("rust").joinpath("src")
     # Unchanged, the key is the same and costs no hashing or listing.
     wait_past_ticks([
