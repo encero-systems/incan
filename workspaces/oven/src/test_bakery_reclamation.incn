@@ -8,8 +8,9 @@ from rust::std::time import Duration
 from std.fs import Path
 from std.json import JsonValue
 from bakery import claim, find, seal, staging
-from bakery_roots import collect, register_root
+from bakery_roots import collect, project_roots, register_root
 from bakery_registration import Registration, unit_uses
+from pub::incan_platform.store.registrations import registration_work
 from bakery_selection_roots import stale_standalone_selectors
 from engine_program_records import NativeUnit, STANDALONE_CACHE_LIMIT, STANDALONE_PROGRAM_PREFIX
 from engine_programs import index_program
@@ -93,6 +94,7 @@ pub def test_a_full_selector_cache_drops_the_selector_used_longest_ago() -> Resu
     A Bakery at its limit of standalone selectors gives up the one whose unit was registered first, both when a request
     adds another selector and when collection finds one too many. The order of the keys decides nothing.
     """
+    verify_legacy_registration_import()?
     scratch = scratch_directory()?
     store = scratch.path().joinpath("bakery")
     identities = [digest_of(f"{position + 100}") for position in range(STANDALONE_CACHE_LIMIT)]
@@ -121,6 +123,33 @@ pub def test_a_full_selector_cache_drops_the_selector_used_longest_ago() -> Resu
     live = set(identities + [added])
     stale = stale_standalone_selectors(store_result(snapshot(store))?, live, {}, unit_uses(store)?)?
     assert stale == [first], f"collection would drop {stale}"
+    return Ok(None)
+
+
+def verify_legacy_registration_import() -> Result[None, str]:
+    """Import actual base-tool markers once and then use the selected typed authority exclusively."""
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    project = scratch.path().joinpath("project")
+    make_directory(project)?
+    legacy = store.joinpath("roots").joinpath("legacy-owner")
+    write(legacy.joinpath("project"), project.0)?
+    identity = digest_of("a1")
+    marker = legacy.joinpath("legacy-slot")
+    write(marker, f"program\tapp\nsequence=7\n{identity}\n")?
+    write(legacy.joinpath("empty-slot"), "legacy-empty\n")?
+    imported = unit_uses(store, Some([identity]))?
+    assert imported.get(identity, 0) > 0
+    projects = project_roots(store)?
+    assert len(projects) == 1 and "legacy-empty" in projects[0].registrations
+    assert len(projects[0].registrations["legacy-empty"]) == 0
+    before = registration_work()
+    # The obsolete file is no longer an authority after the complete typed root is committed.
+    write(marker, "not a registration")?
+    assert unit_uses(store, Some([identity]))? == imported
+    after = registration_work()
+    assert after.slots == before.slots and after.memberships == before.memberships
+    assert after.units - before.units == 1
     return Ok(None)
 
 

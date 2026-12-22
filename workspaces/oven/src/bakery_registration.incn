@@ -4,12 +4,13 @@ from std.encoding.hex import hexlify
 from std.fs import Path
 from std.fs.locking import FileLock
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store.disk import root as disk_root
+from pub::incan_platform.store.registrations import RegistrationIndex, RegistrationSlot
 from pub::incan_platform.ipc import session_id
 from pub::incan_platform.process_lease import ProcessLease, held, hold, hold_for_owner
 from files import make_directory, read
 from observation import query_status
-from publication import publish
-from unit_freshness import fingerprint
 
 const SEQUENCE: str = "sequence="
 
@@ -18,8 +19,8 @@ pub model Registration:
     """A pending result of one logical project and variant, ordered before it starts producing its units."""
 
     store: Path
+    project: str
     label: str
-    marker: Path
     sequence: int
     leases: list[ProcessLease] = []
 
@@ -32,28 +33,19 @@ pub model Registration:
         operation's sequence does not change the current result or retain units after the operation exits.
         """
         guard = registration_lock(store)?
-        directory = store.joinpath("roots").joinpath(fingerprint([project])?[:32])
-        make_directory(directory)?
-        owner = directory.joinpath("project")
-        if not owner.is_file():
-            publish(owner, project)?
-        name = fingerprint([label])?[:32]
-        marker = directory.joinpath(name)
-        counter = directory.joinpath(f".{name}.sequence")
-        sequence = max([published_sequence(registered_lines(marker)?), recorded_sequence(counter)?]) + 1
-        publish(counter, f"{SEQUENCE}{sequence}\n")?
+        mut index = registration_index(store)?
+        sequence = store_result(index.allocate(project, label))?
         mut leases: list[ProcessLease] = []
         for identity in identities:
             leases.append(open_lease(store, identity, false)?)
-        return Ok(Registration(store=store, label=label, marker=marker, sequence=sequence, leases=leases))
+        return Ok(Registration(store=store, project=project, label=label, sequence=sequence, leases=leases))
 
     pub def commit(self, identities: list[str]) -> Result[None, str]:
         """Replace the current result atomically, unless a newer operation for this same slot already committed."""
         guard = registration_lock(self.store)?
-        if published_sequence(registered_lines(self.marker)?) > self.sequence:
-            return Ok(None)
-        lines = [self.label, f"{SEQUENCE}{self.sequence}"] + identities
-        return publish(self.marker, "".join([line + "\n" for line in lines]))
+        mut index = registration_index(self.store)?
+        names = [identity for identity in identities if unit_identity_line(identity)]
+        return store_result(index.replace(self.project, self.label, self.sequence, names))
 
 pub def register_root(store: Path, project: str, registration: str, identities: list[str]) -> Result[None, str]:
     """Record an already committed result whose producer serializes publication for its slot."""
@@ -73,28 +65,57 @@ pub def registration_marker(path: Path) -> bool:
     return name != "project" and not name.startswith(".") and not name.endswith(".tmp")
 
 
-pub def unit_uses(store: Path) -> Result[dict[str, int], str]:
+pub def unit_uses(store: Path, identities: Option[list[str]] = None) -> Result[dict[str, int], str]:
     """
-    When a request last registered each unit of this Bakery as its result; see `remember_use`. Collection may remove a
-    registration while this reads, and a registration that is gone or unreadable dates no unit.
+    Read the requested units' current use order through the transactional membership index. Omitting identities
+    requests the collection inventory; ordinary selector insertion never reads unrelated project slots.
     """
-    mut uses: dict[str, int] = {}
+    guard = registration_lock(store)?
+    index = registration_index(store)?
+    mut requested: list[str] = []
+    match identities:
+        Some(names) => requested = names
+        None =>
+            for slot in store_result(index.slots())?:
+                requested.extend(slot.identities)
+    return store_result(index.uses(requested))
+
+
+pub def registration_index(store: Path) -> Result[RegistrationIndex, str]:
+    """Open the registration authority under the caller's lock, importing legacy files exactly once."""
+    mut index = store_result(RegistrationIndex.open(disk_root(store.joinpath("registrations").0)))?
+    if not store_result(index.ready())?:
+        store_result(index.migrate(legacy_slots(store)?))?
+    return Ok(index)
+
+
+def legacy_slots(store: Path) -> Result[list[RegistrationSlot], str]:
+    """Read each legacy slot once during the atomic format migration, including unpublished operation counters."""
+    mut slots: list[RegistrationSlot] = []
     roots = store.joinpath("roots")
-    if not roots.is_dir():
-        return Ok(uses)
-    for project in io_result(roots.iterdir())?:
-        for marker in project.iterdir().unwrap_or([]):
-            if registration_marker(marker):
-                remember_use(marker, registered(marker).unwrap_or([]), uses)?
-    return Ok(uses)
-
-
-pub def remember_use(marker: Path, identities: list[str], mut uses: dict[str, int]) -> Result[None, str]:
-    """Date the units a registration names by its file, which every later result of the same slot replaces."""
-    if let Some(found) = query_status(marker)?:
-        for identity in identities:
-            uses[identity] = max([uses.get(identity, 0), found.modified_ns])
-    return Ok(None)
+    for directory in io_result(roots.iterdir())?:
+        if not directory.is_dir():
+            continue
+        owner = directory.joinpath("project")
+        project = match owner.is_file():
+            true => read(owner)?
+            false => directory.0
+        for marker in io_result(directory.iterdir())?:
+            if not registration_marker(marker):
+                continue
+            lines = registered_lines(marker)?
+            if len(lines) == 0:
+                continue
+            committed = published_sequence(lines)
+            counter = directory.joinpath(f".{marker.name()}.sequence")
+            mut used = 0
+            if let Some(found) = query_status(marker)?:
+                used = max([0, found.modified_ns])
+            slots.append(RegistrationSlot(
+                project=project, label=lines[0], allocated=max([committed, recorded_sequence(counter)?]),
+                committed=committed, used=used, identities=[line for line in lines[1:] if unit_identity_line(line)],
+            ))
+    return Ok(slots)
 
 
 def recorded_sequence(counter: Path) -> Result[int, str]:
@@ -123,20 +144,6 @@ def read_sequence(line: str) -> int:
         if digit not in "0123456789":
             return 0
     return int(number)
-
-pub def registered(marker: Path) -> Result[list[str], str]:
-    """The identities a registration names after its label, with or without a v2 operation order."""
-    _, identities = registration_entry(marker)?
-    return Ok(identities)
-
-
-pub def registration_entry(marker: Path) -> Result[tuple[str, list[str]], str]:
-    """A registration's label and the identities it names, from one read; a missing file has neither."""
-    lines = registered_lines(marker)?
-    if len(lines) == 0:
-        return Ok(("", []))
-    return Ok((lines[0], [line for line in lines[1:] if unit_identity_line(line)]))
-
 
 pub def registered_lines(path: Path) -> Result[list[str], str]:
     """The nonempty lines of a registration; a missing file has none."""

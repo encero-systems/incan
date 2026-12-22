@@ -15,12 +15,12 @@ from bakery_views import layout_identity
 from compiler_evaluation_history import settle_evaluation_history
 from editor_view_owners import retire_unowned_editors
 from engine_proof_lifetime import settle_legacy_proofs
-from files import make_directory, read
+from files import make_directory
 from graph_bindings import retire_graph_bindings, write_graph_bindings
 from native_source_admissions import retire_unreached_admissions
 from observation import trace
 from sealed_set import payload_record_prefixes, payload_references as sealed_payload_references
-from pub::incan_platform.error_text import io_result
+from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.store import (
     Lookup, PublicationOrder, Snapshot, SnapshotAdmission, Transaction, begin, delete, get, keys_with_prefix,
     owned, read_frame, stage_delete,
@@ -36,11 +36,11 @@ from pub::incan_platform.store.segment_reads import begin_segment_reads, end_seg
 from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import StoreError, failure, index_failure
 from pub::incan_platform.store.work_budget import COLLECTION_WORK_BYTES
+from pub::incan_platform.store.registrations import RegistrationSlot
 from store_path_conversion import claim as claim_key, snapshot, store_path
 from storage_admission import Collectable, read_reservations, release, tree_bytes
 from bakery_registration import (
-    canonical_digest, registration_entry, registration_lock, registration_marker, registered, registered_lines,
-    remember_use,
+    canonical_digest, registration_index, registration_lock,
 )
 from unit_registration import registered_kind
 pub from bakery_registration import lease_unit, register_root, leased_units
@@ -162,6 +162,7 @@ model Registrations:
     projects: list[ProjectSlots] = []
     # When each registered unit was last a request's result.
     uses: dict[str, int] = {}
+    orphaned_slots: list[RegistrationSlot] = []
 
 
 model LibraryReaders:
@@ -240,8 +241,10 @@ def expire_unregistered(store: Path, installed: list[Path]) -> Result[tuple[Expi
     # Link inputs leave while the lock keeps new producers out.
     producing = running_producer(store, facts, registrations.leased)?
     link_inputs = collect_link_inputs(store, facts, expired, producing)?
-    for project in registrations.orphaned:
-        remove_dir_all(project.0).map_err((error) => str(error))?
+    mut index = registration_index(store)?
+    if len(registrations.orphaned) > 0:
+        store_result(index.remove_slots(registrations.orphaned_slots))?
+    store_result(index.collect())?
     # Older stores logged superseded identities. Collection now derives eligibility from reachability.
     log = store.joinpath("roots").joinpath("superseded")
     if log.is_file():
@@ -450,43 +453,42 @@ pub def collection_preview(store: Path, installed: list[Path] = []) -> Result[Co
 
 def read_registrations(store: Path, reap: bool = true) -> Result[Registrations, str]:
     """
-    Each project's registrations under `roots/`, split by whether the project's directory still exists, and the units
-    running programs lease.
+    Current typed project slots split by whether their owner exists, plus running programs' unit leases.
     """
-    roots = store.joinpath("roots")
-    mut registrations = Registrations(
-        live=[],
-        orphaned=[],
-        leased=leased_units(store, reap)?,
-    )
-    if not roots.is_dir():
-        return Ok(registrations)
-    for project in roots.iterdir().map_err((error) => f"cannot {error.message()}")?:
-        if not project.is_dir():
+    if not reap:
+        guard = registration_lock(store)?
+        return read_registration_rows(store, reap)
+    return read_registration_rows(store, reap)
+
+
+def read_registration_rows(store: Path, reap: bool) -> Result[Registrations, str]:
+    """Read the typed slot inventory while the caller owns registration ordering."""
+    mut registrations = Registrations(live=[], orphaned=[], leased=leased_units(store, reap)?)
+    mut slots: dict[str, ProjectSlots] = {}
+    mut exists: dict[str, bool] = {}
+    index = registration_index(store)?
+    for slot in store_result(index.slots())?:
+        if slot.project not in exists:
+            exists[slot.project] = io_result(Path(slot.project).try_exists())?
+            if not exists[slot.project]:
+                registrations.orphaned.append(Path(slot.project))
+        if not exists[slot.project]:
+            registrations.orphaned_slots.append(slot)
             continue
-        # `project` names the project's directory; every other file is one of its registrations.
-        owner = project.joinpath("project")
-        mut orphaned = false
-        if owner.is_file():
-            orphaned = not io_result(Path(read(owner)?).try_exists())?
-        if orphaned:
-            registrations.orphaned.append(project)
+        if not slot.published:
             continue
-        mut slots = ProjectSlots()
-        for marker in project.iterdir().map_err((error) => f"cannot {error.message()}")?:
-            if not registration_marker(marker):
-                continue
-            label, identities = registration_entry(marker)?
-            remember_use(marker, identities, registrations.uses)?
-            kind = registered_kind(label)
-            if kind == "test":
-                slots.tests.append(identities)
-                continue
+        for identity in slot.identities:
+            registrations.uses[identity] = max([registrations.uses.get(identity, 0), slot.used])
+        mut project = slots.get(slot.project, ProjectSlots())
+        kind = registered_kind(slot.label)
+        if kind == "test":
+            project.tests.append(slot.identities)
+        else:
             if kind == "library":
-                slots.libraries.extend(identities)
-            registrations.live.extend(identities)
-        if len(slots.tests) > 0:
-            registrations.projects.append(slots)
+                project.libraries.extend(slot.identities)
+            registrations.live.extend(slot.identities)
+        slots[slot.project] = project
+    registrations.projects = [project for project in slots.values() if len(project.tests) > 0]
     return Ok(registrations)
 
 
@@ -500,32 +502,23 @@ pub model ProjectRoots:
 
 pub def project_roots(store: Path) -> Result[list[ProjectRoots], str]:
     """
-    Every project's registrations under `roots/`, read without changing them; see `register_root`. A project whose
-    `project` file is missing is named by its registration directory and, as for collection, is never orphaned.
+    Every current project slot from the typed registration authority, importing old homes once on first open.
     """
-    roots = store.joinpath("roots")
-    mut projects: list[ProjectRoots] = []
-    if not roots.is_dir():
-        return Ok(projects)
-    for directory in roots.iterdir().map_err((error) => f"cannot {error.message()}")?:
-        owner = directory.joinpath("project")
-        if not directory.is_dir():
+    guard = registration_lock(store)?
+    index = registration_index(store)?
+    mut projects: dict[str, dict[str, list[str]]] = {}
+    for slot in store_result(index.slots())?:
+        if not slot.published:
             continue
-        mut project = directory.0.clone()
-        mut orphaned = false
-        if owner.is_file():
-            project = read(owner)?
-            orphaned = not io_result(Path(project).try_exists())?
-        mut registrations: dict[str, list[str]] = {}
-        for marker in directory.iterdir().map_err((error) => f"cannot {error.message()}")?:
-            if not registration_marker(marker):
-                continue
-            lines = registered_lines(marker)?
-            if len(lines) > 0:
-                registrations[lines[0]] = registered(marker)?
-        if len(registrations) > 0:
-            projects.append(ProjectRoots(project=project, orphaned=orphaned, registrations=registrations))
-    return Ok(projects)
+        mut registrations = projects.get(slot.project, {})
+        registrations[slot.label] = slot.identities
+        projects[slot.project] = registrations
+    mut roots: list[ProjectRoots] = []
+    for project in sorted([owner for owner in projects.keys()]):
+        roots.append(ProjectRoots(
+            project=project, orphaned=not io_result(Path(project).try_exists())?, registrations=projects[project],
+        ))
+    return Ok(roots)
 
 
 pub def unit_facts(store: Path) -> Result[dict[str, list[Fact]], str]:

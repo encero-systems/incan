@@ -132,11 +132,12 @@ pub def displaced_standalone_selectors(current: Snapshot, store: Path, added: st
     others = [key for key in store_result(keys_with_prefix(current, STANDALONE_PROGRAM_PREFIX))? if key != added]
     if len(others) < STANDALONE_CACHE_LIMIT:
         return Ok([])
-    uses = unit_uses(store)?
-    mut dated: list[tuple[int, str]] = []
+    mut units: list[tuple[str, str]] = []
     for key in others:
         if let Some(data) = store_result(get(current, key))?:
-            dated.append((uses.get(decode_program(key, data)?.identity, 0), key))
+            units.append((key, decode_program(key, data)?.identity))
+    uses = unit_uses(store, Some([identity for _, identity in units]))?
+    dated = [(uses.get(identity, 0), key) for key, identity in units]
     return Ok(beyond_latest(dated, STANDALONE_CACHE_LIMIT - 1))
 
 
