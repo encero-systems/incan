@@ -674,10 +674,9 @@ mod tests {
             admitted,
             "selection reads already authenticated fingerprints"
         );
-        let mut malformed = serde_json::to_value(&products)?;
-        malformed["entries"][0]["fingerprints"]["body"] = serde_json::Value::String("forged".into());
+        let forged = products.with_forged_body_fingerprint();
         assert!(
-            serde_json::from_value::<CallableBodyProducts>(malformed).is_err(),
+            CallableBodyProducts::from_bytes(&forged.to_bytes()?).is_err(),
             "direct serde input must authenticate too"
         );
         let mut warm = TypeChecker::new();
