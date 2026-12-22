@@ -6,7 +6,7 @@ from rust::std::string import String as RustString
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from check_test_support import Outcome, run_check, write
-from check_support import filesystem_error, git, read, repository_root
+from check_support import filesystem_error, git, read, repository_from_working_directory
 
 
 def test_missing_file_and_directory_report_document_and_line() -> Result[None, str]:
@@ -45,7 +45,7 @@ def test_shell_commands_and_diagrams_both_check_concrete_paths() -> Result[None,
     assert result.code == 1
     assert "AGENTS.md:5: src/missing.rs" in result.stdout
     assert "AGENTS.md:2: src/diagram.rs" in result.stdout
-    repository = repository_root()?
+    repository = repository_from_working_directory()?
     require_archive_command_match(root, repository)?
     require_contributor_commands(repository)?
     require_component_manifest_diagnostic(root, repository)?
@@ -134,7 +134,7 @@ def test_doc_path_gate_stops_before_following_work() -> Result[None, str]:
     """The real pre-commit recipe stops after a failed path audit and continues after success."""
     temporary = fixture()?
     root = temporary.path()
-    repository = repository_root()?
+    repository = repository_from_working_directory()?
     # Give the real pre-commit Rust source discovery an empty inventory.
     _ = git(root, ["init", "-q"])?
     write(root, "AGENTS.md", "`src/missing.incn`\n")?

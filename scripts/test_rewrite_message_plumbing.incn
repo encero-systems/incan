@@ -1,7 +1,7 @@
 """Verify the message-plumbing rewrite on fixtures of each call shape it handles, and that a second run is a no-op."""
 
 from std.json import JsonValue
-from check_support import json_result, read, repository_root
+from check_support import json_result, read, repository_from_working_directory
 from message_plumbing_projects import ANY, Failures, Form, Member, Operation, Project, file_operations, member_helpers
 from rewrite_message_plumbing import closure_accessor, rewrite
 
@@ -106,7 +106,7 @@ def matches_fixture(name: str, project: Project, kept: list[int]) -> Result[None
 
 def fixture(name: str, stage: str) -> Result[str, str]:
     """The text of one fixture: `stage` is `before` or `after`."""
-    return read(repository_root()?.joinpath(FIXTURES).joinpath(f"{name}.{stage}.txt"))
+    return read(repository_from_working_directory()?.joinpath(FIXTURES).joinpath(f"{name}.{stage}.txt"))
 
 
 def fixture_project() -> Project:

@@ -1,0 +1,36 @@
+# Test file	Shared prerequisites	macOS prerequisites	Linux prerequisites
+# Columns hold comma-separated names or a dash. The gate also checks the candidate launcher, process census, host memory, and private scratch.
+# Temporary fixtures are created by their tests. tool: names an executable, and file: and directory: name checkout inputs.
+test_bundle_sizes.incn	tool:tar	-	-
+test_build_toolchain_pin.incn	file:build-toolchain.comic,file:.github/actions/install-build-toolchain/action.yml	-	-
+test_check_changed_rustdocs.incn	-	-	-
+test_check_doc_paths.incn	tool:git,tool:make,tool:/bin/sh,tool:xargs,file:Makefile,file:README.md,file:CONTRIBUTING.md,file:scripts/check_doc_paths.incn,file:scripts/check_support.incn,file:workspaces/oven/loaf.toml,file:workspaces/docs-site/mkdocs.yml,directory:workspaces/docs-site/docs,file:workspaces/docs-site/scripts/check_learning_journey.incn,file:workspaces/docs-site/scripts/check_incapunk_components.incn,file:workspaces/docs-site/scripts/docs_check_support.incn	-	-
+test_check_reference_contract.incn	tool:git,tool:make,tool:/bin/sh,file:Makefile,file:scripts/check_reference_contract.incn,file:scripts/check_reference_contract.allow,file:scripts/check_support.incn,file:scripts/check_changed_rustdocs.incn,file:scripts/check_doc_paths.incn,file:scripts/check_us_english.incn,file:workspaces/docs-site/docs/tooling/reference/checked_api_metadata.md,directory:workspaces/docs-site/docs	-	-
+test_check_rust_error_paths.incn	file:loaves/compiler/incan_frontend/src/rust_abi_cache/strings.rs	-	-
+test_check_std_reexports.incn	tool:git,tool:/usr/bin/awk,file:.agents/anti-patterns.md,file:loaves/stdlib/primitives/src/primitives/async.incn,file:loaves/stdlib/primitives/src/primitives/io.incn	-	-
+test_check_support.incn	-	-	-
+test_check_us_english.incn	tool:git	-	-
+test_memory_budget.incn	tool:/usr/bin/true,file:loaves/compiler/incan_mir_plan_native/src/carriers.rs	-	-
+test_name_glob_imports.incn	installed-clippy	-	-
+test_native_build.incn	tool:/usr/bin/env,tool:ruby,tool:chmod,tool:/bin/sh,tool:/bin/sleep	-	-
+test_oven_tests.incn	tool:/bin/sh,tool:/bin/kill,tool:/bin/echo,tool:/bin/ps,tool:sleep,tool:touch,tool:mkdir,tool:rmdir,tool:/usr/bin/false,tool:/usr/bin/printenv,tool:diff	-	-
+test_proc_identities.incn	-	-	tool:/bin/true
+test_reference_cache.incn	tool:git	-	-
+test_release_fixed_point.incn	tool:git	-	-
+test_release_pin.incn	tool:git	-	-
+test_release_pin_graph.incn	-	-	-
+test_release_seed.incn	-	-	-
+test_release_script_tests.incn	tool:/bin/sleep	-	-
+test_release_signer.incn	file:scripts/release-signer.json,file:.github/workflows/release.yml,file:workspaces/oven/src/release_stamp.incn	-	-
+test_release_storage.incn	-	-	-
+test_release_native_admission.incn	-	-	-
+test_release_support.incn	tool:/bin/sh,tool:/bin/ps,tool:/bin/kill,tool:/bin/sleep,tool:sleep,file:.github/workflows/release.yml,file:scripts/registry-checksums.json	-	-
+test_release_verifier_teardown.incn	tool:/bin/sh,tool:/bin/ps,tool:/bin/sleep,tool:awk,tool:touch	-	-
+test_relink_candidate_manifest.incn	-	-	-
+test_relink_driver.incn	tool:git,tool:/usr/bin/env,tool:ruby,tool:chmod,tool:/bin/sh,tool:/bin/ps,tool:dirname	-	-
+test_relink_registry_scratch.incn	-	-	-
+test_relink_support_helper.incn	tool:/usr/bin/env,tool:ruby	-	-
+test_rewrite_message_plumbing.incn	directory:scripts/fixtures/rewrite_message_plumbing	-	-
+test_run_examples.incn	tool:/usr/bin/true,tool:/usr/bin/false,gnu-timeout	-	-
+test_shared_residents.incn	tool:/bin/sh,tool:/bin/kill,tool:/bin/ps,tool:sleep	-	-
+test_verify_installation.incn	file:scripts/oven_tests.incn	rustup-dispatch-sysroot,xcode-link-tools,installed-darwin-dispatcher,tool:/usr/bin/codesign,tool:/usr/bin/sandbox-exec,file:scripts/native/darwin_allocator_dispatch.c	tool:cc,tool:ld
