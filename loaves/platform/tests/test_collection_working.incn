@@ -65,6 +65,7 @@ pub def test_collection_bounds_retained_manifests_in_one_mark_page() -> Result[N
     assert len(store_io_result(staging.store_children())?) == 0, "failed collection retained projection scratch"
     missing_manifest_stays_an_integrity_failure(store)?
     physical_marks_stay_bounded(store)?
+    repack_rewrite_keeps_no_file_per_page(store.joinpath("repack-rewrite"))?
     repacking_releases_the_collectors_starting_pin(store.joinpath("repacking"))?
     collection_opens_each_pack_once(store.joinpath("pack-build"), store.joinpath("pack-admission"))?
     observation_scratch_has_one_name(store.joinpath("scratch-name"))?
@@ -301,6 +302,27 @@ def census_keeps_no_file_per_page(store: StorePath) -> Result[None, str]:
     files = scratch_files(Path(scratch.value))?
     println(f"repack census scratch files={files}")
     assert files == 0, f"the repack census wrote {files} scratch files"
+    return Ok(None)
+
+
+def repack_rewrite_keeps_no_file_per_page(store: StorePath) -> Result[None, str]:
+    """
+    A compacting rewrite within its allowance binds each page's replacement and each batch's pack in memory; the
+    packs it installs are its only files.
+    """
+    _ = repacking_fixture(store)?
+    scratch = store.joinpath("rewrite")
+    mut repack = store_result(Repacking.open(store, scratch, 64 * 1024 * 1024))?
+    views = store_result(snapshot(store))?.views.as_ref().clone()
+    for entry in views:
+        store_result(repack.count(entry.root))?
+    assert store_result(repack.choose())?, "the fixture did not leave a mostly dead pack"
+    for entry in views:
+        _ = store_result(repack.replace(entry.root))?
+    store_result(repack.finish())?
+    files = scratch_files(Path(scratch.value))?
+    println(f"repack rewrite scratch files={files}")
+    assert files == 0, f"the repack rewrite wrote {files} scratch files"
     return Ok(None)
 
 
