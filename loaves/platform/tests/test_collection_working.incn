@@ -8,7 +8,7 @@ from loaf.store import (
 )
 from loaf.store.collection import collect_layouts, collect_records, registered_readers
 from loaf.store.collection_manifests import CollectionManifests
-from loaf.store.collection_names import CollectionNames
+from loaf.store.collection_names import CollectionNames, collection_marks_written
 from loaf.store.disk import root as disk_root
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, failure, observe_work
@@ -195,10 +195,13 @@ def collection_opens_each_pack_once(build: StorePath, store: StorePath) -> Resul
     before = pack_names(store)?
     opened = page_mappings()
     read = page_reads()
+    written = collection_marks_written()
     collected = store_result(collect_layouts(store))?
     opens = page_mappings() - opened
     packs = len(set(before + pack_names(store)?))
-    println(f"collection pack mappings={opens}; packs={packs}; pages read={page_reads() - read}")
+    marks = collection_marks_written() - written
+    println(f"collection pack mappings={opens}; packs={packs}; pages read={page_reads() - read}; mark files={marks}")
+    assert marks == 0, f"a small collection wrote {marks} mark files"
     assert opens <= packs, f"collection mapped its {packs} packs {opens} times"
     assert collected.mark_peak_bytes <= COLLECTION_WORK_BYTES
     return Ok(None)

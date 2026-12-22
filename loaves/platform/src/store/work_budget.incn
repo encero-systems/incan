@@ -8,6 +8,8 @@ from loaf.store.files import StoreError, failure
 pub const COLLECTION_WORK_BYTES: int = 268435456
 # The index pack backings one collection or inspection keeps admitted across its page reads, charged to its budget.
 pub const PAGE_BACKING_BYTES: int = 4194304
+# The most one collection namespace keeps its physical marks in memory before it moves them to scratch storage.
+pub const MARK_MEMORY_BYTES: int = 16777216
 
 
 model Use:
