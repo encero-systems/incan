@@ -1,0 +1,59 @@
+"""Enumerate and verify the segments a selected generation reaches."""
+
+from std.primitives.hex import hexlify
+from loaf.store import Snapshot, read_frame
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, failure, file_digest, index_failure, unreadable_failure
+from loaf.store.index import entries as index_entries
+
+
+pub def segments(view: Snapshot) -> Result[list[str], StoreError]:
+    """
+    The segments the generation's views reach, sorted: each segment one of their indexes locates a frame in.
+
+    A manifest does not list them, so the manifest a commit writes does not grow with the generations; verification
+    and tests walk the indexes instead, and collection already marks segments by that walk.
+    """
+    mut found: set[str] = set()
+    for entry in view.views.as_ref():
+        if entry.root == "":
+            continue
+        for leaf in index_entries(view.root, entry.root).map_err(index_failure)?:
+            if let Some(location) = leaf.location:
+                found.add(location.segment)
+    return Ok(sorted([name for name in found]))
+
+
+pub def verify_segments(view: Snapshot) -> list[StoreError]:
+    """
+    Read every byte of every segment the generation's views reach and report content-name damage, and each segment
+    that is there but could not be read.
+    """
+    mut damaged: list[StoreError] = []
+    mut reached: list[str] = []
+    mut evacuated: set[str] = set()
+    match segments(view):
+        Ok(names) => reached = names
+        Err(error) => damaged.append(error)
+    for digest in reached:
+        path = view.root.joinpath("segments").joinpath(f"{digest}.seg")
+        if view.root.managed_layouts and not path.exists():
+            evacuated.add(digest)
+            continue
+        match file_digest(path, "sha256"):
+            Err(error) => damaged.append(unreadable_failure(path, error))
+            Ok(found) =>
+                if hexlify(found) != digest:
+                    damaged.append(failure(StoreFailure.Integrity, path.value, "segment does not match its digest"))
+    if len(evacuated) > 0:
+        for root in view.views.as_ref():
+            match index_entries(view.root, root.root):
+                Err(error) => damaged.append(index_failure(error))
+                Ok(leaves) =>
+                    for leaf in leaves:
+                        if let Some(location) = leaf.location:
+                            if location.segment in evacuated:
+                                match read_frame(view.root, leaf.key, location):
+                                    Err(error) => damaged.append(error)
+                                    Ok(_) => pass
+    return damaged

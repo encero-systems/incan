@@ -4,10 +4,13 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 
 use incan_codegraph::{
-    CodegraphDeclarationRecord, CodegraphFileRecord, CodegraphImportBinding, CodegraphImportRecord, CodegraphLanguage,
-    CodegraphModuleRecord, CodegraphProvenance, CodegraphRecord, CodegraphSourceSpan, CodegraphStableDeclarationId,
-    CodegraphStableDeclarationLocation, CodegraphSymbolOrigin,
+    CodegraphCanonicalSymbolId, CodegraphDeclarationRecord, CodegraphFileRecord, CodegraphIdentitySpan,
+    CodegraphImportBinding, CodegraphImportRecord, CodegraphLanguage, CodegraphModuleRecord, CodegraphProvenance,
+    CodegraphRecord, CodegraphSourceSpan, CodegraphStableDeclarationId, CodegraphStableDeclarationLocation,
+    CodegraphSymbolOrigin,
 };
+use incan_driver::inspect::codegraph::codegraph_canonical_identity;
+use incan_semantics_core::body_ir::rust_item_identity;
 use rustc_hir::{ItemKind, def::DefKind, def_id::DefId};
 use rustc_middle::ty::TyCtxt;
 use rustc_middle::ty::print::{with_no_trimmed_paths, with_no_visible_paths, with_resolve_crate_name};
@@ -209,9 +212,21 @@ pub fn owner_id(tcx: TyCtxt<'_>, mut def: DefId) -> String {
     id(tcx, def)
 }
 
+/// A checked declaration's native signature and, when selectable by Incan, its defining path.
+pub(crate) struct GraphSignature {
+    /// Semantic digest of the producer's checked declaration row.
+    pub(crate) digest: String,
+    /// The defining path selected by native lookup, when the item has an Incan binding.
+    pub(crate) interop_path: Option<String>,
+}
+
 /// Project the extracted item records with source anchors from the same checked session.
 /// Module and member anchors outside the library declaration vocabulary retain their graph locations.
-pub fn declarations(tcx: TyCtxt<'_>, mut items: HashMap<DefId, String>, records: &mut Vec<CodegraphRecord>) {
+pub(crate) fn declarations(
+    tcx: TyCtxt<'_>,
+    mut items: HashMap<DefId, GraphSignature>,
+    records: &mut Vec<CodegraphRecord>,
+) {
     let mut files = BTreeSet::new();
     for local in tcx.iter_local_def_id() {
         if crate::adapter::mixed_incan_definition(tcx, local) {
@@ -255,6 +270,8 @@ pub fn declarations(tcx: TyCtxt<'_>, mut items: HashMap<DefId, String>, records:
             }));
         }
         let stable = identity(tcx, def);
+        let signature = items.remove(&def);
+        let canonical = canonical_identity(tcx, def, &stable, signature.as_ref());
         records.push(CodegraphRecord::Declaration(CodegraphDeclarationRecord {
             id: id(tcx, def),
             language: CodegraphLanguage::Rust,
@@ -269,9 +286,9 @@ pub fn declarations(tcx: TyCtxt<'_>, mut items: HashMap<DefId, String>, records:
             .to_owned(),
             type_params: Vec::new(),
             signature: stable.signature.clone(),
-            canonical_identity: None,
+            canonical_identity: Some(canonical),
             stable_identity: Some(stable),
-            semantic_digest: items.remove(&def),
+            semantic_digest: signature.map(|signature| signature.digest),
             doc_digest: None,
             span: source,
             provenance: CodegraphProvenance::RustInspection,
@@ -279,6 +296,33 @@ pub fn declarations(tcx: TyCtxt<'_>, mut items: HashMap<DefId, String>, records:
         }));
     }
     imports(tcx, records);
+}
+
+/// Use the checker's identity for an admitted native definition. Rust-only definitions carry their own checked span.
+fn canonical_identity(
+    tcx: TyCtxt<'_>,
+    def: DefId,
+    stable: &CodegraphStableDeclarationId,
+    signature: Option<&GraphSignature>,
+) -> CodegraphCanonicalSymbolId {
+    if let Some(identity) = signature
+        .and_then(|signature| signature.interop_path.as_deref())
+        .and_then(rust_item_identity)
+    {
+        return codegraph_canonical_identity(&identity);
+    }
+    let span = tcx.def_span(def);
+    CodegraphCanonicalSymbolId {
+        namespace: stable.namespace.clone(),
+        origin: stable.origin.clone(),
+        declaration_name: stable.declaration_name.clone(),
+        declaration_kind: stable.declaration_kind.clone(),
+        scope_discriminant: None,
+        declaration_span: CodegraphIdentitySpan {
+            start: span.lo().to_usize(),
+            end: span.hi().to_usize(),
+        },
+    }
 }
 
 /// Retain resolved source imports and their aliases, excluding rustc's synthetic prelude import.

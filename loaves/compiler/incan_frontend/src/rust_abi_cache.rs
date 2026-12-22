@@ -54,7 +54,9 @@ struct SelectedDefinition {
 }
 
 /// Layout 20 addresses trait implementation templates independently of the types and traits that name them.
-pub const RUST_ABI_CACHE_VERSION: u32 = 20;
+pub const RUST_ABI_CACHE_VERSION: u32 = 21;
+/// Same section and cell layout, before the signature digest was retained in the signature payload.
+const RUST_ABI_CACHE_PRE_DIGEST: u32 = 20;
 
 /// Earliest shipped layout with an authenticated Crumb extraction index.
 const SHIPPED_INDEX_VERSION: u32 = 14;
@@ -453,8 +455,10 @@ impl RustAbiCache {
     /// its semantics are safely reproducible.
     pub(crate) fn decode_shipped(bytes: Vec<u8>) -> Result<ShippedRustAbiCache, RustAbiCacheError> {
         match cache_version(&bytes)? {
-            RUST_ABI_CACHE_VERSION => Self::decode_owned(bytes).map(ShippedRustAbiCache::Current),
-            version if (SHIPPED_INDEX_VERSION..RUST_ABI_CACHE_VERSION).contains(&version) => {
+            RUST_ABI_CACHE_VERSION | RUST_ABI_CACHE_PRE_DIGEST => {
+                Self::decode_owned(bytes).map(ShippedRustAbiCache::Current)
+            }
+            version if (SHIPPED_INDEX_VERSION..RUST_ABI_CACHE_PRE_DIGEST).contains(&version) => {
                 shipped_index_paths(&bytes).map(ShippedRustAbiCache::Previous)
             }
             version if version < RUST_ABI_CACHE_VERSION => Err(RustAbiCacheError::Unextractable(version)),
@@ -590,12 +594,14 @@ impl RustAbiCache {
     /// A record that cannot be read or decoded (an I/O error, a poisoned handle, a file changed since its sections were
     /// read, a malformed block or record) is an `Err`, never a missing item.
     pub fn get(&self, path: &str) -> Result<Option<RustItemMetadata>, RustAbiCacheError> {
-        Ok(self.get_with_origin(path)?.map(|lookup| lookup.item))
+        Ok(self
+            .get_projected(path, None, RustSignatureView::Metadata)?
+            .map(|lookup| lookup.item))
     }
 
     /// Read the selected path and its defining Rust crate from the same authoritative declaration row.
     pub fn get_with_origin(&self, path: &str) -> Result<Option<NativeLookup>, RustAbiCacheError> {
-        self.get_projected(path, None, RustSignatureView::Metadata)
+        self.get_projected(path, None, RustSignatureView::Publication)
     }
 
     /// Read the selected declaration through the consumer's native type resolver. Keep the defining signature
@@ -805,6 +811,8 @@ impl RustAbiCache {
             ),
             None => (None, None),
         };
+        let (signature_digest, signature) = declaration::split_signature(&definition.signature)?;
+        let definition_exported = definition.exported;
         let names = NameProjection::new(project);
         let storage = incan_lang::interop::metadata::rust_thread_safety_owner(path).is_some();
         let (kind, fields) = if storage {
@@ -819,27 +827,28 @@ impl RustAbiCache {
                 },
             )?
         } else {
-            (
-                self.definition_signature(
-                    &definition.signature,
-                    project.map(|project| {
-                        if view.keeps_definition() {
-                            &observe as &strings::PathProjection
-                        } else {
-                            project
-                        }
-                    }),
-                    view,
-                )?,
-                Vec::new(),
-            )
+            (self.definition_signature(signature, &names, view)?, Vec::new())
         };
-        let defining_kind = if view.keeps_definition() && changed.get() {
-            Some(self.definition_signature(&definition.signature, None, view)?)
+        let defining_kind = if view.keeps_definition() && names.changed() {
+            Some(self.definition_signature(signature, &NameProjection::new(None), RustSignatureView::Publication)?)
         } else {
             None
         };
         let references = self.declaration_references(&definition)?;
+        let mut declaration = NativeDeclaration {
+            definition: key,
+            defining_library: indexed::symbol_text(&self.strings, definition.library)?.to_owned(),
+            alias,
+            exporting_library,
+            references,
+            body_digest: definition.body_digest,
+            signature_digest,
+            fields,
+        };
+        if view.keeps_definition() && !storage && declaration.signature_digest.is_none() {
+            declaration.signature_digest =
+                Some(declaration.digest_signature(definition_exported, defining_kind.as_ref().unwrap_or(&kind))?);
+        }
         use incan_lang::interop::RustVisibility;
         Ok(NativeLookup {
             item: RustItemMetadata {
@@ -854,15 +863,7 @@ impl RustAbiCache {
                 },
                 kind,
             },
-            declaration: Some(NativeDeclaration {
-                definition: key,
-                defining_library: indexed::symbol_text(&self.strings, definition.library)?.to_owned(),
-                alias,
-                exporting_library,
-                references,
-                body_digest: definition.body_digest,
-                fields,
-            }),
+            declaration: Some(declaration),
             defining_kind,
             public_type: None,
         })

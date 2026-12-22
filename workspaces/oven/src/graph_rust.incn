@@ -11,7 +11,8 @@ from git_store import GitStore
 from driver_command import driver_command
 from rust_macro_compiler import capture_rust_compiler
 from graph_cache import GraphUnit, content_facts, is_unchecked, publish_unchecked
-from graph_exports import exported, pending_export, publish_export
+from graph_exports import exported, pending_export, publish_checked_rows, publish_export
+from graph_store import claim_owner
 from graph_interop import publication as receipt_fields, rust_target, selected_program_product
 from intake import entry_source
 from incan_units import program_binary
@@ -47,7 +48,7 @@ from unit_rust import prepare_native
 from unit_transport import captured_source_arguments
 
 # The version of the key a Rust export is cached under; changing it discards every cached export.
-const EXPORT_DOMAIN: str = "incan.codegraph.rust/7"
+const EXPORT_DOMAIN: str = "incan.codegraph.rust/8"
 const MIXED_INCAN_GRAPH: str = "incan.incngraph"
 
 
@@ -174,7 +175,10 @@ def library_graph(
     arguments = library_arguments(declared) + linking(facet, prepared.request, prepared.built, search)?
     environment = package_environment(facet.project, declared, declared.crate_name)
     keyed = inputs + [facet.domain.value(), str(sorted(facet.features)), "library"]
-    graph = checked_export(facet, declared.package, arguments, environment, declared.library_unstable(), keyed, toolchain, declared.source_root)?
+    graph = checked_export(
+        facet, declared.package, arguments, environment, declared.library_unstable(), keyed, toolchain,
+        declared.source_root, prepared.request.profile,
+    )?
     return Ok(GraphUnit(path=graph, root=Path(facet.project), source_root=facet.project))
 
 
@@ -356,6 +360,7 @@ def binary_graph(
         keyed,
         toolchain,
         declared.source_root,
+        prepared.request.profile,
     )?
     return Ok(GraphUnit(path=graph, root=root, source_root=root.0))
 
@@ -369,6 +374,7 @@ def checked_export(
     inputs: list[str],
     toolchain: Toolchain,
     source_root: str,
+    profile: str,
 ) -> Result[Path, str]:
     """
     Ask the bakery for an export under rustc's complete observed-input identity, never a tree-only approximation.
@@ -406,11 +412,13 @@ def checked_export(
     if is_unchecked(pending) or not portable:
         return Ok(pending)
     # 4. No mutable producer observation is admitted into the graph's portable record.
+    owner = fingerprint([facet.project, facet.domain.value(), unit_name, profile, str(sorted(facet.features))])?
+    held_owner = claim_owner(owner)?
     after = observed_key(project, pending.parent(), arguments, environment, toolchain, compiler, source_root)?
     if after.digest != key.digest or not inputs_unchanged(dependencies, observations, Some(project), arguments)?:
         return Err(f"Rust graph inputs of {unit_name} changed during export")
     finish_evidence(project, pending.parent())?
-    return publish_export(identity, pending, name)
+    return publish_checked_rows(identity, pending, owner, toolchain, name)
 
 
 def observe(

@@ -25,6 +25,7 @@ from graph_cache import (
     unchecked_warning,
 )
 from graph_dependencies import GraphDependencies, prepare_graph, unit_natives, unit_loaves, unit_rust_root
+from graph_exports import portable_artifact
 from observation import Ledger, trace, watch_inputs, watched_inputs
 from graph_pages import GraphPage, publish_page, request_key, warm_page
 from graph_incan import inspect_incan, inspect_incan_with_unit
@@ -35,6 +36,7 @@ from graph_queries import (
     matches,
     portable_source_anchor,
     query,
+    query_arguments,
     query_group,
     selection_keys,
     text,
@@ -58,7 +60,7 @@ from graph_context_index import ContextIndex, with_author
 from graph_context_items import anchor_root, observe_anchor_root, observed_anchor_root, written_by
 from graph_process import process_facts
 from graph_rust import inspect_mixed_source, inspect_rust, published_rust_graphs
-from json_fields import array_value, required_items, required_text, string_value
+from json_fields import array_value, required_items, required_text
 from publication import publish
 from rust_manifest import rust_facet
 from toolchain import Toolchain, load_toolchain
@@ -132,6 +134,8 @@ pub model GraphOptions:
         """Version raw export bytes independently of query, task and snapshot answers."""
         if self.raw_export():
             return EXPORT_PRESENTATION_DOMAIN
+        if self.term.startswith("{"):
+            return PRESENTATION_DOMAIN + "/canonical"
         return PRESENTATION_DOMAIN
 
     pub def raw_export(self) -> bool:
@@ -226,7 +230,9 @@ pub def options(arguments: list[str]) -> Result[GraphOptions, str]:
             result.strict = true
             index += 1
         elif value == "--query":
-            read_query(result, arguments, index)?
+            kind, term = query_arguments(arguments, index)?
+            result.query = kind
+            result.term = term
             index += 3
         elif value in VALUE_OPTIONS:
             if index + 1 >= len(arguments):
@@ -285,17 +291,6 @@ pub def help_text() -> str:
         ],
         "incan inspect codegraph . --query defs main",
     )
-
-
-def read_query(mut result: GraphOptions, arguments: list[str], index: int) -> Result[None, str]:
-    """Read `--query KIND TERM`, which takes the two arguments after the flag."""
-    if index + 1 >= len(arguments):
-        return Err("--query needs a value")
-    result.query = arguments[index + 1]
-    if index + 2 >= len(arguments):
-        return Err("--query needs a query kind and TERM")
-    result.term = arguments[index + 2]
-    return Ok(None)
 
 
 def apply_flag(mut result: GraphOptions, flag: str, item: str) -> Result[None, str]:
@@ -1036,7 +1031,9 @@ def export_records(
     for unit in dependencies:
         if not unit.path.is_file():
             continue
-        references.append(dependency_reference(unit, ledger)?)
+        mut exported = unit.clone()
+        exported.path = portable_artifact(unit.path)?
+        references.append(dependency_reference(exported, ledger)?)
     save_observations(ledger)
     header["dependencies"] = JsonValue.array(references)
     return Ok([JsonValue.object(header)] + records[1:] + interop_rows(local, records)?)
@@ -1199,10 +1196,11 @@ def read_records(
     mut header: Dict[str, JsonValue] = {}
     mut languages: list[str] = []
     mut contexts: list[JsonValue] = []
+    identity = canonical_definition_term(definition)
     for unit in paths:
         started = Instant.now()
         # 1. Each unit's records are read for the group the query needs, one JSON document to a line.
-        document = unit.read_graph(toolchain, group)?
+        document = unit.read_graph(toolchain, group, identity=identity)?
         mut package_name = unit.package.clone()
         author = selected_author(unit, author_root)
         for line in document.split("\n"):
@@ -1264,22 +1262,11 @@ def definition_candidate(record: JsonValue, term: str) -> bool:
     return term.startswith("symbol:") or matches(record, term)
 
 
-def check_identity(unit: GraphUnit, header: JsonValue) -> Result[None, str]:
-    """Refuse a graph whose header names no Loaf, or another Loaf or version than the unit it was read for."""
-    package = header.get("package")
-    if unit.package != "" and package is None:
-        return Err(f"{unit.path.0}: graph has no Loaf identity")
-    if let Some(value) = package:
-        if unit.package != "" and text(value, "name") != unit.package:
-            return Err(f"{unit.path.0}: graph names a different Loaf")
-        if unit.version != "" and text(value, "version") != unit.version:
-            return Err(f"{unit.path.0}: graph has a different Loaf version")
-    return Ok(None)
-
-
-def header_languages(header: JsonValue) -> Result[list[str], str]:
-    """The languages a graph header says its facts are in."""
-    mut names: list[str] = []
-    for language in required_items(header, "languages")?:
-        names.append(string_value(language)?)
-    return Ok(names)
+def canonical_definition_term(term: Option[str]) -> str:
+    """Use the committed point index when a definition term names a checked canonical identity."""
+    if let Some(value) = term:
+        if value.startswith("{"):
+            if let Ok(identity) = parse(value):
+                if identity.get("declaration_span") is not None:
+                    return value
+    return ""

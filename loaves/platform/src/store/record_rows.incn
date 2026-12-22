@@ -1,0 +1,159 @@
+"""Crumb rows whose identities belong to the store's format."""
+
+from rust::std::collections import HashMap
+from std.primitives.crumb import operation_budget
+from std.primitives.crumb.descriptions import Description, DescriptionMode
+from std.primitives.crumb.records import RowRecord
+from std.primitives.crumb.registrations import KindRegistry
+from std.primitives.crumb.row_reader import read_rows
+from std.primitives.crumb.row_writer import write_rows
+from std.primitives.crumb.types import AbsentPolicy
+from std.primitives.crumb.values import Metadata, MetadataEntry, Value, ValueField
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from std.primitives.views import MappedFile, MappedView
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, failure
+
+
+pub class StoreRow:
+    """A fixed Crumb shape independent of an application's published package identity."""
+
+    identity: bytes
+    description: Description
+    fields: list[bytes]
+
+    @staticmethod
+    pub def define(identity: bytes, name: str, fields: list[tuple[str, str]]) -> StoreRow:
+        """Bind one versioned store shape and derive its field identities from their declared names."""
+        field_ids = [sha256.digest(field[0].encode("utf-8"))[:6] for field in fields]
+        metadata = Metadata.Map([
+            MetadataEntry(key="kind", value=Metadata.Text("Record")),
+            MetadataEntry(key="nominal", value=Metadata.Binary(identity)),
+            MetadataEntry(key="path", value=Metadata.Text(name)),
+            MetadataEntry(key="properties", value=Metadata.Map([])),
+            MetadataEntry(key="fields", value=Metadata.List([
+                describe_field(field_ids[index], fields[index]) for index in range(len(fields))
+            ])),
+        ])
+        return StoreRow(
+            identity=identity, description=Description(metadata=metadata, mode=DescriptionMode.Reference),
+            fields=field_ids,
+        )
+
+    pub def selector(self) -> str:
+        """Name this closed record as a field type in another store record."""
+        return "record@" + hexlify(self.identity[:6])
+
+    pub def record(self, key: str, cells: list[Value]) -> Result[Value, StoreError]:
+        """Bind one row's values to their declared field identities."""
+        if len(cells) != len(self.fields):
+            return Err(failure(StoreFailure.Format, key, "wrong field count in store row"))
+        fields = [
+            ValueField(identity=self.fields[index], canonical=true, absent=AbsentPolicy.Required, value=cells[index])
+            for index in range(len(cells))
+        ]
+        return Ok(Value.Record(fields))
+
+    pub def cells(self, key: str, value: Value) -> Result[list[Value], StoreError]:
+        """Select a nested record's declared fields by identity, independent of their wire order."""
+        if let Value.Record(fields) = value:
+            if len(fields) == len(self.fields):
+                mut rows = {field.identity: field.value for field in fields}
+                mut ordered: list[Value] = []
+                for identity in self.fields:
+                    match HashMap.remove(rows, identity):
+                        Some(cell) => ordered.append(cell)
+                        None => return Err(failure(StoreFailure.Integrity, key, "missing nested store field"))
+                return Ok(ordered)
+        return Err(failure(StoreFailure.Integrity, key, "wrong nested store row shape"))
+
+    pub def encode(self, key: str, cells: list[Value], nested: list[StoreRow] = []) -> Result[bytes, StoreError]:
+        """Encode one complete row in field order using the declared schemas."""
+        record = RowRecord(key=self.identity, value=self.record(key, cells)?)
+        mut budget = operation_budget().map_err((error) => failure(StoreFailure.Format, key, error.message()))?
+        registry = KindRegistry.create([], budget).map_err(
+            (error) => failure(StoreFailure.Format, key, error.message()),
+        )?
+        return write_rows(self.descriptions(nested), [record], registry, false, budget).map_err(
+            (error) => failure(StoreFailure.Format, key, error.message()),
+        )
+
+    pub def decode(self, key: str, data: bytes) -> Result[list[Value], StoreError]:
+        """Read one complete row from an owned envelope."""
+        mapped = MappedFile.owned(data).map_err((error) => failure(StoreFailure.Integrity, key, error))?
+        view = match mapped.view(0, mapped.len()):
+            Some(found) => found
+            None => return Err(failure(StoreFailure.Integrity, key, "invalid row backing range"))
+        return self.decode_view(key, view)
+
+    pub def decode_view(
+        self, key: str, view: MappedView, nested: list[StoreRow] = [],
+    ) -> Result[list[Value], StoreError]:
+        """
+        Read one complete row from its existing backing and return the fields in declaration order.
+        1. Admit the input against the declared store schemas.
+        2. Open each declared field from the admitted row.
+        """
+        return self.select_view(key, view, [index for index in range(len(self.fields))], nested)
+
+    pub def select_view(
+        self, key: str, view: MappedView, positions: list[int], nested: list[StoreRow] = [],
+    ) -> Result[list[Value], StoreError]:
+        """Read only the declared fields the caller requested, in that requested order."""
+        # 1. References in the envelope must resolve to the exact declared descriptions.
+        mut budget = operation_budget().map_err((error) => failure(StoreFailure.Integrity, key, error.message()))?
+        registry = KindRegistry.create([], budget).map_err(
+            (error) => failure(StoreFailure.Integrity, key, error.message()),
+        )?
+        rows = read_rows(view, self.descriptions(nested), registry, false, budget).map_err(
+            (error) => failure(StoreFailure.Integrity, key, error.message()),
+        )?
+        if rows.len() != 1 or rows.key(0) != self.identity or rows.record_field_count(0) != len(self.fields):
+            return Err(failure(StoreFailure.Integrity, key, "wrong store row shape"))
+        # 2. Field identities carry the declared order across the physical ordering.
+        mut values: list[Value] = []
+        for position in positions:
+            if position < 0 or position >= len(self.fields):
+                return Err(failure(StoreFailure.Format, key, "unknown store field position"))
+            values.append(rows.read_field(0, self.fields[position], budget).map_err(
+                (error) => failure(StoreFailure.Integrity, key, error.message()),
+            )?)
+        return Ok(values)
+
+    def descriptions(self, nested: Borrowed[list[StoreRow]]) -> list[Description]:
+        """Supply the closed record declarations used by the root and its typed child fields."""
+        mut found = [self.description]
+        found.extend([shape.description for shape in nested])
+        return found
+
+
+def describe_field(identity: bytes, field: tuple[str, str]) -> Metadata:
+    """Describe a required field. An optional value still has its declared slot in the record."""
+    return Metadata.Map([
+        MetadataEntry(key="id", value=Metadata.Binary(identity)),
+        MetadataEntry(key="name", value=Metadata.Text(field[0])),
+        MetadataEntry(key="type", value=Metadata.Text(field[1])),
+        MetadataEntry(key="canonical", value=Metadata.Boolean(true)),
+        MetadataEntry(key="absent", value=Metadata.Text("required")),
+        MetadataEntry(key="properties", value=Metadata.Map([])),
+    ])
+
+
+pub def optional_text_cell(value: Option[str]) -> Value:
+    """Encode an optional text position with the Crumb option tag."""
+    match value:
+        None => return Value.NoneValue
+        Some(found) => return Value.Some([Value.Text(found)])
+
+
+pub def optional_text(key: str, value: Value) -> Result[Option[str], StoreError]:
+    """Open one declared optional text cell, rejecting a different value type."""
+    match value:
+        Value.NoneValue => return Ok(None)
+        Value.Some(items) =>
+            if len(items) == 1:
+                if let Value.Text(text) = items[0]:
+                    return Ok(Some(text))
+        _ => pass
+    return Err(failure(StoreFailure.Integrity, key, "invalid optional text field"))

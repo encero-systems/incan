@@ -2,6 +2,7 @@
 
 from rust::std::env import current_exe
 from rust::std::process import Command, exit
+from std.datetime.runtime import Duration
 from std.primitives.environ import read
 from std.tempfile import TemporaryDirectory
 from loaf.error_text import io_result, store_io_result, store_result
@@ -10,6 +11,9 @@ from loaf.store.collection import collect_layouts
 from loaf.store.disk import root as disk_root
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, observe_work
+from loaf.store.historical_views import historical_view
+from loaf.store.history import acquire_revision, current_revision, set_history
+from loaf.store.history_policy import HistoryPolicy
 from loaf.store.index import Location
 from loaf.store.memory import root as memory_root
 from loaf.store.path import StorePath
@@ -230,6 +234,81 @@ pub def test_collection_reads_one_manifest_for_its_live_views() -> Result[None, 
     store_io_result(root.joinpath("RETAINED").store_write_bytes(b"1\n\xff"))?
     store_result(check_retained(current))?
     return Ok(None)
+
+
+pub def test_collection_decodes_a_generation_once_for_all_views_that_retain_it() -> Result[None, str]:
+    """Collect a store whose views keep the same earlier generations, and read each of those generations afterwards."""
+    root = memory_root().managed()
+    names = ["first", "second", "third"]
+    policy = HistoryPolicy(expire_after=Some(Duration.seconds(0)), keep_last=8)
+    for name in names:
+        _ = store_result(commit(put(begin(store_result(snapshot(root, name))?), "key", b"initial")))?
+        store_result(set_history(root, name, policy))?
+    for edition in range(4):
+        group = [
+            put(begin(store_result(snapshot(root, name))?), "key", str(edition).encode("utf-8")) for name in names
+        ]
+        _ = store_result(commit_group(group))?
+
+    before = manifest_paths(root)?
+    reads = {}
+    observe_work(WorkObserver(start=Some(start_observation), finish=Some(count_manifest)))
+    collected = collect_layouts(root)
+    observe_work(WorkObserver())
+    _ = store_result(collected)?
+    # Collection also reads the manifests that it removes, to name the revisions that leave with them.
+    retained = [path for path in reads.keys() if root.at(path).is_file()]
+    repeated = [path for path in retained if reads[path] != 1]
+    assert repeated == [], f"collection decoded a retained generation again: {repeated}"
+    manifests = manifest_paths(root)?
+    assert len(manifests) == 5, f"the store keeps its current and four earlier generations, not {manifests}"
+    # A compaction may publish CURRENT here; its already-admitted inventory needs no authentication read. Every
+    # other generation collection keeps must be one it traced.
+    untraced = [path for path in manifests if path not in reads]
+    assert len(untraced) <= 1, f"collection kept generations it never traced: {untraced}"
+    assert [path for path in untraced if path in before] == [], f"collection kept an untraced generation: {untraced}"
+    for name in names:
+        latest = current_revision(store_result(snapshot(root, name))?)
+        prior = store_result(acquire_revision(root, name, latest - 1, policy))?
+        assert store_result(get(prior, "key"))? == Some(b"2"), f"collection lost the history of {name}"
+    return Ok(None)
+
+
+pub def test_a_historical_view_is_admitted_and_leased_in_one_step() -> Result[None, str]:
+    """
+    A generation collection retains comes back leased, and that lease keeps it through a later collection. Once no
+    reader holds it, collection expires it, and the same coordinates are a cache miss rather than a missing manifest.
+    The view's history expires at once, so only a lease keeps an old generation.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    root = disk_root(scratch.path().0)
+    _ = store_result(commit(put(begin(store_result(snapshot(root, "rows"))?), "key", b"before")))?
+    store_result(set_history(root, "rows", HistoryPolicy(expire_after=Some(Duration.seconds(0)))))?
+    reader = store_result(snapshot(root, "rows"))?
+    # The coordinates are owned copies, so dropping the reader below ends its lease.
+    generation = reader.generation.clone()
+    digest = reader.digest.clone()
+    _ = store_result(commit(put(begin(reader), "key", b"after")))?
+    _ = store_result(collect_layouts(root))?
+    drop(reader)
+    found = match store_result(historical_view(root, generation, digest, "rows"))?:
+        Some(selected) => selected
+        None => return Err("a retained generation was reported as collected")
+    assert found.pin is not None, "the historical view was returned without its lease"
+    _ = store_result(collect_layouts(root))?
+    assert store_result(get(found, "key"))? == Some(b"before"), "the leased historical view lost its records"
+    drop(found)
+    _ = store_result(collect_layouts(root))?
+    assert store_result(historical_view(root, generation, digest, "rows"))? is None, "a collected generation was found"
+    return Ok(None)
+
+
+def manifest_paths(root: StorePath) -> Result[list[str], str]:
+    """The generation manifests the store holds, listed without an authenticated manifest read."""
+    return Ok([
+        path.value for path in store_io_result(root.joinpath("snapshots").store_children())?
+        if path.name().endswith(".manifest")
+    ])
 
 
 def start_observation() -> Option[Clock]:
