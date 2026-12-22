@@ -1,0 +1,16 @@
+# behavior: a failed `assert` without a message inside a Loaf names its condition and the Loaf's authored place, and the program stops after its earlier output
+# expect-stdout:
+#   before
+# expect-stderr-contains:
+#   AssertionError: assert count <= limit
+#   lib.incn:6:
+# expect-exit: 101
+
+from pub::checks import within
+
+
+def main() -> None:
+    """Call into the Loaf with a count over its limit."""
+    println("before")
+    within(3, 2)
+    println("after")

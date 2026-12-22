@@ -1,8 +1,9 @@
-# behavior: `assert o is None` on a present Option stops the program after the output before it
+# behavior: `assert o is None` on a present Option stops the program after the output before it and names the assert's authored place
 # expect-stdout:
 #   before
 # expect-stderr-contains:
 #   assertion failed: expected None, got Some
+#   assert_is_none_stops_on_a_present_option.incn:16:
 # expect-exit: 101
 
 """`assert o is None` on a present Option stops the program after the output before it."""

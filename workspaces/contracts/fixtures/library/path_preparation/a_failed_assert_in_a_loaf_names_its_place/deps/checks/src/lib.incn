@@ -1,0 +1,6 @@
+"""Publish a check whose assert fails in this Loaf."""
+
+
+pub def within(count: int, limit: int) -> None:
+    """Assert the count stays within its limit."""
+    assert count <= limit

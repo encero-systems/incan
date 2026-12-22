@@ -526,3 +526,45 @@ pub(super) fn verify_checked_program(source: &str, revision: &str) -> Result<(),
     assert!(Command::new(&output).status()?.success());
     compare_fresh_program(path, revision, &fs::read(output)?)
 }
+
+/// Compile a program that must fail, run it once and return its standard error.
+fn failed_program_stderr(source: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    issue_fixture(path, source)?;
+    let descriptor = describe_native_fixture(&path.join("lease.incn"), "debug")?;
+    fs::write(path.join("unit.json"), descriptor)?;
+    fs::create_dir(path.join("native"))?;
+    compile_program(path)?;
+    let output = Command::new(path.join(EXECUTABLE)).output()?;
+    assert!(!output.status.success(), "the failing program succeeded");
+    Ok(String::from_utf8(output.stderr)?)
+}
+
+/// A failed assert without a message names the condition it asserted, as authored, in a function and in a function
+/// called through a Callable; an assert with a message keeps its message.
+#[test]
+fn a_failed_assert_names_its_condition() -> Result<(), Box<dyn std::error::Error>> {
+    const PROGRAMS: [(&str, &str); 3] = [
+        (
+            "def check(value: int) -> None:\n    assert value == 2\n\ndef main() -> None:\n    check(1)\n",
+            "AssertionError: assert value == 2\n",
+        ),
+        (
+            "def positive(value: int) -> None:\n    assert value > 0 and not (value == -3)\n\n\
+             def apply(check: Callable[(int) -> None], value: int) -> None:\n    check(value)\n\n\
+             def main() -> None:\n    apply(positive, -1)\n",
+            "AssertionError: assert value > 0 and not (value == -3)\n",
+        ),
+        (
+            "def check(value: int) -> None:\n    assert value == 2, f\"value was {value}\"\n\n\
+             def main() -> None:\n    check(1)\n",
+            "AssertionError: value was 1\n",
+        ),
+    ];
+    for (source, expected) in PROGRAMS {
+        let stderr = failed_program_stderr(source)?;
+        assert!(stderr.starts_with(expected), "{source}\nreported:\n{stderr}");
+    }
+    Ok(())
+}
