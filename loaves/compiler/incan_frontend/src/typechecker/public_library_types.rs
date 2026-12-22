@@ -1,7 +1,13 @@
 //! The identity of a type or trait that a compiled public library exports, and the internal name it is spelled with.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
+use std::sync::Arc;
+
+mod canonical_bindings;
+pub(super) use canonical_bindings::IdentityBase as LibraryIdentityBase;
+use canonical_bindings::{IdentityBase, Overlay};
 
 use incan_semantics_core::CanonicalSymbolId;
 
@@ -99,27 +105,34 @@ impl PublicLibraryTypeIdentity {
 pub struct LibraryTypeRows {
     rows: NominalInventory<PublicLibraryTypeIdentity>,
     own: HashSet<String>,
+    /// Shared reverse directory owned by the exact immutable dependency base.
+    base: Arc<IdentityBase>,
+    /// Qualified module-local changes, invalidated by the same mutation authority as the rows.
+    canonical: RefCell<Overlay>,
 }
 
 impl LibraryTypeRows {
     /// Adopt compiled dependency rows without making them part of this source module's publication.
-    pub(super) fn install_base(&mut self, base: std::sync::Arc<HashMap<String, PublicLibraryTypeIdentity>>) {
-        self.rows.install_base(base);
+    pub(super) fn install_base(&mut self, base: Arc<IdentityBase>) {
+        self.rows.install_base(Arc::clone(&base.rows));
+        self.base = base;
     }
 
     /// Move an empty builder's complete table into an immutable dependency base.
-    pub(super) fn into_entries(self) -> HashMap<String, PublicLibraryTypeIdentity> {
-        self.rows.into_entries()
+    pub(super) fn into_base(self) -> IdentityBase {
+        IdentityBase::new(self.rows.into_entries())
     }
     /// Bind a name that the module being checked adds.
     pub fn insert(&mut self, name: String, identity: PublicLibraryTypeIdentity) {
         self.own.insert(name.clone());
+        self.canonical.get_mut().changing(&name, self.rows.get(&name));
         self.rows.insert(name, identity);
     }
 
     /// Bind a name that a dependency's interface or a compiled Loaf supplies to each of its readers.
     pub(super) fn install(&mut self, name: String, identity: PublicLibraryTypeIdentity) {
         self.own.remove(&name);
+        self.canonical.get_mut().changing(&name, self.rows.get(&name));
         self.rows.insert(name, identity);
     }
 
@@ -131,12 +144,14 @@ impl LibraryTypeRows {
 
     /// Borrow one name's identity for an in-place change. The row stays the module's own or installed, as it was.
     pub fn get_mut(&mut self, name: &str) -> Option<&mut PublicLibraryTypeIdentity> {
+        self.canonical.get_mut().changing(name, self.rows.get(name));
         self.rows.get_mut(name)
     }
 
     /// Remove one name.
     pub fn remove(&mut self, name: &str) {
         self.own.remove(name);
+        self.canonical.get_mut().changing(name, self.rows.get(name));
         self.rows.remove(name);
     }
 
@@ -144,6 +159,19 @@ impl LibraryTypeRows {
     pub fn clear(&mut self) {
         self.own.clear();
         self.rows.clear();
+        self.base = Arc::default();
+        self.canonical = RefCell::default();
+    }
+
+    /// Find a qualified route to an exact declaration without scanning other identities. Layout hydration may
+    /// recursively ask semantic questions, so the mutable index borrow ends before calling the resolver.
+    pub(super) fn find_canonical<T>(
+        &self,
+        identity: &PublicLibraryTypeIdentity,
+        resolve: impl FnMut(&str) -> Option<T>,
+    ) -> Option<T> {
+        let local = self.canonical.borrow_mut().names(&self.rows, identity);
+        canonical_bindings::find(&self.rows, &self.base, local, identity, resolve)
     }
 
     /// Take the names changed since `seen`; see [`crate::nominal_inventory::ChangedNames::follow`].

@@ -534,18 +534,12 @@ impl TypeChecker {
         // A value may shadow the source spelling after an annotation has already selected a nominal type. Retain
         // that accepted type's exact artifact/declaration identity rather than resolving the value as a type again.
         if let Some(identity) = self.public_library_type_identities.get(name)
-            && let Some(info) = self
-                .public_library_type_identities
-                .iter()
-                .filter(|(binding, candidate)| {
-                    split_canonical_public_library_type_name(binding).is_some() && *candidate == identity
-                })
-                .find_map(|(binding, _)| {
-                    self.transitive_pub_types
-                        .get(binding)
-                        .and_then(|infos| infos.first())
-                        .and_then(|layout| layout.get(self))
-                })
+            && let Some(info) = self.public_library_type_identities.find_canonical(identity, |binding| {
+                self.transitive_pub_types
+                    .get(binding)
+                    .and_then(|infos| infos.first())
+                    .and_then(|layout| layout.get(self))
+            })
         {
             return Some(info);
         }
