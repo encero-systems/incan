@@ -1,7 +1,7 @@
 //! Canonical field records for the initial free-function checker profile; native objects never enter the codec.
 
 pub use crate::checker_field_grammar::{CanonicalField, CodecFault};
-use crate::checker_field_grammar::{allocated_scope_index, decimal, full_digest, validate_field};
+use crate::checker_field_grammar::{allocated_scope_index, full_digest, validate_field};
 pub use crate::checker_record_models::{
     CheckedFamily, CheckedRecord, CheckedReflection, CheckerFields, CompiledBodyDependencyRead, CompiledBodyFallback,
     CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue, GraphBodyFields, GraphBodyValue,
@@ -23,13 +23,17 @@ use internal_models_bindings::{
 };
 use sha2::{Digest, Sha256};
 
-pub const CHECKER_SCHEMA: &str = "incan.checker-fields/13";
+/// Checker fields with record-local text atoms and typed field tuples.
+pub const CHECKER_SCHEMA: &str = "incan.checker-fields/15";
 /// A checked row containing independently selected typed reflection facts.
-pub const CHECKER_REFLECTION_SCHEMA: &str = "incan.checker-fields/14";
+pub const CHECKER_REFLECTION_SCHEMA: &str = "incan.checker-fields/16";
 pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/29";
 pub(crate) const MAX_FIELDS: usize = 4096;
-const CHECKER_SELECTOR: &[u8] = b"checkr\x00";
-const CHECKER_REFLECTION_SELECTOR: &[u8] = b"chkref\x00";
+#[path = "checker_record_atoms.rs"]
+mod atoms;
+
+const CHECKER_SELECTOR: &[u8] = b"chkat1\x00";
+const CHECKER_REFLECTION_SELECTOR: &[u8] = b"chkar1\x00";
 const SIGNATURE_REFLECTION_FIELD: &[u8] = b"sigref";
 const GRAPH_BODY_SELECTOR: &[u8] = b"grbody\x00";
 const GRAPH_CHECKING_SELECTOR: &[u8] = b"grchec\x00";
@@ -127,19 +131,11 @@ pub fn semantic_digest(record: &CheckedRecord) -> Result<String, CodecFault> {
 /// Project one validated checker record into its exact Crumb logical model.
 fn record_value(record: &CheckedRecord) -> Result<(&'static [u8], Value), CodecFault> {
     validate(record)?;
-    let mut flattened = Vec::with_capacity(record.fields.iter().map(|field| 4 + field.values.len()).sum());
-    for field in &record.fields {
-        flattened.extend([
-            Value::Text(field.family.clone()),
-            Value::Text(field.node.clone()),
-            Value::Text(field.selector.clone()),
-            Value::Text(field.values.len().to_string()),
-        ]);
-        flattened.extend(field.values.iter().cloned().map(Value::Text));
-    }
+    let (atoms, fields) = atoms::encode(&record.fields)?;
     let mut fields = vec![
+        required_value(b"atoms_", atoms),
         required_value(b"family", Value::Text(family_name(record.family).to_owned())),
-        required_value(b"fields", Value::List(flattened)),
+        required_value(b"fields", fields),
         required_value(b"owner_", Value::Text(record.owner.clone())),
         required_value(b"profil", Value::Text(record.profile.clone())),
         required_value(b"root__", Value::Text(record.root.clone())),
@@ -184,21 +180,20 @@ fn decoded_record(encoded: &[u8]) -> Result<CheckedRecord, CodecFault> {
         return Err(Malformed);
     };
     let reflections = row.key == CHECKER_REFLECTION_SELECTOR;
-    if values.len() != 5 + usize::from(reflections) {
+    if values.len() != 6 + usize::from(reflections) {
         return Err(Malformed);
     }
-    let family = text_value(&values[0].value)?;
-    let flattened = text_values(&values[1].value)?;
-    let fields = decoded_fields(flattened)?;
+    let family = text_value(&values[1].value)?;
+    let fields = atoms::decode(&values[0].value, &values[2].value)?;
     let reflections = if reflections {
-        decoded_reflections(&values[5].value)?
+        decoded_reflections(&values[6].value)?
     } else {
         Vec::new()
     };
     let record = CheckedRecord {
-        profile: text_value(&values[3].value)?,
-        owner: text_value(&values[2].value)?,
-        root: text_value(&values[4].value)?,
+        profile: text_value(&values[4].value)?,
+        owner: text_value(&values[3].value)?,
+        root: text_value(&values[5].value)?,
         family: read_family(&family)?,
         fields,
         reflections,
@@ -246,32 +241,6 @@ fn decoded_reflections(value: &Value) -> Result<Vec<CheckedReflection>, CodecFau
         .collect()
 }
 
-/// Restore the ordered checker-field list from the Crumb list payload.
-fn decoded_fields(values: Vec<String>) -> Result<Vec<CanonicalField>, CodecFault> {
-    let mut fields = Vec::new();
-    let mut offset = 0;
-    while offset < values.len() {
-        if offset + 4 > values.len() {
-            return Err(Malformed);
-        }
-        let count = usize::try_from(decimal(&values[offset + 3])?).map_err(|_| Malformed)?;
-        if count > MAX_FIELDS || offset + 4 + count > values.len() {
-            return Err(Malformed);
-        }
-        fields.push(CanonicalField {
-            family: values[offset].clone(),
-            node: values[offset + 1].clone(),
-            selector: values[offset + 2].clone(),
-            values: values[offset + 4..offset + 4 + count].to_vec(),
-        });
-        offset += 4 + count;
-    }
-    if fields.len() > MAX_FIELDS {
-        return Err(Limit);
-    }
-    Ok(fields)
-}
-
 /// Require one logical Crumb string value.
 fn text_value(value: &Value) -> Result<String, CodecFault> {
     match value {
@@ -291,8 +260,9 @@ fn text_values(value: &Value) -> Result<Vec<String>, CodecFault> {
 /// Declare the complete checker-record model while keeping its repeated wire header referenced.
 fn checker_description(selector: &[u8]) -> Description {
     let mut fields = vec![
+        ModelField::new(b"atoms_", "atoms", "list<string>"),
         ModelField::new(b"family", "family", "string"),
-        ModelField::new(b"fields", "fields", "list<string>"),
+        ModelField::new(b"fields", "fields", "list<tuple<u8,u32,u32,list<u32>>>"),
         ModelField::new(b"owner_", "owner", "string"),
         ModelField::new(b"profil", "profile", "string"),
         ModelField::new(b"root__", "root", "string"),
