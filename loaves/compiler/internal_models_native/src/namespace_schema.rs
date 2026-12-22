@@ -10,6 +10,8 @@ use internal_models_bindings::Description;
 pub const NAMESPACE_SCHEMA: &[u8] = b"\xdf\x0a\xd6\xe4\x38\x80";
 pub const NAMESPACE_MODULE_NAME: &[u8] = b"\x2c\x96\x84\xb9\x61\xb6";
 pub const NAMESPACE_MODULE_PATH: &[u8] = b"\x81\x51\x94\x99\x5b\xb8";
+/// The stable data model shared by editable and published checked declarations.
+pub(crate) const API_DECLARATION_STORAGE: &str = "enum@9708428a03cc";
 /// The additional variant in the checked namespace's callable signature dictionary.
 pub(crate) const SIGNATURE_PARAM: u64 = 0xd6ef_b2b6_32b2;
 
@@ -43,6 +45,17 @@ pub fn executable_type_descriptions(include_declarations: bool) -> Vec<Descripti
     if include_declarations {
         descriptions.push(shape_lifecycle_metadata());
     }
+    descriptions
+}
+
+/// Reuse checked type and docstring descriptions in the signature reflection record.
+pub(crate) fn signature_reflection_type_descriptions() -> Vec<Description> {
+    let mut descriptions = executable_type_descriptions(false);
+    descriptions.extend([
+        shape_api_docstring(),
+        shape_api_docstring_entry(),
+        shape_api_docstring_return(),
+    ]);
     descriptions
 }
 

@@ -12,14 +12,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::library_manifest::{
-    AliasExport, ClassExport, ConstExport, EnumExport, FunctionExport, LibraryContractMetadata, LibraryExports,
-    LibraryManifest, LibraryRustAbi, MadePrivateTypeExport, ModelExport, NewtypeExport, PartialExport,
-    SoftKeywordActivation, SoftKeywordExports, StaticExport, TraitExport, TypeAliasExport, VocabExports,
+    AliasExport, ClassExport, ConstExport, EnumExport, FunctionExport, LibraryExports, LibraryManifest, LibraryRustAbi,
+    MadePrivateTypeExport, ModelExport, NewtypeExport, PartialExport, SoftKeywordActivation, SoftKeywordExports,
+    StaticExport, TraitExport, TypeAliasExport, VocabExports,
 };
 
 use super::LoafIndexError;
@@ -738,16 +738,17 @@ fn decode_manifest(
         .map(|value| VocabExports::decode_fact_value(&value, name))
         .transpose()
         .map_err(|error| unreadable(dir, name, format!("invalid compiler-record vocabulary: {error}")))?;
-    #[derive(Deserialize)]
-    struct PublishedContract {
-        #[serde(flatten)]
-        metadata: LibraryContractMetadata,
-        package_internal: Option<crate::library_manifest::PackageInternalExports>,
-    }
-    let PublishedContract {
+    let contract = single_value(&mut families, "contract-metadata", name, dir)?;
+    let crate::typechecker::contract_projection::PublishedContract {
         metadata: mut contract_metadata,
         package_internal,
-    } = decode_single(&mut families, "contract-metadata", name, dir)?;
+    } = match crate::typechecker::contract_projection::decode(&contract)
+        .map_err(|error| unreadable(dir, name, error))?
+    {
+        Some(typed) => typed,
+        None => crate::library_manifest::fact_value::decode(&contract)
+            .map_err(|error| unreadable(dir, name, format!("invalid compiler-record contract metadata: {error}")))?,
+    };
     // Compilation projections exclude documentation values entirely.
     let documentation = values(&mut families, DOCUMENTATION);
     if !documentation.is_empty() {
@@ -1090,18 +1091,6 @@ fn optional_value(
         ));
     }
     Ok(selected.pop())
-}
-
-/// Decode exactly one required family value after enforcing its singleton cardinality.
-fn decode_single<T: DeserializeOwned>(
-    families: &mut RecordFamilies<'_>,
-    family: &str,
-    name: &str,
-    dir: &Path,
-) -> Result<T, LoafIndexError> {
-    let value = single_value(families, family, name, dir)?;
-    crate::library_manifest::fact_value::decode(&value)
-        .map_err(|error| unreadable(dir, name, format!("invalid compiler-record family `{family}`: {error}")))
 }
 
 /// Require a JSON array of one exact arity.

@@ -1217,7 +1217,7 @@ def check_unit_admission(scratch: Path) -> Result[None, str]:
     digest = file_digest(manifest)?
     receipt = FactSetReceipt(
         manifest_digest=digest, semantic_facts="semantic proof",
-        record_content=digest, record_directory=digest, record_set_payload=digest,
+        record_content=digest, record_directory=digest, record_set_payload=digest, signature_atlas="",
     )
     publish_binary(stage.joinpath("fixture.incnfacts"), receipt.encode()?)?
     record_payload(manifest, "unit proof", ["source owner"], "producer refused")?

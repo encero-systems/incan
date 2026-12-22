@@ -267,12 +267,11 @@ pub(super) fn project_expressions(
 ) -> Result<(), NodeBindingError> {
     let expressions = &local.expressions;
     for (span, signature) in &expressions.signature_reflections {
-        let value =
-            serde_json::to_string(signature).map_err(|error| NodeBindingError::InvalidField(error.to_string()))?;
+        let value = hex::encode(signature.encode_record().map_err(NodeBindingError::InvalidField)?);
         fields.push(vec![
             "signature-reflection".into(),
             positions.nodes.anchor(*span)?.path,
-            "checked".into(),
+            "typed".into(),
             value,
         ]);
     }

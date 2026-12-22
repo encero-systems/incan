@@ -99,9 +99,15 @@ pub(super) fn restore_local(
             retain_builtin_method_identity(record_identities, builtin)?;
             local.calls.resolved_builtin_method_calls.insert(span, builtin);
         }
-        "signature-reflection" if row[2] == "checked" => {
-            let description = serde_json::from_str(next(&mut values)?)
-                .map_err(|error| NodeBindingError::InvalidField(error.to_string()))?;
+        "signature-reflection" if matches!(row[2].as_str(), "checked" | "typed") => {
+            let value = next(&mut values)?;
+            let description = if row[2] == "typed" {
+                let bytes = hex::decode(value).map_err(|error| NodeBindingError::InvalidField(error.to_string()))?;
+                crate::typechecker::signature_reflection::CheckedSignatureReflection::decode_record(&bytes)
+                    .map_err(NodeBindingError::InvalidField)?
+            } else {
+                serde_json::from_str(value).map_err(|error| NodeBindingError::InvalidField(error.to_string()))?
+            };
             if local
                 .expressions
                 .signature_reflections
