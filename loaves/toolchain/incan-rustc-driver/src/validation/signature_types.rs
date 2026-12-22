@@ -299,30 +299,20 @@ pub(super) fn callable_object_signature(signature: &[Scalar]) -> bool {
         })
 }
 
-/// Admit numeric carriers, bool, unit, text, validation errors and uninhabited slots by value.
+/// Admit numeric carriers through their shared width relation, plus decimals, bool, unit, text, validation errors and
+/// uninhabited slots by value.
 pub(super) fn callable_object_value(ty: &Scalar) -> bool {
-    matches!(
-        ty,
-        Scalar::Int
-            | Scalar::Parameter(..)
-            | Scalar::Float
-            | Scalar::I8
-            | Scalar::I16
-            | Scalar::I32
-            | Scalar::I128
-            | Scalar::ISize
-            | Scalar::USize
-            | Scalar::U8
-            | Scalar::U16
-            | Scalar::U32
-            | Scalar::U64
-            | Scalar::U128
-            | Scalar::F32
-            | Scalar::F64
-            | Scalar::Bool
-            | Scalar::Unit
-            | Scalar::String
-            | Scalar::ValidationError
-            | Scalar::Never
-    )
+    sized_numeric(ty).is_some()
+        || matches!(
+            ty,
+            Scalar::Int
+                | Scalar::Parameter(..)
+                | Scalar::Float
+                | Scalar::Decimal
+                | Scalar::Bool
+                | Scalar::Unit
+                | Scalar::String
+                | Scalar::ValidationError
+                | Scalar::Never
+        )
 }
