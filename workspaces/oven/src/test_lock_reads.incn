@@ -6,6 +6,7 @@ from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
 from features import FeatureRequest
+from closure_sources import SourceIndex
 from dependency_commands import DependencyRequest, DependencyVerb, dependency_command
 from files import make_directory, read, write
 from git_fixtures import GitFixture, route
@@ -22,7 +23,9 @@ from lock_format import (
     write_lock,
 )
 from project_lock import LockCommand, ensure_project_lock, lock_project, locked_report, parse_lock_command
+from observation import observe
 from scratch import scratch_directory
+from target_source_lock import TargetSources, lock_target_sources
 from toolchain import load_toolchain
 from unit import describe
 from pub::incan_platform.error_text import io_result
@@ -116,9 +119,11 @@ pub def test_a_stale_lock_keeps_its_bytes_and_is_reported_once() -> Result[None,
 pub def test_a_lock_from_another_compiler_build_keeps_its_bytes_and_still_selects() -> Result[None, str]:
     """
     A lock from another build of this version stays current when the selected producers are the same. Strict
-    execution still requires the recorded build, and `oven lock` can record the active build for it.
+    execution still requires the recorded build, and `oven lock` can record the active build for it. A source-only
+    carrier requires that refresh before exact-build admission too.
     """
     scratch = scratch_directory()?
+    _ = refresh_source_carrier(scratch.path().joinpath("carrier"))?
     root = scratch.path().joinpath("app")
     app(root, "0.1.0")?
     manifest = root.joinpath("loaf.toml")
@@ -155,6 +160,45 @@ pub def test_a_lock_from_another_compiler_build_keeps_its_bytes_and_still_select
     refreshed = lock_project(LockCommand(path=root.0))?
     assert refreshed.changed and build_change in locked_report(refreshed), refreshed.difference
     _ = ensure_project_lock(root, "debug", FeatureRequest(), {}, ManifestReader(), true)?
+    return Ok(None)
+
+
+def refresh_source_carrier(root: Path) -> Result[None, str]:
+    """
+    1. Issue a prior-build lock for a carrier with no compiled dependencies.
+    2. Require compiler-specific check and locked-mode refusals without writing the lock.
+    3. Refresh once for the active build and prove the next refresh leaves both output files untouched.
+    """
+    # 1. Source graph equality alone says nothing about the compiler that will publish it.
+    app(root, "0.1.0")?
+    plan = TargetSources(index=SourceIndex(root=root, issuer="unused"), candidates=[])
+    assert lock_target_sources(LockCommand(path=root.0), plan)?.changed
+    path = lock_path(root)
+    mut old = read_lock(path)?
+    active = old.toolchain.identity.clone()
+    old.toolchain.identity = "another-compiler-build"
+    old.graph = graph_identity(old)?
+    write_lock(path, old)?
+    before = observe(path)?.stamp
+    # 2. Both strict consumers name the compiler change and preserve the prior lock.
+    match ensure_project_lock(root, "debug", FeatureRequest(), {}, ManifestReader(), true):
+        Ok(_) => return Err("a locked build accepted the old source-lock compiler")
+        Err(reason) => assert "toolchain build identity" in reason, reason
+    match lock_target_sources(LockCommand(path=root.0, check=true), plan):
+        Ok(_) => return Err("source lock check accepted a different compiler build")
+        Err(reason) =>
+            assert f"toolchain build identity (another-compiler-build -> {active})" in reason, reason
+    assert observe(path)?.stamp == before, "source lock check wrote its input"
+    # 3. One explicit refresh satisfies admission; an unchanged request writes nothing.
+    assert lock_target_sources(LockCommand(path=root.0), plan)?.changed, "source lock kept the old compiler"
+    assert read_lock(path)?.toolchain.identity == active, "refreshed source lock names the old compiler"
+    _ = ensure_project_lock(root, "debug", FeatureRequest(), {}, ManifestReader(), true)?
+    _ = lock_target_sources(LockCommand(path=root.0, check=true), plan)?
+    refreshed = observe(path)?.stamp
+    resolution = observe(root.joinpath("source-resolution.json"))?.stamp
+    assert not lock_target_sources(LockCommand(path=root.0), plan)?.changed
+    assert observe(path)?.stamp == refreshed, "an unchanged source lock was written again"
+    assert observe(root.joinpath("source-resolution.json"))?.stamp == resolution, "an unchanged resolution was written"
     return Ok(None)
 
 

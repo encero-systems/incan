@@ -18,7 +18,7 @@ pub const LOCK_MODES: FrozenList[str] = ["lowest", "lowest-direct", "newest"]
 
 @derive(Clone, Eq)
 pub model LockToolchain:
-    """The installed language release and admitted compiler identity that selected toolchain-origin units."""
+    """The language release and compiler build selecting native producers or compiling a source-lock publication."""
 
     pub version: str
     pub identity: str = ""
