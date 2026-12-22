@@ -16,7 +16,7 @@ from compiler_graph_records import evaluation_record_key
 from decimal_text import digits_only
 from files import read_bytes, parse_json
 from home_paths import installation_catalog
-from json_fields import required_int, required_items, required_text
+from json_fields import array_value, required_int, required_items, required_text, string_value
 from store_path_conversion import store_path
 from pub::incan_platform.error_text import store_result
 
@@ -184,17 +184,17 @@ def installed_members(root: Path, pin: str) -> Result[Dict[str, str], str]:
         return Err("installed compiler manifest differs from the requested pin")
     text = manifest.decode("utf-8").map_err((error) => str(error))?
     document = parse_json(text)?
-    fields = document.expect_array().map_err((error) => error.message())?
+    fields = array_value(document)?
     if len(fields) != 10:
         return Err("invalid installed compiler manifest")
     mut members: Dict[str, str] = {}
-    for member in fields[5].expect_array().map_err((error) => error.message())?:
-        row = member.expect_array().map_err((error) => error.message())?
+    for member in array_value(fields[5])?:
+        row = array_value(member)?
         if len(row) != 6:
             return Err("invalid installed compiler membership row")
-        key = row[0].expect_str().map_err((error) => error.message())?
-        revision = row[1].expect_str().map_err((error) => error.message())?
-        value = row[2].expect_str().map_err((error) => error.message())?
+        key = string_value(row[0])?
+        revision = string_value(row[1])?
+        value = string_value(row[2])?
         if key in members or revision != value:
             return Err(f"ambiguous installed compiler member {key}")
         members[key] = revision

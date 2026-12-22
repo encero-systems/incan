@@ -563,7 +563,7 @@ pub def test_superseded_and_orphaned_registrations_expire() -> Result[None, str]
             assert root.registrations["program\tapp"] == [recent]
             assert root.registrations["program\tapp\tdifferent-variant"] == [shared]
     # Keep the selection while its project directory exists, even after its captured manifest disappears.
-    removed.joinpath("loaf.toml").unlink().map_err((error) => error.message())?
+    io_result(removed.joinpath("loaf.toml").unlink())?
     assert removed_view not in missing_project_views(store_result(snapshot(store))?)?
     # Removing a project orphans its own registrations.
     remove_dir_all(removed.0).map_err((error) => str(error))?

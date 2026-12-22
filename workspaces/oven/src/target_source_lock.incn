@@ -43,6 +43,7 @@ from rust_activation import DependencyDomain, TargetConfiguration
 from rust_target import target_configuration
 from toolchain import load_toolchain, rust_compiler
 from unit_freshness import compiler_fingerprint
+from error_text import json_result
 
 pub const TARGET_SOURCES: str = "INCAN_TARGET_SOURCES"
 const PLAN_SCHEMA: str = "incan.target-sources/1"
@@ -131,7 +132,7 @@ def release_resolution(report: str, lock: OvenLock, closure: str, target: str, u
     for profile in ["debug", "release"]:
         reuse: ReleaseRegistryReuse = release_registry_reuse(lock, registry, upstream, target, profile)?
         roots[profile] = JsonValue.array([JsonValue.string(entry) for entry in reuse.root_entries()])
-    document = JsonValue.parse(report).and_then((value) => value.expect_object()).map_err((error) => error.message())?
+    document = json_result(JsonValue.parse(report).and_then((value) => value.expect_object()))?
     mut fields = document.clone()
     fields["reused_roots"] = JsonValue.object(roots)
     return json_text(JsonValue.object(fields))

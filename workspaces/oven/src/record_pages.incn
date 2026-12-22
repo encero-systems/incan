@@ -3,6 +3,7 @@ Encode a record whose content grows with the program or with what the store hold
 build is refused for the size of what it records.
 """
 
+from error_text import crumb_result
 from std.io import BytesIO
 from std.primitives.crumb.budget import Budget as CrumbFrameBudget
 from std.primitives.crumb.descriptions import Description
@@ -12,6 +13,7 @@ from pub::internal_models.crumb_rows import ModelField, model_description, requi
 from pub::internal_models.graph_crumb_fields import (
     decode_graph_field, decode_graph_row, encode_graph_row, integer as signed, items, number,
 )
+from pub::incan_platform.error_text import io_result
 
 # The most rows a page holds; a page whose encoding exceeds the record limit holds half as many.
 pub const PAGE_ROWS: int = 128
@@ -73,9 +75,9 @@ pub def size_limit(reason: str) -> bool:
 pub def join_pages(header: bytes, pages: list[bytes]) -> Result[bytes, str]:
     """Keep the header and its pages as consecutive independently bounded Crumb frames."""
     output = BytesIO()
-    _ = output.write_bytes(header).map_err((error) => error.message())?
+    _ = io_result(output.write_bytes(header))?
     for page in pages:
-        _ = output.write_bytes(page).map_err((error) => error.message())?
+        _ = io_result(output.write_bytes(page))?
     return Ok(output.getvalue())
 
 
@@ -129,8 +131,8 @@ pub def frame_end(data: Borrowed[bytes], offset: int) -> Result[int, str]:
         data[index].saturating_resize[u8]() for index in range(start, min([start + 10, len(data)]))
     ]
     mut reader = CrumbFrameReader.from_bytes(length_bytes)
-    mut budget = CrumbFrameBudget.create(10, 10, 1).map_err((error) => error.message())?
-    length = reader.read_length(budget).map_err((error) => error.message())?
+    mut budget = crumb_result(CrumbFrameBudget.create(10, 10, 1))?
+    length = crumb_result(reader.read_length(budget))?
     amount: int = match length.try_resize[int]():
         Some(size) => size
         None => return Err("invalid Crumb page frame length")

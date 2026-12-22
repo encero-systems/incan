@@ -50,6 +50,7 @@ from compiler_launch import compiler_launch_environment
 from pub::incan_platform.trace import Operation
 from jec import begin, record, invocation_key
 from trace_adapter import worker_retired, worker_waited
+from pub::incan_platform.error_text import io_result
 
 # The engine's working budget takes three of the four shares of effective memory.
 const MEMORY_SHARES: int = 4
@@ -517,7 +518,7 @@ model CompilerPool:
         mut slot = 0
         while true:
             endpoint = self.endpoint(slot)?
-            if let Some(held) = Path(endpoint.lock).try_lock_exclusive().map_err((error) => error.message())?:
+            if let Some(held) = io_result(Path(endpoint.lock).try_lock_exclusive())?:
                 if let Some(connected) = attach_worker(endpoint)?:
                     return Ok((endpoint, held, Some(connected)))
                 if let Some(reused) = self.idle_after(slot + 1)?:
@@ -533,7 +534,7 @@ model CompilerPool:
             endpoint = self.endpoint(slot)?
             if not Path(endpoint.lock).is_file():
                 return Ok(None)
-            if let Some(held) = Path(endpoint.lock).try_lock_exclusive().map_err((error) => error.message())?:
+            if let Some(held) = io_result(Path(endpoint.lock).try_lock_exclusive())?:
                 if let Some(connected) = attach_worker(endpoint)?:
                     return Ok(Some((endpoint, held, connected)))
             slot += 1

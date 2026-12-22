@@ -17,6 +17,7 @@ from rust_target import decoded
 from scratch import scratch_directory
 from target_selection import build_host, targets_apple
 from toolchain import Toolchain, load_toolchain
+from pub::incan_platform.error_text import io_result
 
 
 pub def capture_rust_compiler(
@@ -238,7 +239,7 @@ def output_directories(arguments: list[str]) -> Result[list[str], str]:
             writes.add(Path(argument).parent().0)
         elif previous == "-C" and argument.startswith("incremental="):
             root = Path(argument[len("incremental="):])
-            root.mkdir(true, true).map_err((error) => error.message())?
+            io_result(root.mkdir(true, true))?
             writes.add(root.0)
         elif previous == "--emit":
             for emission in argument.split(","):

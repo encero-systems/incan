@@ -992,7 +992,7 @@ pub class ProgramLaunch:
         match self.authority:
             Some(selected) =>
                 if selected.contained:
-                    physical = Path(self.program).resolve().map_err((error) => error.message())?
+                    physical = io_result(Path(self.program).resolve())?
                     return start_governed(
                         physical.0, command, selected, self.loader_files, stdin, stdout, stderr, cases, temporary,
                     )
