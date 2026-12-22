@@ -183,7 +183,7 @@ impl Slots {
         for (operand, bound) in values.iter().zip(slots) {
             if self.is_inferred(&storage, bound.slot)
                 && matches!(operand.as_one(), Some(bir::Operand::Place(read))
-                    if read.fact == bir::OwnershipFact::Clone && !read.last_use)
+                    if matches!(read.fact, bir::OwnershipFact::Clone | bir::OwnershipFact::Borrow) && !read.last_use)
             {
                 self.require_lending(Input(storage.clone(), bound.slot));
             }
@@ -356,36 +356,79 @@ pub(super) fn retain(
             }
         }
     }
-    for (module_index, module) in modules.iter_mut().enumerate() {
+    for (module_index, module) in modules.iter().enumerate() {
         if restored.get(module_index) == Some(&true) {
             continue;
         }
-        for (declaration_index, declaration) in module.nominal_declarations.iter_mut().enumerate() {
+        for (declaration_index, declaration) in module.nominal_declarations.iter().enumerate() {
             if constructors.contains_key(&declaration.canonical)
-                && let Some(body) = &mut declaration.field_default_body
+                && let Some(body) = &declaration.field_default_body
             {
                 let frame = Frame::FieldDefaults(module_index, declaration_index);
-                for parameter in &mut body.params {
-                    if let bir::CallableParamDefault::Source(computation) = &mut parameter.default {
-                        walk_calls_mut(&mut computation.stmts, &mut |statement| {
+                for parameter in &body.params {
+                    if let bir::CallableParamDefault::Source(computation) = &parameter.default {
+                        walk_calls(&computation.stmts, &mut |statement| {
                             collect(&mut slots, frame, statement, &constructors, &signatures);
                         });
                     }
                 }
             }
         }
-        for (body_index, body) in module.bodies.iter_mut().enumerate() {
-            if super::super::body_is_selected(body, selected) {
-                continue;
-            }
+        for (body_index, body) in module.bodies.iter().enumerate() {
             let frame = Frame::Body(module_index, body_index);
-            walk_calls_mut(&mut Arc::make_mut(&mut body.block).stmts, &mut |statement| {
+            // A selected frame's final signature still constrains freshly assembled field storage. Read its
+            // existing flow without rewriting its body or deriving a new parameter contract from rewritten liveness.
+            walk_calls(&body.block.stmts, &mut |statement| {
                 collect(&mut slots, frame, statement, &constructors, &signatures);
             });
         }
     }
     slots.settle();
     publish_settled_slots(modules, &slots, &constructors, selected, restored);
+}
+
+/// Read callable flow through the same lexical, match and nested-callable blocks as invocation publication.
+/// The immutable walk borrows selected blocks without copying their statements or changing their checked facts.
+fn walk_calls(statements: &[bir::Statement], visit: &mut impl FnMut(&bir::Statement)) {
+    for statement in statements {
+        visit(statement);
+        match &statement.kind {
+            bir::StatementKind::Assign {
+                rvalue: bir::Rvalue::Match { arms, .. },
+                ..
+            } => {
+                for arm in arms {
+                    walk_calls(&arm.guard_stmts, visit);
+                    walk_calls(&arm.body_stmts, visit);
+                }
+            }
+            bir::StatementKind::Assign {
+                rvalue: bir::Rvalue::Closure { body, .. },
+                ..
+            } => walk_calls(&body.stmts, visit),
+            bir::StatementKind::Assign {
+                rvalue: bir::Rvalue::Generator { body, .. },
+                ..
+            } => walk_calls(&body.stmts, visit),
+            bir::StatementKind::If {
+                then_block, else_block, ..
+            } => {
+                walk_calls(&then_block.stmts, visit);
+                if let Some(block) = else_block {
+                    walk_calls(&block.stmts, visit);
+                }
+            }
+            bir::StatementKind::Loop { body } | bir::StatementKind::UnsafeRegion { body, .. } => {
+                walk_calls(&body.stmts, visit);
+            }
+            bir::StatementKind::Race { arms, .. } => {
+                for arm in arms {
+                    walk_calls(&arm.body.stmts, visit);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Apply the settled representation to fresh bodies and their bound defaults. Restored frames keep their ABI.

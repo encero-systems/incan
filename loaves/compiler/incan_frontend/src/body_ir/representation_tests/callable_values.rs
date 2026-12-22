@@ -3,6 +3,70 @@
 use incan_lang::interop::{RustItemKind, RustItemMetadata, RustTypeInfo, RustVisibility};
 use std::collections::BTreeMap;
 
+/// Selected final callable frames constrain fresh field signatures without changing their checked statements.
+#[test]
+fn selected_callable_frames_preserve_field_inputs() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+model Context:
+    value: int
+model Producer:
+    fact: Callable[(Context) -> int]
+def classify(context: Context, select: Callable[(Context) -> int]) -> int:
+    result = select(context)
+    return result + context.value
+def prepare(context: Context, producer: Producer) -> int:
+    return classify(context, producer.fact)
+def measure(context: Context) -> int:
+    return context.value
+"#;
+    let (program, facts, mut fresh) = super::seed::checked_callable_seed(source)?;
+    super::retain_module_representations(&mut fresh, &program, &facts, Default::default(), &Default::default());
+    super::shared_reads::retain_modules(std::slice::from_mut(&mut fresh), Default::default());
+    let (_, _, mut warm) = super::seed::checked_callable_seed(source)?;
+    super::retain_module_representations(&mut warm, &program, &facts, Default::default(), &Default::default());
+    warm.bodies = fresh.bodies.clone();
+    let selected = warm.bodies.iter().filter_map(|body| body.canonical.clone()).collect();
+    super::shared_reads::retain_modules_with_selected(std::slice::from_mut(&mut warm), Default::default(), &selected);
+    assert_eq!(warm.nominal_declarations, fresh.nominal_declarations);
+    assert_eq!(warm.bodies, fresh.bodies);
+    for (restored, original) in warm.bodies.iter().zip(&fresh.bodies) {
+        assert!(std::sync::Arc::ptr_eq(&restored.block, &original.block));
+    }
+    let contracts = crate::typechecker::StoredCallableContracts::default();
+    let mut previous = crate::body_ir::SettledCallInputs::from_modules(std::slice::from_ref(&warm))?;
+    previous.retain_stored_callable_contracts(std::slice::from_ref(&warm), &contracts)?;
+    let reads = previous.reads_with_storage(&mut warm, &facts);
+    let storage_reads = reads
+        .iter()
+        .filter(|read| read.target.starts_with("stored-callable:"))
+        .collect::<Vec<_>>();
+    assert!(
+        !storage_reads.is_empty(),
+        "the checked field read must witness its callable ABI"
+    );
+    assert!(storage_reads.iter().all(|read| previous.matches(read)));
+    let field = warm
+        .nominal_declarations
+        .iter_mut()
+        .find(|owner| owner.name == "Producer")
+        .and_then(|owner| owner.field_types.first_mut())
+        .ok_or("missing callable field")?;
+    let super::IncanType::Generic { args, .. } = field else {
+        return Err("missing callable storage".into());
+    };
+    let super::IncanType::Function { params, .. } = &mut args[0] else {
+        return Err("missing field signature".into());
+    };
+    params[0].input_access = incan_semantics_core::IncanInputAccess::Inferred;
+    let mut changed = crate::body_ir::SettledCallInputs::from_modules(std::slice::from_ref(&warm))?;
+    changed.retain_stored_callable_contracts(std::slice::from_ref(&warm), &contracts)?;
+    assert!(
+        storage_reads.iter().all(|read| !changed.matches(read)),
+        "changed callable inputs must reopen their readers"
+    );
+    Ok(())
+}
+
 /// The same checked target kind invokes a local, a module static, a closure, an alias, and an indexed function value.
 #[test]
 fn function_values_select_an_indirect_call_target() -> Result<(), Box<dyn std::error::Error>> {
