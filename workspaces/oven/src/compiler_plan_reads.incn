@@ -60,6 +60,11 @@ pub model PlanReads:
         mut held = self.state.as_ref().borrow_mut()
         return held.deref_mut().keep_authority(selected, key, authority)
 
+    pub def hold_history(self, selected: Snapshot, retained: Snapshot, keys: list[str]) -> Result[None, str]:
+        """Select exact keys the pinned view no longer holds from a retained generation, keeping its lease."""
+        mut held = self.state.as_ref().borrow_mut()
+        return held.deref_mut().hold_history(selected, retained, keys)
+
     pub def authority(self, selected: Snapshot, key: str) -> Result[Option[PlanAuthority], str]:
         """Recover the evaluation evidence supplied for this exact dispatch."""
         mut held = self.state.as_ref().borrow_mut()
@@ -97,6 +102,8 @@ class PlanReadState:
     absent: set[str] = set()
     authorities: Dict[str, PlanAuthority] = {}
     locations: Dict[str, Option[Location]] = {}
+    # Keys of evaluations whose slots moved on, with the retained generation that holds each.
+    history: Dict[str, Snapshot] = {}
 
     pub def select_locations(mut self, selected: Snapshot, keys: list[str]) -> Result[None, str]:
         """Share the exact index paths for all requested keys and remember absent addresses too."""
@@ -110,16 +117,29 @@ class PlanReadState:
         return Ok(None)
 
     pub def location(mut self, selected: Snapshot, key: str) -> Result[Option[Location], str]:
-        """Resolve an exact key against the same pinned graph, without reading its payload."""
+        """Resolve an exact key in the pinned graph, or its retained generation, without reading its payload."""
         self.bind(selected)?
+        if let Some(retained) = self.history.get(key):
+            return store_result(visible_location(retained, key))
         match self.locations.get(key):
             Some(found) => return Ok(found)
-            None => return store_result(visible_location(selected, key))
+            None =>
+                resolved = store_result(visible_location(selected, key))?
+                self.locations[key] = resolved
+                return Ok(resolved)
 
     pub def keep_authority(mut self, selected: Snapshot, key: str, authority: PlanAuthority) -> Result[None, str]:
         """Carry the selected evaluation's evidence when its product is dispatched."""
         self.bind(selected)?
         self.authorities[key] = authority
+        return Ok(None)
+
+    pub def hold_history(mut self, selected: Snapshot, retained: Snapshot, keys: list[str]) -> Result[None, str]:
+        """Select exact keys the pinned view no longer holds from `retained`, which stays leased while they are read."""
+        self.bind(selected)?
+        for key in keys:
+            if key not in self.frames:
+                self.history[key] = retained.clone()
         return Ok(None)
 
     pub def authority(mut self, selected: Snapshot, key: str) -> Result[Option[PlanAuthority], str]:
@@ -132,7 +152,8 @@ class PlanReadState:
     ) -> Result[bool, str]:
         """Validate an opaque Plan witness in place and carry its authenticated frame."""
         self.bind(selected)?
-        if key in self.absent:
+        # A witness holds only in the pinned view, which no longer holds a retained key.
+        if key in self.absent or key in self.history:
             return Ok(false)
         if key not in self.frames:
             note_graph_witness_demand(selected, receipt, ordinal, key)
@@ -159,7 +180,8 @@ class PlanReadState:
     ) -> Result[Option[SegmentValue], str]:
         """Select one exact frame, recording the demand with its first physical read."""
         self.bind(selected)?
-        if key in self.absent:
+        # A key the pinned view lacks can still be held by a retained generation.
+        if key in self.absent and key not in self.history:
             return Ok(None)
         if key not in self.frames:
             note_graph_demand(role, selected, key)

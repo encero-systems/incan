@@ -1,5 +1,6 @@
 """Select invocation environment for the lifetime of a settlement."""
 
+from pub::incan_platform.error_text import io_result
 from rust::std::env import VarError, temp_dir, var as env_var, var_os, vars_os
 from rust::std::ffi import OsString
 from rust::std::os::unix::ffi import OsStringExt
@@ -121,7 +122,7 @@ pub def oven_environment() -> list[EnvironmentEntry]:
 pub def caller_temp() -> Result[str, str]:
     """Resolve relative temporary roots in the directory that selected them."""
     directory = temp_dir().into_os_string().into_string().map_err((_) => "temporary directory is not Unicode")?
-    return Path(str(directory)).absolute().map((path) => path.0).map_err((error) => error.message())
+    return io_result(Path(str(directory)).absolute().map((path) => path.0))
 
 
 pub def temporary_root() -> Result[str, str]:

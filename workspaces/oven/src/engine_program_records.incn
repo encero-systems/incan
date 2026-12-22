@@ -29,6 +29,8 @@ const OLD_DESCRIPTOR_ROW: bytes = b"natuni\x00"
 const SELECTION_ROW: bytes = b"natsel\x00"
 pub const SELECTION_KEY: str = "incan.engine.selected-native-unit/2"
 pub const STANDALONE_PROGRAM_PREFIX: str = "incan.engine.standalone-program\t"
+# The standalone selectors a Bakery keeps: writing one bounds them, and collection keeps that many reachable ones.
+pub const STANDALONE_CACHE_LIMIT: int = 128
 # Where fields of the decoded native descriptor sit. Crumb orders the fields by identity.
 const DESCRIPTOR_BINARY_FIELD: int = 0
 const DESCRIPTOR_IDENTITY_FIELD: int = 1
@@ -324,8 +326,10 @@ pub model ProgramOutcome:
     pub sealed: Option[SealedProgram] = None
     # Why the records producer gave this unit no per-declaration records, when the engine compiled it whole.
     pub whole_unit: str = ""
-    # A library build, which succeeds with no native descriptor to select.
+    # A library build, which succeeds with no native descriptor to select. A library compiled with records carries its
+    # prepared Fact in `sealed`, viewed after the commit, and the Bakery identities its project then retains.
     pub library: bool = false
+    pub retained: list[str] = []
     pub restored_selection: Option[RestoredProgramSelection] = None
     # A retained record the compile was handed that no longer satisfied the build; the engine runs the request again.
     pub stale: Option[StaleRetention] = None

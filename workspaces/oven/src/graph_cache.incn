@@ -16,7 +16,7 @@ from home import home
 from graph_store import ROWS_ENTRY, project_rows
 from driver_command import driver_command
 from toolchain import Toolchain
-from observation import Ledger, file_metadata, load_ledger, note_directory, skipped_directory, trace
+from observation import Ledger, PassReads, file_metadata, load_ledger, note_directory, skipped_directory, trace
 from graph_queries import relationship_keys, text
 from publication import publish
 from unit_freshness import artifact_identity, fingerprint
@@ -295,7 +295,7 @@ pub def output_text(content: bytes) -> Result[str, str]:
     return Ok(str(value))
 
 
-pub def tree_inputs(root: Path) -> Result[list[str], str]:
+pub def tree_inputs(root: Path, source_pass: PassReads = PassReads()) -> Result[list[str], str]:
     """
     Return ordered content keys for files, including manifests and assets. Directory walks omit build outputs and
     the selected Bakery.
@@ -306,6 +306,7 @@ pub def tree_inputs(root: Path) -> Result[list[str], str]:
     """
     # 1. Load observations for this root.
     mut ledger = graph_observations(root)?
+    ledger.pass_reads = source_pass
     # 2. Keep the original file ordering and content digests.
     mut inputs: list[str] = []
     if root.is_file():
@@ -318,14 +319,14 @@ pub def tree_inputs(root: Path) -> Result[list[str], str]:
     return Ok(inputs)
 
 
-pub def content_facts(root: Path) -> Result[tuple[list[str], bool], str]:
+pub def content_facts(root: Path, source_pass: PassReads = PassReads()) -> Result[tuple[list[str], bool], str]:
     """
     Identify exact source bytes and logical alias bindings without retaining physical source anchors.
 
     Source aliases inside the project name their resolved project-relative binding. An alias outside it cannot be
     rendered under another project's root, so the caller must not retain that checked export.
     """
-    observed = tree_inputs(root)?
+    observed = tree_inputs(root, source_pass)?
     mut base = root.clone()
     if root.is_file():
         base = root.parent()

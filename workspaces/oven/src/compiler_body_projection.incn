@@ -25,11 +25,12 @@ from compiler_projection_cache import (
     cached_editable_dependency_interface_keys,
     cached_editable_dependency_span_records,
     cached_project_signature_key,
+    editable_dependency_projection,
     project_dependency_module,
 )
 from unit import UnitDescription, dependency_source_roots
 from pub::internal_models import record_root
-from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.error_text import store_result
 
 
 pub enum OwnerRecordFault(str):
@@ -192,15 +193,8 @@ def dependency_owner_record(
             root = dependency[1]
     if root == "":
         return Err("compiled body output names an unselected editable dependency: " + package)
-    base = Path(root).joinpath(module)
-    mut candidates = [Path(base.0 + ".incn"), base.joinpath("mod.incn"), base.joinpath("__init__.incn")]
-    if "/" in module:
-        candidates.append(base.joinpath("prelude.incn"))
-    for candidate in candidates:
-        if candidate.is_file():
-            source = io_result(candidate.read_text("utf-8", "strict"))?
-            return dependency_owner(project_source(package, module, source)?, module, name, identity)
-    return Err(f"compiled body output dependency module is absent: {package}:{module}")
+    projection = editable_dependency_projection(root, package, module)?
+    return dependency_owner(projection, module, name, identity)
 
 
 pub def dependency_read_keys(

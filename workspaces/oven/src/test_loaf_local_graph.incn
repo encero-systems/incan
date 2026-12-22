@@ -4,6 +4,7 @@ from std.fs import Path
 from std.json import JsonValue
 from std.testing import fail
 from files import json_text, make_directory, write
+from home import standard_library_dir
 from home_paths import qualify_generation
 from intake import ManifestReader, read_project
 from loaf_local_graph import LocalDemand, LocalFacet, catalog, local_facets, local_facet_session
@@ -12,9 +13,10 @@ from observation import file_digest
 from rust_activation import ActivationPurpose, CfgSnapshot, DependencyDomain, TargetConfiguration
 from rust_build import ordered
 from registry_units import RegistryDemand, RegistrySelection, RegistryUnit, RegistryUnits
-from rust_registry import bind_standard_registry_facets
+from rust_registry import bind_installed_standard_registry, bind_standard_registry_facets
 from scratch import scratch_directory
 from toolchain_native import retain_support_facet
+from toolchain_support_plan import select_support_facets
 from error_text import intake_result, json_result
 from pub::incan_platform.error_text import io_result
 from pub::incan_registry_contract.declared_supply import RegistryOffer
@@ -33,6 +35,25 @@ def configuration() -> TargetConfiguration:
         triple="x86_64-unknown-linux-gnu",
         cfg=Some(CfgSnapshot(flags=["unix"], values={"target_os": ["linux"]})),
     )
+
+
+pub def test_an_installed_support_macro_is_the_facet_a_build_of_its_loaf_selects() -> Result[None, str]:
+    """
+    The toolchain installs a support procedural macro, like the compiler's derive macro, as the facet a build or lint
+    of that Loaf selects, a host build, so the installed copy's unit context is the one they look for.
+    """
+    project = io_result(Path("tests/fixtures/local-test-graph/macro").resolve())?.0
+    installed = [facet for facet in select_support_facets([project], configuration())? if facet.project == project]
+    assert len(installed) == 1, f"the support generation selects {len(installed)} macro facets"
+    demand = LocalDemand(project=project, domain=DependencyDomain.Target, features=[], defaults=true)
+    built = [facet for facet in local_facets(demand, configuration())? if facet.project == project]
+    assert len(built) == 1, f"a build of the macro Loaf selects {len(built)} macro facets"
+    assert installed[0].domain == DependencyDomain.Host, "the support generation selects the macro for the target"
+    installed_key = installed[0].key()
+    built_key = built[0].key()
+    assert installed_key == built_key, f"the support generation installs {installed_key}, a build selects {built_key}"
+    assert installed[0].features == built[0].features, "the installed macro facet's features differ from a build's"
+    return Ok(None)
 
 
 pub def test_local_graph_builds_a_root_macro_and_its_links_for_the_host() -> Result[None, str]:
@@ -227,13 +248,23 @@ def registry_fixture(name: str, entry: str, dependencies: list[str], features: l
 
 
 pub def test_installed_registry_binding_follows_the_entry_and_payload() -> Result[None, str]:
-    """A relocated registry entry keeps its binding. Another entry at the old path or new bytes refuse (#4137)."""
+    """
+    A relocated registry entry keeps its binding. Another entry at the old path or new bytes refuse (#4137). A
+    toolchain reached through a directory link binds the same resolved standard sources.
+    """
     scratch = scratch_directory()?
-    return qualify_generation(scratch.path(), scratch.path(), check_installed_registry_binding)
+    direct = scratch.path().joinpath("direct")
+    make_directory(direct)?
+    qualify_generation(direct, direct, check_installed_registry_binding)?
+    installed = scratch.path().joinpath("installed")
+    make_directory(installed)?
+    linked = scratch.path().joinpath("linked")
+    io_result(linked.symlink_to(installed))?
+    return qualify_generation(linked, linked, check_installed_registry_binding)
 
 
 def check_installed_registry_binding(home: Path, root: Path) -> Result[None, str]:
-    """Bind the same installed standard receipt against three different selected catalogs."""
+    """A nonstandard consumer keeps its standard dependency's installed entry across catalog relocation."""
     entry = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     other = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     original = registry_product(home.joinpath("registry"), entry, "original payload")?
@@ -243,23 +274,28 @@ def check_installed_registry_binding(home: Path, root: Path) -> Result[None, str
     make_directory(receipt.parent())?
     pair = JsonValue.array([JsonValue.string("serde"), JsonValue.string("absolute:" + original.artifact)])
     write(receipt, json_text(JsonValue.object({"externs": JsonValue.array([pair])}))?)?
-    stdlib = root.joinpath("stdlib")
+    make_directory(root.joinpath("stdlib"))?
+    # Local facets name their projects by physical path, and the binding compares them with physical sources.
+    stdlib = io_result(standard_library_dir()?.resolve())?
+    provider = stdlib.joinpath("provider")
     declaration = JsonValue.object(
         {"loaf": JsonValue.string("crates-io/serde"), "req": JsonValue.string("1"), "features": JsonValue.array([])},
     )
     facet = LocalFacet(
-        project=stdlib.joinpath("provider").0, package="test_provider", domain=DependencyDomain.Target, features=[],
+        project=provider.0, package="test_provider", domain=DependencyDomain.Target, features=[],
         local=[], registry=[declaration], registry_aliases=["serde"],
     )
     readings = NativeClosureInput()
     mut relocated = RegistryUnits(units=[carried], search=[])
-    relocation = bind_standard_registry_facets(relocated, stdlib, [facet], readings)
+    relocation = bind_installed_standard_registry(relocated, [facet], readings)
     mut replacement = original.clone()
     replacement.entry = other
     mut substituted = RegistryUnits(units=[replacement], search=[])
     substitution = bind_standard_registry_facets(substituted, stdlib, [facet], readings)
     assert relocation.is_ok() and substitution.is_err(), "relocation must bind and a same-path substitute must refuse"
     selection = RegistrySelection(loaf="crates-io/serde", requirement="1", features=[])
+    demand = RegistryDemand(selection=selection, domain="target")
+    assert demand.key() in relocated.bindings, "the consumer dropped its standard dependency's installed binding"
     assert relocated.artifact_for(selection, "target")? == carried.artifact
     mut different = RegistryUnits(units=[changed], search=[])
     match bind_standard_registry_facets(different, stdlib, [facet], readings):

@@ -632,7 +632,7 @@ pub def test_a_development_executable_is_its_own_unit_in_each_home_that_links_it
     # 2. One home, one unit.
     assert linked_in(key, Path("/homes/a"))?.digest == first.digest
     # 3. The current home selects; static linkage keeps the ordinary identity.
-    current = home()?.absolute().map_err((error) => error.message())?
+    current = io_result(home()?.absolute())?
     assert linkage_key(key, true)?.digest == linked_in(key, current)?.digest
     assert linkage_key(key, false)?.digest == key.digest
     return Ok(None)

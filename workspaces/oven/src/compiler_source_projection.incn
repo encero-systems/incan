@@ -12,7 +12,7 @@ from pub::incan_platform.store import Snapshot, begin, commit, put
 from pub::internal_models import CompiledNamespaceValue
 from pub::internal_models.records import RecordKey, encode_record_key
 from semantic_text import (
-    StatementContinuation, comment_free, documentation_free, positioned_source, split_documentation,
+    LogicalLine, LogicalLines, StatementContinuation, comment_free, documentation_free, positioned_source, split_lines,
 )
 from jec import begin as begin_work, record as record_work, text_size
 from pub::incan_platform.trace import Operation
@@ -135,6 +135,31 @@ pub model SourceProjectionRecord:
         return hexlify(sha256.digest(self.text.encode("utf-8")))
 
 
+pub model OwnerSelection:
+    """Resolve owner facets to their first source-ordered ordinal and remember ambiguous default suffixes."""
+
+    pub exact: Dict[str, int] = {}
+    pub suffixes: Dict[str, int] = {}
+    pub ambiguous_defaults: set[str] = set()
+
+    pub def add(mut self, facet: str, ordinal: int) -> None:
+        """Index the exact facet and its colon-delimited suffixes without copying any source records."""
+        if facet not in self.exact:
+            self.exact[facet] = ordinal
+        parts = facet.split(":")
+        kind = parts[0]
+        for start in range(1, len(parts)):
+            suffix = ":".join(parts[start:])
+            if suffix not in self.suffixes:
+                self.suffixes[suffix] = ordinal
+            if kind in ["default", "field"]:
+                qualified = kind + "\t" + suffix
+                if qualified not in self.suffixes:
+                    self.suffixes[qualified] = ordinal
+                elif kind == "default":
+                    self.ambiguous_defaults.add(suffix)
+
+
 pub model SourceProjection:
     """The module context, declaration surface and independently reusable callable owners projected from one source file."""
 
@@ -143,6 +168,7 @@ pub model SourceProjection:
     pub census: SourceProjectionRecord
     pub positioned: SourceProjectionRecord
     pub owners: list[SourceProjectionRecord]
+    pub selection: OwnerSelection = OwnerSelection()
     pub documentation: list[tuple[str, str]]
     pub placements: Dict[str, SourceProjectionRecord] = {}
     # Each owner's absolute UTF-8 span, without its bytes, for readers that retain its canonical locator.
@@ -169,9 +195,10 @@ pub model PublishedSourceProjection:
 
 
 model Boundary:
-    """One top-level source chunk and the callable name it owns, when it is a body owner."""
+    """One top-level source chunk, its first physical line and the callable name it owns, when it is a body owner."""
 
     start: int
+    line: int
     owner: str
 
 
@@ -239,6 +266,7 @@ class SourceProjector:
     source: str
     lines: list[str]
     boundaries: list[Boundary] = []
+    logical: LogicalLines = LogicalLines()
     guarded: bool = false
 
     @staticmethod
@@ -258,17 +286,19 @@ class SourceProjector:
         Locate owner chunks while attaching consecutive decorators to their following declaration.
 
         Top-level statements start chunks. Inside a top-level conditional block, statements at the block's member
-        indentation start chunks too. A continued callable signature or decorator keeps its original chunk.
+        indentation start chunks too. Track statements at every indentation because a string or delimiter can start
+        inside a body and continue at the declaration's indentation.
         """
         mut offset = 0
         mut decorated_start = -1
+        mut decorated_line = -1
         mut conditional = false
         mut member_indent = -1
-        mut statement = StatementContinuation()
         mut continuing = false
-        for line in self.lines:
-            if continuing:
-                continuing = statement.after_line(line)
+        for index, line in enumerate(self.lines):
+            starts_statement = not continuing
+            continuing = self.logical.after_line(line)
+            if not starts_statement:
                 offset += len(line)
                 continue
             content = line.strip()
@@ -286,51 +316,51 @@ class SourceProjector:
                     member_indent = indent
                 chunk = indent == member_indent
             decorator = chunk and content.startswith("@")
-            if decorator or (chunk and callable_declaration(content)):
-                continuing = statement.after_line(line)
             if decorator:
                 if decorated_start < 0:
                     decorated_start = offset
+                    decorated_line = index
             elif chunk and not content.startswith("#"):
-                mut start = 0
-                if decorated_start >= 0:
-                    start = decorated_start
-                else:
-                    start = offset
-                self.boundaries.append(Boundary(start=start, owner=declaration_owner(content)))
+                start, first = match decorated_start >= 0:
+                    true => (decorated_start, decorated_line)
+                    false => (offset, index)
+                self.boundaries.append(Boundary(start=start, line=first, owner=declaration_owner(content)))
                 decorated_start = -1
             offset += len(line)
+        self.logical.finish()
         if decorated_start >= 0:
-            self.boundaries.append(Boundary(start=decorated_start, owner=""))
+            self.boundaries.append(Boundary(start=decorated_start, line=decorated_line, owner=""))
 
     pub def projection(mut self, declared: list[str], active: Option[list[str]]) -> Result[SourceProjection, str]:
         """Partition source owners and nested defaults while retaining a declaration surface for selector invalidation."""
         self.discover()
-        mut header = ""
-        mut declarations = ""
+        total = len(self.source)
+        mut header: list[LogicalLine] = []
+        mut declarations: list[str] = []
         mut owners: list[SourceProjectionRecord] = []
+        mut selection = OwnerSelection()
         mut docs: list[tuple[str, str]] = []
         mut marks = OwnerMarks()
         if len(self.boundaries) == 0:
-            header = self.source
+            header = self.logical.between(0, len(self.lines))
         else:
-            if self.boundaries[0].start > 0:
-                header += self.source[:self.boundaries[0].start]
-            mut byte_start = len(header.encode("utf-8"))
+            first_line = self.boundaries[0].line
+            header = self.logical.between(0, first_line)
+            mut byte_start = len("".join(self.lines[:first_line]).encode("utf-8"))
             for index in range(len(self.boundaries)):
                 boundary = self.boundaries[index]
-                mut end = len(self.source)
-                if index + 1 < len(self.boundaries):
-                    end = self.boundaries[index + 1].start
-                text = self.source[boundary.start:end]
+                end, last_line = match index + 1 < len(self.boundaries):
+                    true => (self.boundaries[index + 1].start, self.boundaries[index + 1].line)
+                    false => (total, len(self.lines))
+                text = "".join(self.lines[boundary.line:last_line])
                 if boundary.owner == "":
-                    header += text
+                    header.extend(self.logical.between(boundary.line, last_line))
                 else:
                     first_owner = len(owners)
-                    semantic, documentation = split_documentation(text)
+                    semantic, documentation = split_lines(self.logical.between(boundary.line, last_line))
                     if documentation != "":
                         docs.append((boundary.owner, documentation))
-                    declarations += boundary.owner + "\n" + declaration_surface(semantic) + "\n"
+                    declarations.extend([boundary.owner, "\n", declaration_surface(semantic), "\n"])
                     owners.append(
                         SourceProjectionRecord(
                             key=source_key(SourceFamily.OwnerSource, self.origin, self.path, boundary.owner),
@@ -346,6 +376,7 @@ class SourceProjector:
                             owners.append(semantic_record(default, comment_free(default.text)))
                     for owner_index in range(first_owner, len(owners)):
                         record = owners[owner_index]
+                        selection.add(record.key.facet, owner_index)
                         marks.add_scope_binding(record.key.facet)
                         relative = record.start - boundary.start
                         mut offset = byte_start.clone()
@@ -362,7 +393,7 @@ class SourceProjector:
                     if nominal_kind(boundary.owner.split(":")[0]):
                         marks.mark_member_spans(owners[first_owner].key, text, boundary.start, byte_start)
                 byte_start += len(text.encode("utf-8"))
-        header_semantic, module_docs = split_documentation(header)
+        header_semantic, module_docs = split_lines(header)
         if module_docs != "":
             docs.append(("", module_docs))
         mut feature_inputs: list[SourceProjectionRecord] = []
@@ -377,27 +408,28 @@ class SourceProjector:
                 feature_inputs=feature_inputs,
                 positioned=SourceProjectionRecord(
                     key=positioned_source_key(self.origin, self.path),
-                    text=hexlify(sha256.digest(self.source.encode("utf-8"))), start=0, end=len(self.source),
+                    text=hexlify(sha256.digest(self.source.encode("utf-8"))), start=0, end=total,
                 ),
                 header=SourceProjectionRecord(
                     key=source_key(SourceFamily.Header, self.origin, self.path, "module"),
                     text=header_semantic,
                     start=0,
-                    end=len(self.source),
+                    end=total,
                 ),
                 declarations=SourceProjectionRecord(
                     key=source_key(SourceFamily.DeclarationIndex, self.origin, self.path, "module"),
-                    text=declarations,
+                    text="".join(declarations),
                     start=0,
-                    end=len(self.source),
+                    end=total,
                 ),
                 census=SourceProjectionRecord(
                     key=source_key(SourceFamily.Census, self.origin, self.path, "module"),
                     text="\n".join([owner.key.facet for owner in owners]) + "\n",
                     start=0,
-                    end=len(self.source),
+                    end=total,
                 ),
                 owners=owners,
+                selection=selection,
                 documentation=docs,
                 placements=marks.placements,
                 spans=marks.spans,
@@ -458,10 +490,27 @@ pub def position_only_frame_read(key: Borrowed[RecordKey], output: Borrowed[Reco
     )
 
 
-pub def compiler_generation_record(origin: str, compiler: str) -> SourceProjectionRecord:
-    """The compiler generation used across checked owners in this origin."""
+pub def compiler_generation_record(
+    origin: str, compiler: str, registries: list[str] = [], interfaces: list[str] = [],
+) -> SourceProjectionRecord:
+    """
+    What every checked owner in this origin was checked under: the compiler generation, and the package registries
+    that the stored selectors in its records name, together with the selected dependency interfaces. A capture-only
+    native hit stages this same value, so it cannot leave checked records from another selection under these names.
+    """
     key = source_key(SourceFamily.CompilerGeneration, origin, "toolchain", "compiler")
-    return SourceProjectionRecord(key=key, text=compiler, start=0, end=0)
+    return SourceProjectionRecord(
+        key=key, text="\n".join(["incan.checked-provider-interfaces/2", compiler] + registries + interfaces),
+        start=0, end=0,
+    )
+
+
+pub def dependency_interface_record(package: str, identity: str) -> SourceProjectionRecord:
+    """Witness one package's selected interface in the shared graph, independently of its consumer's name."""
+    return SourceProjectionRecord(
+        key=source_key(SourceFamily.CompilerGeneration, package, "library", "interface"),
+        text=identity, start=0, end=0,
+    )
 
 
 pub def project_source(
@@ -523,44 +572,30 @@ pub def compiled_owner_source(
         return compiled_member_source(projection, module, name, identity)
     kind = identity.split(":")[0]
     if nominal_kind(kind) or kind in ["type_alias", "const", "static", "capability"]:
-        for owner in projection.owners:
-            if owner.key.facet == kind + ":" + name:
-                return Ok(owner)
-    for owner in projection.owners:
-        if owner.key.facet == name:
-            return Ok(owner)
+        if let Some(ordinal) = projection.selection.exact.get(kind + ":" + name):
+            return Ok(projection.owners[ordinal])
+    if let Some(ordinal) = projection.selection.exact.get(name):
+        return Ok(projection.owners[ordinal])
     declaration = stable_member_declaration(identity)
     if declaration != "":
-        for prefix in ["default:", "field:"]:
-            for owner in projection.owners:
-                if owner.key.facet.startswith(prefix) and owner.key.facet.endswith(":" + declaration + ":" + name):
-                    return Ok(owner)
+        for prefix in ["default\t", "field\t"]:
+            if let Some(ordinal) = projection.selection.suffixes.get(prefix + declaration + ":" + name):
+                return Ok(projection.owners[ordinal])
         for nominal in ["model", "class", "trait", "enum", "newtype", "rusttype"]:
-            for owner in projection.owners:
-                if owner.key.facet == nominal + ":" + declaration:
-                    return Ok(owner)
-    else:
-        for owner in projection.owners:
-            if (
-                (owner.key.facet.startswith("default:") or owner.key.facet.startswith("field:"))
-                and owner.key.facet.endswith(":" + name)
-            ):
-                return Err(f"compiled field body has no stable declaration identity: {module}:{name}")
-    mut default: Option[SourceProjectionRecord] = None
-    for owner in projection.owners:
-        if owner.key.facet.startswith("default:") and owner.key.facet.endswith(":" + name):
-            if default is not None:
-                return Err(f"compiled body output has ambiguous default source: {module}:{name}; identity={identity}")
-            default = Some(owner)
-    match default:
-        Some(owner) => return Ok(owner)
-        None => pass
-    for owner in projection.owners:
-        if owner.key.facet.startswith("field:") and owner.key.facet.endswith(":" + name):
-            return Ok(owner)
-    for owner in projection.owners:
-        if owner.key.facet.endswith(":" + name):
-            return Ok(owner)
+            if let Some(ordinal) = projection.selection.exact.get(nominal + ":" + declaration):
+                return Ok(projection.owners[ordinal])
+    default = projection.selection.suffixes.get("default\t" + name)
+    field = projection.selection.suffixes.get("field\t" + name)
+    if declaration == "" and (default is not None or field is not None):
+        return Err(f"compiled field body has no stable declaration identity: {module}:{name}")
+    if name in projection.selection.ambiguous_defaults:
+        return Err(f"compiled body output has ambiguous default source: {module}:{name}; identity={identity}")
+    if let Some(ordinal) = default:
+        return Ok(projection.owners[ordinal])
+    if let Some(ordinal) = field:
+        return Ok(projection.owners[ordinal])
+    if let Some(ordinal) = projection.selection.suffixes.get(name):
+        return Ok(projection.owners[ordinal])
     return Err(f"compiled body output has no matching owner source: {module}:{name}; identity={identity}")
 
 
@@ -574,9 +609,8 @@ def compiled_member_source(
             field = facet + ":" + name
             facets = ["default:" + field, "field:" + field, facet]
         for candidate in facets:
-            for owner in projection.owners:
-                if owner.key.facet == candidate:
-                    return Ok(owner)
+            if let Some(ordinal) = projection.selection.exact.get(candidate):
+                return Ok(projection.owners[ordinal])
     return Err(f"compiled body output has no matching owner source: {module}:{name}; identity={identity}")
 
 

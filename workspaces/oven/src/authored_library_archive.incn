@@ -22,6 +22,7 @@ from pub::internal_models.library_fact_archive import published_runtime_position
 from loaf.bakery import fact_member
 from loaf.bakery_records import Fact, FactFile
 from loaf.codegen import SOURCE_PREFIX
+from loaf.darwin_authored_archive import DarwinArchive, DarwinArchiveMember, open_darwin_output
 from loaf.dwarf_line_program import LineAnchor, line_positions
 from loaf.elf_debug_positions import write_authored_elf_positions
 from loaf.native_caller_positions import bind_caller_positions
@@ -82,6 +83,8 @@ pub model AuthoredLibraryArchive:
         self, raw: MappedView, staged: Path, target: Path, positions: Dict[str, list[LineAnchor]],
     ) -> Result[None, str]:
         """Index the authored members while the caller owns the temporary file's directory."""
+        if self.format == "macho":
+            return self.write_darwin_archive(raw, staged, target, positions)
         archive = ArchiveFile.parse(raw.0.as_bytes()).map_err((error) => error.to_string())?
         if archive.is_thin():
             return Err("authored archive requires a bounded non-thin native archive")
@@ -101,12 +104,22 @@ pub model AuthoredLibraryArchive:
         mut options = OpenOptions.new()
         options.write(true).create_new(true)
         mut output = options.open(target.0).map_err((error) => error.to_string())?
-        kind = match self.format:
-            "macho" => ArchiveKind.Darwin
-            _ => ArchiveKind.Gnu
-        return write_archive_to_stream(output, members.as_slice(), kind, false, None).map_err(
+        return write_archive_to_stream(output, members.as_slice(), ArchiveKind.Gnu, false, None).map_err(
             (error) => error.to_string(),
         )
+
+
+    def write_darwin_archive(
+        self, raw: MappedView, staged: Path, target: Path, positions: Dict[str, list[LineAnchor]],
+    ) -> Result[None, str]:
+        """Retain the archive roster and only the member being transformed and emitted."""
+        mut output = open_darwin_output(target)?
+        mut archive = DarwinArchive.open(raw, output)?
+        for ordinal in range(len(archive.members)):
+            let member: Borrowed[DarwinArchiveMember] = archive.members[ordinal]
+            content = self.authored_member(member.content, member.name, staged.joinpath(f"member-{ordinal}.o"), positions)?
+            archive.write_member(ordinal, content, output)?
+        return archive.finish(output)
 
 
     def authored_member(

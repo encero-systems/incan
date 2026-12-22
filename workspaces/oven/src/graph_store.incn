@@ -20,7 +20,7 @@ from pub::incan_platform.store.record_journal import RecordJournal
 from pub::incan_platform.store.record_rows import StoreRow
 from pub::internal_models.graph_crumb_fields import items, number, text, tuple_items
 from bakery import bakery, claim
-from error_text import json_result
+from error_text import binary_result, crumb_result, json_result
 from files import json_text, parse_json, read, write
 from graph_store_legacy import LEGACY_DIRECTORY, LEGACY_ORIGINS, legacy_origins, legacy_rows
 from graph_store_ranges import (
@@ -112,17 +112,17 @@ def stage_graph(selected: Snapshot, mut transaction: Transaction, transfer: byte
     3. Stage the new order ranges and observe the stable row keys.
     """
     # 1. The transfer owns one origins record followed by an address and payload for each exported row.
-    mut budget = CrumbBudget.create(len(transfer) * 2, len(transfer), 1).map_err((error) => error.message())?
+    mut budget = crumb_result(CrumbBudget.create(len(transfer) * 2, len(transfer), 1))?
     mut input = CrumbReader.from_bytes(transfer)
-    origins = input.read_frame(budget).map_err((error) => error.message())?
+    origins = crumb_result(input.read_frame(budget))?
     shape = address_shape()
     mut selectors: dict[str, str] = {}
     mut ranges: dict[str, list[Value]] = {}
     mut observed: set[str] = set()
     mut position = 0
     while input.remaining() > 0:
-        address = input.read_frame(budget).map_err((error) => error.message())?
-        payload = input.read_frame(budget).map_err((error) => error.message())?
+        address = crumb_result(input.read_frame(budget))?
+        payload = crumb_result(input.read_frame(budget))?
         cells = store_result(shape.decode("checked graph transfer", address))?
         kind = text(cells[1])?
         id = text(cells[2])?
@@ -247,18 +247,16 @@ pub def project_rows(
 
 def checked_origins(raw: bytes) -> Result[str, str]:
     """Render the portable origins field in the established lexical order without starting a driver."""
-    mut budget = CrumbBudget.create(268435456, max([1048576, len(raw) * 2]), 128).map_err(
-        (error) => error.message(),
-    )?
+    mut budget = crumb_result(CrumbBudget.create(268435456, max([1048576, len(raw) * 2]), 128))?
     backing = MappedFile.owned(raw)?
     view = match backing.view(0, backing.len()):
         Some(found) => found
         None => return Err("invalid checked graph origins backing")
-    registry = KindRegistry.create([], budget).map_err((error) => error.message())?
-    rows = read_rows(view, [], registry, false, budget).map_err((error) => error.message())?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    rows = binary_result(read_rows(view, [], registry, false, budget))?
     if rows.len() != 1 or rows.key(0) != b"cgorig\x00" or rows.record_field_count(0) != 3:
         return Err("invalid checked graph origins record")
-    origins = rows.read_field(0, b"origin", budget).map_err((error) => error.message())?
+    origins = binary_result(rows.read_field(0, b"origin", budget))?
     mut lines: list[str] = []
     for origin in items(origins)?:
         cells = tuple_items(origin, 2)?
@@ -283,9 +281,7 @@ def write_selected(
     """Write the header and just the authenticated data records selected by the range or exact index."""
     target = io_result(input.open("wb"))?
     # Reuse the framing allowance across the request; this only charges encoded length prefixes.
-    mut budget = CrumbBudget.create(9223372036854775807, 9223372036854775807, 1).map_err(
-        (error) => error.message(),
-    )?
+    mut budget = crumb_result(CrumbBudget.create(9223372036854775807, 9223372036854775807, 1))?
     write_frame(target, header, budget)?
     if identity != "":
         if let Some(record) = store_result(RecordIndex.open(selected, COLLECTION).lookup(identity))?:
@@ -298,8 +294,7 @@ def write_selected(
 
 def write_frame(target: File, payload: bytes, mut budget: BorrowedMut[CrumbBudget]) -> Result[None, str]:
     """Stream a length and its immutable payload without constructing a second copy of the complete selection."""
-    length = encode_native_unsigned(len(payload).saturating_resize[u128](), budget)
-        .map_err((error) => error.message())?
+    length = crumb_result(encode_native_unsigned(len(payload).saturating_resize[u128](), budget))?
     _ = io_result(target.write_bytes(length))?
     _ = io_result(target.write_bytes(payload))?
     return Ok(None)

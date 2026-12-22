@@ -9,7 +9,7 @@ from apple_sdk import sdk_link_diagnostic_pending, sdk_paths, selected_sdk, take
 from compiler_facts import admit_fact, fact_identity
 from compiler_worker import show_compiler_warnings
 from frozen_inputs import observation as admitted_observation
-from observation import file_metadata, trace
+from observation import PassReads, file_metadata, trace
 from std.fs import Path
 from view_lock import project_view_paths, read_view_locks
 from std.hash import sha256
@@ -159,6 +159,7 @@ pub model RustBuild:
     pub compiler: str = ""
     # All provider callbacks share the preparation's exact source readings.
     pub manifests: ManifestReader = ManifestReader()
+    pub source_pass: PassReads = PassReads()
     # Executing Rust facet tests in the verifier's checkout can reference immutable Bakery inputs.
     pub private_rust_test_views: bool = false
     # Native Rust artifacts depend on the actual rustc, independently of installed Incan providers.

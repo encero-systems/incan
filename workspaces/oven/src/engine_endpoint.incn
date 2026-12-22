@@ -24,8 +24,9 @@ from publication import publish
 from observation import reasoning_traced, trace
 from trace_adapter import flush as flush_observations
 
-# Bound only startup lock or socket contention that has no recorded process lifetime.
-const STARTUP_SECONDS: int = 15
+# Bound only startup lock or socket contention that has no recorded process lifetime, and an engine's wait for the
+# client that started it.
+pub const STARTUP_SECONDS: int = 15
 # A full listen queue sends no notification when the next dial can succeed.
 const DIAL_RETRY_MS: u64 = 25
 # A caller whose engine stream ended waits this long for that engine to release its lifetime lock.

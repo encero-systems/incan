@@ -1,13 +1,22 @@
 """Retired compiler graph slots: removed and replaced functions, scope names after their last reader, checked declaration
 slots, and toolchain transitions keep only what their history needs."""
 
-from pub::incan_platform.store import Snapshot, begin, commit, get, keys, put
+from rust::std::mem import drop
+from std.datetime.runtime import Duration
+from pub::incan_platform.store import HOME_VIEW, Snapshot, begin, commit, get, keys, put, read_counts
 from pub::incan_platform.store import snapshot as store_snapshot
+from pub::incan_platform.store.collection import collect_layouts
+from pub::incan_platform.store.disk import root as disk_root
+from pub::incan_platform.store.history import set_history
+from pub::incan_platform.store.history_policy import HistoryPolicy
 from pub::incan_platform.store.memory import root as memory_root
+from pub::incan_platform.store.path import StorePath
+from scratch import scratch_directory
 from pub::internal_models.records import (
     PreparationEvidence,
     ReadScope,
     RecordRead,
+    RecordKey,
     RecordReads,
     RecordRequest,
     RecordSelection,
@@ -16,6 +25,7 @@ from pub::internal_models.records import (
 )
 from compiler_graph_record_fixtures import count_prefix, key, request
 from compiler_graph_rows import OutgoingEdge, encode_evaluation, encode_outgoing, encode_pointer, read_evaluation
+from graph_read_demands import begin_graph_demands, finish_graph_demands
 from std.encoding.hex import hexlify
 from pub::internal_models import (
     CompiledBodyFallback,
@@ -35,12 +45,16 @@ from compiler_graph_records import (
     readers_of,
     retire_compiler_versions,
     retire_output,
+    reusable_evaluation,
     supersede_outputs,
 )
+from compiler_evaluation_history import READ_PREFIX, RETAINED_PREFIX, settle_view_history
 from compiler_owner_retirement import retire_missing_functions
+from graph_view_moves import settle_on_moved_view
 from compiler_prepared_records import PreparedBodyRecordSource
 from compiler_body_keys import body_identity_profile, body_key, project_declaration_slot
 from compiler_plan_values import LOWERING_PROFILE
+from compiler_plan_reads import PlanReads
 from compiler_body_publication import prepared_product_request
 from compiler_source_projection import (
     project_source,
@@ -54,8 +68,9 @@ from pub::incan_platform.error_text import store_result
 
 pub def test_removed_and_replaced_functions_leave_only_their_historical_graph_slots() -> Result[None, str]:
     """
-    A removed function loses its source records. Its outputs and a re-signed function's outputs leave selection and the
-    reverse index, keeping their values only at their slots; an owner without a stable identity keeps its outputs.
+    A removed function loses its source records. Its outputs and a re-signed function's outputs leave selection, the
+    reverse index and the current view, keeping their values only in the generation they were current in; an owner
+    without a stable identity keeps its outputs.
     """
     origin = "app"
     module = "main.incn"
@@ -104,9 +119,9 @@ pub def test_removed_and_replaced_functions_leave_only_their_historical_graph_sl
             else:
                 assert len(selected) == 0
                 assert len(readers_of(edited, [row.key], profile)?) == 0
-                assert store_result(
-                    get(edited, encode_record_key(body_key(family, origin, owner, "owned", "prior"))?),
-                )? == Some(b"prior-value")
+                prior = encode_record_key(body_key(family, origin, owner, "owned", "prior"))?
+                assert store_result(get(edited, prior))? is None, "a retired output kept its value current"
+                assert store_result(get(graph, prior))? == Some(b"prior-value")
     return Ok(None)
 
 
@@ -210,6 +225,25 @@ pub def test_toolchain_transition_retires_only_previous_profiles_of_the_same_sou
     assert store_result(get(older, app))? == Some(b"old")
     assert len(readers_of(current, [dependency.key], "checker/18")?) == 1
     assert len(readers_of(older, [dependency.key], "checker/18")?) == 2
+    mut unchanged = begin(current)
+    listed = read_counts().listed
+    begin_graph_demands(true)
+    retire_compiler_versions(current, unchanged, "app", "checker/19")?
+    demands = finish_graph_demands()
+    assert read_counts().listed == listed, "unchanged compiler profile listed historical output index keys"
+    # The frame budget accounts for the one marker read.
+    assert [(demand.role, demand.view) for demand in demands] == [("retired-profile", current.view)]
+    assert store_result(commit(unchanged))?.index == current.index
+
+    # An earlier publisher must retry when a peer switches the producer profile under it.
+    mut earlier = begin(current)
+    retire_compiler_versions(current, earlier, "app", "checker/19")?
+    mut next = begin(current)
+    retire_compiler_versions(current, next, "app", "checker/20")?
+    moved = store_result(commit(next))?
+    kept: set[str] = set()
+    observed = settle_on_moved_view(current, moved, earlier, [], kept)?
+    assert observed.profile_moved and len(observed.stale) == 1, "a displaced compiler profile could publish again"
     return Ok(None)
 
 
@@ -278,6 +312,108 @@ pub def test_retirement_refuses_a_pointer_or_receipt_bound_to_another_output() -
     return Ok(None)
 
 
+pub def test_an_exact_revert_selects_a_superseded_evaluation_from_its_retained_generation() -> Result[None, str]:
+    """
+    A slot's evaluation of an edited input moves the earlier value, evaluation and receipt out of the current view,
+    which keeps one retained row naming the generation that still holds them. Reverting the input selects the earlier
+    output again by its exact key from that generation, its reads checked in the current view; Plan reads select its
+    frame there too, and no witness holds in it. Publishing it again moves the edited output out in turn, and a later
+    edit moves it out as before.
+    """
+    input = request("revert-input", RecordSelection.Field("value"))
+    first = context_key("first", "revert-owner")
+    second = context_key("second", "revert-owner")
+    cold = evaluate_slot(seeded_at(memory_root(), input, b"first")?, input, "revert-owner", "first")?
+    edited = evaluate_slot(write_input(cold, input, b"second")?, input, "revert-owner", "second")?
+    for record in evaluation_records(cold, first)?:
+        assert store_result(get(edited, record))? is None, f"a superseded evaluation kept {record} current"
+    assert count_prefix(store_result(keys(edited))?, RETAINED_PREFIX) == 1, "no retained row names the generation"
+    assert reusable_evaluation(edited, first, "profile")? is None, "an evaluation of a changed input was reused"
+    reverted = write_input(edited, input, b"first")?
+    reused = match reusable_evaluation(reverted, first, "profile")?:
+        Some(found) => found
+        None => return Err("an exact revert evaluated its superseded output again")
+    assert reused.value == b"checked revert-owner", "the retained evaluation selected other bytes"
+    held = match reused.holder:
+        Some(found) => found
+        None => return Err("a retained evaluation was selected without its generation's lease")
+    value_key = encode_record_key(first)?
+    plan_reads = PlanReads()
+    assert plan_reads.value(reverted, value_key, "evaluation-value")? is None, "the current view kept the output"
+    plan_reads.hold_history(reverted, held, [value_key])?
+    assert plan_reads.value(reverted, value_key, "evaluation-value")? == Some(b"checked revert-owner")
+    assert not plan_reads.verifies(reverted, value_key, "receipt", 0, "digest")?, "a held frame witnessed the view"
+    republished = evaluate_slot(reverted, input, "revert-owner", "first")?
+    assert store_result(get(republished, encode_record_key(first)?))? == Some(b"checked revert-owner")
+    for record in evaluation_records(edited, second)?:
+        assert store_result(get(republished, record))? is None, f"the edited evaluation kept {record} current"
+    later = evaluate_slot(write_input(republished, input, b"second")?, input, "revert-owner", "second")?
+    assert store_result(get(later, encode_record_key(first)?))? is None, "a republished evaluation stayed current"
+    return Ok(None)
+
+
+pub def test_a_superseded_evaluation_stays_current_while_another_slot_reads_it() -> Result[None, str]:
+    """
+    An evaluation whose slot moved on stays in the current view while another slot's current evaluation reads its
+    record, and that reader is still reused. Once the reader is retired too, collection moves the earlier evaluation
+    out of the current view and settles its mark.
+    """
+    input = request("cross-input", RecordSelection.Field("value"))
+    supplied = context_key("first", "cross-supplier")
+    supplier = evaluate_slot(seeded_at(memory_root(), input, b"first")?, input, "cross-supplier", "first")?
+    supplied_read = RecordRequest(key=supplied, selection=RecordSelection.Field("value"))
+    read = evaluate_slot(supplier, supplied_read, "cross-reader")?
+    moved = evaluate_slot(write_input(read, input, b"second")?, input, "cross-supplier", "second")?
+    records = evaluation_records(supplier, supplied)?
+    for record in records:
+        assert store_result(get(moved, record))? is not None, f"an evaluation another slot reads lost {record}"
+    assert reusable_evaluation(moved, key("cross-reader"), "profile")? is not None, "the reader was evaluated again"
+    mut retiring = begin(moved)
+    retire_output(retiring, "profile", key("cross-reader"))?
+    supersede_outputs(moved, retiring)?
+    retired = store_result(commit(retiring))?
+    assert store_result(get(retired, records[0]))? is not None, "a kept evaluation left before collection"
+    mut collecting = begin(retired)
+    settle_view_history(retired, collecting)?
+    collected = store_result(commit(collecting))?
+    for record in records:
+        assert store_result(get(collected, record))? is None, f"collection kept {record} that no slot reads"
+    assert count_prefix(store_result(keys(collected))?, READ_PREFIX) == 0, "collection kept a settled mark"
+    return Ok(None)
+
+
+pub def test_a_retained_evaluation_expires_after_its_last_lease() -> Result[None, str]:
+    """
+    The generation that holds a superseded evaluation stays while a selection of it holds its lease, also through a
+    collection. Once no selection holds it, collection expires it: the exact output is a miss, and the history step
+    removes its retained row.
+    """
+    scratch = scratch_directory()?
+    root = disk_root(scratch.path().joinpath("history-store").0)
+    input = request("expiry-input", RecordSelection.Field("value"))
+    output = context_key("first", "expiry-owner")
+    cold = evaluate_slot(seeded_at(root, input, b"first")?, input, "expiry-owner", "first")?
+    # The store keeps no generation by age, as the Bakery's views do, so only leases keep one.
+    store_result(set_history(root, HOME_VIEW, HistoryPolicy(expire_after=Some(Duration.seconds(0)))))?
+    edited = evaluate_slot(write_input(cold, input, b"second")?, input, "expiry-owner", "second")?
+    reverted = write_input(edited, input, b"first")?
+    drop(cold)
+    drop(edited)
+    held = match reusable_evaluation(reverted, output, "profile")?:
+        Some(found) => found
+        None => return Err("an exact revert evaluated its superseded output again")
+    _ = store_result(collect_layouts(root))?
+    assert reusable_evaluation(reverted, output, "profile")? is not None, "collection expired a leased generation"
+    drop(held)
+    _ = store_result(collect_layouts(root))?
+    assert reusable_evaluation(reverted, output, "profile")? is None, "an expired generation was still selected"
+    mut collecting = begin(reverted)
+    settle_view_history(reverted, collecting)?
+    settled = store_result(commit(collecting))?
+    assert count_prefix(store_result(keys(settled))?, RETAINED_PREFIX) == 0, "an expired generation stayed named"
+    return Ok(None)
+
+
 def required_bytes(selected: Snapshot, record: str) -> Result[bytes, str]:
     """One record the fixture store must hold."""
     match store_result(get(selected, record))?:
@@ -292,9 +428,37 @@ def seeded(first: RecordRequest, second: RecordRequest) -> Result[Snapshot, str]
     return store_result(commit(put(inputs, encode_record_key(second.key)?, b"second")))
 
 
-def evaluate_slot(selected: Snapshot, dependency: RecordRequest, owner: str = "reeval-owner") -> Result[Snapshot, str]:
+def seeded_at(root: StorePath, input: RecordRequest, value: bytes) -> Result[Snapshot, str]:
+    """A new store at `root` holding one fixture input."""
+    empty = store_result(store_snapshot(root))?
+    return store_result(commit(put(begin(empty), encode_record_key(input.key)?, value)))
+
+
+def write_input(selected: Snapshot, input: RecordRequest, value: bytes) -> Result[Snapshot, str]:
+    """Publish another value of the fixture input, as a source edit does."""
+    return store_result(commit(put(begin(selected), encode_record_key(input.key)?, value)))
+
+
+def context_key(context: str, owner: str) -> RecordKey:
+    """A fixture output whose evaluated context names the input value it read."""
+    mut output = key(owner)
+    output.context = context
+    return output
+
+
+def evaluation_records(selected: Snapshot, output: RecordKey) -> Result[list[str], str]:
+    """The value, evaluation and receipt keys of one output's evaluation in `selected`."""
+    value_key = encode_record_key(output)?
+    evaluation_key = evaluation_record_key("profile", value_key)
+    evaluation = read_evaluation(required_bytes(selected, evaluation_key)?)?
+    return Ok([value_key, evaluation_key, "incan.engine.receipt\t" + evaluation.receipt_root])
+
+
+def evaluate_slot(
+    selected: Snapshot, dependency: RecordRequest, owner: str = "reeval-owner", context: str = "",
+) -> Result[Snapshot, str]:
     """Evaluate one fixture slot reading `dependency` and supersede its earlier output, as a request does."""
-    output = key(owner)
+    output = context_key(context, owner)
     scope = ReadScope(snapshot=selected.digest, profile="profile")
     preparation = PreparationEvidence(output=output, rank_certificate="rank", selector_witnesses="selectors")
     source = StoreRecordSource.open(selected, scope, [encode_record_key(dependency.key)?])

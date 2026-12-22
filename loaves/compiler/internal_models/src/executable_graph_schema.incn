@@ -11,7 +11,12 @@ pub const EXECUTABLE_BODY_FIELD: bytes = b"bodyir"
 
 pub def executable_owner_description() -> Description:
     """Keep metadata addressable independently of executable statements or the shared nominal scope."""
-    return model_description(EXECUTABLE_OWNER, "incan.graph.checked-executable-owner/3", [
+    return model_description(EXECUTABLE_OWNER, "incan.graph.checked-executable-owner/3", executable_owner_fields())
+
+
+pub def executable_owner_fields() -> list[ModelField]:
+    """The executable owner root's fields in identity order, as its description declares them."""
+    return [
         ModelField(identity=EXECUTABLE_BODY_FIELD, name="source_body", storage="record@02ff73c4b317"),
         ModelField(identity=b"calls_", name="settled_call_reads", storage="option<binary>"),
         ModelField(identity=b"canon_", name="symbol", storage="string"),
@@ -25,14 +30,21 @@ pub def executable_owner_description() -> Description:
         ModelField(identity=b"reader", name="reader", storage="string"),
         ModelField(identity=b"scope_", name="scope_digest", storage="option<string>"),
         ModelField(identity=b"source", name="source", storage="string"),
-    ])
+    ]
 
 
 pub def executable_namespace_description() -> Description:
     """Associate visible and embedded executable owners with authenticated first-use scope slots."""
-    return model_description(EXECUTABLE_NAMESPACE, "incan.graph.checked-executable-namespace/4", [
+    return model_description(
+        EXECUTABLE_NAMESPACE, "incan.graph.checked-executable-namespace/4", executable_namespace_fields(),
+    )
+
+
+pub def executable_namespace_fields() -> list[ModelField]:
+    """The executable namespace root's fields in identity order, as its description declares them."""
+    return [
         ModelField(identity=EXECUTABLE_BODY_FIELD, name="module", storage="record@702749a1724a"),
         ModelField(identity=b"scopes", name="scope_digests", storage="list<option<string>>"),
         ModelField(identity=b"slots_", name="scope_slots", storage="list<u64>"),
         ModelField(identity=b"source", name="source", storage="string"),
-    ])
+    ]

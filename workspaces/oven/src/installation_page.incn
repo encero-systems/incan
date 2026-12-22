@@ -23,7 +23,8 @@ from apple_sdk import selected_sdk
 from files import json_text
 from unit_publication import published_identity
 from rust_target import compiler_version, deployment_target
-from sealed_set import Profile, Record, SetSpec, admit, export_set, mapped_value, selected_value
+from sealed_set import Profile, Record, SetSpec, admit, export_set, mapped_value, record_key, selected_value
+from graph_read_demands import note_graph_demand
 from pub::incan_platform.store import ReaderLease, Snapshot, begin, commit, delete, get, lease, put
 from pub::incan_platform.store.reader_leases import DiskReader
 from store_path_conversion import claim, snapshot
@@ -92,8 +93,6 @@ model ReadScope:
 
     def close(mut self) -> None:
         """End the process's installation interest before exit bypasses static destruction."""
-        self.held = None
-        self.revision = ""
         self.end_command()
 
     def remember(mut self, key: str, directory: Path) -> None:
@@ -102,7 +101,9 @@ model ReadScope:
         self.directory = directory.0
 
     def forget(mut self) -> None:
-        """End a command's selection before an absent page clears its decoded input projection."""
+        """Release the selected snapshot and forget the command's validation."""
+        self.held = None
+        self.revision = ""
         self.validated = ""
         self.directory = ""
 
@@ -155,6 +156,8 @@ pub def recall(directory: Path) -> Result[Option[Installation], str]:
     view = store_result(snapshot(installation_catalog()?))?
     held = SCOPE.pin(view)?
     key = question(directory)
+    # A measured request names the catalog's selection and its sealed record among the frames it demands.
+    note_graph_demand("installation-page", view, binding(key))
     match store_result(get(view, binding(key)))?:
         None =>
             SCOPE.forget()
@@ -164,6 +167,7 @@ pub def recall(directory: Path) -> Result[Option[Installation], str]:
             digest = read_binding(binding(key), value)?
             # 2. A selected corrupt page must never become a miss and silently reproduce itself.
             spec = specification(key, digest)
+            note_graph_demand("installation-record", view, store_result(record_key(spec, spec.records[0]))?)
             payload = store_result(selected_value(view, spec, spec.records[0], digest))?
             generation = observe(payload)?.stamp
             cache_key = f"{view.root.value}\n{digest}"

@@ -115,7 +115,7 @@ mod checked_fixture {
             arguments.push("--library".to_owned());
         }
         let intake = UnitIntake::new(&arguments, unit, crate::native_timing::Timing::requested())?;
-        let mut checked = intake.check(false, None, None, None)?;
+        let mut checked = intake.check(false, None, None, None, None)?;
         assert_eq!(checked.kind, kind);
         verify(&checked.program)?;
         checked.prepare_checked_native(&arguments)
@@ -189,11 +189,12 @@ pub(super) fn compile_unit(
         .find(|pair| pair[0] == "--plan-record-report")
         .map(|pair| Path::new(&pair[1]));
     let installed_reads = incan_frontend::loaf_index::InstalledRecordReads::begin(report);
+    let test_layout = crate::test_planning::stage(&unit)?;
     let mut intake = UnitIntake::new(arguments, unit, timing)?;
     if let Some(source) = intake.dependencies.mixed_rust.take() {
-        return intake.compile_mixed(arguments, resident, source);
+        return intake.compile_mixed(arguments, resident, source, test_layout);
     }
-    let mut checked = intake.check(resident, None, None, None)?;
+    let mut checked = intake.check(resident, None, None, None, test_layout)?;
     if census_complete(&mut checked.program, checked.kind, checked.overflow_checks)? {
         installed_reads.finish()?;
         return Ok(UnitCompiled::InProcess);
@@ -292,6 +293,7 @@ impl<'a> UnitIntake<'a> {
         arguments: &[String],
         resident: bool,
         source: crate::adapter::MixedRustSource,
+        test_layout: Option<crate::test_unit::TestLayout>,
     ) -> Result<UnitCompiled, Box<dyn std::error::Error>> {
         use crate::adapter::{MixedArchive, MixedBodies, MixedCompiler, MixedDeclarations, MixedInputs};
 
@@ -307,6 +309,7 @@ impl<'a> UnitIntake<'a> {
             resident,
             &self.receipt,
             &self.dependencies.graph_body_records,
+            test_layout.as_ref(),
         )?;
         let written = crate::rust_imports::mixed_declarations(
             sources.modules(),
@@ -337,7 +340,7 @@ impl<'a> UnitIntake<'a> {
         let mut body_count = None;
         let archive_receipt = compiler.compile(declarations, |headers| {
             let mut checked = self
-                .check(resident, Some(sources), Some(headers), Some(native_name))
+                .check(resident, Some(sources), Some(headers), Some(native_name), test_layout)
                 .map_err(|error| error.to_string())?;
             if incan_graph_path.is_some() {
                 incan_graph = checked.program.graph.take();
@@ -433,6 +436,7 @@ impl<'a> UnitIntake<'a> {
         collected: Option<checked_program::CollectedAttempt>,
         headers: Option<Arc<incan_frontend::rust_abi_cache::RustAbiCache>>,
         mixed_name: Option<String>,
+        test_layout: Option<crate::test_unit::TestLayout>,
     ) -> Result<CheckedUnit<'a>, Box<dyn std::error::Error>> {
         let Self {
             unit,
@@ -468,6 +472,7 @@ impl<'a> UnitIntake<'a> {
             dependencies.graph_body_output.clone(),
             dependencies.collect_codegraph,
             collected,
+            test_layout,
         )?;
         dependencies.graph_body_records.report_contextual_ranked_owner();
         Ok(CheckedUnit {

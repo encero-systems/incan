@@ -8,10 +8,11 @@ from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
-from files import make_directory, read, write
+from files import make_directory, read, read_bytes, write
 from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory, wait_past_tick, wait_past_ticks
 from std.testing import fixture as test_fixture
+from pub::incan_platform.error_text import io_result
 
 
 const OBSERVED_MARKER: str = "run22-observed-4d7f0a2e8b3c5a1d"
@@ -180,7 +181,7 @@ def verify_large_environment(binary: str, app: Path, store: Path, native: bool, 
         if action == "run":
             output = from_utf8(result.stdout).map_err((error) => str(error))?
             assert output == expected, "program did not receive the observed value"
-        trace_bytes = trace.read_bytes().map_err((error) => error.message())?
+        trace_bytes = read_bytes(trace)?
         assert not contains_bytes(trace_bytes, UNOBSERVED_MARKER.encode())
         assert not contains_bytes(trace_bytes, OBSERVED_MARKER.encode())
         found = bakery_markers(store)?
@@ -233,9 +234,9 @@ def bakery_markers(store: Path) -> Result[Dict[str, str], str]:
         path = pending.pop()
         metadata = symlink_metadata(path.0).map_err((error) => str(error))?
         if metadata.is_dir():
-            pending.extend(path.iterdir().map_err((error) => error.message())?)
+            pending.extend(io_result(path.iterdir())?)
         elif metadata.is_file():
-            raw = path.read_bytes().map_err((error) => error.message())?
+            raw = read_bytes(path)?
             assert not contains_bytes(raw, UNOBSERVED_MARKER.encode()), f"unreported environment in {path.0}"
             if contains_bytes(raw, OBSERVED_MARKER.encode()):
                 kind = native_marker_kind(raw)

@@ -13,6 +13,7 @@ from retained_readings import installed_digest
 from manifest_fields import RUST_MACRO_INPUTS
 from rust_macro_files import checked_macro_inputs
 from toml_fields import optional_strings, read_manifest
+from pub::incan_platform.error_text import io_result
 
 
 pub def declared_macro_inputs(project: Path) -> Result[list[str], str]:
@@ -69,7 +70,7 @@ def reachable_artifacts(externs: list[str], toolchain: Toolchain, selected: list
     directory = registry.parent().0
     mut selected_root = ""
     if registry.is_file():
-        selected_root = registry.parent().resolve().map_err((error) => error.message())?.0
+        selected_root = io_result(registry.parent().resolve())?.0
     mut entries: Dict[str, str] = {}
     mut dependencies: Dict[str, list[str]] = {}
     mut loaded = false
@@ -139,8 +140,8 @@ def selected_registry_spelling(artifact: str, directory: str, selected_root: str
     selected = selected_entry.joinpath("artifacts").joinpath(source.name())
     if not selected.is_file() or not source.is_file():
         return Ok(named)
-    original = source.resolve().map_err((error) => error.message())?
-    active = selected.resolve().map_err((error) => error.message())?
+    original = io_result(source.resolve())?
+    active = io_result(selected.resolve())?
     if original == active:
         return Ok(selected.0)
     return Ok(named)
@@ -173,18 +174,18 @@ pub def macro_source_reach(project: Path, arguments: list[str]) -> Result[list[s
 pub def rust_source_files(project: Path, arguments: list[str]) -> Result[list[str], str]:
     """Name the Rust sources in the selected crate's authored reach, refusing aliases outside its owner."""
     mut ledger = load_ledger(Path(""), ".rs")
-    root = project.resolve().map_err((error) => error.message())?
+    root = io_result(project.resolve())?
     mut roots: set[str] = set()
     for argument in arguments:
         if argument.endswith(".rs") and Path(argument).is_file():
-            physical = Path(argument).resolve().map_err((error) => error.message())?
+            physical = io_result(Path(argument).resolve())?
             if not physical.0.startswith(root.0 + "/"):
                 return Err(f"{argument}: Rust source leaves {root.0}")
             roots.add(physical.parent().0)
     mut paths: list[str] = []
     for directory in sorted([path for path in roots]):
         for file in ledger.sources(Path(directory), true)?:
-            physical = Path(file).resolve().map_err((error) => error.message())?
+            physical = io_result(Path(file).resolve())?
             if physical.0 != file:
                 return Err(f"{file}: Rust source reach contains a symbolic link")
             paths.append(file)

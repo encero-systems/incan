@@ -1,0 +1,68 @@
+"""Publish the selected entry Plan against its exact scalar supplier."""
+
+from pub::incan_mir_plan import LoweringEvent
+from pub::incan_platform.store import Snapshot, Transaction
+from pub::internal_models import ProducerRank, ProducerStage
+from pub::internal_models.records import ReadScope, RecordKey, encode_record_key
+from compiler_body_keys import body_key
+from compiler_graph_records import prepare_evaluation, reusable_evaluation
+from compiler_lowering_order import LoweringOrders
+from compiler_lowering_settlement import check_reused_output
+from compiler_lowering_sources import LoweringBody
+from compiler_plan_reads import PlanReads
+from compiler_plan_values import AdmittedPlanModule, LOWERING_PROFILE
+from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
+
+
+pub def stage_entry_plan(
+    mut prepared: Transaction, mut source: PreparedBodyRecordSource, mut orders: LoweringOrders, scope: ReadScope,
+    selected: Option[Snapshot], origin: str, event: LoweringEvent, body: LoweringBody,
+    admitted: list[AdmittedPlanModule], plan_reads: PlanReads,
+) -> Result[tuple[RecordKey, int], str]:
+    """Stage an entry using either a request-owned scalar supplier or the exact selected prior proof."""
+    key = body_key("plan-function", origin, body.identity, "entry", event.key)
+    product = event.product
+    check_reused_output(selected, event, key, product, plan_reads)?
+    # The current entry producer admits one synchronous unit function named `main`.
+    supplier = body_key("plan-function", origin, body.identity, "body:main", event.demand)
+    request = prepared_product_request(supplier)
+    # The entry consumes the selected scalar plan's key. A placement-only change can move Body IR while this exact
+    # normalized product and the entry binding remain valid.
+    mut position = body.order.clone()
+    mut witnessed: Dict[str, str] = {}
+    written = encode_record_key(supplier)?
+    if not source.holds(written):
+        graph = match selected:
+            Some(value) => value
+            None => return Err("a carried entry function has no selected graph")
+        for module in admitted:
+            if module.key.identity != body.module or module.plan.module != event.module:
+                continue
+            if (
+            module.admitted_snapshot != graph.digest or prepared.root.value != graph.root.value
+            or prepared.root.placement != graph.root.placement or prepared.base != graph.generation
+            or prepared.view != graph.view
+        ):
+                return Err("the carried entry function belongs to a different snapshot")
+            # The module's receipt proves this exact supplier when its selection derived a proof for it.
+            if written in module.proofs:
+                witnessed[written] = module.proofs[written]
+            if written in witnessed:
+                position = orders.selected_order(graph, body.module, origin, module.namespace, module.certificate)?
+            break
+        if written not in witnessed:
+            prior = match reusable_evaluation(graph, supplier, LOWERING_PROFILE, plan_reads=plan_reads)?:
+                Some(value) => value
+                None => return Err("a carried entry function has no selected evaluation")
+            witnessed[written] = prior.value_digest
+            position = orders.retained(graph, body.module, prior)?
+    receipt = source.receipt(scope, key, [request], position.evidence, witnessed)?
+    _ = prepare_evaluation(
+        prepared,
+        "plan-entry-" + body.identity,
+        ProducerRank(namespace=position.rank, stage=ProducerStage.PlanFunction, dependency=1),
+        product,
+        receipt,
+    )?
+    source.add(encode_record_key(key)?, product)
+    return Ok((key, position.rank))

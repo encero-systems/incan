@@ -1,16 +1,17 @@
 //! Versioned diagnostics, checked signatures and saved builds through Incan's persistent editor overlay.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use super::overlay_transport::OverlayTransport;
+use super::overlay_transport::{OverlayTransport, Transaction};
 use crate::diagnostics::LineIndex;
 use incan_syntax::ast::Span;
 use incan_syntax::editor_document::{EDITOR_DOCUMENT_SCHEMA, EditorDocument};
 use incan_syntax::editor_loaves::EditorLoaves;
-use serde::{Serialize, Serializer, ser::SerializeMap};
+use serde::Serialize;
 use serde_json::Value;
 use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Position, Range, Url};
 
@@ -21,10 +22,12 @@ const LOAVES_SCHEMA: &str = "incan.overlay-loaves/1";
 const GRAPH_SCHEMA: &str = "incan.overlay-graph/1";
 const MODEL_SCHEMA: &str = "incan.overlay-model/1";
 const CALLER_SCHEMA: &str = "incan.overlay-caller/1";
+const DOCUMENTS_SCHEMA: &str = "incan.overlay-documents/1";
 /// The one Oven overlay selected for an editor connection.
 pub(super) struct OverlaySession {
     profile: Arc<str>,
     transport: OverlayTransport,
+    documents: Mutex<AcknowledgedDocuments>,
 }
 
 /// What one check of a buffer answered: the document's diagnostics and, when the check reached the document's
@@ -40,6 +43,7 @@ impl OverlaySession {
         Self {
             profile,
             transport: OverlayTransport::default(),
+            documents: Mutex::default(),
         }
     }
 
@@ -176,26 +180,60 @@ impl OverlaySession {
         Ok(())
     }
 
-    /// Hold the active buffer for the complete transaction, including write and reply failures.
-    fn serve(
-        &self,
-        path: &Path,
-        source: Option<&str>,
-        version: i32,
-        ask: Ask<'_>,
-    ) -> Result<serde_json::Value, String> {
+    /// Keep publication and the query in one slot so the query sees the document set it names.
+    fn serve(&self, path: &Path, source: Option<&str>, version: i32, ask: Ask<'_>) -> Result<Value, String> {
         let mut transaction = self.transport.transaction()?;
-        let staged = source.map(stage_buffer).transpose()?;
-        let buffer = staged.as_ref().map_or(path, tempfile::NamedTempFile::path);
-        let wire = OverlayRequest {
+        let sources = ask.sources();
+        let mut wire = OverlayRequest {
             source: path,
-            buffer,
+            buffer: None,
+            documents_generation: None,
             version,
             ask: ask.wire(path),
         };
-        let request = serde_json::to_string(&wire)
-            .map_err(|error| format!("cannot encode the editor overlay request: {error}"))?;
-        transaction.answer(&self.profile, request)
+        if let (Some(sources), Some(source)) = (sources, source) {
+            let sources = view_sources(sources, path, source);
+            return self.serve_view(&mut transaction, &mut wire, &sources);
+        }
+        let staged = source.map(stage_buffer).transpose()?;
+        wire.buffer = Some(staged.as_ref().map_or(path, tempfile::NamedTempFile::path));
+        transaction.answer(&self.profile, encode_request(&wire)?)
+    }
+
+    /// Restore the complete set if the transport replays a request on a newly started Oven.
+    fn serve_view(
+        &self,
+        transaction: &mut Transaction<'_>,
+        wire: &mut OverlayRequest<'_>,
+        sources: &OpenSources,
+    ) -> Result<Value, String> {
+        let mut documents = self
+            .documents
+            .lock()
+            .map_err(|_| "overlay document state is poisoned")?;
+        for retry in [false, true] {
+            let attempt = (|| {
+                if !documents.publish(transaction, &self.profile, sources)? {
+                    return Ok(None);
+                }
+                wire.documents_generation = Some(documents.generation);
+                let answer = transaction.answer(&self.profile, encode_request(wire)?)?;
+                Ok((!documents_missing(&answer)).then_some(answer))
+            })();
+            match attempt {
+                Ok(Some(answer)) => return Ok(answer),
+                Ok(None) if !retry => *documents = AcknowledgedDocuments::default(),
+                Ok(None) => {
+                    *documents = AcknowledgedDocuments::default();
+                    return Err("the overlay did not retain the acknowledged documents".into());
+                }
+                Err(reason) => {
+                    *documents = AcknowledgedDocuments::default();
+                    return Err(reason);
+                }
+            }
+        }
+        Err("the overlay did not settle the document request".into())
     }
 }
 
@@ -230,7 +268,10 @@ type OpenSources = HashMap<PathBuf, Arc<str>>;
 #[derive(Serialize)]
 struct OverlayRequest<'a> {
     source: &'a Path,
-    buffer: &'a Path,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    buffer: Option<&'a Path>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    documents_generation: Option<i64>,
     version: i32,
     #[serde(flatten)]
     ask: WireAsk<'a>,
@@ -241,7 +282,6 @@ struct OverlayRequest<'a> {
 #[serde(untagged)]
 enum WireAsk<'a> {
     View {
-        open_buffers: SiblingBuffers<'a>,
         #[serde(skip_serializing_if = "Option::is_none")]
         graph: Option<Value>,
     },
@@ -271,17 +311,19 @@ struct ModelAsk<'a> {
 }
 
 impl<'a> Ask<'a> {
+    /// Borrow the complete editor view for diagnostics and navigation.
+    fn sources(&self) -> Option<&'a OpenSources> {
+        match self {
+            Self::Diagnostics(sources) | Self::Graph(sources, _) => Some(sources),
+            _ => None,
+        }
+    }
+
     /// Project the selected operation into the existing Oven request fields.
     fn wire(self, active: &'a Path) -> WireAsk<'a> {
         match self {
-            Self::Diagnostics(sources) => WireAsk::View {
-                open_buffers: SiblingBuffers { active, sources },
-                graph: None,
-            },
-            Self::Graph(sources, graph) => WireAsk::View {
-                open_buffers: SiblingBuffers { active, sources },
-                graph: Some(graph),
-            },
+            Self::Diagnostics(_) => WireAsk::View { graph: None },
+            Self::Graph(_, graph) => WireAsk::View { graph: Some(graph) },
             Self::Build => WireAsk::Build { build: true },
             Self::Loaves => WireAsk::Loaves { loaves: true },
             Self::Caller(caller) => WireAsk::Caller { caller },
@@ -304,23 +346,98 @@ impl<'a> Ask<'a> {
     }
 }
 
-/// Serialize sibling text directly into the request while the active source remains in its leased buffer.
-struct SiblingBuffers<'a> {
-    active: &'a Path,
-    sources: &'a OpenSources,
+/// Use the caller's exact active text if another URI selected a different buffer for the same path.
+fn view_sources<'a>(sources: &'a OpenSources, active: &Path, text: &str) -> Cow<'a, OpenSources> {
+    if sources
+        .get(active)
+        .is_some_and(|source| std::ptr::eq(source.as_ref(), text) || source.as_ref() == text)
+    {
+        return Cow::Borrowed(sources);
+    }
+    let mut selected = sources.clone();
+    selected.insert(active.to_path_buf(), Arc::from(text));
+    Cow::Owned(selected)
 }
 
-impl Serialize for SiblingBuffers<'_> {
-    /// Write every sibling exactly once without an owned intermediate map or string.
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(None)?;
-        for (path, source) in self.sources {
-            if path != self.active {
-                map.serialize_entry(path, source.as_ref())?;
-            }
+/// The full live set is published with base zero. Other publications apply to their acknowledged predecessor.
+#[derive(Serialize)]
+struct DocumentChanges<'a> {
+    documents_base: i64,
+    updates: HashMap<&'a Path, &'a str>,
+    removals: Vec<&'a Path>,
+}
+
+/// The last document set acknowledged by this connection, holding shared text handles.
+#[derive(Default)]
+struct AcknowledgedDocuments {
+    generation: i64,
+    sources: OpenSources,
+}
+
+impl AcknowledgedDocuments {
+    /// Select only changed text and withdrawn paths, using shared handle identity before comparing bytes.
+    fn changes<'a>(&'a self, sources: &'a OpenSources) -> DocumentChanges<'a> {
+        let updates = sources
+            .iter()
+            .filter(|(path, source)| {
+                !self
+                    .sources
+                    .get(*path)
+                    .is_some_and(|last| Arc::ptr_eq(last, source) || last == *source)
+            })
+            .map(|(path, source)| (path.as_path(), source.as_ref()))
+            .collect();
+        let removals = self
+            .sources
+            .keys()
+            .filter(|path| !sources.contains_key(*path))
+            .map(PathBuf::as_path)
+            .collect();
+        DocumentChanges {
+            documents_base: self.generation,
+            updates,
+            removals,
         }
-        map.end()
     }
+
+    /// Advance the locally held generation only after Oven accepts the complete publication.
+    fn publish(
+        &mut self,
+        transaction: &mut Transaction<'_>,
+        profile: &str,
+        sources: &OpenSources,
+    ) -> Result<bool, String> {
+        let changes = self.changes(sources);
+        if self.generation != 0 && changes.updates.is_empty() && changes.removals.is_empty() {
+            return Ok(true);
+        }
+        let generation = self
+            .generation
+            .checked_add(1)
+            .ok_or("overlay document generations exhausted")?;
+        let answer = transaction.answer(profile, encode_request(&changes)?)?;
+        if documents_missing(&answer) {
+            return Ok(false);
+        }
+        if answer["schema"] != DOCUMENTS_SCHEMA || answer["generation"] != generation {
+            return Err(format!(
+                "overlay did not acknowledge document generation {generation}: {answer}"
+            ));
+        }
+        self.generation = generation;
+        self.sources = sources.clone();
+        Ok(true)
+    }
+}
+
+/// A fresh or displaced receiver refuses the generation before it can answer a query.
+fn documents_missing(answer: &Value) -> bool {
+    answer["schema"] == DOCUMENTS_SCHEMA && answer["resync"] == true
+}
+
+/// Serialize a wire message while its borrowed paths and buffer text are live.
+fn encode_request(request: &impl Serialize) -> Result<String, String> {
+    serde_json::to_string(request).map_err(|error| format!("cannot encode the editor overlay request: {error}"))
 }
 
 /// Stage exactly one source file whose guard releases the path on every return.
@@ -407,4 +524,46 @@ fn lsp_diagnostic(
         message: entry["message"].as_str().unwrap_or_default().to_string(),
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AcknowledgedDocuments, Arc, OpenSources, Path, PathBuf, encode_request};
+
+    /// A repeat only changes membership or text, while a connection replacement republishes every open document.
+    #[test]
+    fn overlay_documents_publish_only_changed_text_and_removals() -> Result<(), String> {
+        let sources = OpenSources::from([
+            (PathBuf::from("/main.incn"), Arc::from("edited")),
+            (PathBuf::from("/helper.incn"), Arc::from("unchanged")),
+        ]);
+        let previous = AcknowledgedDocuments {
+            generation: 4,
+            sources: OpenSources::from([
+                (PathBuf::from("/main.incn"), Arc::from("original")),
+                (PathBuf::from("/helper.incn"), Arc::from("unchanged")),
+                (PathBuf::from("/closed.incn"), Arc::from("withdrawn")),
+            ]),
+        };
+        let changes = previous.changes(&sources);
+        assert_eq!(changes.updates.len(), 1);
+        assert_eq!(changes.updates.get(Path::new("/main.incn")), Some(&"edited"));
+        assert_eq!(changes.removals, [Path::new("/closed.incn")]);
+
+        let fresh = AcknowledgedDocuments::default();
+        let initial = fresh.changes(&sources);
+        assert_eq!(initial.updates.len(), 2);
+        assert!(initial.removals.is_empty());
+
+        let acknowledged = AcknowledgedDocuments {
+            generation: 5,
+            sources: sources.clone(),
+        };
+        let steady = acknowledged.changes(&sources);
+        assert_eq!(
+            encode_request(&steady)?,
+            r#"{"documents_base":5,"updates":{},"removals":[]}"#
+        );
+        Ok(())
+    }
 }

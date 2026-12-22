@@ -202,11 +202,30 @@ pub def test_a_write_past_the_reserve_stops_with_a_decision_and_removes_nothing(
     return Ok(None)
 
 
+def refuse_unaccounted_reservation(store: Path, staged: Path, second: str) -> Result[None, str]:
+    """An unreadable live reservation blocks another admission until its accounting is restored."""
+    record = reservations_root(store).joinpath(staged.name() + ".json")
+    original = read(record)?
+    invalid_bytes = original.replace('"reserved_bytes":600', '"reserved_bytes":-1')
+    assert invalid_bytes != original, original
+    for malformed in ["{", invalid_bytes]:
+        write(record, malformed)?
+        refused = staging(store, second, 600)
+        write(record, original)?
+        match refused:
+            Ok(_) =>
+                assert false, "a bake was admitted beside an unaccounted reservation"
+            Err(reason) =>
+                assert record.0 in reason, reason
+    return Ok(None)
+
+
 def refused_beside(store: Path, first: str, second: str) -> Result[None, str]:
     """Hold an admitted reservation for `first` while `second` asks for the same free bytes."""
     held = claim(store, first)?
-    _ = staging(store, first, 600)?
+    staged = staging(store, first, 600)?
     other = claim(store, second)?
+    refuse_unaccounted_reservation(store, staged, second)?
     match staging(store, second, 600):
         Ok(_) =>
             assert false, "two bakes were admitted for the same free bytes"

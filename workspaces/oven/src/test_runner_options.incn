@@ -1,4 +1,11 @@
-"""The test runner's option grammar, selection expressions, seeded order and reports, without running a test."""
+"""The test runner's options, reports, and admission of constrained cases."""
+
+from rust::std::process import Command
+from rust::std::string import String as RustString
+from std.environ import get_or
+from std.fs import Path
+from files import make_directory, write
+from scratch import scratch_directory
 
 from runner_options import ReportFormat, duration_ms, split_runner_options
 from runner_reports import Outcome, Status, json_record, json_summary, junit, slowest, summary_line
@@ -158,3 +165,117 @@ def seeded(seed: Option[int]) -> int:
     match seed:
         Some(value) => return value
         None => return -1
+
+
+pub def test_live_runner_honors_group_policy_and_out_of_order_failure() -> Result[None, str]:
+    """Check serial admission, failures before ordered output, and a shared fixture's case boundaries."""
+    scratch = scratch_directory()?
+    ordered = scratch.path().joinpath("ordered")
+    grouped = scratch.path().joinpath("grouped")
+    make_directory(ordered)?
+    make_directory(grouped)?
+    write(ordered.joinpath("test_exitfirst.incn"), """from rust::std::thread import sleep
+from rust::std::time import Duration
+
+def test_a_slow_front() -> None:
+    sleep(Duration.from_millis(800))
+
+def test_b_fast_failure() -> None:
+    assert false, "fast failure should stop dispatch"
+
+def test_c_after_failure() -> None:
+    println("THIRD_CASE_STARTED")
+""")?
+    passed_ordered, report = run_cases(ordered, ["--timeout", "5s", "--exitfirst", "--nocapture"])?
+    assert not passed_ordered and "test_b_fast_failure FAILED" in report, report
+    assert "test_a_slow_front PASSED" in report and "THIRD_CASE_STARTED" not in report, report
+    write_group_cases(grouped)?
+    passed, grouped_report = run_cases(grouped, [])?
+    assert passed, grouped_report
+    assert "test_b_serial_member PASSED" in grouped_report and "test_c_peer PASSED" in grouped_report, grouped_report
+    return check_group_case_boundaries(scratch.path().joinpath("boundaries"))
+
+
+def check_group_case_boundaries(root: Path) -> Result[None, str]:
+    """The first pass survives either stop, and an exit-first stop unwinds its shared yield fixture."""
+    make_directory(root)?
+    write(root.joinpath("test_boundaries.incn"), """from rust::std::thread import sleep
+from rust::std::time import Duration
+from std.testing import fixture, timeout
+
+@fixture(scope="module")
+def shared() -> int:
+    yield 11
+    println("SHARED_FIXTURE_CLOSED")
+
+@fixture(scope="module")
+def slow_setup() -> int:
+    sleep(Duration.from_millis(800))
+    yield 13
+
+def test_a_first(shared: int) -> None:
+    assert shared == 11
+
+def test_b_fails(shared: int) -> None:
+    assert shared == 12
+
+def test_c_later(shared: int) -> None:
+    println("LATER_BODY_ENTERED")
+    assert shared == 11
+
+@timeout("60ms")
+def test_d_deadline(shared: int, slow_setup: int) -> None:
+    assert shared + slow_setup == 24
+""")?
+    passed, stopped = run_cases(root, ["--exitfirst", "--nocapture", "-k", "not test_d_deadline"])?
+    assert not passed and "test_b_fails FAILED" in stopped, stopped
+    assert "test_a_first PASSED" in stopped and "SHARED_FIXTURE_CLOSED" in stopped, stopped
+    assert "LATER_BODY_ENTERED" not in stopped and "test_c_later PASSED" not in stopped, stopped
+
+    passed_deadline, deadline = run_cases(root, ["-k", "test_a_first or test_d_deadline"])?
+    assert not passed_deadline and "test_d_deadline FAILED (timed out after 60ms)" in deadline, deadline
+    assert "test_a_first PASSED" in deadline and "test_a_first FAILED" not in deadline, deadline
+    return Ok(None)
+
+
+def run_cases(root: Path, options: list[str]) -> Result[tuple[bool, str], str]:
+    """Exercise the runner's public command with a fixture that owns its local filesystem."""
+    oven = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    result = Command.new(oven).args(["test", ".", "--profile", "release", "--jobs", "2", "--mode", "permissive"] + options)
+        .current_dir(root.0).output().map_err((error) => str(error))?
+    printed = str(RustString.from_utf8_lossy(result.stdout))
+    errors = str(RustString.from_utf8_lossy(result.stderr))
+    return Ok((result.status.success(), printed + errors))
+
+
+def write_group_cases(root: Path) -> Result[None, str]:
+    """A group's later serial case checks that a separately scheduled peer cannot overlap it."""
+    write(root.joinpath("test_a_group.incn"), """from rust::std::thread import sleep
+from rust::std::time import Duration
+from std.fs import Path
+from std.testing import fixture, serial
+
+@fixture(scope="module")
+def room() -> int:
+    return 17
+
+def test_a_lead(room: int) -> None:
+    assert room == 17
+    sleep(Duration.from_millis(800))
+
+@serial
+def test_b_serial_member(room: int) -> None:
+    assert room == 17
+    assert not Path("other-active").is_file(), "serial member overlapped the other job"
+""")?
+    return write(root.joinpath("test_b_peer.incn"), """from rust::std::thread import sleep
+from rust::std::time import Duration
+from std.fs import Path
+
+def test_c_peer() -> Result[None, str]:
+    marker = Path("other-active")
+    marker.write_text("peer is running", "utf-8", "strict", None).map_err((error) => error.message())?
+    sleep(Duration.from_millis(2000))
+    marker.unlink().map_err((error) => error.message())?
+    return Ok(None)
+""")

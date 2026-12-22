@@ -19,6 +19,7 @@ of their admitted generation.
 """
 
 from request_environment import temporary_root
+from rust::incan_semantics_core::source_modules import is_incan_source_name
 from rust::std::cell import RefCell
 from rust::std::env::consts import OS
 from rust::std::ops import Deref, DerefMut
@@ -46,6 +47,7 @@ from jec import begin, record
 from trace_adapter import reason, relay as relay_observations
 from error_text import encoding_result
 from files import read_bytes
+from native_source_admissions import NativeSourceAdmission
 
 # How old a file's last change must be before its metadata can vouch for its bytes.
 pub const SETTLE_SECONDS: int = 2
@@ -470,6 +472,14 @@ model PassFile:
     stamp: str
     entry: FileEntry
     pending_source: Option[Rc[bytes]] = None
+    native_admission: Option[NativeSourceAdmission] = None
+    native_retained: bool = false
+
+    pub def check_native_stamp(self, path: Path, stamp: str) -> Result[bool, str]:
+        """Require the generation that passed native admission and report whether it is durable."""
+        if self.stamp != stamp:
+            return Err(f"{path.0}: native source changed after admission")
+        return Ok(self.entry.stamp != "")
 
 
 model PassListing:
@@ -532,6 +542,39 @@ pub model PassReads:
         mut held = self.state.as_ref().borrow_mut()
         held.deref_mut().remember_file(path, read)
 
+    pub def admit_native(self, path: str, entry: NativeSourceAdmission, settled: bool, retained: bool) -> None:
+        """Share the exact verdict produced by native intake and the digest it proved."""
+        stamp = match settled:
+            true => entry.observation
+            false => ""
+        self.remember_file(path, PassFile(
+            stamp=entry.observation, entry=FileEntry(stamp=stamp, digest=entry.digest),
+            native_admission=Some(entry), native_retained=retained,
+        ))
+
+    pub def native_file(self, path: str) -> Option[PassFile]:
+        """Get this pass's admission by source path so later consumers can detect a changed generation."""
+        held = self.state.as_ref().borrow()
+        if let Some(read) = held.deref().files.get(path):
+            if read.native_admission is not None:
+                return Some(read)
+        return None
+
+    pub def admitted_native(self, path: Path, stamp: str) -> Result[Option[tuple[NativeSourceAdmission, bool, bool]], str]:
+        """Get this pass's exact admission and its clock and Bakery retention evidence."""
+        if let Some(read) = self.native_file(path.0):
+            if let Some(entry) = read.native_admission:
+                settled = read.check_native_stamp(path, stamp)?
+                return Ok(Some((entry, settled, read.native_retained)))
+        return Ok(None)
+
+    pub def native_digest(self, path: Path) -> Result[Option[str], str]:
+        """Consume an admitted native digest while its source still selects that same generation."""
+        if let Some(read) = self.native_file(path.0):
+            _ = read.check_native_stamp(path, observed_metadata(path)?.stamp())?
+            return Ok(Some(read.entry.digest))
+        return Ok(None)
+
     pub def remember_listing(self, path: str, listed: PassListing) -> None:
         """Share a listing with every ledger of the pass."""
         mut held = self.state.as_ref().borrow_mut()
@@ -542,8 +585,8 @@ pub model Ledger:
     """The retained observations of one consumer, saved beside it and reconciled by each pass that asks for digests."""
 
     pub location: Path
-    # Which files a listing keeps: those whose names end with this, every file when it is empty.
-    pub extension: str = ".incn"
+    # Which files a listing keeps: the Incan source family, a literal suffix, or every file when empty.
+    pub extension: str = INCAN_SOURCE_MEMBERSHIP
     # A caller that only needs raw digests releases payload bytes as soon as it hashes them.
     pub raw_only: bool = false
     # A records request already owns these readings and validates their observations before publication.
@@ -588,7 +631,7 @@ pub model Ledger:
 
     def record_authored_source(mut self, path: Path, digest: str) -> None:
         """Bind checked source to the same observation that entered the library key."""
-        if self.retain_authored_sources and path.0.endswith(".incn"):
+        if self.retain_authored_sources and is_incan_source_name(path.0):
             self.authored_sources[path.0] = digest
 
     def captured_digest(self, path: str, metadata: FileMetadata) -> Option[FileDigest]:
@@ -624,6 +667,11 @@ pub model Ledger:
            reach collection keeps an Incan source's bytes for the capture that follows it.
         """
         observed = Observation.editable(path, metadata)
+        # The gate's verdict belongs to this exact generation. A different one must start at the gate again.
+        if let Some(read) = self.pass_reads.native_file(path.0):
+            _ = read.check_native_stamp(path, observed.stamp)?
+            self.remember_file(path.0, read.entry)
+            return Ok(None)
         # 1. A proved observation of this generation answers without its bytes.
         if path.0 in self.files and self.files[path.0].stamp == observed.stamp:
             if not positioned or self.files[path.0].code != "":
@@ -649,13 +697,14 @@ pub model Ledger:
         mut code = ""
         if path.0 in self.files and self.files[path.0].digest == content:
             code = self.files[path.0].code
-        if code == "" and (positioned or (stamp == "" and path.0.endswith(".incn"))):
+        incan_source = is_incan_source_name(path.0)
+        if code == "" and (positioned or (stamp == "" and incan_source)):
             code = positioned_digest(raw, content)
         entry = FileEntry(stamp=stamp, digest=content, code=code)
         mut pending: Option[Rc[bytes]] = None
         if code == "" and not self.raw_only:
             pending = Some(Rc.new(raw))
-        elif self.retain_reads and path.0.endswith(".incn"):
+        elif self.retain_reads and incan_source:
             self.reads[path.0] = ReachRead(metadata=metadata, digest=entry.digest, proved=stamp != "", content=Rc.new(raw))
         self.pass_reads.remember_file(path.0, PassFile(stamp=observed.stamp, entry=entry, pending_source=pending))
         self.hashed += 1
@@ -745,14 +794,16 @@ pub model Ledger:
         """
         Take the rows of the saved document; any malformed row refuses the whole document.
 
-        1. The document is a ledger of this version, for the files this ledger keeps.
+        1. The document is a ledger of this version, for the files this ledger keeps or its previous Incan subset.
         2. Each file row and each directory row is read in full.
         """
-        # 1. Only a ledger of this version, for the same kind of files, can vouch for the files it names.
+        # 1. A single-suffix Incan ledger can still vouch for file digests, but its directory membership is incomplete.
         encoded = read_bytes(self.location)?
         envelope = read_page_envelope(encoded)?
         fields = decode_graph_row(encoded[envelope.start:envelope.end], OBSERVATION_LEDGER, ledger_description(), 3)?
-        if text(fields[LEDGER_EXTENSION_FIELD].value)? != self.extension:
+        previous_extension = text(fields[LEDGER_EXTENSION_FIELD].value)?
+        refresh_membership = previous_extension == ".incn" and self.extension == INCAN_SOURCE_MEMBERSHIP
+        if previous_extension != self.extension and not refresh_membership:
             return Err("observation ledger selects a different source extension")
         # Stage both inventories before replacing any part of the old state.
         mut directories: Dict[str, DirectoryEntry] = {}
@@ -784,7 +835,10 @@ pub model Ledger:
                 digest=read_digest(parts[FILE_DIGEST_PART], false)?,
                 code=read_digest(parts[FILE_CODE_PART], true)?,
             )
-        self.directories = directories
+        if refresh_membership:
+            self.directories = {}
+        else:
+            self.directories = directories
         self.files = files
         return Ok(None)
 
@@ -860,10 +914,21 @@ pub def skipped_directory(name: str) -> bool:
     return name.startswith(".") or name == "target" or name == "node_modules"
 
 
+# Distinguish the two-suffix membership from old ledgers that retained just ".incn".
+pub const INCAN_SOURCE_MEMBERSHIP: str = "incan-source"
+
+
+pub def matches_source_membership(name: str, selection: str) -> bool:
+    """Match the Incan source family or an exact suffix requested by another inventory."""
+    if selection == INCAN_SOURCE_MEMBERSHIP:
+        return is_incan_source_name(name)
+    return name.endswith(selection)
+
+
 pub def children(directory: Path, extension: str, include_nested: bool = false) -> Result[Children, str]:
     """
-    List a directory once: the files whose names end with `extension` (every file when it is empty) and the
-    subdirectories worth entering (see `entered`). Membership capture may ask for candidate directory names so it can
+    List a directory once for the selected source membership and the subdirectories worth entering (see `entered`).
+    Membership capture may ask for candidate directory names so it can
     check for a nested project at the child even when its parent's name listing is unchanged.
     """
     mut files: list[str] = []
@@ -882,7 +947,7 @@ pub def children(directory: Path, extension: str, include_nested: bool = false) 
                     directories.append(name)
             continue
         checked += 1
-        if child.is_file() and name.endswith(extension):
+        if child.is_file() and matches_source_membership(name, extension):
             files.append(name)
     return Ok(Children(files=sorted(files), directories=sorted(directories), checked=checked))
 
@@ -930,7 +995,7 @@ pub def file_digest(path: Path) -> Result[str, str]:
     return Ok(hash_file_bytes(path, content))
 
 
-def hash_file_bytes(path: Path, content: Borrowed[bytes]) -> str:
+pub def hash_file_bytes(path: Path, content: Borrowed[bytes]) -> str:
     """Hash bytes already read and attribute the hash to their file."""
     clock = begin()
     result = hexlify(sha256.digest(content))
@@ -1142,7 +1207,7 @@ pub def settled_since(newest: int, settle: int) -> bool:
         Err(_) => return false
 
 
-pub def load_ledger(location: Path, extension: str = ".incn", raw_only: bool = false) -> Ledger:
+pub def load_ledger(location: Path, extension: str = INCAN_SOURCE_MEMBERSHIP, raw_only: bool = false) -> Ledger:
     """Open saved observations, or start empty. A raw-only pass releases payload bytes as soon as it hashes them."""
     empty = Ledger(location=location, extension=extension, raw_only=raw_only)
     if not location.is_file():

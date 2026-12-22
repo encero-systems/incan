@@ -3,31 +3,54 @@
 from rust::std::fs import remove_dir_all
 from store_selection_records import read_binding
 from std.fs import Path
-from bakery_records import Fact, UnitVariant, claim_file, decode_unit_variants, record_key, staging_root, store_failure
+from bakery_records import (
+    Fact, UnitVariant, claim_file, decode_unit_variants, layout_claim, layout_directory, name_key, record_key,
+    staging_root, store_failure,
+)
+from bakery_link_inputs import LinkInputs, collect_link_inputs
 from bakery_selection_roots import (
     missing_project_views, native_selection_roots, retire_missing_projects, stale_standalone_selectors,
 )
 from bakery_views import layout_identity
+from compiler_evaluation_history import settle_evaluation_history
 from editor_view_owners import retire_unowned_editors
-from files import make_directory, read
+from engine_proof_lifetime import settle_legacy_proofs
+from files import make_directory
 from graph_bindings import retire_graph_bindings, write_graph_bindings
+from native_source_admissions import retire_unreached_admissions
 from observation import trace
 from sealed_set import payload_record_prefixes, payload_references as sealed_payload_references
-from pub::incan_platform.error_text import io_result
-from pub::incan_platform.store import PublicationOrder, Snapshot, SnapshotAdmission, begin, delete, get, keys
-from pub::incan_platform.store.collection import StoredPayload, inspect_payloads
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store import (
+    Lookup, PublicationOrder, Snapshot, SnapshotAdmission, Transaction, begin, delete, get, keys_with_prefix,
+    owned, read_frame, stage_delete,
+)
+from pub::incan_platform.store.collection import (
+    PayloadMarking, PayloadWitnesses, Reclaimed, StoredPayload, collect_selected_records, inspect_payloads,
+    payload_frame,
+)
+from pub::incan_platform.store.compaction import compact_bounded
+from pub::incan_platform.store.index import IndexCursor
+from pub::incan_platform.store.pending import stage_remove_binding
+from pub::incan_platform.store.segment_reads import begin_segment_reads, end_segment_reads
 from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import StoreError, failure, index_failure
-from store_path_conversion import snapshot, store_path
+from pub::incan_platform.store.work_budget import COLLECTION_WORK_BYTES
+from pub::incan_platform.store.registrations import RegistrationSlot
+from store_path_conversion import claim as claim_key, snapshot, store_path
 from storage_admission import Collectable, read_reservations, release, tree_bytes
 from bakery_registration import (
-    canonical_digest, registration_lock, registered, registered_lines,
+    canonical_digest, registration_index, registration_lock,
 )
+from unit_registration import registered_kind
 pub from bakery_registration import lease_unit, register_root, leased_units
 
 
 pub model Collected:
-    """Unit, root and staging counts, plus obsolete layout files and their logical bytes removed."""
+    """
+    Unit, root and staging counts, obsolete layout files and their logical bytes removed, the test slots a newer library
+    replaced, the retained segments' bytes and live bytes before any compaction, and the link inputs collected.
+    """
 
     pub kept: int
     pub removed: int
@@ -38,15 +61,24 @@ pub model Collected:
     pub bytes_reclaimed: int = 0
     pub payloads_removed: int = 0
     pub payload_bytes_reclaimed: int = 0
+    pub tests_superseded: int = 0
+    pub segment_bytes: int = 0
+    pub live_segment_bytes: int = 0
+    pub compacted_frames: int = 0
+    pub compacted_segments: int = 0
+    pub compacted_segment_bytes: int = 0
+    pub link_inputs: LinkInputs = LinkInputs()
 
 
 pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Result[Collected, str]:
     """
     Reclaim unreachable immutable storage and abandoned unit staging without invalidating readers or producers.
 
-    1. Trace live registrations, leases, installed libraries and saved selections, then expire unreachable units.
-    2. Retire editor views whose owners ended, then reclaim storage without a current record or live lease.
-    3. Clear abandoned staging, and count the unit records that remain.
+    1. Trace live registrations, leases, installed libraries and saved selections, then expire unreachable units and
+       the link inputs no retained unit reads.
+    2. Retire editor views whose owners ended, then reclaim storage without a current record or live lease. When the
+       dead frames in retained segments reach half their live frames, rewrite the live frames and collect again.
+    3. Clear abandoned staging and report the count retained by expiry.
 
     Current views and live snapshots retain their unit and sealed-set payloads. Preparation descriptors protect
     unpublished content. Unit staging is removed only under its free claim. Nothing expires by age: `keep_days`
@@ -66,38 +98,129 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
         references=Some((key, value) => payload_references(key, value)),
     )
     collected = collect_selected_records(store_path(store), marking).map_err(store_failure)?
-    # 3. Staging is cleared only under its producer's free claim.
-    current = snapshot(store).map_err(store_failure)?
-    kept = len([key for key in keys(current).map_err(store_failure)? if key.startswith("incan.bakery.unit\t")])
-    staging_cleared, staging_bytes = collect_staging(store)?
-    return Ok(
-        Collected(
-            kept=kept,
-            removed=expired.records,
-            roots_dropped=expired.roots,
-            staging_cleared=staging_cleared,
-            staging_bytes=staging_bytes,
-            layouts_removed=collected.files - collected.payloads,
-            bytes_reclaimed=collected.bytes,
-            payloads_removed=collected.payloads,
-            payload_bytes_reclaimed=collected.payload_bytes,
-        ),
+    mut result = Collected(
+        kept=expired.kept,
+        removed=expired.records,
+        roots_dropped=expired.roots,
+        staging_cleared=0,
+        layouts_removed=collected.files - collected.payloads,
+        bytes_reclaimed=collected.bytes,
+        payloads_removed=collected.payloads,
+        payload_bytes_reclaimed=collected.payload_bytes,
+        tests_superseded=expired.tests_superseded,
+        segment_bytes=collected.segment_bytes,
+        live_segment_bytes=collected.live_segment_bytes,
+        link_inputs=expired.link_inputs,
     )
+    compact_dead_frames(store, collected, result)?
+    # 3. Staging is cleared only under its producer's free claim.
+    staging_cleared, staging_bytes = collect_staging(store)?
+    result.staging_cleared = staging_cleared
+    result.staging_bytes = staging_bytes
+    return Ok(result)
+
+
+def compact_dead_frames(store: Path, collected: Borrowed[Reclaimed], mut result: Collected) -> Result[None, str]:
+    """
+    Rewrite the live frames once the dead frames in retained segments reach half the live ones, then remove the
+    replaced segments and index packs. Compaction writes at most two bytes per byte it reclaims, and the dead bytes stay
+    under a third of the segments. Payloads were swept already, so the second collection marks layouts alone.
+    """
+    dead = collected.segment_bytes - collected.live_segment_bytes
+    if dead <= 0 or 2 * dead < collected.live_segment_bytes:
+        return Ok(None)
+    rewritten = compact_bounded(store_path(store), COLLECTION_WORK_BYTES).map_err(store_failure)?
+    again = collect_selected_records(store_path(store), PayloadMarking()).map_err(store_failure)?
+    trace(f"bakery {store.0}: compacted {rewritten.frames} frames into {rewritten.segments} segments")
+    result.compacted_frames = rewritten.frames
+    result.compacted_segments = rewritten.segments
+    result.compacted_segment_bytes = again.segment_bytes
+    result.layouts_removed += again.files
+    result.bytes_reclaimed += again.bytes
+    return Ok(None)
 
 
 pub model Expired:
-    """What one expiry removed: unit records, and the projects whose orphaned registrations retired."""
+    """The units retained and removed by expiry, and the projects whose orphaned registrations retired."""
 
+    pub kept: int = 0
     pub records: int = 0
     pub roots: int = 0
+    pub tests_superseded: int = 0
+    pub link_inputs: LinkInputs = LinkInputs()
 
 
 model Registrations:
-    """Live project roots, running programs' leases, and the paths of orphaned project registrations."""
+    """
+    Live project roots, running programs' leases, the paths of orphaned project registrations, and each project's
+    library results and test slots. A test slot is live only while its project's library has not replaced it.
+    """
 
     live: list[str]
     orphaned: list[Path]
     leased: list[str]
+    projects: list[ProjectSlots] = []
+    # When each registered unit was last a request's result.
+    uses: dict[str, int] = {}
+    orphaned_slots: list[RegistrationSlot] = []
+
+
+model LibraryReaders:
+    """The library units of each name, and the units that directly reach each unit, for every project to ask."""
+
+    generations: dict[str, list[str]] = {}
+    readers: dict[str, list[str]] = {}
+
+    @staticmethod
+    def read(facts: Borrowed[dict[str, list[Fact]]], reaches: Borrowed[dict[str, list[str]]]) -> LibraryReaders:
+        """Reverse the units' own dependency lists in one pass over the inventory."""
+        mut found = LibraryReaders()
+        for identity in reaches.keys():
+            found.readers[identity] = []
+        for identity in reaches.keys():
+            for dependency in reaches[identity]:
+                if dependency in found.readers:
+                    found.readers[dependency].append(identity)
+            for name in set([fact.name for fact in facts[identity] if fact.kind == "library"]):
+                if name not in found.generations:
+                    found.generations[name] = []
+                found.generations[name].append(identity)
+        return found
+
+    def reaching_replaced(self, names: Borrowed[set[str]], current: Borrowed[set[str]]) -> dict[str, bool]:
+        """The units whose closure holds a library unit of one of these names that is not among the current ones."""
+        mut replaced: list[str] = []
+        for name in names:
+            replaced.extend([identity for identity in self.generations.get(name, []) if identity not in current])
+        return reached_from(replaced, self.readers)
+
+
+model ProjectSlots:
+    """The units one project's library slots name, and the units each of its test slots names."""
+
+    libraries: list[str] = []
+    tests: list[list[str]] = []
+
+    def current_tests(
+        self, facts: Borrowed[dict[str, list[Fact]]], units: Borrowed[LibraryReaders], mut roots: list[str],
+    ) -> int:
+        """
+        Root the test slots whose closure reaches no library generation the project's library slots replaced: a
+        library unit of the same name as one they name, that they do not name. Count the slots left out.
+        """
+        mut names: set[str] = set()
+        for identity in self.libraries:
+            if identity in facts:
+                for fact in facts[identity]:
+                    names.add(fact.name)
+        outdated = units.reaching_replaced(names, set(self.libraries))
+        mut superseded = 0
+        for slot in self.tests:
+            if len([identity for identity in slot if identity in outdated]) > 0:
+                superseded += 1
+            else:
+                roots.extend(slot)
+        return superseded
 
 
 def expire_unregistered(store: Path, installed: list[Path]) -> Result[tuple[Expired, PayloadWitnesses], str]:
@@ -109,34 +232,95 @@ def expire_unregistered(store: Path, installed: list[Path]) -> Result[tuple[Expi
     current = order.home().map_err(store_failure)?
     units = unit_inventory(current, true)?
     facts = units.facts
-    expired = expiring(store, current, facts, registrations, installed)?
+    expired, superseded = expiring(store, current, facts, registrations, installed, publishing=true)?
     retire_graph_bindings(store, facts, expired)?
     live = set([identity for identity in facts.keys() if identity not in expired])
-    stale = stale_standalone_selectors(current, live, expired)?
+    stale = stale_standalone_selectors(current, live, expired, registrations.uses)?
     remove_expired_records(order, current, expired, stale)?
-    for project in registrations.orphaned:
-        remove_dir_all(project.0).map_err((error) => str(error))?
+    remove_expired_layouts(store, facts, expired)?
+    # Link inputs leave while the lock keeps new producers out.
+    producing = running_producer(store, facts, registrations.leased)?
+    link_inputs = collect_link_inputs(store, facts, expired, producing)?
+    mut index = registration_index(store)?
+    if len(registrations.orphaned_slots) > 0:
+        store_result(index.remove_slots(registrations.orphaned_slots))?
+    store_result(index.collect())?
     # Older stores logged superseded identities. Collection now derives eligibility from reachability.
     log = store.joinpath("roots").joinpath("superseded")
     if log.is_file():
         log.unlink().map_err((error) => f"cannot {error.message()}")?
-    return Ok(Expired(records=len(expired), roots=len(registrations.orphaned)))
+    counts = Expired(
+        kept=len(facts) - len(expired), records=len(expired), roots=len(registrations.orphaned),
+        tests_superseded=superseded, link_inputs=link_inputs,
+    )
+    return Ok((counts, units.ownership))
+
+
+def running_producer(store: Path, facts: Borrowed[dict[str, list[Fact]]], leased: list[str]) -> Result[str, str]:
+    """
+    A producer still publishing: one leasing a unit that is not yet a record, or one holding its staging claim. Its
+    link may have written inputs no record names yet.
+    """
+    for identity in leased:
+        if identity not in facts:
+            return Ok(f"a producer is publishing {identity}")
+    for entry in staging_owners(store)?:
+        if claim_is_held(Path(entry.claim))?:
+            return Ok(f"a producer is staging {entry.path.name()}")
+    return Ok("")
+
+def remove_expired_layouts(
+    store: Path, facts: Borrowed[dict[str, list[Fact]]], expired: Borrowed[dict[str, bool]],
+) -> Result[None, str]:
+    """
+    Remove the filename bindings of each expired library, with the authored archive published beside them. Their
+    payloads leave in the same collection, so no binding could still be read.
+    """
+    canonical = store.resolve().map_err((error) => f"cannot {error.message()}")?
+    for identity in expired.keys():
+        for fact in facts[identity]:
+            layout = layout_identity(fact, false)?
+            if layout_directory(canonical, layout).is_dir():
+                remove_layout(canonical, layout)?
+    return Ok(None)
+
+
+def remove_layout(store: Path, layout: str) -> Result[None, str]:
+    """Remove one library layout under its claim, so a binder still completing it finishes first."""
+    held = claim_key(store, record_key(layout_claim(layout))).map_err(store_failure)?
+    directory = layout_directory(store, layout)
+    remove_dir_all(directory.0).map_err((error) => f"cannot remove {directory.0}: {error}")?
+    return Ok(None)
+
 
 def remove_expired_records(
     mut order: PublicationOrder, current: Snapshot, expired: dict[str, bool], stale: list[str],
 ) -> Result[None, str]:
-    """Tombstone records and their name bindings in the publication that selected the expiry candidates."""
-    if len(expired) == 0 and len(stale) == 0:
+    """
+    Tombstone records and their name bindings, the native source admissions no project selection reaches, and the
+    compiler evaluation history no view needs any more, in the publication that selected the expiry candidates.
+    """
+    mut transaction = begin(current)
+    settle_legacy_proofs(current, transaction)?
+    histories = settle_evaluation_history(current, transaction)?
+    admissions = retire_unreached_admissions(current)?
+    if (
+        len(expired) == 0 and len(stale) == 0 and len(transaction.writes) == 0 and admissions is None
+        and len(histories) == 0
+    ):
         order.release()
         return Ok(None)
-    mut transaction = begin(current)
     for key in stale:
         stage_remove_binding(transaction, key).map_err(store_failure)?
     for identity in expired.keys():
         transaction = delete(transaction, record_key(identity))
     if len(expired) > 0:
         remove_expired_names(current, transaction, expired)?
-    published = order.commit([transaction]).map_err(store_failure)?
+    mut transactions = [transaction]
+    transactions.extend(histories)
+    if let Some(retiring) = admissions:
+        transactions.append(retiring)
+    published = order.commit(transactions).map_err(store_failure)?
     if let Some(notice) = published.maintenance_notice():
         trace(notice)
     return Ok(None)
@@ -146,9 +330,7 @@ def remove_expired_names(
     current: Snapshot, mut transaction: Transaction, expired: Borrowed[dict[str, bool]],
 ) -> Result[None, str]:
     """Remove only aliases whose selected units are disappearing in this collection."""
-    for key in keys(current).map_err(store_failure)?:
-        if not key.startswith("incan.bakery.name\t"):
-            continue
+    for key in keys_with_prefix(current, name_key("")).map_err(store_failure)?:
         if let Some(value) = get(current, key).map_err(store_failure)?:
             # A damaged name binding cannot authorize expiry of any unit.
             if let Ok(identity) = read_binding(key, value):
@@ -163,10 +345,10 @@ def installed_units(store: Path, installed: list[Path], facts: dict[str, list[Fa
     the checkout a relink built them from is gone.
     """
     libraries = store.joinpath("libraries").0
-    mut layouts: list[str] = []
+    mut layouts: set[str] = set()
     for library in installed:
         if library.parent().parent().0 == libraries:
-            layouts.append(library.parent().name())
+            layouts.add(library.parent().name())
     if len(layouts) == 0:
         return Ok([])
     mut units: list[str] = []
@@ -180,19 +362,27 @@ def installed_units(store: Path, installed: list[Path], facts: dict[str, list[Fa
 
 def expiring(
     store: Path, current: Snapshot, facts: dict[str, list[Fact]], registrations: Registrations, installed: list[Path],
-    excluded_views: set[str] = set(),
-) -> Result[dict[str, bool], str]:
-    """Compute one transitive live closure, including any unit its producer still claims."""
+    excluded_views: set[str] = set(), publishing: bool = false,
+) -> Result[tuple[dict[str, bool], int], str]:
+    """
+    Compute one transitive live closure, including any unit its producer still claims, and count the test slots
+    whose project's library replaced the generation they reach. Collection does so while `publishing`.
+    """
     reaches = {identity: fact_reaches(facts[identity]) for identity in facts.keys()}
     mut roots = registrations.live + registrations.leased
+    mut superseded = 0
+    if len(registrations.projects) > 0:
+        units = LibraryReaders.read(facts, reaches)
+        for project in registrations.projects:
+            superseded += project.current_tests(facts, units, roots)
     roots.extend(installed_units(store, installed, facts)?)
-    roots.extend(native_selection_roots(current, excluded_views)?)
+    roots.extend(native_selection_roots(current, excluded_views, publishing)?)
     registered = set(roots)
     for identity in reaches.keys():
         if identity not in registered and claim_is_held(claim_file(store, identity))?:
             roots.append(identity)
     live = reached_from(roots, reaches)
-    return Ok({identity: true for identity in reaches.keys() if identity not in live})
+    return Ok(({identity: true for identity in reaches.keys() if identity not in live}, superseded))
 
 def claim_is_held(path: Path) -> Result[bool, str]:
     """Observe an existing claim without creating a lock entry in a read-only preview."""
@@ -228,7 +418,7 @@ pub def collection_preview(store: Path, installed: list[Path] = []) -> Result[Co
     current = snapshot(store).map_err(store_failure)?
     missing = missing_project_views(current)?
     excluded = set([view for view in missing.keys()])
-    expired = expiring(store, current, snapshot_facts(current)?, registrations, installed, excluded)?
+    expired, _ = expiring(store, current, snapshot_facts(current)?, registrations, installed, excluded)?
     # 2. A payload remains if any current record, live old snapshot or active preparation owns its digest.
     payloads = inspect_payloads(
         store_path(store),
@@ -263,31 +453,47 @@ pub def collection_preview(store: Path, installed: list[Path] = []) -> Result[Co
 
 def read_registrations(store: Path, reap: bool = true) -> Result[Registrations, str]:
     """
-    Each project's registrations under `roots/`, split by whether the project's directory still exists, and the units
-    running programs lease.
+    Current typed project slots split by whether their owner exists, plus running programs' unit leases.
     """
-    roots = store.joinpath("roots")
-    mut registrations = Registrations(
-        live=[],
-        orphaned=[],
-        leased=leased_units(store, reap)?,
-    )
-    if not roots.is_dir():
-        return Ok(registrations)
-    for project in roots.iterdir().map_err((error) => f"cannot {error.message()}")?:
-        if not project.is_dir():
+    if not reap:
+        guard = registration_lock(store)?
+        return read_registration_rows(store, reap)
+    return read_registration_rows(store, reap)
+
+
+def read_registration_rows(store: Path, reap: bool) -> Result[Registrations, str]:
+    """Read the typed slot inventory while the caller owns registration ordering."""
+    mut registrations = Registrations(live=[], orphaned=[], leased=leased_units(store, reap)?)
+    mut slots: dict[str, ProjectSlots] = {}
+    mut exists: dict[str, bool] = {}
+    index = registration_index(store)?
+    for slot in store_result(index.slots())?:
+        # A slot imported without an owner names no project that could prove it live; its project adopts it at its
+        # next registration, and collection retires it otherwise.
+        if slot.legacy:
+            registrations.orphaned_slots.append(slot)
             continue
-        # `project` names the project's directory; every other file is one of its registrations.
-        owner = project.joinpath("project")
-        mut orphaned = false
-        if owner.is_file():
-            orphaned = not io_result(Path(read(owner)?).try_exists())?
-        if orphaned:
-            registrations.orphaned.append(project)
+        if slot.project not in exists:
+            exists[slot.project] = io_result(Path(slot.project).try_exists())?
+            if not exists[slot.project]:
+                registrations.orphaned.append(Path(slot.project))
+        if not exists[slot.project]:
+            registrations.orphaned_slots.append(slot)
             continue
-        for marker in project.iterdir().map_err((error) => f"cannot {error.message()}")?:
-            if registration_marker(marker):
-                registrations.live.extend(registered(marker)?)
+        if not slot.published:
+            continue
+        for identity in slot.identities:
+            registrations.uses[identity] = max([registrations.uses.get(identity, 0), slot.used])
+        mut project = slots.get(slot.project, ProjectSlots())
+        kind = registered_kind(slot.label)
+        if kind == "test":
+            project.tests.append(slot.identities)
+        else:
+            if kind == "library":
+                project.libraries.extend(slot.identities)
+            registrations.live.extend(slot.identities)
+        slots[slot.project] = project
+    registrations.projects = [project for project in slots.values() if len(project.tests) > 0]
     return Ok(registrations)
 
 
@@ -301,38 +507,23 @@ pub model ProjectRoots:
 
 pub def project_roots(store: Path) -> Result[list[ProjectRoots], str]:
     """
-    Every project's registrations under `roots/`, read without changing them; see `register_root`. A project whose
-    `project` file is missing is named by its registration directory and, as for collection, is never orphaned.
+    Every current project slot from the typed registration authority, importing old homes once on first open.
     """
-    roots = store.joinpath("roots")
-    mut projects: list[ProjectRoots] = []
-    if not roots.is_dir():
-        return Ok(projects)
-    for directory in roots.iterdir().map_err((error) => f"cannot {error.message()}")?:
-        owner = directory.joinpath("project")
-        if not directory.is_dir():
+    guard = registration_lock(store)?
+    index = registration_index(store)?
+    mut projects: dict[str, dict[str, list[str]]] = {}
+    for slot in store_result(index.slots())?:
+        if not slot.published:
             continue
-        mut project = directory.0.clone()
-        mut orphaned = false
-        if owner.is_file():
-            project = read(owner)?
-            orphaned = not io_result(Path(project).try_exists())?
-        mut registrations: dict[str, list[str]] = {}
-        for marker in directory.iterdir().map_err((error) => f"cannot {error.message()}")?:
-            if not registration_marker(marker):
-                continue
-            lines = registered_lines(marker)?
-            if len(lines) > 0:
-                registrations[lines[0]] = registered(marker)?
-        if len(registrations) > 0:
-            projects.append(ProjectRoots(project=project, orphaned=orphaned, registrations=registrations))
-    return Ok(projects)
-
-
-def registration_marker(path: Path) -> bool:
-    """Distinguish a published registration from the owner file and unpublished staging."""
-    name = path.name()
-    return name != "project" and not name.startswith(".") and not name.endswith(".tmp")
+        mut registrations = projects.get(slot.project, {})
+        registrations[slot.label] = slot.identities
+        projects[slot.project] = registrations
+    mut roots: list[ProjectRoots] = []
+    for project in sorted([owner for owner in projects.keys()]):
+        roots.append(ProjectRoots(
+            project=project, orphaned=not io_result(Path(project).try_exists())?, registrations=projects[project],
+        ))
+    return Ok(roots)
 
 
 pub def unit_facts(store: Path) -> Result[dict[str, list[Fact]], str]:
@@ -341,17 +532,41 @@ pub def unit_facts(store: Path) -> Result[dict[str, list[Fact]], str]:
 
 
 def snapshot_facts(current: Snapshot) -> Result[dict[str, list[Fact]], str]:
-    """Decode unit and installed-library reachability from the same manifest as the selectors."""
-    mut facts: dict[str, list[Fact]] = {}
-    for key in keys(current).map_err(store_failure)?:
-        if not key.startswith("incan.bakery.unit\t"):
-            continue
-        match get(current, key).map_err(store_failure)?:
-            None => pass
-            Some(value) =>
-                alternatives = checked_variants(key, value).map_err(store_failure)?
-                facts[alternatives[0].fact.identity] = [variant.fact for variant in alternatives]
-    return Ok(facts)
+    """Read the selected facts without retaining a collection inventory."""
+    return Ok(unit_inventory(current, false)?.facts)
+
+
+model UnitInventory:
+    """Unit facts used for root traversal and the checked payload ownership the collector can reuse."""
+
+    facts: dict[str, list[Fact]] = {}
+    ownership: PayloadWitnesses = PayloadWitnesses()
+
+
+def unit_inventory(current: Snapshot, retain_payloads: bool) -> Result[UnitInventory, str]:
+    """Share one admitted segment backing across unit decodes for this home snapshot."""
+    begin_segment_reads()
+    result = read_units(current, retain_payloads)
+    end_segment_reads()
+    return result
+
+
+def read_units(current: Snapshot, retain_payloads: bool) -> Result[UnitInventory, str]:
+    """Select a unit's extent and authenticate its facts and ownership in one frame read."""
+    mut units = UnitInventory()
+    mut cursor = IndexCursor.open(current.root, current.index, record_key(""))
+    while let Some(entry) = cursor.next().map_err(index_failure).map_err(store_failure)?:
+        if let Some(location) = entry.location:
+            if location.tombstone:
+                continue
+            if let Lookup.Found(value) = read_frame(current.root, entry.key, location).map_err(store_failure)?:
+                variants = checked_variants(entry.key, owned(value)).map_err(store_failure)?
+                if retain_payloads:
+                    units.ownership.remember(payload_frame(entry.key, location), unit_payloads(variants)).map_err(
+                        store_failure,
+                    )?
+                units.facts[variants[0].fact.identity] = [variant.fact for variant in variants]
+    return Ok(units)
 
 
 pub def fact_reaches(facts: list[Fact]) -> list[str]:

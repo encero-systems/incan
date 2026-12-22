@@ -91,6 +91,7 @@ pub def rust_library_producer_key(
         policy == RustLibrarySymbols.Content,
         source_root,
         state,
+        request.source_pass,
     )?
     if policy != RustLibrarySymbols.Seed and key.digest != "":
         identity = policy.value()

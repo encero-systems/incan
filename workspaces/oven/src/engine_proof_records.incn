@@ -5,7 +5,6 @@ from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description
 from pub::internal_models.graph_crumb_fields import decode_graph_row, items, number, text, tuple_items
-from files import json_text
 
 pub const PROOF: bytes = b"engprf\x00"
 # Where each field of a decoded proof row sits: Crumb orders a record's fields by identity.
@@ -61,16 +60,16 @@ pub model ProofEvidence:
     pub demands: list[JsonValue] = []
 
 
-pub def report_json(encoded: bytes, run: str) -> Result[str, str]:
-    """Render the public report of an unpaged proof record, whose reads and demands travel inline."""
+pub def unpaged_report(encoded: bytes, run: str) -> Result[Dict[str, JsonValue], str]:
+    """Build the public report model of an unpaged proof, whose reads and demands travel inline."""
     mut evidence = ProofEvidence()
     return render_report(encoded, run, evidence)
 
 
 pub def render_report(
     encoded: bytes, run: str, mut evidence: ProofEvidence, lowering: Option[JsonValue] = None,
-) -> Result[str, str]:
-    """Render the public report only after the expected schema and run are admitted."""
+) -> Result[Dict[str, JsonValue], str]:
+    """Build the report model only after the expected schema and run are admitted."""
     fields = decode_graph_row(encoded, PROOF, proof_description(), 6)?
     if text(fields[PROOF_RUN_FIELD].value)? != run:
         return Err("proof record names another run")
@@ -92,7 +91,7 @@ pub def render_report(
     document["graph_demands"] = JsonValue.array(evidence.demands)
     if let Some(work) = lowering:
         document["lowering_work"] = work
-    return json_text(JsonValue.object(document))
+    return Ok(document)
 
 
 pub def append_evidence(frames: Value, demands: Value, mut evidence: ProofEvidence) -> Result[None, str]:

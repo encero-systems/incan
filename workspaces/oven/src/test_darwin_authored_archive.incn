@@ -1,0 +1,84 @@
+"""Darwin authored archive layout and byte equivalence against the pinned writer."""
+
+from rust::ar_archive_writer @ "0.5.3" import (
+    ArchiveKind, DEFAULT_OBJECT_READER, NewArchiveMember, write_archive_to_stream,
+)
+from rust::std::fs import File
+from rust::std::string import String as RustString
+from rust::std::vec import Vec
+from std.fs import Path
+from std.io import BytesIO
+from std.primitives.views import MappedFile, MappedView
+from pub::incan_platform.error_text import io_result
+from darwin_authored_archive import DarwinArchive, index_width, open_darwin_output
+from std.tempfile import TemporaryDirectory
+
+
+pub def test_streamed_darwin_archive_matches_the_pinned_writer() -> Result[None, str]:
+    """Compare every byte, including duplicate member timestamps, UTF-8 extended names and member padding."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    root = scratch.path()
+    for symbols in [false, true]:
+        corpus = match symbols:
+            true => [symbol_object()?, b"second", b""]
+            false => [b"first", b"second", b""]
+        names = ["same.o", "same.o", "long-字-member-name.facts"]
+        before = root.joinpath(f"input-{symbols}.a")
+        pinned = root.joinpath(f"expected-{symbols}.a")
+        written = root.joinpath(f"output-{symbols}.a")
+        pinned_archive(before, names, [corpus[0], b"x", corpus[2]])?
+        pinned_archive(pinned, names, corpus)?
+        mut output = open_darwin_output(written)?
+        mut archive = DarwinArchive.open(complete(MappedFile.owned(io_result(before.read_bytes())?)?)?, output)?
+        for ordinal in range(len(archive.members)):
+            changed = complete(MappedFile.owned(corpus[ordinal])?)?
+            archive.write_member(ordinal, changed, output)?
+        archive.finish(output)?
+        expected = io_result(pinned.read_bytes())?
+        if symbols:
+            assert expected[80:84] == b"\x08\x00\x00\x00", "the reference must index the fixture's symbol"
+        assert io_result(written.read_bytes())? == expected
+    return Ok(None)
+
+
+pub def test_darwin_archive_width_uses_the_last_header_and_the_reserved_index() -> Result[None, str]:
+    """Cross the exact pinned width cutoff with computed positions and no large archive allocation."""
+    prefix = 128
+    cutoff = 4294967296
+    assert index_width(cutoff - prefix - 8, prefix) == 4
+    assert index_width(cutoff - prefix, prefix) == 8
+    return Ok(None)
+
+
+def pinned_archive(path: Path, names: list[str], contents: list[bytes]) -> Result[None, str]:
+    """Emit the reference archive using the existing crate and defaults used by authored publication."""
+    mut members = Vec.new()
+    for index, name in enumerate(names):
+        members.push(NewArchiveMember.new(contents[index], DEFAULT_OBJECT_READER, RustString.from(name)))
+    mut output = File.create(path.0).map_err((error) => str(error))?
+    return write_archive_to_stream(output, members.as_slice(), ArchiveKind.Darwin, false, None).map_err(
+        (error) => str(error),
+    )
+
+
+def complete(file: MappedFile) -> Result[MappedView, str]:
+    """Borrow the entire test fixture from its immutable backing."""
+    match file.view(0, file.len()):
+        Some(view) => return Ok(view)
+        None => return Err("cannot select archive fixture extent")
+
+
+def symbol_object() -> Result[bytes, str]:
+    """A 64-bit Mach-O object with one defined external absolute symbol named _visible."""
+    # Mach-O header: arm64 object, one 24-byte load command.
+    header = b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x01\x00\x00\x00"
+    commands = b"\x01\x00\x00\x00\x18\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    # LC_SYMTAB: one nlist_64 at 56, followed by its ten-byte string table at 72.
+    symtab = b"\x02\x00\x00\x00\x18\x00\x00\x00\x38\x00\x00\x00\x01\x00\x00\x00"
+    strings = b"\x48\x00\x00\x00\x0a\x00\x00\x00"
+    # n_strx=1, n_type=N_ABS|N_EXT, n_value=1.
+    symbol = b"\x01\x00\x00\x00\x03\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00"
+    data = BytesIO(b"")
+    for section in [header, commands, symtab, strings, symbol, b"\x00_visible\x00"]:
+        _ = io_result(data.write_bytes(section))?
+    return Ok(data.getvalue())

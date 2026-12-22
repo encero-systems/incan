@@ -36,7 +36,7 @@ from overlay_graph import GraphAsk, OVERLAY_GRAPH_SCHEMA, graph_hits, rust_defin
 from overlay_loaves import loaf_index
 from overlay_hover import overlay_hover
 from checked_metadata import caller_for_document, select_model
-from overlay_request import ModelAsk, OverlayRequest, parse_served
+from overlay_request import ModelAsk, OverlayDocuments, OverlayRequest, parse_document_changes, parse_served
 
 # The schema of the document an overlay request answers with.
 const OVERLAY_DIAGNOSTICS_SCHEMA: str = "incan.overlay-diagnostics/2"
@@ -47,6 +47,7 @@ const OVERLAY_LOAVES_SCHEMA: str = "incan.overlay-loaves/1"
 # The schema of the document a model command answers with.
 const OVERLAY_MODEL_SCHEMA: str = "incan.overlay-model/1"
 const OVERLAY_CALLER_SCHEMA: str = "incan.overlay-caller/1"
+const OVERLAY_DOCUMENTS_SCHEMA: str = "incan.overlay-documents/1"
 
 
 pub def execute_overlay(request: OverlayRequest) -> Result[str, str]:
@@ -55,7 +56,7 @@ pub def execute_overlay(request: OverlayRequest) -> Result[str, str]:
     mut channel = engine_channel(store)?
     mut mirror = OverlayMirror()
     mut owners = EditorViewOwners()
-    answer = answer_overlay(channel, store, request, mirror, owners)
+    answer = answer_overlay(channel, store, request, mirror, owners, OverlayDocuments())
     _ = channel.transport.close()
     return answer
 
@@ -64,12 +65,13 @@ pub def serve_overlays(profile: str) -> Result[i32, str]:
     """
     Answer overlay requests, one JSON line each on standard input, over one engine connection.
 
-    Each answer is one `incan.overlay-diagnostics/2` line. A request that fails is answered with its reason, and the
-    next request gets a new connection, because the old one may be what failed.
+    Document publications acknowledge the live generation. Queries use that generation until another publication.
+    A failed query returns its reason and replaces the engine channel while the served documents stay live.
     """
     store = bakery()?
     mut channel = engine_channel(store)?
     input = stdin()
+    mut documents = OverlayDocuments()
     mut mirror = OverlayMirror()
     mut owners = EditorViewOwners()
     while true:
@@ -83,21 +85,59 @@ pub def serve_overlays(profile: str) -> Result[i32, str]:
         line = str(incoming)
         if line.strip() == "":
             continue
-        mut answer = ""
-        match parse_served(line, profile):
-            Err(reason) => answer = failed_answer(-1, reason)?
-            Ok(request) =>
-                match answer_overlay(channel, store, request, mirror, owners):
-                    Ok(document) => answer = document
-                    Err(reason) =>
-                        _ = channel.transport.close()
-                        channel = engine_channel(store)?
-                        answer = failed_answer(request.version, reason)?
+        answer = served_line(line, profile, channel, store, mirror, owners, documents)?
         println(answer)
         match stdout().flush():
             Ok(_) => pass
             Err(error) => return Err(f"cannot flush an overlay answer: {error}")
     return Ok(0)
+
+
+def served_line(
+    line: str,
+    profile: str,
+    mut channel: Channel,
+    store: Path,
+    mut mirror: OverlayMirror,
+    mut owners: EditorViewOwners,
+    mut documents: OverlayDocuments,
+) -> Result[str, str]:
+    """Acknowledge changes before running requests that name their resulting generation."""
+    match parse_json(line):
+        Err(reason) => return failed_answer(-1, reason)
+        Ok(message) =>
+            if message.get("documents_base").is_some():
+                return publish_documents(message, documents)
+            match parse_served(message, profile):
+                Err(reason) => return failed_answer(-1, reason)
+                Ok(request) =>
+                    if let Some(generation) = request.documents_generation:
+                        if documents.generation != generation:
+                            return document_ack(documents.generation, true)
+                    match answer_overlay(channel, store, request, mirror, owners, documents):
+                        Ok(answer) => return Ok(answer)
+                        Err(reason) =>
+                            _ = channel.transport.close()
+                            channel = engine_channel(store)?
+                            return failed_answer(request.version, reason)
+
+
+def publish_documents(message: JsonValue, mut documents: OverlayDocuments) -> Result[str, str]:
+    """Negative acknowledgments leave the previous generation selected."""
+    match parse_document_changes(message):
+        Err(reason) => return failed_answer(-1, reason)
+        Ok(change) =>
+            accepted = documents.publish(change)
+            return document_ack(documents.generation, not accepted)
+
+
+def document_ack(generation: int, resync: bool) -> Result[str, str]:
+    """Tell the sender which generation is live and whether it must republish its complete set."""
+    return json_text(JsonValue.object({
+        "schema": JsonValue.string(OVERLAY_DOCUMENTS_SCHEMA),
+        "generation": JsonValue.int(generation),
+        "resync": JsonValue.bool(resync),
+    }))
 
 
 def answer_overlay(
@@ -106,6 +146,7 @@ def answer_overlay(
     request: OverlayRequest,
     mut mirror: OverlayMirror,
     mut owners: EditorViewOwners,
+    documents: Borrowed[OverlayDocuments],
 ) -> Result[str, str]:
     """
     Answer one overlay request: the diagnostics of its source with its buffer in place of the file, as an
@@ -128,8 +169,7 @@ def answer_overlay(
         }))
     # 1. The overlay has the program's logical names, so its unit key is the one a build of these bytes has.
     absolute = Path(request.source).absolute().map_err((error) => f"cannot {error.message()}")?
-    buffer = Path(request.buffer)
-    text = buffer.read_text("utf-8", "strict").map_err((error) => f"cannot {error.message()}")?
+    text = requested_text(request, documents)?
     entry = overlay_entry(absolute, Some(text))?
     bound = selected_home_view()?
     project = project_view_name(view_scope(bound)?, entry.0, request.profile, get_optional("OVEN_BODY_REFUSALS"))?
@@ -142,30 +182,7 @@ def answer_overlay(
     # A hover reads records and the buffer; it needs no mirror and no engine request.
     if request.hover_line > 0:
         return hover_answer(store, editor, program, entry, document, text, request)
-    # A diagnostic uses open sources in this program. A save builds against the other files on disk.
-    mut siblings: Dict[str, str] = {}
-    if not request.build:
-        prefix = program.0 + "/"
-        for path in request.open_buffers.keys():
-            if not path.startswith(prefix) or path == absolute.0:
-                continue
-            relative = path[len(prefix):]
-            mut editable = path.endswith(".incn")
-            for part in relative.split("/"):
-                if names_no_entry(part):
-                    return Err(f"an editor buffer needs a canonical source path: {path}")
-                if not mirrors_entry(part):
-                    editable = false
-            if not editable:
-                continue
-            # For a new document, the deepest existing ancestor fixes its physical position in the program.
-            mut ancestor = Path(path)
-            while not ancestor.exists() and not ancestor.is_symlink():
-                ancestor = ancestor.parent()
-            canonical = io_result(ancestor.resolve())?
-            if canonical.0 != ancestor.0:
-                return Err(f"an editor buffer needs a canonical source path: {path}")
-            siblings[relative] = request.open_buffers[path]
+    siblings = document_siblings(program, absolute, request, documents)?
     # The overlay root lies beside the store, not in it: capture never re-reads a file under the bakery.
     overlay = editor_directory(store).joinpath(layer_name(editor))
     _ = mirror_into(mirror, program, overlay, document, text, siblings)?
@@ -205,6 +222,52 @@ def answer_overlay(
     if request.report:
         fields["work"] = checked.work
     return json_text(JsonValue.object(fields))
+
+
+def requested_text(request: OverlayRequest, documents: Borrowed[OverlayDocuments]) -> Result[str, str]:
+    """Read a leased explicit buffer or borrow the named open document's exact text."""
+    if request.documents_generation.is_none():
+        return Path(request.buffer).read_text("utf-8", "strict").map_err((error) => f"cannot {error.message()}")
+    if request.source not in documents.sources:
+        return Err(f"the selected overlay generation has no open document at {request.source}")
+    return Ok(documents.sources[request.source])
+
+
+def document_siblings(
+    program: Path, absolute: Path, request: OverlayRequest, documents: Borrowed[OverlayDocuments],
+) -> Result[Dict[str, str], str]:
+    """Select only open authored sibling paths inside the requested program."""
+    mut siblings: Dict[str, str] = {}
+    if request.build or request.documents_generation.is_none():
+        return Ok(siblings)
+    prefix = program.0 + "/"
+    for path in documents.sources.keys():
+        if not path.startswith(prefix) or path == absolute.0:
+            continue
+        relative = path[len(prefix):]
+        if editable_sibling(path, relative)?:
+            siblings[relative] = documents.sources[path]
+    return Ok(siblings)
+
+
+def editable_sibling(path: str, relative: str) -> Result[bool, str]:
+    """Keep the original authored-path rules for documents from the connection's generation."""
+    mut editable = path.endswith(".incn")
+    for part in relative.split("/"):
+        if names_no_entry(part):
+            return Err(f"an editor buffer needs a canonical source path: {path}")
+        if not mirrors_entry(part):
+            editable = false
+    if not editable:
+        return Ok(false)
+    # For a new document, the deepest existing ancestor fixes its physical position in the program.
+    mut ancestor = Path(path)
+    while not ancestor.exists() and not ancestor.is_symlink():
+        ancestor = ancestor.parent()
+    canonical = io_result(ancestor.resolve())?
+    if canonical.0 != ancestor.0:
+        return Err(f"an editor buffer needs a canonical source path: {path}")
+    return Ok(true)
 
 
 def graph_answer(

@@ -5,8 +5,8 @@ pages of mostly-dead index packs are rewritten in bounded packs.
 
 from rust::std::mem import drop
 from rust::std::process import id
-from rust::std::rc import Rc
 from rust::std::sync import Arc
+from std.primitives.locking import LockGuard
 from loaf.store import (
     HOME_VIEW,
     Lookup,
@@ -40,15 +40,21 @@ from loaf.store.index import IndexCursor, Location, page_directory, page_file, p
 from loaf.store.payloads import lock_payload_registrations, payload_lease_directory
 from loaf.store.payload_groups import retain_payload_groups
 from loaf.store.repacking import Repacking
-from loaf.store.page_request import begin_page_request, end_page_request
+from loaf.store.collection_manifests import CollectionManifests
+from loaf.store.collection_names import CollectionNames
+from loaf.store.memory import root as memory_root
+from loaf.store.page_request import begin_bounded_page_request, end_page_request
 from loaf.store.path import StoreDirectory, StorePath as Path, directory_entry_bytes
 from loaf.store.reader_leases import ReaderStatus, lock_entry, probe_reader
 from loaf.store.releases import recover_releases
 from loaf.store.release_readers import exact_reader_path
 from loaf.store.relocated_frames import fragment_path, frame_key
 from loaf.store.retention_roots import RetainedRoot, selected_root
+from loaf.store.segment_data import DIRECTORY_ROW_BYTES
 from loaf.store.view_layers import layer_parent
-from loaf.store.work_budget import COLLECTION_WORK_BYTES, WorkBudget, inventory_bytes
+from loaf.store.work_budget import (
+    COLLECTION_WORK_BYTES, WorkBudget, inventory_bytes, page_backing_bytes, reserve_decode,
+)
 
 # Where each part sits in a lease token `GENERATION-MANIFEST-VIEW`, as `lease_token` names a live snapshot.
 const LEASE_GENERATION_PART: int = 0
@@ -66,6 +72,9 @@ pub model Reclaimed:
     pub revisions: list[ReclaimedRevision] = []
     pub holders: list[HistoryHolder] = []
     pub mark_peak_bytes: int = 0
+    # The retained segment files' bytes, and the bytes of the frames the marked indexes select in them.
+    pub segment_bytes: int = 0
+    pub live_segment_bytes: int = 0
 
 
 pub model StoredPayload:
@@ -102,18 +111,34 @@ pub model HistoryFootprint:
 pub def inspect_history(
     root: Path, name: str, default: HistoryPolicy, working_bytes: int = COLLECTION_WORK_BYTES,
 ) -> Result[tuple[HistorySelection, HistoryFootprint], StoreError]:
-    """Measure selected historical layouts and identify live leases on unavailable revisions."""
-    locks = root.joinpath("locks")
-    ensure_directory(locks)?
-    held = locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
+    """
+    Measure selected historical layouts and identify live leases on unavailable revisions.
+
+    Observation pauses publication and uses private mark scratch in the store's placement, removed before returning.
+    The placement must permit those transient writes.
+    """
+    writer = pause_publication(root)?
+    manifests = CollectionManifests.open(root)
+    begin_bounded_page_request(page_backing_bytes(working_bytes))
+    result = manifests.finish(inspect_history_scoped(root, name, default, working_bytes, manifests))
+    end_page_request()
+    return result
+
+
+def inspect_history_scoped(
+    root: Path, name: str, default: HistoryPolicy, working_bytes: int, manifests: CollectionManifests,
+) -> Result[tuple[HistorySelection, HistoryFootprint], StoreError]:
+    """Keep the observation's projection owner through every marked selection and release it at the boundary."""
     work = WorkBudget.open(working_bytes)?
+    work.reserve(page_backing_bytes(working_bytes), "index page backings")?
     reserve_current_manifest(root, work)?
     latest, history = settle_history(snapshot(root, name)?, default)?
-    mut current_roots = Marked(work=work)
+    mut current_roots = Marked.open(work, manifests, "current")?
+    current_roots.leased.remember(latest)
     for view in latest.views.as_ref():
         selected = select_manifest_root(latest, view.view, view.root)
         mark_snapshot(current_roots, selected, PayloadMarking())?
-    mut historical = Marked(work=work)
+    mut historical = Marked.open(work, manifests, "historical")?
     mut readable = {history.current}
     for item in history.previous:
         readable.add(item.revision)
@@ -121,7 +146,7 @@ pub def inspect_history(
         mark_snapshot(historical, selected, PayloadMarking())?
         work.release(bytes)?
     mut holders: list[HistoryHolder] = []
-    mut readers = Marked(work=work)
+    mut readers = Marked.open(work, manifests, "readers")?
     for selected in live_snapshots(latest.root, readers)?:
         if selected.view == latest.view:
             revision = current_revision(selected)
@@ -131,8 +156,9 @@ pub def inspect_history(
                 mark_snapshot(historical, selected, PayloadMarking())?
     readers.leased.release(work)?
     mut bytes = 0
-    for name in historical.files:
-        if name not in current_roots.files:
+    mut files = historical.files.cursor()?
+    while let Some(name) = files.next()?:
+        if not current_roots.files.contains(name):
             path = latest.root.at(name)
             info = path.store_stat().map_err((error) => io_failure(path, error))?
             bytes += info.length
@@ -152,60 +178,28 @@ model Marked:
 
     work: WorkBudget
     roots: set[str] = set()
-    payload_frames: set[str] = set()
+    payload_frames: CollectionNames
     discovered_roots: set[str] = set()
-    files: set[str] = set()
-    pages: set[str] = set()
-    payloads: set[str] = set()
+    files: CollectionNames
+    pages: CollectionNames
+    payloads: CollectionNames
     logical: set[str] = set()
     holders: list[HistoryHolder] = []
-    leased: LeaseManifests = LeaseManifests()
+    leased: CollectionManifests
+    live_bytes: CollectionNames
 
-
-model LeaseManifest:
-    """One authenticated generation and the exact lease token for each of its roots."""
-
-    snapshot: Snapshot
-    roots: dict[str, int]
-
-
-class LeaseManifests:
-    """Own admitted lease inventories until the final registration scan and mark complete."""
-
-    entries: dict[str, Rc[LeaseManifest]] = {}
-    charge: int = 0
-
-    pub def select(
-        mut self, root: Path, generation: int, digest: str, token: str, work: WorkBudget,
-    ) -> Result[Option[Snapshot], StoreError]:
-        """Decode and index each leased manifest once, then look up its registered view."""
-        key = f"{generation}-{digest}"
-        if key not in self.entries:
-            manifest, bytes = read_marked_manifest(root, generation, digest, HOME_VIEW, work)?
-            entry_bytes = inventory_bytes(key)
-            work.reserve(entry_bytes, "leased manifest inventory")?
-            self.charge += bytes + entry_bytes
-            mut roots: dict[str, int] = {}
-            views = manifest.views.as_ref()
-            for position in range(len(views)):
-                name = lease_coordinates(generation, digest, views[position].view)
-                cost = inventory_bytes(name)
-                work.reserve(cost, "leased manifest view index")?
-                self.charge += cost
-                roots[name] = position
-            self.entries[key] = Rc.new(LeaseManifest(snapshot=manifest, roots=roots))
-        admitted = self.entries[key].as_ref()
-        if token not in admitted.roots:
-            return Ok(None)
-        entry = admitted.snapshot.views.as_ref()[admitted.roots[token]]
-        return Ok(Some(select_manifest_root(admitted.snapshot, entry.view, entry.root)))
-
-    pub def release(mut self, work: WorkBudget) -> Result[None, StoreError]:
-        """Discard the inventories and return their capacity before starting a new phase."""
-        self.entries = {}
-        work.release(self.charge)?
-        self.charge = 0
-        return Ok(None)
+    @staticmethod
+    pub def open(work: WorkBudget, manifests: CollectionManifests, scope: str) -> Result[Marked, StoreError]:
+        """Keep logical selections in the admitted metadata budget and physical inventories on private scratch."""
+        directory = manifests.namespace(scope)?
+        return Ok(Marked(
+            work=work, leased=manifests,
+            files=CollectionNames.open(directory.joinpath("files"), work),
+            pages=CollectionNames.open(directory.joinpath("pages"), work),
+            payloads=CollectionNames.open(directory.joinpath("payloads"), work),
+            payload_frames=CollectionNames.open(directory.joinpath("frames"), work),
+            live_bytes=CollectionNames.open(directory.joinpath("live-bytes"), work),
+        ))
 
 
 pub model PayloadMarking:
@@ -230,7 +224,11 @@ pub class PayloadWitnesses:
         for digest in digests:
             total += inventory_bytes(digest)
         if total > COLLECTION_WORK_BYTES - self.bytes:
-            return Err(failure(StoreFailure.Busy, frame, "payload witnesses exceed collection working allowance"))
+            return Err(failure(
+                StoreFailure.Resource, "collection payload witnesses",
+                f"checked ownership for {frame} exceeds the {COLLECTION_WORK_BYTES} byte allowance"
+                + "; retain the store and report this phase and its object to the maintainer",
+            ))
         self.bytes += total
         self.entries[frame] = Arc.new(digests)
         return Ok(None)
@@ -286,44 +284,71 @@ pub def collect_records(
 pub def collect_selected_records(
     root: Path, marking: PayloadMarking, working_bytes: int = COLLECTION_WORK_BYTES,
 ) -> Result[Reclaimed, StoreError]:
-    """Collect layouts and reclaim payloads using only the supplied owning prefixes and checked witnesses."""
+    """
+    Collect layouts and reclaim payloads using the supplied owning prefixes and checked witnesses.
+
+    Physical memberships and manifest projections use private scratch in the store's placement. Scratch is removed
+    on success and failure; the placement must permit those transient writes. Logical metadata and individual
+    decoders remain guarded by the supplied working allowance.
+    """
     work = WorkBudget.open(working_bytes)?
     work.reserve(marking.known.bytes, "checked payload ownership")?
-    begin_page_request()
-    collected = collect_scoped(root, marking, work)
+    work.reserve(page_backing_bytes(working_bytes), "index page backings")?
+    writer = pause_publication(root)?
+    manifests = CollectionManifests.open(root)
+    # One request shares each pack's admission across every page the collection marks, within the reserved bytes.
+    begin_bounded_page_request(page_backing_bytes(working_bytes))
+    result = manifests.finish(collect_scoped(root, marking, work, manifests))
     end_page_request()
-    return collected
+    return result
+
+
+def pause_publication(root: Path) -> Result[LockGuard, StoreError]:
+    """
+    Pause publication, and every other collection or inspection of this store, for one maintenance operation.
+
+    The caller holds the guard until its private scratch is removed: a concurrent collection removes all abandoned
+    publication staging under this lock, so cleanup outside it could fail an operation that succeeded.
+    """
+    locks = root.joinpath("locks")
+    ensure_directory(locks)?
+    return locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))
 
 
 def collect_scoped(
-    root: Path, marking: PayloadMarking, work: WorkBudget,
+    root: Path, marking: PayloadMarking, work: WorkBudget, manifests: CollectionManifests,
 ) -> Result[Reclaimed, StoreError]:
     """Trace and sweep within one scope shared by all marking passes."""
-    # 1. Writers keep computing; canonical publication waits for this explicit maintenance operation.
-    ensure_directory(root.joinpath("locks"))?
-    writer = root.joinpath("locks/publication").store_lock_exclusive().map_err((error) => io_failure(root, error))?
+    # 1. Writers keep computing; canonical publication waits until the caller ends this maintenance operation.
     reserve_current_manifest(root, work)?
-    initial = snapshot(root)?
+    mut initial = snapshot(root)?
     recover_releases(initial)?
     abandoned = publication_staging(root)
     if abandoned.is_dir():
         abandoned.store_remove_tree().map_err((error) => io_failure(abandoned, error))?
     mut latest = settle_all(initial)?
+    # The collector owns publication; its starting descriptor must not pin an obsolete layout after a rewrite.
+    initial.pin = None
     compacted = compacted_packs(root, latest, work.remaining())?
     if compacted.generation != latest.generation:
         # The replaced generation stays live only for the readers that still hold it, not for this collector.
         latest.pin = None
         latest = compacted
-    mut marked = Marked(work=work)
+    mut marked = Marked.open(work, manifests, "collection")?
+    marked.leased.remember(latest)
     for entry in latest.views.as_ref():
         selected = select_manifest_root(latest, entry.view, entry.root)
         mark_snapshot(marked, selected, marking)?
     mut retained = RetainedGenerations.open(root, latest.histories.as_ref())?
     while let Some(group) = retained.next()?:
-        manifest, bytes = read_marked_manifest(root, group.generation, group.digest, HOME_VIEW, work)?
         for name in group.views:
-            mark_snapshot(marked, admitted_view(manifest, name)?, marking)?
-        work.release(bytes)?
+            token = lease_coordinates(group.generation, group.digest, name)
+            selected, bytes = marked.leased.read(root, group.generation, group.digest, token, work)?
+            if let Some(selected) = selected:
+                mark_snapshot(marked, selected, marking)?
+            else:
+                return Err(failure(StoreFailure.Integrity, token, "retained history names no view in its manifest"))
+            work.release(bytes)?
     # 2. New pins can register during traversal; readers themselves never take publication's lock.
     for _attempt in range(8):
         pending = collect_handshake(root, latest, marked)?
@@ -407,7 +432,9 @@ def collect_handshake(root: Path, latest: Snapshot, mut marked: Marked) -> Resul
 
 pub def registered_readers(root: Path) -> Result[list[Snapshot], StoreError]:
     """Inventory earlier reader leases while the managed-layout migration holds the lifecycle gate."""
-    return live_snapshots(root, Marked(work=WorkBudget.open(COLLECTION_WORK_BYTES)?))
+    manifests = CollectionManifests.for_inventory(root)
+    mut marked = Marked.open(WorkBudget.open(COLLECTION_WORK_BYTES)?, manifests, "inventory")?
+    return manifests.finish(live_snapshots(root, marked))
 
 
 def live_snapshots(root: Path, mut marked: Marked, retire_ended: bool = false) -> Result[list[Snapshot], StoreError]:
@@ -484,7 +511,7 @@ def scan_leases(
                     None =>
                         # An empty view has no pages or frames to protect.
                         retain_name(marked.work, marked.roots, token)?
-                        retain_name(marked.work, marked.files, manifest_path(root, generation, digest).value)?
+                        marked.files.add(manifest_path(root, generation, digest).value)?
     return Ok(live)
 
 
@@ -533,18 +560,33 @@ def mark_snapshot(
     marking: Borrowed[PayloadMarking],
 ) -> Result[None, StoreError]:
     """Trace local and retained roots iteratively within the shared mark allowance."""
-    mut roots = [MarkSelection(view=view)]
+    mut roots = [MarkSelection(view=Some(view))]
     while len(roots) > 0:
         selected = roots.pop()
-        mark_selection(marked, selected.view, marking, roots)?
         marked.work.release(selected.bytes)?
+        if let Some(target) = selected.target:
+            if target.token in marked.roots:
+                continue
+            admitted, bytes = marked.leased.read(
+                view.root, target.generation, target.digest, target.token, marked.work,
+            )?
+            if let Some(admitted) = admitted:
+                mark_selection(marked, admitted, marking, roots)?
+            else:
+                return Err(failure(
+                    StoreFailure.Integrity, target.token, "retaining edge names no view in its manifest",
+                ))
+            marked.work.release(bytes)?
+        elif let Some(admitted) = selected.view:
+            mark_selection(marked, admitted, marking, roots)?
     return Ok(None)
 
 
 model MarkSelection:
     """One selected root and the working reservation held until its pages are marked."""
 
-    view: Snapshot
+    view: Option[Snapshot] = None
+    target: Option[RetainedRoot] = None
     bytes: int = 0
 
 
@@ -556,15 +598,19 @@ def mark_selection(
     if token in marked.roots:
         return Ok(None)
     retain_name(marked.work, marked.roots, token)?
-    retain_name(marked.work, marked.files, manifest_path(view.root, view.generation, view.digest).value)?
+    marked.files.add(manifest_path(view.root, view.generation, view.digest).value)?
     if view.view in view.histories.as_ref():
         retain_name(marked.work, marked.logical, f"{view.view}\t{current_revision(view)}")?
     parent = layer_parent(view)
     if parent != "":
-        base = admit_manifest(view.root, view.generation, view.digest, parent, Some(view))?
-        bytes = inventory_bytes(parent)
-        marked.work.reserve(bytes, "inherited view mark")?
-        roots.append(MarkSelection(view=base, bytes=bytes))
+        for entry in view.views.as_ref():
+            if entry.view == parent:
+                target = RetainedRoot(
+                    generation=view.generation, digest=view.digest,
+                    token=lease_coordinates(view.generation, view.digest, parent),
+                )
+                queue_root(marked, target, roots)?
+                break
     if let Some(history) = view.histories.as_ref().get(view.view):
         if history.index_root != "":
             mark_index_pages(marked, view, history.index_root, PayloadMarking(), roots)?
@@ -580,16 +626,17 @@ def mark_index_pages(
     while len(pending) > 0:
         name = pending.pop()
         marked.work.release(inventory_bytes(name))?
-        if name == "" or name in marked.pages:
+        if name == "":
+            continue
+        if not marked.pages.insert(name)?:
             continue
         scratch = page_working_bytes(view.root, name).map_err(index_failure)?
         marked.work.reserve(scratch, "collection mark page")?
         page = read_transient_page(view.root, name).map_err(index_failure)?
-        retain_name(marked.work, marked.pages, name)?
-        retain_name(marked.work, marked.files, page_file(view.root, name).map_err(index_failure)?.value)?
+        marked.files.add(page_file(view.root, name).map_err(index_failure)?.value)?
         for entry in page.entries:
             if page.level > 0:
-                if entry.child not in marked.pages:
+                if not marked.pages.contains(entry.child):
                     push_page(marked.work, pending, entry.child)?
             else:
                 match entry.location:
@@ -599,29 +646,37 @@ def mark_index_pages(
                             mark_payloads(marked, view, entry.key, location, marking)?
                         if view.root.managed_layouts and not location.tombstone:
                             if let Some(target) = selected_root(entry.key)?:
-                                if target.token not in marked.roots and target.token not in marked.discovered_roots:
-                                    retain_name(marked.work, marked.discovered_roots, target.token)?
-                                    roots.append(read_retained_root(view.root, target, marked.work)?)
+                                queue_root(marked, target, roots)?
                         original = view.root.joinpath(f"segments/{location.segment}.seg")
                         if view.root.managed_layouts and not location.is_shared():
                             independent = fragment_path(view.root, frame_key(location))
                             if independent.is_file():
-                                retain_name(marked.work, marked.files, independent.value)?
+                                marked.files.add(independent.value)?
                                 if not original.is_file():
                                     continue
-                        retain_name(marked.work, marked.files, original.value)?
+                        marked.files.add(original.value)?
+                        count_live(marked, location)?
         marked.work.release(scratch)?
     return Ok(None)
 
 
-def read_retained_root(root: Path, target: RetainedRoot, work: WorkBudget) -> Result[MarkSelection, StoreError]:
-    """Authenticate the selected manifest and reuse its inventory when finding the scoped root."""
-    manifest, bytes = read_marked_manifest(root, target.generation, target.digest, HOME_VIEW, work)?
-    for view in manifest.views.as_ref():
-        if lease_coordinates(target.generation, target.digest, view.view) == target.token:
-            selected = select_manifest_root(manifest, view.view, view.root)
-            return Ok(MarkSelection(view=selected, bytes=bytes))
-    return Err(failure(StoreFailure.Integrity, target.token, "retaining edge names no view in its manifest"))
+def count_live(mut marked: Marked, location: Location) -> Result[None, StoreError]:
+    """
+    Add a selected frame and its directory row to its segment's live bytes. A frame two marked pages select counts
+    twice, which only overstates what is live.
+    """
+    return marked.live_bytes.increment(location.segment, location.length + DIRECTORY_ROW_BYTES)
+
+
+def queue_root(mut marked: Marked, target: RetainedRoot, mut roots: list[MarkSelection]) -> Result[None, StoreError]:
+    """Keep only exact coordinates on the frontier; no manifest is opened while its discovering page is live."""
+    if target.token in marked.roots or target.token in marked.discovered_roots:
+        return Ok(None)
+    retain_name(marked.work, marked.discovered_roots, target.token)?
+    charge = inventory_bytes(target.token)
+    marked.work.reserve(charge, "collection retained-root frontier")?
+    roots.append(MarkSelection(target=Some(target), bytes=charge))
+    return Ok(None)
 
 
 def push_page(work: WorkBudget, mut pending: list[str], reference: str) -> Result[None, StoreError]:
@@ -653,9 +708,9 @@ def mark_payloads(
 ) -> Result[None, StoreError]:
     """Use one ownership projection per immutable frame across current and retained selections."""
     identity = payload_frame(key, location)
-    if identity in marked.payload_frames:
+    if marked.payload_frames.contains(identity):
         return Ok(None)
-    retain_name(marked.work, marked.payload_frames, identity)?
+    marked.payload_frames.add(identity)?
     if location.tombstone:
         _ = read_frame(view.root, key, location)?
         return Ok(None)
@@ -675,17 +730,8 @@ def mark_digests(mut marked: Marked, key: str, digests: Borrowed[list[str]]) -> 
     for digest in digests:
         if len(digest) != 64:
             return Err(failure(StoreFailure.Integrity, key, "malformed payload reference"))
-        retain_name(marked.work, marked.payloads, digest)?
+        marked.payloads.add(digest)?
     return Ok(None)
-
-
-def reserve_decode(work: WorkBudget, length: int, object: str) -> Result[int, StoreError]:
-    """Reserve the selected bytes and bounded scratch for their owning metadata decoder."""
-    if length > (work.remaining() - 512) // 32:
-        return Err(failure(StoreFailure.Busy, object, "collection mark decode exceeds working allowance"))
-    bytes = 512 + length * 32
-    work.reserve(bytes, object)?
-    return Ok(bytes)
 
 
 class CollectionDirectory:
@@ -755,7 +801,9 @@ def sweep_layouts(root: Path, marked: Marked, managed: bool) -> Result[Reclaimed
             continue
         mut paths = CollectionDirectory.open(directory, marked.work)?
         while let Some(path) = paths.next()?:
-            if path.value in marked.files:
+            if marked.files.contains(path.value):
+                if name == "segments":
+                    retained_segment(result, marked, path)?
                 continue
             mut suffix = ".seg"
             if name == "indexes":
@@ -778,6 +826,18 @@ def sweep_layouts(root: Path, marked: Marked, managed: bool) -> Result[Reclaimed
         sync_directory(directory)?
     result.revisions = [removed[key] for key in sorted([key for key in removed.keys()])]
     return Ok(result)
+
+
+def retained_segment(mut result: Reclaimed, marked: Borrowed[Marked], path: Path) -> Result[None, StoreError]:
+    """Count a retained segment's bytes and the live bytes marking found in it, never more than the file holds."""
+    size = path.store_stat().map_err((error) => io_failure(path, error))?.store_size().map_err(
+        (error) => io_failure(path, error),
+    )?
+    name = path.name()
+    live = marked.live_bytes.value(name[:len(name) - len(".seg")])?
+    result.segment_bytes += size
+    result.live_segment_bytes += min([live, size])
+    return Ok(None)
 
 
 def describe_removed_manifest(
@@ -821,15 +881,35 @@ pub def inspect_payloads(
 
     The caller identifies the record families that own payloads, supplies their codec, and names home records that
     collection would expire. Publication stays paused during observation. Collection rechecks the kernel's leases
-    and preparation locks before unlinking.
+    and preparation locks before unlinking. Observation uses private projection and mark scratch, removed before
+    returning; the placement must permit those transient writes.
     """
-    work = WorkBudget.open(working_bytes)?
     if not root.joinpath("CURRENT").exists():
-        return physical_payloads(root, {}, work)
-    writer = root.joinpath("locks/publication").store_lock_exclusive().map_err((error) => io_failure(root, error))?
+        # No record names a payload yet, and a first publication need not wait on this observation.
+        work = WorkBudget.open(working_bytes)?
+        held = CollectionNames.open(memory_root().joinpath("preparation"), work)
+        return physical_payloads(root, {}, held, work)
+    writer = pause_publication(root)?
+    manifests = CollectionManifests.open(root)
+    begin_bounded_page_request(page_backing_bytes(working_bytes))
+    result = manifests.finish(inspect_payloads_scoped(
+        root, prefixes, expiring_home_keys, references, working_bytes, manifests,
+    ))
+    end_page_request()
+    return result
+
+
+def inspect_payloads_scoped(
+    root: Path, prefixes: list[str], expiring_home_keys: set[str],
+    references: Callable[(str, bytes) -> Result[list[str], StoreError]],
+    working_bytes: int, manifests: CollectionManifests,
+) -> Result[list[StoredPayload], StoreError]:
+    """Release all private projections when observation ends, including a failed decoder or physical scan."""
+    work = WorkBudget.open(working_bytes)?
+    work.reserve(page_backing_bytes(working_bytes), "index page backings")?
     reserve_current_manifest(root, work)?
     latest = snapshot(root)?
-    mut seen = Marked(work=work)
+    mut seen = Marked.open(work, manifests, "inspection")?
     mut retained: dict[str, str] = {}
     for entry in latest.views.as_ref():
         selected = select_manifest_root(latest, entry.view, entry.root)
@@ -848,7 +928,7 @@ pub def inspect_payloads(
         read_payload_references(retained, selected, prefixes, expiring_home_keys, references, true, work)?
         read_historical_parent(retained, selected, prefixes, expiring_home_keys, references, work)?
     seen.leased.release(work)?
-    return physical_payloads(root, retained, work)
+    return physical_payloads(root, retained, seen.payloads, work)
 
 
 def read_historical_parent(
@@ -901,15 +981,18 @@ def read_payload_references(
     return Ok(None)
 
 
-def physical_payloads(root: Path, retained: dict[str, str], work: WorkBudget) -> Result[list[StoredPayload], StoreError]:
-    """Measure files in the same canonical payload namespace the sweep visits."""
+def physical_payloads(
+    root: Path, retained: dict[str, str], held: CollectionNames, work: WorkBudget,
+) -> Result[list[StoredPayload], StoreError]:
+    """Measure files in the same canonical payload namespace the sweep visits, holding what the sweep would hold."""
+    preparation_groups(root, held, work)?
     mut result: list[StoredPayload] = []
     mut files = PayloadDirectory.open(root, work)?
     while let Some(file) = files.next()?:
         mut reference = ""
         if not file.temporary:
             reference = retained.get(file.digest, "")
-        if reference == "" and preparation_held(root, file.path, file.digest)?:
+        if reference == "" and (held.contains(file.digest) or preparation_held(root, file.path, file.digest)?):
             reference = f"preparation {file.digest}"
         match payload_size(file.path):
             Ok(size) =>
@@ -922,6 +1005,15 @@ def physical_payloads(root: Path, retained: dict[str, str], work: WorkBudget) ->
                 if not file.temporary or file.path.exists():
                     return Err(error)
     return Ok(result)
+
+
+def preparation_groups(root: Path, held: CollectionNames, work: WorkBudget) -> Result[None, StoreError]:
+    """Mark the members of every live payload group under the registration gate, retiring nothing."""
+    directory = payload_lease_directory(root)
+    if not directory.is_dir():
+        return Ok(None)
+    gate = lock_payload_registrations(directory)?
+    return retain_payload_groups(directory, held, work, retire=false)
 
 
 def preparation_held(root: Path, path: Path, digest: str) -> Result[bool, StoreError]:
@@ -958,20 +1050,30 @@ class PayloadDirectory:
     pub def next(mut self) -> Result[Option[PayloadPlacement], StoreError]:
         """Yield the next recognized committed file or interrupted preparation."""
         loop:
-            if let Some(files) = self.files.as_mut():
-                while let Some(path) = files.next()?:
-                    if not path.is_symlink() and path.is_file():
-                        if let Some(file) = payload_placement(path, self.prefix):
-                            return Ok(Some(file))
-            self.files = None
-            if let Some(prefixes) = self.prefixes.as_mut():
-                while let Some(prefix) = prefixes.next()?:
-                    if prefix.is_dir() and not prefix.is_symlink():
-                        self.prefix = prefix.name()
-                        self.files = Some(CollectionDirectory.open(prefix, self.work)?)
-                        break
-            if self.files is None:
+            if let Some(file) = self.next_in_prefix()?:
+                return Ok(Some(file))
+            if self.next_prefix()? is None:
                 return Ok(None)
+
+    pub def next_prefix(mut self) -> Result[Option[Path], StoreError]:
+        """Move to the next prefix directory, ending the current one's file stream."""
+        self.files = None
+        if let Some(prefixes) = self.prefixes.as_mut():
+            while let Some(prefix) = prefixes.next()?:
+                if prefix.is_dir() and not prefix.is_symlink():
+                    self.prefix = prefix.name()
+                    self.files = Some(CollectionDirectory.open(prefix, self.work)?)
+                    return Ok(Some(prefix))
+        return Ok(None)
+
+    pub def next_in_prefix(mut self) -> Result[Option[PayloadPlacement], StoreError]:
+        """Yield the current prefix's next recognized file, or nothing once that prefix is exhausted."""
+        if let Some(files) = self.files.as_mut():
+            while let Some(path) = files.next()?:
+                if not path.is_symlink() and path.is_file():
+                    if let Some(file) = payload_placement(path, self.prefix):
+                        return Ok(Some(file))
+        return Ok(None)
 
 
 def payload_placement(path: Path, prefix: str) -> Option[PayloadPlacement]:
@@ -989,25 +1091,33 @@ def payload_placement(path: Path, prefix: str) -> Option[PayloadPlacement]:
     return Some(PayloadPlacement(path=path, digest=digest, temporary=temporary))
 
 
-def sweep_payloads(root: Path, mut marked: set[str], work: WorkBudget) -> Result[Reclaimed, StoreError]:
-    """Mark live groups once and sweep while the gate excludes new enrollment; producer leases are never waited on."""
+def sweep_payloads(root: Path, marked: CollectionNames, work: WorkBudget) -> Result[Reclaimed, StoreError]:
+    """
+    Sweep one payload prefix at a time under the registration gate; producer leases are never waited on.
+
+    Each hold first marks the groups enrolled since the previous hold, so a batch that adopts an existing payload
+    keeps it, while preparation waits for one prefix's unlinks at most, never for the walk or a directory sync.
+    """
     mut result = Reclaimed()
-    mut touched: set[str] = set()
     directory = payload_lease_directory(root)
     ensure_directory(directory)?
-    gate = lock_payload_registrations(directory)?
-    retain_payload_groups(directory, marked, work)?
     mut files = PayloadDirectory.open(root, work)?
-    while let Some(file) = files.next()?:
-        if not file.temporary and file.digest in marked:
-            continue
-        if let Some(size) = reclaim_payload(directory, file)?:
-            result.files += 1
-            result.bytes += size
-            retain_name(work, touched, file.path.parent().value)?
+    while let Some(prefix) = files.next_prefix()?:
+        mut touched = false
+        gate = lock_payload_registrations(directory)?
+        retain_payload_groups(directory, marked, work)?
+        while let Some(file) = files.next_in_prefix()?:
+            if not file.temporary and marked.contains(file.digest):
+                continue
+            if let Some(size) = reclaim_payload(directory, file)?:
+                result.files += 1
+                result.bytes += size
+                touched = true
+        drop(gate)
+        if touched:
+            sync_directory(prefix)?
+    gate = lock_payload_registrations(directory)?
     retire_payload_registrations(directory, work)?
-    for prefix in touched:
-        sync_directory(root.at(prefix))?
     return Ok(result)
 
 

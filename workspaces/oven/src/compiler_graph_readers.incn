@@ -13,6 +13,8 @@ pub const KEY_ORIGIN_FIELD: int = 2
 pub const KEY_IDENTITY_FIELD: int = 3
 pub const KEY_FACET_FIELD: int = 4
 pub const KEY_CONTEXT_FIELD: int = 5
+# Reverse entries are listed under the slot of the record each one reads.
+pub const REVERSE_EDGE: str = "incan.engine.edge-in/3"
 
 
 pub model EditCutoff:
@@ -140,8 +142,7 @@ model ReaderRanges:
 def read_incoming_range(selected: Snapshot, slot: str) -> Result[Dict[str, list[IncomingEdge]], str]:
     """Read one reverse range, grouping its authenticated readers by exact target context."""
     mut edges: Dict[str, list[IncomingEdge]] = {}
-    prefix = "incan.engine.edge-in/3\t" + slot + "\t"
-    for indexed in store_result(keys_with_prefix(selected, prefix))?:
+    for indexed in store_result(keys_with_prefix(selected, reverse_prefix(slot)))?:
         note_graph_demand("reverse-edge", selected, indexed)
         edge = read_incoming(required_value(selected, indexed)?, slot)?
         if edge.context not in edges:
@@ -192,6 +193,16 @@ pub def record_slot(key: str) -> Result[str, str]:
     return Ok("\t".join(fields[:5]))
 
 
+pub def slot_index_key(profile: str, slot: str) -> str:
+    """Where one profile's output index names the current record of `slot`."""
+    return "incan.engine.output/2\t" + profile + "\t" + slot
+
+
+pub def reverse_prefix(slot: str) -> str:
+    """The range of reverse entries that read a record of `slot`, in any of its contexts."""
+    return REVERSE_EDGE + "\t" + slot + "\t"
+
+
 pub def decode_record_key(encoded: str) -> Result[RecordKey, str]:
     """Decode the canonical six-field record key retained verbatim as the output index's value."""
     fields = encoded.split("\t")
@@ -209,14 +220,14 @@ pub def decode_record_key(encoded: str) -> Result[RecordKey, str]:
     )
 
 
-def current_reader(selected: Snapshot, profile: str, reader: str) -> Result[Option[str], str]:
+pub def current_reader(selected: Snapshot, profile: str, reader: str) -> Result[Option[str], str]:
     """
     The record an incoming entry's reader names now. The entry names the reading slot, and the output index names the
     slot's current record; an entry an earlier Oven wrote names the reading record itself.
     """
     if len(reader.split("\t")) == 6:
         return Ok(Some(reader))
-    indexed = "incan.engine.output/2\t" + profile + "\t" + reader
+    indexed = slot_index_key(profile, reader)
     note_graph_demand("output-slot", selected, indexed)
     match store_result(get(selected, indexed))?:
         Some(output) =>

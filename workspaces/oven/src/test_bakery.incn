@@ -12,7 +12,9 @@ from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
 from std.fs.locking import FileLock
+from std.testing import feature, skipif
 from bakery import (
+    bind_library_fact,
     claim,
     fact_file,
     find,
@@ -43,10 +45,15 @@ from bakery_registration import Registration
 from bakery_selection_roots import missing_project_views
 from engine_capture import BuildEpoch, CapturedInput, InputRole, InputSelection
 from engine_epoch_records import encode_epoch, encode_head
-from engine_program_records import NativeUnit, SELECTION_KEY, STANDALONE_PROGRAM_PREFIX, encode_selection, program_key
+from engine_program_records import (
+    NativeUnit, SELECTION_KEY, STANDALONE_CACHE_LIMIT, STANDALONE_PROGRAM_PREFIX, encode_selection, program_key,
+)
+from engine_programs import index_program, prepare_selection
 from pub::incan_platform.process_lease import ProcessLease
-from pub::incan_platform.store import Snapshot, begin, commit, delete, fork, get, keys, put, segments
-from store_path_conversion import payload_path, put_payload, readmit_payload, snapshot
+from pub::incan_platform.store import (
+    Snapshot, SnapshotAdmission, begin, commit, delete, fork, get, keys, keys_with_prefix, put, segments,
+)
+from store_path_conversion import payload_path, put_payload, readmit_payload, snapshot, store_path
 from graph_bindings import BOUND, graph_directory
 from graph_store import ROWS_ENTRY
 from files import json_text, make_directory, read, read_bytes, write as write_file
@@ -279,6 +286,7 @@ pub def test_a_payload_an_earlier_process_verified_is_not_hashed_again() -> Resu
     return Ok(None)
 
 
+@skipif(feature("running-as-root"), "root can write through the stored payload's read-only mode")
 pub def test_a_killed_baker_leaves_no_claim_and_a_damaged_unit_is_baked_again() -> Result[None, str]:
     """
     A dead baker releases its claim; damage is reported until explicit recomputation or verified re-admission.
@@ -555,7 +563,7 @@ pub def test_superseded_and_orphaned_registrations_expire() -> Result[None, str]
             assert root.registrations["program\tapp"] == [recent]
             assert root.registrations["program\tapp\tdifferent-variant"] == [shared]
     # Keep the selection while its project directory exists, even after its captured manifest disappears.
-    removed.joinpath("loaf.toml").unlink().map_err((error) => error.message())?
+    io_result(removed.joinpath("loaf.toml").unlink())?
     assert removed_view not in missing_project_views(store_result(snapshot(store))?)?
     # Removing a project orphans its own registrations.
     remove_dir_all(removed.0).map_err((error) => str(error))?
@@ -563,6 +571,8 @@ pub def test_superseded_and_orphaned_registrations_expire() -> Result[None, str]
         Some(fact) => fact
         None => return Err("the linked unit was not baked")
     installed = [store.joinpath("libraries").joinpath(layout_identity(linked_fact, false)?).joinpath("payload")]
+    gone_layout = bind_library_fact(store, baked(store, gone)?)?
+    linked_layout = bind_library_fact(store, linked_fact)?
     preview = collection_preview(store, installed)?
     assert gone in preview.expiring and linked not in preview.expiring
     before = len(read_bytes(gone_payload)?)
@@ -583,6 +593,8 @@ pub def test_superseded_and_orphaned_registrations_expire() -> Result[None, str]
     assert store_result(get(home, STANDALONE_PROGRAM_PREFIX + "gone"))? is None
     assert not gone_payload.exists()
     assert not old_payload.exists(), "an expired record's payload was kept"
+    assert not gone_layout.exists(), "an expired library's filename bindings were kept"
+    assert linked_layout.joinpath("payload").is_file(), "an installed library lost its filename bindings"
     assert not named(lookup(store, "app-old")?) and not named(lookup(store, "tool")?), "an expired name was kept"
     assert found(find(store, recent)?) and named(lookup(store, "app")?), "the current result expired"
     assert found(find(store, shared)?), "a record the current result reaches through another record expired"
@@ -654,6 +666,37 @@ def retain_removed_selection(store: Path, project: Path, identity: str) -> Resul
     home = begin(store_result(snapshot(store))?)
     _ = store_result(commit(put(home, standalone, unit.encoded(standalone, entry_only=true)?)))?
     return Ok(view)
+
+
+pub def test_selections_publish_their_owner_and_standalone_indexes_stay_bounded() -> Result[None, str]:
+    """
+    A selection written with its project owner is retired once that directory is gone, though its view holds no capture
+    history. Writing a standalone index removes the indexes beyond the Bakery's bound in the same request.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    project = scratch.path().joinpath("owned")
+    make_directory(project)?
+    identity = digest_of("d4")
+    view = "project-" + digest_of("0e")
+    unit = NativeUnit(identity=identity, payload="", binary="")
+    mut admission = SnapshotAdmission.for_store(store_path(store))
+    selection = prepare_selection(admission, view, unit, f"program:{identity}:{view}", owner=project.0)?
+    match selection.transaction:
+        Some(transaction) => _ = store_result(commit(transaction))?
+        None => return Err("a new selection staged nothing")
+    assert view not in missing_project_views(store_result(snapshot(store))?)?, "a live owner's selection was retired"
+    remove_dir_all(project.0).map_err((error) => str(error))?
+    assert view in missing_project_views(store_result(snapshot(store))?)?, "the removed owner's selection was kept"
+    for position in range(STANDALONE_CACHE_LIMIT + 2):
+        key = STANDALONE_PROGRAM_PREFIX + digest_of(f"{position + 100}")
+        match index_program(store, Some(key), unit, None, false)?:
+            Some(transaction) => _ = store_result(commit(transaction))?
+            None => return Err("a standalone index staged nothing")
+    indexed = store_result(keys_with_prefix(store_result(snapshot(store))?, STANDALONE_PROGRAM_PREFIX))?
+    assert len(indexed) == STANDALONE_CACHE_LIMIT, f"{len(indexed)} standalone indexes remain"
+    assert STANDALONE_PROGRAM_PREFIX + digest_of(f"{STANDALONE_CACHE_LIMIT + 101}") in indexed
+    return Ok(None)
 
 
 pub def test_prefixed_unit_identities_register_and_expire() -> Result[None, str]:

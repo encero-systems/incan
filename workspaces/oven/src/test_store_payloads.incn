@@ -5,6 +5,7 @@ from rust::std::mem import drop
 from rust::std::os::unix::fs import PermissionsExt
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
+from std.testing import feature, skipif
 from bakery_roots import collect
 from home_paths import BakeryLocation
 from store_status import store_status
@@ -49,6 +50,7 @@ pub def test_collection_reports_and_reclaims_an_abandoned_relink_payload() -> Re
     return Ok(None)
 
 
+@skipif(feature("running-as-root"), "root can read the stored payload despite its mode")
 pub def test_an_unreadable_payload_is_an_io_failure_and_stays_in_place() -> Result[None, str]:
     """
     Storing the same content again and quarantining it both refuse a payload they cannot read with an I/O failure

@@ -183,6 +183,25 @@ pub def native_support_directory() -> Result[Path, str]:
     return Ok(support.joinpath("targets").joinpath(target))
 
 
+pub def located(directory: Path, path: str) -> str:
+    """
+    A manifest path as a usable one: relative to the toolchain `directory`, or as written when absolute.
+
+    A relative path is joined lexically with `.` and `..` collapsed, so one artifact named from different documents has
+    one spelling and equal artifacts compare equal.
+    """
+    if path.startswith("/"):
+        return path
+    mut parts = directory.0.split("/")
+    for part in path.split("/"):
+        if part == "..":
+            if len(parts) > 1:
+                parts = parts[:len(parts) - 1]
+        elif part != "." and part != "":
+            parts.append(part)
+    return "/".join(parts)
+
+
 pub def installed_native_state(producer: Path) -> Result[Path, str]:
     """The requesting home's validation state for one selected installed native producer directory."""
     name = hexlify(sha256.digest(producer.0.encode("utf-8")))

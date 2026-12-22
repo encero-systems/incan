@@ -33,6 +33,7 @@ from unit_reading import selected_rust_cache
 from unit_transport import read_unit_document
 from rust_build import selected_toolchain
 from view_lock import read_existing_view_lock
+from pub::incan_platform.error_text import io_result
 
 
 pub model RustAdmissions:
@@ -271,7 +272,7 @@ def admitted_record_set(unit: UnitDescription) -> Result[Option[str], str]:
     units = Path(unit.project_root).joinpath("target/incan/units")
     if not units.is_dir():
         return Ok(None)
-    for entry in sorted([file.0 for file in units.iterdir().map_err((error) => error.message())?]):
+    for entry in sorted([file.0 for file in io_result(units.iterdir())?]):
         if not (entry.endswith(".unit.crumb") or entry.endswith(".unit.json")):
             continue
         document = match read_unit_document(Path(entry)):

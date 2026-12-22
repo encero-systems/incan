@@ -123,5 +123,5 @@ def observed(
     directory = project.joinpath("target/incan/mixed").joinpath(selector_of(unit, selected)?)
     return library_key(
         project, directory, dependencies, arguments, environment, [],
-        toolchain, compiler, source_root=selected.source_root,
+        toolchain, compiler, source_root=selected.source_root, source_pass=unit.source_pass,
     )

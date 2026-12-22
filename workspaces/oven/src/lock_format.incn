@@ -5,6 +5,8 @@ from std.fs import Path
 from std.hash import sha256
 from std.toml import TomlValue, parse
 from files import read
+from jec import begin, record, text_size
+from pub::incan_platform.trace import Operation
 from interop_lock import LockInterop, LockInteropArtifact, interop_fact
 from loaf_identity import refuse_capitals
 from publication import publish
@@ -18,7 +20,7 @@ pub const LOCK_MODES: FrozenList[str] = ["lowest", "lowest-direct", "newest"]
 
 @derive(Clone, Eq)
 pub model LockToolchain:
-    """The installed language release and admitted compiler identity that selected toolchain-origin units."""
+    """The language release and compiler build selecting native producers or compiling a source-lock publication."""
 
     pub version: str
     pub identity: str = ""
@@ -114,7 +116,10 @@ pub def read_lock(path: Path) -> Result[OvenLock, str]:
 
 pub def read_lock_text(source: str, provenance: str) -> Result[OvenLock, str]:
     """Decode checked format-1 lock text carried by another integrity-checked artifact."""
-    document = parse(source).map_err((error) => f"{provenance}: {error.message()}")?
+    clock = begin()
+    parsed = parse(source)
+    record(Operation.ManifestParse, provenance, clock, text_size(source, clock))
+    document = parsed.map_err((error) => f"{provenance}: {error.message()}")?
     root = document.as_table().map_err((error) => f"{provenance}: {error.message()}")?
     require_keys(root, ["format", "mode", "graph", "toolchain", "loaf", "interop"], provenance, "lock")?
     format = required_int(root, "format", provenance)?

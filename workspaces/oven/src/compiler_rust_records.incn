@@ -2,6 +2,7 @@
 
 from rust::std::process import Command
 from rust::std::rc import Rc
+from rust::std::ops import Deref
 from rust::std::str import from_utf8
 from std.encoding.hex import hexlify
 from std.fs import Path
@@ -16,6 +17,7 @@ from callable_products import rust_record_context, select_graph_rust_facts
 from compiler_rust_witnesses import RustWitnessValues, read_rust_witnesses, rust_replay_demand
 from core_process import CompilerOutput, capture_compiler
 from toolchain import Toolchain
+from compiler_worker import TestWorker
 from files import json_text, parse_json, read, write
 from home_paths import bakery
 from macro_policy import MacroMode
@@ -106,13 +108,13 @@ pub def bind_program_rust_records(
 
 
 pub def bind_request_rust_records(
-    unit: UnitDescription, toolchain: Toolchain, produce: bool = true,
+    unit: UnitDescription, toolchain: Toolchain, produce: bool = true, test_worker: Option[Rc[TestWorker]] = None,
 ) -> Result[UnitDescription, str]:
     """Select Rust facts from the request's imports, including imports of installed native libraries."""
     if unit.graph_rust_cache != "" or unit.trust_stop != "" or not supports_rust_records(toolchain):
         return Ok(unit)
     if let Some(mixed) = unit.mixed_rust:
-        paths = rust_record_demand(unit, toolchain)?.unwrap_or([])
+        paths = rust_record_demand(unit, toolchain, test_worker)?.unwrap_or([])
         requested = [path for path in paths if path.split("::")[0] not in ["std", "core", "alloc", mixed.crate_name]]
         if len(requested) == 0:
             return Ok(unit)
@@ -132,15 +134,19 @@ pub def bind_request_rust_records(
                 return bind_program_rust_records(bakery()?, ready, toolchain, graph, produce=produce)
             # The checker reports the failed collection with its original diagnostics.
             return Ok(unit)
-    paths = match rust_record_demand(unit, toolchain)?:
+    paths = match rust_record_demand(unit, toolchain, test_worker)?:
         Some(collected) => collected
         None => return Ok(unit)
     requested = [path for path in paths if path.split("::")[0] not in ["std", "core", "alloc"]]
     if len(requested) == 0 and not unit.rust_public_records:
         return Ok(unit)
     mut ready = select_graph_rust_facts(unit, None)?
+    test_paths = match unit.kind == "test" and test_worker is not None:
+        true => Some(paths)
+        false => None
     if let Some(records) = prepare_rust_records(
         bakery()?, ready, toolchain, requested, import_roots(requested), exact=true, produce=produce,
+        test_paths=test_paths,
     )?:
         ready.graph_rust_cache = records.cache
     return Ok(ready)
@@ -154,7 +160,7 @@ def import_roots(paths: list[str]) -> list[str]:
 def prepare_rust_records(
     store: Path, unit: UnitDescription, toolchain: Toolchain, demand: list[str], imported: list[str],
     exact: bool = false, produce: bool = true,
-    previous: Option[Snapshot] = None, origin: str = "", own: str = "",
+    previous: Option[Snapshot] = None, origin: str = "", own: str = "", test_paths: Option[list[str]] = None,
 ) -> Result[Option[SelectedRustRecords], str]:
     """Select one bounded extraction by its native bindings and import surface. Editor requests read admitted sets."""
     if not supports_rust_records(toolchain) or (len(demand) == 0 and not unit.rust_public_records):
@@ -219,7 +225,9 @@ def prepare_rust_records(
     if transient:
         mark += "\t" + TRANSIENT_RECORDS
     selected = match produce:
-        true => Some(obtain_rust_records(store, identity, mark, unit, toolchain, native_options, options, own, macros, macro_inputs)?)
+        true => Some(obtain_rust_records(
+            store, identity, mark, unit, toolchain, native_options, options, own, macros, macro_inputs, test_paths,
+        )?)
         false => find(store, identity)?
     fact = match selected:
         Some(ready) => ready
@@ -263,12 +271,14 @@ def metadata_macro_inputs(project: Path) -> Result[list[str], str]:
 def obtain_rust_records(
     store: Path, identity: str, mark: str, unit: UnitDescription, toolchain: Toolchain,
     native_options: list[str], replay: list[str], own: str,
-    macros: Option[MacroArtifacts], macro_inputs: Option[list[str]],
+    macros: Option[MacroArtifacts], macro_inputs: Option[list[str]], test_paths: Option[list[str]],
 ) -> Result[Fact, str]:
     """Retain one cached extraction, or validate prior reads during the extraction that makes it."""
     registration = Registration.start(store, unit.project_root, mark)?
     held = claim(store, identity)?
-    fact = select_rust_extraction(store, identity, unit, toolchain, native_options, replay, own, macros, macro_inputs)?
+    fact = select_rust_extraction(
+        store, identity, unit, toolchain, native_options, replay, own, macros, macro_inputs, test_paths,
+    )?
     registration.commit([identity])?
     return Ok(fact)
 
@@ -276,7 +286,7 @@ def obtain_rust_records(
 def select_rust_extraction(
     store: Path, identity: str, unit: UnitDescription, toolchain: Toolchain,
     native_options: list[str], replay: list[str], own: str,
-    macros: Option[MacroArtifacts], macro_inputs: Option[list[str]],
+    macros: Option[MacroArtifacts], macro_inputs: Option[list[str]], test_paths: Option[list[str]],
 ) -> Result[Fact, str]:
     """Reuse the admitted native inputs or extract them while validating the request's prior reads."""
     if let Some(ready) = find(store, identity)?:
@@ -291,7 +301,9 @@ def select_rust_extraction(
     own_options = match own:
         "" => []
         native => ["--own-rust-facet", native]
-    return extract_records(store, identity, unit, toolchain, replay + own_options, native_options, macros, macro_inputs)
+    return extract_records(
+        store, identity, unit, toolchain, replay + own_options, native_options, macros, macro_inputs, test_paths,
+    )
 
 
 pub def bind_provider_rust_records(
@@ -316,17 +328,29 @@ pub def bind_provider_rust_records(
     return Ok(prepared)
 
 
-def rust_record_demand(unit: UnitDescription, toolchain: Toolchain) -> Result[Option[list[str]], str]:
+def rust_record_demand(
+    unit: UnitDescription, toolchain: Toolchain, test_worker: Option[Rc[TestWorker]] = None,
+) -> Result[Option[list[str]], str]:
     """Collect import paths, deferring source diagnostics to the checker or unchecked graph export."""
     held = io_result(TemporaryDirectory.try_new())?
     description = descriptor_path(held.path(), "demand", toolchain.typed_unit_descriptions())
     publish_unit_document(description, unit, toolchain.typed_unit_descriptions())?
+    if let Some(worker) = test_worker:
+        if let Some(response) = worker.deref().demand(toolchain, description)?:
+            if response.code != 0:
+                return Err(decoded(response.error))
+            return decode_rust_demand(response.output)
     mut command = Command.new(toolchain.driver)
     command.args(["--rust-record-demand", description.0])
     output = command.output().map_err((error) => f"cannot read the provider's Rust imports: {error}")?
     if not output.status.success():
-        return Err(str(from_utf8(output.stderr).map_err((error) => str(error))?))
-    demand = parse_json(str(from_utf8(output.stdout).map_err((error) => str(error))?))?
+        return Err(decoded(output.stderr))
+    return decode_rust_demand(output.stdout)
+
+
+def decode_rust_demand(output: bytes) -> Result[Option[list[str]], str]:
+    """Decode exact imports, or the compiler's instruction to defer a source diagnostic."""
+    demand = parse_json(str(from_utf8(output).map_err((error) => str(error))?))?
     if demand.is_null():
         return Ok(None)
     return Ok(Some([string_value(path)? for path in array_value(demand)?]))
@@ -334,12 +358,18 @@ def rust_record_demand(unit: UnitDescription, toolchain: Toolchain) -> Result[Op
 
 def extract_records(
     store: Path, identity: str, unit: UnitDescription, toolchain: Toolchain,
-    options: list[str], native_options: list[str],
-    macros: Option[MacroArtifacts], macro_inputs: Option[list[str]],
+    mut options: list[str], native_options: list[str],
+    macros: Option[MacroArtifacts], macro_inputs: Option[list[str]], test_paths: Option[list[str]],
 ) -> Result[Fact, str]:
     """Run the compiler's ordinary bounded extractor into a bakery stage owned by this preparation."""
     staged = staging(store, identity)?
+    asked = staged.joinpath("exact-test-demand.json")
+    if let Some(paths) = test_paths:
+        write(asked, json_text(JsonValue.array([JsonValue.string(path) for path in paths]))?)?
+        options.extend(["--rust-exact-test-demand", asked.0])
     prepare_records(unit, toolchain, staged, options, native_options, macros, macro_inputs)?
+    if test_paths is not None:
+        io_result(asked.unlink())?
     return seal(store, identity, staged, "rust-records", "rust-records", [], "bounded Rust declarations")
 
 
@@ -362,7 +392,7 @@ def prepare_records(
     if let Some(inputs) = macro_inputs:
         if inputs != metadata_macro_inputs(Path(unit.project_root))?:
             return Err("procedural macro inputs changed while extracting Rust records")
-    description.unlink().map_err((error) => error.message())?
+    io_result(description.unlink())?
     return Ok(None)
 
 
@@ -386,7 +416,7 @@ def capture_record_extractor(
             if option == "--rust-lookup-replay":
                 reads.files.append(options[index + 1])
                 outputs.extend(["--out-dir", Path(options[index + 2]).parent().0])
-            elif option == "--reuse-rust-extraction":
+            elif option in ["--reuse-rust-extraction", "--rust-exact-test-demand"]:
                 reads.files.append(options[index + 1])
         return capture_selected_macro_compiler(
             command, toolchain.driver, outputs, settings, project, unit.package,

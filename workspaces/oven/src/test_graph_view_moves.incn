@@ -30,6 +30,7 @@ from compiler_source_projection import (
     SourceProjectionRecord, compiler_generation_record, owner_source_key, owner_span_key, raw_source_key,
 )
 from graph_view_moves import holding_evaluations, settle_on_moved_view
+from graph_read_demands import begin_graph_demands, finish_graph_demands
 from pub::incan_platform.error_text import store_result
 
 
@@ -138,7 +139,12 @@ pub def test_on_a_conflict_the_evaluations_that_hold_on_their_own_are_published(
     current = store_result(order.home())?
     moved = settle_on_moved_view(base, current, transaction, unchanged(), nothing())?
     assert moved.stale == [encode_record_key(stale)?], "only the reader of the changed input should run again"
-    holding = match holding_evaluations(current, transaction)?:
+    begin_graph_demands(true)
+    salvaged = holding_evaluations(current, transaction)
+    demands = [demand.key for demand in finish_graph_demands() if demand.role == "witness"]
+    steady_key = encode_record_key(steady.key)?
+    assert len([key for key in demands if key.endswith("\t" + steady_key)]) == 1, "an independent witness was reread"
+    holding = match salvaged?:
         Some(found) => found
         None => return Err("the evaluation that holds on its own was not staged")
     published = store_result(order.commit([holding]))?.snapshot
@@ -313,10 +319,16 @@ def check_position_only_retirement(root: Path, identity: str, kept: set[str]) ->
     current = store_result(commit(transaction))?
     frame_slot = output_index_key(CHECKER_PROFILE, encode_record_key(frame)?)?
     assert store_result(get(current, frame_slot))? is None, "the reader frame still names the previous location"
-    for selected in [(CHECKER_PROFILE, local), (LOWERING_PROFILE, plan), (LOWERING_PROFILE, page)]:
-        profile, output = selected
-        key = output_index_key(profile, encode_record_key(output)?)?
-        assert store_result(get(current, key))? == store_result(get(base, key))?, f"the move changed {output.family}"
+    verify_unchanged_slot(base, current, local, CHECKER_PROFILE)?
+    verify_unchanged_slot(base, current, plan, LOWERING_PROFILE)?
+    verify_unchanged_slot(base, current, page, LOWERING_PROFILE)?
+    return Ok(None)
+
+
+def verify_unchanged_slot(base: Snapshot, current: Snapshot, output: RecordKey, profile: str) -> Result[None, str]:
+    """A move changes the frame's position without changing this other selected artifact."""
+    key = output_index_key(profile, encode_record_key(output)?)?
+    assert store_result(get(current, key))? == store_result(get(base, key))?, "the move changed " + output.family
     return Ok(None)
 
 

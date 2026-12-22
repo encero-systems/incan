@@ -57,7 +57,11 @@ def selected_predecessor(locator: Path, store: Path) -> Result[list[JsonValue], 
         return Err("native link witness is outside its selected Bakery payload")
     if installed_digest(source)? != digest:
         return Err(f"selected native link witness differs from its content digest: {source.0}")
-    witness = read_json(source)?
+    return witness_products(read_json(source)?, store)
+
+
+pub def witness_products(witness: JsonValue, store: Path) -> Result[list[JsonValue], str]:
+    """The objects a native link witness keeps for its executable's next link, each named by its content digest."""
     format = required_int(witness, "format")?
     if format == 2:
         return required_items(witness, "products")
