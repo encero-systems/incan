@@ -6,6 +6,7 @@ pages of mostly-dead index packs are rewritten in bounded packs.
 from rust::std::mem import drop
 from rust::std::process import id
 from rust::std::sync import Arc
+from std.primitives.locking import LockGuard
 from loaf.store import (
     HOME_VIEW,
     Lookup,
@@ -112,6 +113,7 @@ pub def inspect_history(
     Observation pauses publication and uses private mark scratch in the store's placement, removed before returning.
     The placement must permit those transient writes.
     """
+    writer = pause_publication(root)?
     manifests = CollectionManifests.open(root)
     return manifests.finish(inspect_history_scoped(root, name, default, working_bytes, manifests))
 
@@ -120,9 +122,6 @@ def inspect_history_scoped(
     root: Path, name: str, default: HistoryPolicy, working_bytes: int, manifests: CollectionManifests,
 ) -> Result[tuple[HistorySelection, HistoryFootprint], StoreError]:
     """Keep the observation's projection owner through every marked selection and release it at the boundary."""
-    locks = root.joinpath("locks")
-    ensure_directory(locks)?
-    held = locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
     work = WorkBudget.open(working_bytes)?
     reserve_current_manifest(root, work)?
     latest, history = settle_history(snapshot(root, name)?, default)?
@@ -286,18 +285,28 @@ pub def collect_selected_records(
     """
     work = WorkBudget.open(working_bytes)?
     work.reserve(marking.known.bytes, "checked payload ownership")?
+    writer = pause_publication(root)?
     manifests = CollectionManifests.open(root)
-    collected = collect_scoped(root, marking, work, manifests)
-    return manifests.finish(collected)
+    return manifests.finish(collect_scoped(root, marking, work, manifests))
+
+
+def pause_publication(root: Path) -> Result[LockGuard, StoreError]:
+    """
+    Pause publication, and every other collection or inspection of this store, for one maintenance operation.
+
+    The caller holds the guard until its private scratch is removed: a concurrent collection removes all abandoned
+    publication staging under this lock, so cleanup outside it could fail an operation that succeeded.
+    """
+    locks = root.joinpath("locks")
+    ensure_directory(locks)?
+    return locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))
 
 
 def collect_scoped(
     root: Path, marking: PayloadMarking, work: WorkBudget, manifests: CollectionManifests,
 ) -> Result[Reclaimed, StoreError]:
     """Trace and sweep within one scope shared by all marking passes."""
-    # 1. Writers keep computing; canonical publication waits for this explicit maintenance operation.
-    ensure_directory(root.joinpath("locks"))?
-    writer = root.joinpath("locks/publication").store_lock_exclusive().map_err((error) => io_failure(root, error))?
+    # 1. Writers keep computing; canonical publication waits until the caller ends this maintenance operation.
     reserve_current_manifest(root, work)?
     mut initial = snapshot(root)?
     recover_releases(initial)?
@@ -884,6 +893,10 @@ pub def inspect_payloads(
     and preparation locks before unlinking. Observation uses private projection and mark scratch, removed before
     returning; the placement must permit those transient writes.
     """
+    if not root.joinpath("CURRENT").exists():
+        # No record names a payload yet, and a first publication need not wait on this observation.
+        return physical_payloads(root, {}, WorkBudget.open(working_bytes)?)
+    writer = pause_publication(root)?
     manifests = CollectionManifests.open(root)
     return manifests.finish(inspect_payloads_scoped(
         root, prefixes, expiring_home_keys, references, working_bytes, manifests,
@@ -897,9 +910,6 @@ def inspect_payloads_scoped(
 ) -> Result[list[StoredPayload], StoreError]:
     """Release all private projections when observation ends, including a failed decoder or physical scan."""
     work = WorkBudget.open(working_bytes)?
-    if not root.joinpath("CURRENT").exists():
-        return physical_payloads(root, {}, work)
-    writer = root.joinpath("locks/publication").store_lock_exclusive().map_err((error) => io_failure(root, error))?
     reserve_current_manifest(root, work)?
     latest = snapshot(root)?
     mut seen = Marked.open(work, manifests, "inspection")?
