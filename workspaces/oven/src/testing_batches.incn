@@ -12,7 +12,8 @@ from compiler_worker import Completion, TestWorker, open_test_worker, show_compi
 from files import parse_json
 from json_fields import array_value, required_text
 from program_authority import program_policy
-from engine_client import settle_tested_library
+from engine_channel import Channel
+from engine_client import settle_tested_library, test_collection_interest
 from engine_unit_options import unit_options_text
 from observation import trace
 from project_library import shared_library, with_project_library, with_testing_features
@@ -46,7 +47,10 @@ model TestModule:
 model ModuleCollection:
     """One invocation's partitions, indexed at the source position of their leading module."""
 
+    contexts_left: int
     partitions: Dict[int, Collected] = {}
+    # The collection keeps a zero-idle engine available between contexts, without owning any request or pin.
+    engine: Option[Channel] = None
 
     def ordered(self, count: int) -> Collected:
         """Return the cases and the first compilation status in source order."""
@@ -62,6 +66,7 @@ model ModuleCollection:
         mut self, options: Options, runner: RunnerOptions, members: list[TestModule], root: Path, here: Path,
     ) -> Result[None, str]:
         """Keep the request's descriptor and worker alive through all the selected executable admissions."""
+        self.contexts_left -= 1
         scratch = scratch_directory()?
         lease = scratch.path().joinpath("test-census.json")
         mut descriptor = members[0].unit.clone()
@@ -131,8 +136,11 @@ model ModuleCollection:
         mut refused: i32 = 0
         for partition in partitions:
             if len(partition) == 1:
-                refused = settle_shared_library(options, members[partition[0]].unit, toolchain)
+                refused = self.settle_shared_library(options, members[partition[0]].unit, toolchain)
                 break
+        # No later context can ask for a library: end the collection's interest before its final test compiles.
+        if self.contexts_left == 0:
+            self.engine = None
         for partition in partitions:
             lead = members[partition[0]].position
             if refused != 0 and len(partition) == 1:
@@ -140,6 +148,38 @@ model ModuleCollection:
                 continue
             self.partitions[lead] = compile_partition(options, members, partition, root, here, toolchain, worker)?
         return Ok(None)
+
+    def settle_shared_library(mut self, options: Options, unit: UnitDescription, toolchain: Toolchain) -> i32:
+        """
+        Have the engine settle the context's shared library before its test units link it, so an edit checks and
+        lowers only what it changed. A refused library returns its status with diagnostics already relayed; no test
+        unit compiles it again. Without an engine the first test unit compiles the library.
+        """
+        if options.direct or options.unattended or unit.standalone_script:
+            return 0
+        match self.settled_library_code(options, unit, toolchain):
+            Ok(code) => return code
+            Err(reason) =>
+                trace(f"records library of {unit.project_root} unavailable: {reason}")
+                return 0
+
+    def settled_library_code(
+        mut self, options: Options, unit: UnitDescription, toolchain: Toolchain,
+    ) -> Result[i32, str]:
+        """
+        The engine's exit code for the shared library `unit` links. A unit that links none, or whose library is
+        sealed after an edit to a test module, returns 0 without an engine.
+        """
+        linked = with_project_library(unit)?
+        match linked.project_library:
+            None => return Ok(0)
+            Some(key) =>
+                if library_is_sealed(shared_library(linked, key)?, toolchain)?:
+                    return Ok(0)
+        if self.contexts_left > 0 and self.engine is None:
+            self.engine = Some(test_collection_interest()?)
+        text = unit_options_text(options)?
+        return settle_tested_library(Path(unit.source), Path(unit.project_root), options.profile, text)
 
 
 pub def module_cases(
@@ -152,7 +192,7 @@ pub def module_cases(
     """
     here = Path.cwd().unwrap_or(root)
     groups = module_contexts(options, runner, sources)?
-    mut result = ModuleCollection()
+    mut result = ModuleCollection(contexts_left=len(groups))
     for members in groups:
         result.collect_context(options, runner, members, root, here)?
     return Ok(result.ordered(len(sources)))
@@ -182,36 +222,6 @@ def module_contexts(
             groups.append([])
         groups[indexed[key]].append(TestModule(position=position, source=source, unit=unit))
     return Ok(groups)
-
-
-def settle_shared_library(options: Options, unit: UnitDescription, toolchain: Toolchain) -> i32:
-    """
-    Have the records engine compile the shared library that `unit`'s context links before its test units link it, so an
-    edit checks and lowers only what it changed. A refused library returns its compiler's status, with its diagnostics
-    already relayed; no test unit then compiles it again. Without an engine the first test unit compiles the library.
-    """
-    if options.direct or options.unattended or unit.standalone_script:
-        return 0
-    match settled_library_code(options, unit, toolchain):
-        Ok(code) => return code
-        Err(reason) =>
-            trace(f"records library of {unit.project_root} unavailable: {reason}")
-            return 0
-
-
-def settled_library_code(options: Options, unit: UnitDescription, toolchain: Toolchain) -> Result[i32, str]:
-    """
-    The engine's exit code for the shared library `unit` links. A unit that links none, or whose library is sealed as
-    it is after an edit to a test module, returns 0 without an engine.
-    """
-    linked = with_project_library(unit)?
-    match linked.project_library:
-        None => return Ok(0)
-        Some(key) =>
-            if library_is_sealed(shared_library(linked, key)?, toolchain)?:
-                return Ok(0)
-    text = unit_options_text(options)?
-    return settle_tested_library(Path(unit.source), Path(unit.project_root), options.profile, text)
 
 
 def execution_partitions(found: list[list[TestCase]], batch: bool) -> list[list[int]]:
