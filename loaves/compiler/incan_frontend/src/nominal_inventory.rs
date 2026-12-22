@@ -96,7 +96,6 @@ impl<T> NominalInventory<T> {
     /// Adopt an immutable dependency layer, retaining module-owned overrides. All followers must read again.
     pub(crate) fn install_base(&mut self, base: Arc<HashMap<String, T>>) {
         self.base = base;
-        self.removed.clear();
         self.revision = InventoryRevision::default();
         self.changes.record_unknown();
     }
@@ -170,7 +169,6 @@ impl<T: Clone> NominalInventory<T> {
         {
             self.entries.insert(name.to_owned(), value.clone());
         }
-        self.removed.remove(name);
     }
 
     /// Bind a local value, returning the previous value if present.
@@ -289,12 +287,21 @@ mod tests {
         assert!(std::ptr::eq(first.get("a").ok_or("a")?, base.get("a").ok_or("base a")?));
         first.entry("a".to_owned()).or_default().push(4);
         first.remove("b");
+        assert!(first.get_mut("b").is_none());
+        assert!(!first.contains_key("b"));
+        drop(first.entry("b".to_owned()));
+        assert!(!first.contains_key("b"));
         first.insert("d".to_owned(), vec![5]);
         assert_eq!(first.get("a"), Some(&vec![1, 4]));
         assert!(!first.contains_key("b"));
         assert_eq!(first.len(), 3);
         assert_eq!(first.iter().collect::<HashMap<_, _>>().len(), 3);
         assert_eq!(first.follow(&mut seen).ok_or("known changes")?.len(), 3);
+        first.install_base(Arc::clone(&base));
+        assert!(
+            !first.contains_key("b"),
+            "reinstalling dependencies preserves local removals"
+        );
         assert_eq!(second.get("a"), Some(&vec![1]));
         assert_eq!(second.get("b"), Some(&vec![2]));
         assert!(std::ptr::eq(
