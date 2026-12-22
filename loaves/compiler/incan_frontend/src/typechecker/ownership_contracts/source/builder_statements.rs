@@ -473,6 +473,14 @@ impl Builder<'_> {
             self.retain_dependent_local(assignment, root, result.loans, "generic result local")?;
             return Ok((result.incoming, true));
         }
+        // A list of returned views stores the views themselves, never copies of their referents.
+        if let Expr::List(entries) = &assignment.value.node
+            && let Some((incoming, loans)) = self.dependent_list(entries, &incoming)?
+        {
+            self.retain_dependent_local(assignment, root, loans, "reference-carrying list")?;
+            self.graph.dependent_values.insert(assignment.value.span);
+            return Ok((incoming, true));
+        }
         // A Result or Option local keeps the source alias until `?` or a match consumes it; a tuple local keeps the
         // whole carrier through its last use without making its borrowed element directly nameable.
         let Some(relation) = self.call_relation(&assignment.value)? else {
