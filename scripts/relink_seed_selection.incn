@@ -51,9 +51,11 @@ pub def select_seed_source(
     repo: Path, home: Path, explicit: str, previous: str, candidate: str, rebuild_native: bool,
 ) -> Result[str, str]:
     """Resolve the installed seed with the shared source proof and ancestry policy."""
-    return match_sources(repo, home, explicit, previous, candidate, rebuild_native, EntrySeedRules())
+    return match_sources[EntrySeedRules](
+        repo, home, explicit, previous, candidate, rebuild_native, EntrySeedRules(),
+    )
 
 
 pub def native_sources_changed(repo: Path, toolchain: Path) -> Result[bool, str]:
     """Compare the live producer files through the same proof binding as ancestor selection."""
-    return compare_sources(repo, toolchain, EntrySeedRules())
+    return compare_sources[EntrySeedRules](repo, toolchain, EntrySeedRules())

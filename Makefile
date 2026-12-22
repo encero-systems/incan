@@ -50,3 +50,4 @@ pre-commit:
 	@$(INCAN) run scripts/check_reference_contract.incn -- --all
 	@$(INCAN) run scripts/check_std_reexports.incn
 	@$(INCAN) run scripts/check_oven_test_list.incn
+	@$(INCAN) run scripts/check_launcher_copies.incn

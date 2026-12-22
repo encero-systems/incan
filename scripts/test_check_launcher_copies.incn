@@ -1,0 +1,88 @@
+"""Verify that a relink launcher copy is refused by name when it differs from its original, and every copy later."""
+
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from build_toolchain_pin import PIN_FILE
+from check_launcher_copies import check, launcher_copies
+from check_support import filesystem_error, read, repository_from_working_directory
+from check_test_support import write
+
+
+def test_the_repository_copies_equal_their_originals() -> Result[None, str]:
+    """The checkout itself passes."""
+    assert check(repository_from_working_directory()?)? == []
+    return Ok(None)
+
+
+def test_an_edited_whole_copy_is_named() -> Result[None, str]:
+    """Each whole-file copy is refused by its own path when one byte is added."""
+    for copy in ["scripts/relink_start/native_source_evidence.incn", "scripts/relink_start/toolchain_location.incn"]:
+        temporary = scratch()?
+        root = temporary.path()
+        append(root, copy, "# drifted\n")?
+        findings = check(root)?
+        assert len(findings) == 1, "\n".join(findings)
+        assert findings[0].startswith(f"{copy}: differs from loaves/platform/src/"), findings[0]
+    return Ok(None)
+
+
+def test_an_edited_body_is_named_but_its_imports_may_differ() -> Result[None, str]:
+    """The seed selection's imports are its own; a change after them is refused."""
+    temporary = scratch()?
+    root = temporary.path()
+    copy = "scripts/relink_start/relink_seed_selection.incn"
+    text = read(root.joinpath(copy))?
+    imports = "from std.fs import Path\nfrom std.json import JsonValue\n"
+    write(root, copy, text.replace("from std.fs import Path\n", imports))?
+    assert check(root)? == []
+    append(root, copy, "\n\ndef extra() -> None:\n    pass\n")?
+    findings = check(root)?
+    expected = f"{copy}: the text after its imports differs from scripts/relink_seed_selection.incn"
+    assert findings == [expected], "\n".join(findings)
+    return Ok(None)
+
+
+def test_an_edited_shared_definition_is_named() -> Result[None, str]:
+    """A seed source list that no longer matches the release helpers names the copy and the definition."""
+    temporary = scratch()?
+    root = temporary.path()
+    copy = "scripts/relink_start/release_git.incn"
+    text = read(root.joinpath(copy))?
+    write(root, copy, text.replace("    \"loaves/platform\",\n", ""))?
+    findings = check(root)?
+    expected = f"{copy}: `SEED_GENERATION_SOURCES` differs from its definition in scripts/release_helpers.incn"
+    assert findings == [expected], "\n".join(findings)
+    return Ok(None)
+
+
+def test_a_later_seed_refuses_every_copy() -> Result[None, str]:
+    """Once the pin names another seed, the check lists every copy that must become a link."""
+    temporary = scratch()?
+    root = temporary.path()
+    pin = read(root.joinpath(PIN_FILE))?
+    write(root, PIN_FILE, pin.replace("version=\"0.6.0-dev.15\"", "version=\"0.6.0-dev.16\""))?
+    findings = check(root)?
+    assert len(findings) == 1, "\n".join(findings)
+    assert "the seed is 0.6.0-dev.16, so these copies must become links now" in findings[0], findings[0]
+    for entry in launcher_copies():
+        assert entry.copy in findings[0], findings[0]
+    return Ok(None)
+
+
+def scratch() -> Result[TemporaryDirectory, str]:
+    """A scratch root holding the pin, every copy and every original from this checkout."""
+    temporary = TemporaryDirectory.try_new().map_err(filesystem_error)?
+    root = temporary.path()
+    repository = repository_from_working_directory()?
+    mut names: list[str] = [PIN_FILE]
+    for entry in launcher_copies():
+        names.append(entry.copy)
+        names.append(entry.original)
+    for name in names:
+        write(root, name, read(repository.joinpath(name))?)?
+    return Ok(temporary)
+
+
+def append(root: Path, name: str, text: str) -> Result[None, str]:
+    """Add `text` to the end of the scratch file `name`."""
+    return write(root, name, read(root.joinpath(name))? + text)
