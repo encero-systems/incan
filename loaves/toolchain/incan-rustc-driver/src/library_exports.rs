@@ -333,7 +333,7 @@ mod tests {
         add_alias(
             &mut manifest,
             "Unary",
-            package("incan_stdlib_primitives"),
+            package("std/primitives"),
             SemanticSourceTargetKind::Trait,
         )?;
         add_alias(

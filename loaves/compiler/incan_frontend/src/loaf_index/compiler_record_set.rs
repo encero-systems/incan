@@ -1134,7 +1134,7 @@ fn record_failure(key: &str, reason: String) -> String {
 /// Attach record failures to the corresponding ordinary Loaf artifact path.
 fn unreadable(dir: &Path, name: &str, reason: String) -> LoafIndexError {
     LoafIndexError::Unreadable {
-        path: dir.join(format!("{name}.incnlib")),
+        path: dir.join(format!("{}.incnlib", incan_loaf_names::artifact_stem(name))),
         reason,
     }
 }

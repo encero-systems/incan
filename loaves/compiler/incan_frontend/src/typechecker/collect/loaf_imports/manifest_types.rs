@@ -262,11 +262,13 @@ impl TypeChecker {
     }
 
     /// Select a published supertrait through the provider's existing deferred declaration layout.
-    /// Standard declarations retain their registered spellings so inherited slots share one dispatch identity.
+    /// Builtin traits keep their registered dispatch spelling. Other traits keep their declaring module so a
+    /// consumer can prove an inherited bound without a lexical import of the supertrait.
     fn published_supertrait_key(&self, bound: &TypeBoundExport) -> String {
         let Some(module) = bound.module_path.as_deref().filter(|path| {
-            path.first()
-                .is_some_and(|root| root == crate::typechecker::PUBLIC_LIBRARY_NAMESPACE)
+            path.first().is_some_and(|root| {
+                root == crate::typechecker::PUBLIC_LIBRARY_NAMESPACE || root == incan_lang::lang::stdlib::STDLIB_ROOT
+            })
         }) else {
             return bound.name.clone();
         };
@@ -277,7 +279,9 @@ impl TypeChecker {
         let incan_semantics_core::SymbolOrigin::Package { library, module_path } = &identity.origin else {
             return bound.name.clone();
         };
-        if incan_lang::lang::standard_packages::standard_package_namespace_policy(library).is_some() {
+        if incan_lang::lang::standard_packages::standard_package_namespace_policy(library).is_some()
+            && incan_lang::lang::traits::from_str(&identity.declaration_name).is_some()
+        {
             return bound.name.clone();
         }
         Self::declaration_type_key(library, module_path, &identity.declaration_name)

@@ -1,4 +1,5 @@
 # behavior: a standard-library package refuses an import of a name its own module does not export, through a crate path and through its std spelling of the module (#2595)
+# standard-library-source:
 # expect-diagnostic: INCAN-I0001
 
 from loaf.helpers import exported, missing_name

@@ -158,6 +158,9 @@ pub def test_one_directory_proof_checks_only_the_pages_selected_by_the_facet() -
         stage_put(staged, directory_member_key(seal, key, digest)?, b"")
         if ordinal == 100:
             chosen = digest
+    scoped = "loaf/debug/std/primitives/metadata/"
+    scoped_key = scoped + "00000007/" + chosen
+    stage_put(staged, directory_member_key(seal, scoped_key, chosen)?, b"")
     root = store_result(commit(staged))?.index
     one = read_directory(directory.0, root, seal, group + chosen + "/", 1)?
     assert len(one.members) == 1 and one.members[0].revision == chosen
@@ -165,6 +168,9 @@ pub def test_one_directory_proof_checks_only_the_pages_selected_by_the_facet() -
     rest = read_directory(directory.0, root, seal, group, 0)?
     assert len(rest.members) == 320
     assert rest.checked_bytes > one.checked_bytes, "the unrelated remaining pages carry more bytes than the selected path"
+    selected = read_directory(directory.0, root, seal, scoped + chosen + "/", 1)?
+    assert len(selected.members) == 1 and selected.members[0].key == scoped_key
+    assert selected.members[0].revision == chosen
     return Ok(None)
 
 

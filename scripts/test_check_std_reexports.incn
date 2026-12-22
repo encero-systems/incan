@@ -53,7 +53,7 @@ def test_accepts_source_root_spelling_types_other_packages_and_private_imports()
     """An explicit source root, a type, another package's function and a non-public import pass."""
     temporary = package()?
     root = temporary.path()
-    write(root, "loaves/stdlib/async/loaf.toml", "[project]\nname = \"incan_stdlib_async\"\nversion = \"0.5.0\"\n")?
+    write(root, "loaves/stdlib/async/loaf.toml", "[project]\nname = \"std/async\"\nversion = \"0.5.0\"\n")?
     write(root, "loaves/stdlib/async/src/time.incn", "pub def sleep(seconds: float) -> None:\n    pass\n")?
     mut text = "pub from loaf.fs.locking import exclusive\npub from std.fs.locking import FileLock\n"
     text += "pub from std.time import sleep\nfrom std.fs.locking import shared\n"
@@ -81,7 +81,7 @@ def package() -> Result[TemporaryDirectory, str]:
     """A standard package `system` whose `fs.locking` module declares two functions and a model."""
     temporary = TemporaryDirectory.try_new().map_err(filesystem_error)?
     root = temporary.path()
-    write(root, "loaves/stdlib/system/loaf.toml", "[project]\nname = \"incan_stdlib_system\"\nversion = \"0.5.0\"\n")?
+    write(root, "loaves/stdlib/system/loaf.toml", "[project]\nname = \"std/system\"\nversion = \"0.5.0\"\n")?
     mut locking = "pub model FileLock:\n    pub path: str\n\n\npub def exclusive(path: str) -> FileLock:\n"
     locking += "    return FileLock(path=path)\n\n\npub def shared(path: str) -> FileLock:\n    return FileLock(path=path)\n"
     write(root, "loaves/stdlib/system/src/fs/locking.incn", locking)?
