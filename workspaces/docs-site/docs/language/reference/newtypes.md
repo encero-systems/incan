@@ -95,6 +95,10 @@ type Ratio = newtype float[ge=0, le=1]         # accepted
 type Label = newtype str[gt=0]                 # refused: only int and float take constraints (INCAN-P0001)
 ```
 
+### Constrained scalars
+
+`type Name = int[gt=0]` or `type Name = float[ge=0, le=1]` declares a constrained scalar. The constraint keys and integer-literal arguments follow the rules above. A primitive value known to violate a bound at a conversion site is refused with `INCAN-T0149`.
+
 ## Implicit coercion
 
 A value of a newtype's underlying type is accepted where the newtype is the declared type of:

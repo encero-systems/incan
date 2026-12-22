@@ -1,6 +1,6 @@
 # Run project checks in CI
 
-Install the matching dev.8 toolchain archive on a compatible runner before checking a project. Select its Oven executable on `PATH` and set `INCAN_HOME` and `INCAN_STDLIB` for that installation. See [Install and run](install_and_run.md).
+Install a matching toolchain archive on the runner and put its `bin` directory on `PATH`. Set `INCAN_HOME` if you installed in a separate home. Use the installed standard library with `INCAN_STDLIB` unset. See [Install and run](install_and_run.md).
 
 ## Check a project
 
@@ -10,11 +10,11 @@ From the project root:
 incan --version
 incan fmt --check src tests
 incan check src/main.incn --format json
-incan test tests/test_main.incn
-incan build src/main.incn
+incan test tests --junit report.xml
+incan build src/main.incn --report json --report-output build.json
 ```
 
-Pass each test source explicitly. Directory discovery and test-report flags are not supported by this CLI. Preserve the command's exit status as the CI result.
+The test runner discovers tests under `tests` recursively. Retain the JUnit and build reports as artifacts and preserve the commands' exit statuses as the CI result.
 
 ## Select a release profile
 
@@ -26,7 +26,7 @@ The toolchain must include standard-package artifacts for `release`. A home cont
 
 ## Retain evidence
 
-Capture `incan check src/main.incn --format json` for diagnostics and `oven describe-unit src/main.incn` for the selected unit, features and Loaf paths. Program output is under `target/incan/<profile>/bin/`. There is no JSON build-report flag.
+Capture `incan check src/main.incn --format json` for diagnostics and `oven describe-unit src/main.incn` for the selected unit, features and Loaf paths. Program output is under `target/incan/<profile>/bin/`. Use `incan test tests --format json` when the CI consumer expects JSON test results.
 
 For graph consumers, use `incan inspect codegraph . --format jsonl --strict` to refuse unchecked units. Without `--strict`, inspect warnings and degraded records before interpreting an empty query as absence of references. [Agent context CLI and MCP](../reference/agent_context_cli.md) specifies schemas and freshness.
 

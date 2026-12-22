@@ -69,15 +69,15 @@ Returns the stable platform string used by `skipif` / `xfailif` collection probe
 
 ### `feature(name: str) -> bool`
 
-Returns whether the package feature `name` is active for the test unit, as selected by its manifest defaults and the `--features`, `--no-default-features` and `--all-features` flags.
+During collection, returns whether `incan test --feature NAME` enabled `name`. At runtime, returns `false`.
 
 ### `@slow`
 
-Marks a test as slow. `incan test` runs slow tests.
+Marks a test for inclusion only when `incan test` receives `--slow`.
 
 ### `@mark(name: str)`
 
-Attaches a user-defined marker. Markers do not select tests; `incan test` runs marked tests.
+Attaches a user-defined marker. `incan test -m EXPR` selects tests by marker expression. See [runner options](../../../tooling/reference/cli_reference.md#oven-test).
 
 ### `@resource(name: str)`
 

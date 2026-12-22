@@ -1,7 +1,5 @@
 # Editor & IDE Setup
 
-> Note: Incan-specific tooling is in development. This guide will be updated as the tooling improves.
-
 On this page:
 
 - [Syntax Highlighting](#syntax-highlighting)
@@ -60,9 +58,7 @@ If you don't want to install the extension:
 2. Search for "files.associations"
 3. Add: `"*.incn": "python"`
 
-> Note: Although most of the syntax for Incan is supported by Python, using Python highlighting will not provide the
-> full Incan experience.
-> It's a good way to 'get started' quickly without installing the extension.
+> This file association provides basic highlighting. Install the Incan extension for Incan syntax and language-server features.
 
 ### Vim/Neovim
 
@@ -93,9 +89,7 @@ See [Language Server](lsp.md) for executable selection. Use a server built for t
 
 ### VS Code / Cursor
 
-Once the Incan extension is available, format-on-save will be supported.
-
-For now, you can set up a task or use a file watcher:
+The language server does not provide a formatting method. Run `incan fmt` from an editor task or file watcher:
 
 ```json
 // .vscode/tasks.json

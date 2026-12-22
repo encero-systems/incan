@@ -9,6 +9,7 @@ This page lists the Language Server Protocol methods `incan-lsp` serves and what
 | `initialize`, `initialized`, `shutdown` | Lifecycle. `initialize` advertises the capabilities on this page. |
 | `textDocument/didOpen` | Analyzes the document and publishes its diagnostics through `textDocument/publishDiagnostics`. |
 | `textDocument/didChange` | Full-document sync: each change carries the whole text, which is analyzed again. |
+| `textDocument/didSave` | Requests save notifications with document text. For an Incan file, builds against the saved text when supplied and logs a warning if the build fails. Rust saves have no action. |
 | `textDocument/didClose` | Drops the document and publishes an empty diagnostic list for it. |
 | `textDocument/hover` | See [Hover](#hover). |
 | `textDocument/signatureHelp` | The signature of a function declared in the same document, at a call to it inside a function or method body, including a call inside an embedded fragment's expression hole. Triggered by `(` and `,`, and retriggered by `,`. |
@@ -21,7 +22,9 @@ This page lists the Language Server Protocol methods `incan-lsp` serves and what
 | `textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`, `callHierarchy/outgoingCalls` | See [Graph navigation](#graph-navigation). |
 | `workspace/executeCommand` | Supports `incan.metadata.model.emit`, whose arguments are in [Checked contract metadata](contract_metadata.md#lsp-command), and `incan.trust.add` with string arguments `[kind, value]`, or `[commit, url, commit]` for a commit entry. The trust command accepts `publisher`, `loaf`, `project`, `repository` or `commit`, asks the client to confirm, then runs the sibling compiler as `oven trust add KIND OPERANDS`; it returns an object with `applied` or `error`. Any other command returns an object with an `error`. |
 
-No other method is advertised: `textDocument/semanticTokens/range` is advertised as unsupported, and semantic-token deltas, `textDocument/rename` and `textDocument/formatting` are not advertised.
+Range semantic tokens, semantic-token deltas, rename, and formatting are unsupported.
+
+For `.rs` documents, open and change notifications register the text for completion. At a `LIBRARY::caller::incan::` path, completion offers exported caller names from the selected library's checked metadata that match the prefix under the cursor.
 
 ## Trust diagnostics
 
