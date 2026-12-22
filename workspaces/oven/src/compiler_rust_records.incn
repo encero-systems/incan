@@ -9,7 +9,8 @@ from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from bakery import claim, fact_file, find, seal, staging
 from bakery_records import Fact
-from bakery_roots import register_root
+from bakery_registration import Registration
+from unit_registration import registration_label
 from callable_products import rust_record_context, select_graph_rust_facts
 from compiler_body_keys import IDENTITY_PROFILE
 from compiler_graph_records import decode_record_key
@@ -176,7 +177,7 @@ def prepare_rust_records(
         ["incan.oven.selected-rust-records/2", compiler_fingerprint(toolchain)?, context]
         + scope + demand + native_options + authority,
     )?
-    mut mark = f"selected-rust-records\t{unit.kind}\t{unit.source}"
+    mut mark = "selected-rust-records\t" + registration_label(unit)?
     if transient:
         mark += "\ttransient"
     selected = match produce:
@@ -186,7 +187,8 @@ def prepare_rust_records(
         Some(ready) => ready
         None => return Ok(None)
     if not produce:
-        register_root(store, unit.project_root, mark, [identity])?
+        registration = Registration.start(store, unit.project_root, mark, [identity])?
+        registration.commit([identity])?
     cache = required_member(store, fact, FACTS)?
     mut slots = ""
     if supports_rust_witnesses(toolchain):
@@ -205,11 +207,12 @@ def obtain_rust_records(
     macros: Option[MacroArtifacts], macro_inputs: Option[list[str]],
 ) -> Result[Fact, str]:
     """Keep the extractor's claim until the selected set is registered for this unit."""
+    registration = Registration.start(store, unit.project_root, mark)?
     held = claim(store, identity)?
     fact = match find(store, identity)?:
         Some(ready) => ready
         None => extract_records(store, identity, unit, toolchain, native_options, macros, macro_inputs)?
-    register_root(store, unit.project_root, mark, [identity])?
+    registration.commit([identity])?
     return Ok(fact)
 
 

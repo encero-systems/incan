@@ -76,7 +76,9 @@ pub from crate.store.codec import EXPECT_ABSENT, EXPECT_ABSENT_OR_DAMAGED, EXPEC
 from crate.store.manifest import MANIFEST_SCHEMA, VIEW_KEY_WORD, VIEW_ROOT_WORD, check_view_key
 pub from crate.store.manifest import manifest_path
 from crate.store.path import StorePath as Path
+from crate.store.payloads import store_ordered_payloads
 from crate.store.pending import pending_writes
+from crate.store.repair import readmit_ordered_payload
 from crate.store.request_reads import frame_address, observed_frame, requested_frame, retain_frame
 pub from crate.store.segment_reads import SegmentValue
 from crate.store.segment_reads import begin_segment_reads, end_segment_reads, open_segment
@@ -857,6 +859,18 @@ pub class PublicationOrder:
         selected = self.admission.open()?
         self.shared = Some(selected)
         return Ok(selected)
+
+    pub def install_payloads(self, sources: list[Path]) -> Result[list[str], StoreError]:
+        """Store a batch protected by the same publication lock the collector takes before marking and sweeping."""
+        if self.held is None:
+            return Err(failure(StoreFailure.Format, "publication", "this publication has already finished"))
+        return store_ordered_payloads(self.root, sources)
+
+    pub def readmit_payload(self, source: Path, expected: str) -> Result[None, StoreError]:
+        """Restore a frozen payload while this publication excludes collection."""
+        if self.held is None:
+            return Err(failure(StoreFailure.Format, "publication", "this publication has already finished"))
+        return readmit_ordered_payload(self.root, source, expected)
 
     pub def commit(
         mut self, transactions: list[Transaction], view: str = "", require_unchanged: bool = False,
