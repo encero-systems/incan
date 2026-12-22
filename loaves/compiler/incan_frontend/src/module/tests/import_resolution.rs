@@ -181,7 +181,7 @@ version = "0.1.0"
             else {
                 return Err("source-root import was not resolved locally".into());
             };
-            assert_eq!(resolved.file_path, dataset.canonicalize()?);
+            assert_eq!(resolved.file_path, dataset);
             Ok(())
         },
     },
@@ -211,7 +211,7 @@ version = "0.1.0"
             else {
                 return Err("test-local import was not resolved locally".into());
             };
-            assert_eq!(resolved.file_path, tests_dataset.canonicalize()?);
+            assert_eq!(resolved.file_path, tests_dataset);
             Ok(())
         },
     },
@@ -242,7 +242,7 @@ source-root = "library"
             else {
                 return Err("configured source-root import was not resolved locally".into());
             };
-            assert_eq!(resolved.file_path, dataset.canonicalize()?);
+            assert_eq!(resolved.file_path, dataset);
             let root_dataset = root.join("dataset.incn");
             std::fs::write(&root_dataset, "pub trait RootDataSet[T]:\n    pass\n")?;
             let mut root_import = relative_from_import("dataset");
@@ -272,7 +272,7 @@ source-root = "library"
             let SourceModuleImportResolution::Local(module_ref) = resolved else {
                 return Err("expected local source module resolution".into());
             };
-            assert_eq!(module_ref.file_path, nested.canonicalize()?);
+            assert_eq!(module_ref.file_path, nested);
             assert_eq!(module_ref.path_segments, vec!["dataset".to_string(), "ops".to_string()]);
             Ok(())
         },
@@ -291,7 +291,7 @@ source-root = "library"
             let SourceModuleImportResolution::Local(module_ref) = resolved else {
                 return Err("expected parent source module resolution".into());
             };
-            assert_eq!(module_ref.file_path, schema.canonicalize()?);
+            assert_eq!(module_ref.file_path, schema);
             assert_eq!(module_ref.path_segments, vec!["db".to_string(), "schema".to_string()]);
             Ok(())
         },
@@ -311,7 +311,7 @@ source-root = "library"
             let SourceModuleImportResolution::Local(module_ref) = resolved else {
                 return Err("expected local source module resolution".into());
             };
-            assert_eq!(module_ref.file_path, sibling.canonicalize()?);
+            assert_eq!(module_ref.file_path, sibling);
             assert_eq!(module_ref.path_segments, vec!["pkg".to_string(), "bar".to_string()]);
             assert_eq!(module_ref.module_name, "pkg_bar");
             Ok(())
@@ -334,11 +334,10 @@ source-root = "library"
                 .map_err(|errors| std::io::Error::other(format!("fixture should parse: {errors:?}")))?;
 
             let resolved = resolve_program_source_imports(&program, &nested, Some(&src));
-            let canonical_nested_registry = nested_registry.canonicalize()?;
             assert!(matches!(
                 &resolved[0].resolution,
                 SourceModuleImportResolution::SelfImport { module_ref, import_path, can_use_root_import }
-                    if module_ref.file_path == canonical_nested_registry
+                    if module_ref.file_path == nested_registry
                         && import_path == &["schema_registry"]
                         && *can_use_root_import
             ));
@@ -364,7 +363,7 @@ source-root = "library"
             else {
                 return Err("expected a distinct same-directory module to remain preferred".into());
             };
-            assert_eq!(sibling.file_path, nested_registry.canonicalize()?);
+            assert_eq!(sibling.file_path, nested_registry);
 
             let root_import = ImportDecl {
                 visibility: Visibility::Private,
@@ -379,7 +378,7 @@ source-root = "library"
             ) else {
                 return Err("expected an explicit root import to select the root module".into());
             };
-            assert_eq!(root.file_path, root_registry.canonicalize()?);
+            assert_eq!(root.file_path, root_registry);
             Ok(())
         },
     },
