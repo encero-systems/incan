@@ -5,7 +5,7 @@ This page specifies `incan inspect codegraph` retrieval, context packing and sna
 ## CLI signatures
 
 ```text
-incan inspect codegraph PATH [--profile NAME] [--format json|jsonl] [--strict | --allow-errors] [--risk [--coverage-report PATH]] [--substitute NAME=DIR]... [FEATURE OPTIONS]
+incan inspect codegraph PATH [--profile NAME] [--format json|jsonl] [--strict | --allow-errors] [--language incan|rust] [--provenance TIER] [--risk [--coverage-report PATH]] [--substitute NAME=DIR]... [FEATURE OPTIONS]
 incan inspect codegraph PATH --query KIND TERM [--profile NAME] [--limit N] [--format json|jsonl] [--strict] [--substitute NAME=DIR]... [FEATURE OPTIONS]
 incan inspect codegraph PATH --task TASK [--profile NAME] [--budget N] [--format compact|json|jsonl] [--strict] [--risk [--coverage-report PATH]] [--substitute NAME=DIR]... [FEATURE OPTIONS]
 incan inspect codegraph PATH --stale SNAPSHOT [--profile NAME] [--strict | --allow-errors] [--risk [--coverage-report PATH]] [--substitute NAME=DIR]... [FEATURE OPTIONS]
@@ -17,6 +17,8 @@ incan mcp PATH [--profile NAME] [--coverage-report PATH]
 | `PATH` | Required path string | An existing path. A `.incn` file selects that source. A directory without a `loaf.toml` inside a Loaf, such as its `src`, selects that Loaf. A directory without `src/lib.rs` selects its `src/lib.incn`, else its `src/main.incn`. Any other directory selects its Rust facet, and any other file the Rust facet of the nearest directory with a `loaf.toml`. The MCP server fixes this selection for its lifetime. |
 | `--profile NAME` | String, `debug` | Selects the artifact profile. Standard packages and native support must have artifacts for that profile. |
 | `--format` | `jsonl` by default | Raw export: JSON array or one JSON object per line. A `defs` query with `json` returns a header and the selected declarations, up to `--limit`; other queries retain text output. Task output: compact text, JSON array or JSONL header/nodes/edges. `compact` requires `--task`. |
+| `--language LANGUAGE` | `incan` or `rust` | Raw exports retain records with this language. The header describes the complete selection. |
+| `--provenance TIER` | Provenance spelling | Raw exports retain records with this [provenance](codegraph_inspection.md#common-fields). When both filters are set, a record must satisfy both. |
 | `--query KIND TERM` | Two strings | `KIND` is `defs`, `refs`, `callers`, `callees` or `imports`. For `defs`, `refs`, `callers` and `callees`, `TERM` is an exact short name, qualified name or exported record ID; for `imports`, it selects the modules whose name or ID contains it. Output is text except for `defs` with `--format json`. Queries resolve dependency identities through their published graphs. |
 | `--limit N` | Integer, default `20`, minimum `0` | Maximum query hits. Text reports the remaining-hit count when truncated; structured definitions carry `remaining_hits` in the header and declaration digests only for returned records. `0` suppresses hits. It does not set the task budget. |
 | `--task TASK` | Nonempty string | Declaration ID, name, qualified name or free task text. Cannot be combined with `--query` or `--stale`. |
@@ -45,7 +47,7 @@ An answer is kept in the bakery as a page, a file under `pages/` named by the id
 
 ## Context selection
 
-The packer selects declaration, module, import, namespace, diagnostic and optional risk nodes from the export. Exact ID, identity or label matches seed a score of `4000`; matching ASCII task words add `100` each. Keywords search labels, paths, signatures, messages and documentation. Checked facts add `20` and public declarations add `10`. Two deterministic expansion waves follow graph links in both traversal directions; call/reference neighbors receive half the preceding score, other neighbors one quarter. Output edges retain their original direction. Ties sort by stable identity and then exported ID. Unexpired MCP feedback for the same task and snapshot adds a bounded boost of `200` and an inclusion reason.
+The packer selects declaration, module, import, namespace, diagnostic and optional risk nodes from the export. Exact ID, identity or label matches seed a score of `4000`; matching ASCII task words add `100` each. Keywords search labels, paths, signatures, messages and documentation. Checked Incan facts and rustc inspection facts add `20` and public declarations add `10`. Two deterministic expansion waves follow graph links in both traversal directions; call/reference neighbors receive half the preceding score, other neighbors one quarter. Output edges retain their original direction. Ties sort by stable identity and then exported ID. Unexpired MCP feedback for the same task and snapshot adds a bounded boost of `200` and an inclusion reason.
 
 Nodes consume at most three quarters of the byte budget; edges use the remaining space. Selection is deterministic for the same snapshot, task, budget and active feedback. Records without a reason to match or connect are omitted.
 

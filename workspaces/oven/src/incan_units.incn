@@ -12,6 +12,7 @@ same identity. A normal repeat replays them; crashes, signals, resource failures
 retryable.
 """
 
+from graph_interop import record_program_origin
 from rust::incan_loaf_names import native_crate_name
 from rust::std::fs import read_link
 from rust::std::env::consts import OS
@@ -523,6 +524,7 @@ def bake_executable(
     if not documentation.matches(unit, proof)?:
         _ = staged.remove_tree()
         return Err("published signature documentation changed while the native producer ran")
+    record_program_origin(unit, staged, key.digest)?
     prepared_warnings = retain_checked_warnings(store, warnings, unit, warning_file, defer_publication)?
     # 5. A request may group the record with capture and selection while retaining the producer claim.
 

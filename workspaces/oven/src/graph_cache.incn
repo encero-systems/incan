@@ -66,6 +66,7 @@ pub model GraphUnit:
     pub package: str = ""
     pub version: str = ""
     pub native_publication: Option[JsonValue] = None
+    pub program_product: Option[JsonValue] = None
     # Only source-backed exports observe current authored bytes; published Loaves remain bound to their artifact.
     pub source_root: str = ""
     # The graph generation selected while its editable directory was held.
