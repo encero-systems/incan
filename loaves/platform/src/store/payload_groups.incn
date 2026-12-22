@@ -60,7 +60,8 @@ pub def retain_payload_groups(
 ) -> Result[None, StoreError]:
     """
     1. Visit each group lease once while the caller excludes enrollment and retirement.
-    2. Admit each live group's bounded typed record once and mark all of its members.
+    2. Admit each live group's bounded typed record once per marking and mark all of its members; a group the same
+       marking already holds is not read again, so a caller can repeat this after releasing its gate.
     3. With `retire`, remove ended groups and records abandoned before enrollment; an observation leaves them.
     """
     if not directory.is_dir():
@@ -90,6 +91,9 @@ def retain_group(
     record = group_record(directory, name)
     match probe_reader(logical).map_err((error) => io_failure(logical, error))?:
         ReaderStatus.Live =>
+            # The group's own content name records that this marking already holds all of its members.
+            if marked.contains(name):
+                return Ok(None)
             image = open_group(record)?
             charge = 512 + image.len() * 16
             work.reserve(charge, "payload group decoding")?
@@ -97,6 +101,7 @@ def retain_group(
             groups_read += 1
             for digest in names:
                 marked.add(digest)?
+            marked.add(name)?
             work.release(charge)?
         ReaderStatus.Ended(held) =>
             if retire:

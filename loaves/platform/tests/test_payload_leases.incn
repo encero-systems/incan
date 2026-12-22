@@ -12,6 +12,8 @@ from std.tempfile import TemporaryDirectory
 from loaf.error_text import io_result, store_io_result, store_result
 from loaf.store import begin, commit, put, snapshot
 from loaf.store.collection import collect_records, inspect_payloads
+from loaf.store.files import observe_work
+from loaf.trace import Clock, Operation, WorkObserver, begin as begin_span
 from loaf.store.disk import root as disk_root
 from loaf.store.memory import root as memory_root
 from loaf.store.path import StorePath
@@ -24,6 +26,9 @@ from loaf.store.payload_groups import payload_group_reads
 
 const CHILD_ROOT: str = "INCAN_TEST_PAYLOAD_PREPARATION_ROOT"
 const RETIRE_ROOT: str = "INCAN_TEST_PAYLOAD_RETIREMENT_ROOT"
+static gate_probe: str = ""
+static syncs_with_gate_free: int = 0
+static syncs_with_gate_held: int = 0
 const UNINSTALLED: str = "0000000000000000000000000000000000000000000000000000000000000000"
 
 
@@ -108,6 +113,7 @@ pub def test_payload_preparation_retires_after_concurrent_adoption() -> Result[N
     assert not entry.exists(), "collection recreated a retired registration"
     no_payload_registrations(root)?
     preview_keeps_group_preparations()?
+    sweep_releases_the_gate_between_prefixes()?
     verify_source_generation(root)?
     verify_source_generation(memory_root())?
     return Ok(None)
@@ -127,6 +133,47 @@ def preview_keeps_group_preparations() -> Result[None, str]:
     assert store_result(collect_records(root, (_key, _value) => Ok([])))?.payloads == 0
     assert payload_path(root, prepared[0].digest).is_file(), "collection removed a live batch's payload"
     return Ok(None)
+
+
+def sweep_releases_the_gate_between_prefixes() -> Result[None, str]:
+    """Preparation can enroll while the sweep syncs the prefixes it emptied: the gate covers one prefix's unlinks."""
+    directory = io_result(TemporaryDirectory.try_new())?
+    root = disk_root(directory.path().joinpath("store").0)
+    store_io_result(root.store_mkdir(true, true))?
+    mut sources: list[PayloadInput] = []
+    for number in range(48):
+        source = root.joinpath(f"input-{number}")
+        store_io_result(source.store_write_bytes(f"unowned payload {number}".encode("utf-8")))?
+        sources.append(PayloadInput(path=source))
+    prepared = store_result(prepare_payloads(root, sources))?
+    digests = [payload.digest for payload in prepared]
+    drop(prepared)
+    gate_probe = payload_registration_gate(payload_lease_directory(root)).value
+    syncs_with_gate_free = 0
+    syncs_with_gate_held = 0
+    observe_work(WorkObserver(start=Some(start_probe), finish=Some(probe_gate)))
+    collected = collect_records(root, (_key, _value) => Ok([]))
+    observe_work(WorkObserver())
+    assert store_result(collected)?.payloads == len(set(digests))
+    assert syncs_with_gate_held == 0, f"the sweep held the registration gate across {syncs_with_gate_held} syncs"
+    assert syncs_with_gate_free > 1, "the sweep synced no emptied prefix"
+    return Ok(None)
+
+
+def start_probe() -> Option[Clock]:
+    """Report every store operation to the gate probe."""
+    return begin_span(true)
+
+
+def probe_gate(operation: Operation, key: str, _clock: Option[Clock], _bytes: int) -> None:
+    """Try the registration gate without waiting whenever the sweep syncs a payload prefix."""
+    if operation != Operation.StoreDirectorySync or gate_probe == "" or "/payloads/" not in key:
+        return
+    match disk_root(gate_probe).store_try_lock_exclusive():
+        Ok(Some(held)) =>
+            syncs_with_gate_free += 1
+            drop(held)
+        _ => syncs_with_gate_held += 1
 
 
 def preview_holds(root: StorePath, digest: str) -> Result[None, str]:
