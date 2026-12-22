@@ -180,7 +180,7 @@ impl TypeChecker {
                     &value_ty,
                     &field_value_ty,
                     &canonical_name,
-                    expr.span,
+                    expr,
                 )
             {
                 self.errors.push(errors::field_type_mismatch(

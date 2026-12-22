@@ -128,6 +128,14 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if binding.identity.as_ref() != Some(selected) {
             return Err("partial function differs from its checked declaration".to_owned());
         }
+        // A same-module alias reaches its target's declaration under that declaration's name (RFC 107).
+        let name = if selected.declaration_name != name
+            && incan_semantics_core::canonical_module_identity(selected).as_deref() == Some(self.module_identity)
+        {
+            selected.declaration_name.as_str()
+        } else {
+            name
+        };
         let callable = self
             .type_info
             .declarations

@@ -34,6 +34,10 @@
 #  flavor
 #  count
 #  positive
+#  unconstrained
+#  int charge
+#  positive charge
+#  5
 #  user id
 #  trait
 #  trait token

@@ -416,6 +416,8 @@ pub struct Scope {
     binding_registrations: HashMap<BindingKey, SymbolId>,
     signature_binders: bool,
     pub return_type: Option<ResolvedType>,
+    /// The authored return annotation when it names a transparent type alias, kept for diagnostics only.
+    pub return_display: Option<String>,
 }
 
 impl Scope {
@@ -428,6 +430,7 @@ impl Scope {
             binding_registrations: HashMap::new(),
             signature_binders: false,
             return_type: None,
+            return_display: None,
         }
     }
 }

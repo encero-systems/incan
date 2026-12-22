@@ -63,6 +63,7 @@ pub fn callable_signature(
             &callable.type_params,
             &callable.params,
             &callable.return_type,
+            None,
             callable.ownership.as_ref(),
         );
         return Ok(Some(format!("pub {signature}:")));

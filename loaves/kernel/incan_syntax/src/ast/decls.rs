@@ -281,6 +281,9 @@ pub struct NewtypeDecl {
     pub type_params: Vec<TypeParam>,
     /// `true` when declared as `type X = rusttype Y`, RFC 041.
     pub is_rusttype: bool,
+    /// Preserve the source spelling of a constrained scalar declared without the `newtype` keyword.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_constrained_scalar: bool,
     pub underlying: Spanned<Type>,
     /// Traits adopted by this newtype/rusttype via `with TraitA, TraitB[T]`.
     pub traits: Vec<Spanned<TraitBound>>,

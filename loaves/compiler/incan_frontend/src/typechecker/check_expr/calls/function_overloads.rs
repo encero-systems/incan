@@ -1,5 +1,7 @@
 //! Function overload selection and overload call validation.
 
+use crate::diagnostics::CONSTRAINED_SCALAR_VALUE_CODE;
+
 use super::{
     CallArg, CompileError, FunctionInfo, FunctionOverloadInfo, HashMap, ParamKind, ResolvedType, Span, Spanned, Type,
     TypeChecker, errors,
@@ -47,7 +49,9 @@ impl TypeChecker {
         let baseline_consumed_iterator_bindings = self.consumed_iterator_bindings.clone();
 
         let mut matches = Vec::new();
+        let mut best_needs_scalar_conversion = true;
         let mut rejections: Vec<(String, String)> = Vec::new();
+        let mut scalar_rejections = Vec::new();
         for overload in overloads {
             self.errors = baseline_errors.clone();
             self.warnings = baseline_warnings.clone();
@@ -55,7 +59,7 @@ impl TypeChecker {
             self.consumed_iterator_bindings = baseline_consumed_iterator_bindings.clone();
 
             let selected_identity = self.checked_overload_identity(overload);
-            let result = self.validate_function_call_with_identity(
+            let (result, needs_scalar_conversion) = self.check_function_candidate(
                 func_name,
                 &overload.info,
                 type_args,
@@ -64,13 +68,28 @@ impl TypeChecker {
                 expected_return_ty,
                 selected_identity.clone(),
             );
-            if let Some(first_error) = self.errors.get(baseline_errors.len()) {
+            let Some(diagnostics) = self.errors.get(baseline_errors.len()..) else {
+                continue;
+            };
+            if let Some(first_error) = diagnostics.first() {
                 rejections.push((
                     self.overload_candidate_signature(func_name, &overload.info),
                     first_error.message.clone(),
                 ));
-            }
-            if self.errors.len() == baseline_errors.len() {
+                if diagnostics
+                    .iter()
+                    .all(|error| error.stable_code() == Some(CONSTRAINED_SCALAR_VALUE_CODE))
+                {
+                    scalar_rejections.push((result, diagnostics.to_vec()));
+                }
+            } else {
+                if !needs_scalar_conversion && best_needs_scalar_conversion {
+                    matches.clear();
+                    best_needs_scalar_conversion = false;
+                }
+                if needs_scalar_conversion && !best_needs_scalar_conversion {
+                    continue;
+                }
                 matches.push((
                     selected_identity,
                     result,
@@ -100,11 +119,22 @@ impl TypeChecker {
                 self.warnings = baseline_warnings;
                 self.type_info = baseline_type_info;
                 self.consumed_iterator_bindings = baseline_consumed_iterator_bindings;
+                // A unique candidate that only failed scalar validation already has the source-level diagnostics.
+                // Keep its result type so callers do not report a consequence of the same failed conversion.
+                if scalar_rejections.len() == 1
+                    && let Some((result, diagnostics)) = scalar_rejections.pop()
+                {
+                    self.errors.extend(diagnostics);
+                    return result;
+                }
                 // A set with several candidates reports what every one of them wanted; the closest candidate is
                 // then re-validated so its own diagnostics keep their argument-level spans (#1373).
                 if rejections.len() > 1 {
                     self.errors
                         .push(errors::no_overload_accepts_call(func_name, &rejections, span));
+                }
+                if !scalar_rejections.is_empty() {
+                    return ResolvedType::Unknown;
                 }
                 let shape_match = overloads
                     .iter()

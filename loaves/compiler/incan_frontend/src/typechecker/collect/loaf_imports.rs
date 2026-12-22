@@ -163,3 +163,5 @@ mod lazy_layout_tests;
 mod nominal_origin_tests;
 #[cfg(test)]
 mod rust_reexport_chain_tests;
+#[cfg(test)]
+mod type_token_tests;

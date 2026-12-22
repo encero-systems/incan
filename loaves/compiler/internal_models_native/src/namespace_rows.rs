@@ -6,9 +6,10 @@ use crate::callable_schema::{CALLABLE_PRODUCT, callable_descriptions, callable_r
 use crate::crumb_rows::{field_value, operation_budget, required_value};
 use crate::graph_crumb_fields::{graph_read_budget, graph_read_budget_at_depth, items, text};
 use crate::namespace_schema::{
-    API_METHOD_DESCRIPTION, CALLABLE_RESULT_DEPENDENCY, METHOD_READ_DECORATORS, NAMESPACE_INTERFACE_DESCRIPTION,
-    NAMESPACE_MODULE_NAME, NAMESPACE_MODULE_PATH, NAMESPACE_SCHEMA, REGISTRY_SUBJECTS, SIGNATURE_PARAM,
-    callable_result_api_descriptions, checked_namespace_interface_description, decorated_method_description,
+    API_METHOD_DESCRIPTION, CALLABLE_RESULT_DEPENDENCY, CHECKED_SCALAR_KEYS, METHOD_READ_DECORATORS,
+    NAMESPACE_INTERFACE_DESCRIPTION, NAMESPACE_MODULE_NAME, NAMESPACE_MODULE_PATH, NAMESPACE_SCHEMA,
+    NEWTYPE_CONSTRAINT_KEY_DESCRIPTION, REGISTRY_SUBJECTS, SIGNATURE_PARAM, callable_result_api_descriptions,
+    checked_namespace_interface_description, checked_scalar_key_description, decorated_method_description,
     namespace_descriptions_for_signature, namespace_field_is_canonical, namespace_root, rich_type_ref_description,
 };
 use crate::plan_wire_rows::{PreparedWireReader, wire_field, write_wire, write_wire_with_budget};
@@ -116,6 +117,7 @@ struct NamespaceShape {
     method_reads: bool,
     result_dependencies: bool,
     registries: bool,
+    check_known_scalars: bool,
 }
 
 /// Detect declared extensions during projection so ordinary namespaces retain their exact byte format.
@@ -160,6 +162,9 @@ fn logical_with_shape(cell: &NamespaceAtom, shape: &mut NamespaceShape) -> Resul
         NamespaceAtom::Fields(items) => Value::Record(fields(items, shape)?),
         NamespaceAtom::Alternative(identity, items) => {
             shape.rich |= *identity == SIGNATURE_PARAM;
+            shape.check_known_scalars |= CHECKED_SCALAR_KEYS
+                .iter()
+                .any(|(key, _)| *key == &identity.to_be_bytes()[2..]);
             Value::Enum(selector(*identity)?, fields(items, shape)?)
         }
     })
@@ -305,7 +310,7 @@ pub struct PreparedNamespaceReader {
 crate::incan_debug::incan_debug!(PreparedNamespaceReader { reader });
 
 static NAMESPACE_WIRE: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-    let descriptions = namespace_descriptions_for_signature(false, false, false, false);
+    let descriptions = namespace_descriptions_for_signature(false, false, false, false, false);
     let mut reader = revision_reader(
         &namespace_root(),
         &descriptions,
@@ -316,20 +321,22 @@ static NAMESPACE_WIRE: LazyLock<Result<PreparedWireReader, String>> = LazyLock::
     .with_revision(
         NAMESPACE_INTERFACE_DESCRIPTION,
         checked_namespace_interface_description(true),
-    )?;
+    )?
+    .with_revision(NEWTYPE_CONSTRAINT_KEY_DESCRIPTION, checked_scalar_key_description())?;
     for (slot, description) in callable_result_api_descriptions() {
         reader = reader.with_revision(slot, description)?;
     }
     Ok(reader)
 });
-static NAMESPACE_WRITERS: [OnceLock<Result<PreparedWireReader, String>>; 16] = [const { OnceLock::new() }; 16];
+static NAMESPACE_WRITERS: [OnceLock<Result<PreparedWireReader, String>>; 32] = [const { OnceLock::new() }; 32];
 
 /// Prepare each of the finite namespace dictionaries once for all writes of that shape.
 fn namespace_writer(shape: &NamespaceShape) -> Result<&'static PreparedWireReader, String> {
     let index = usize::from(shape.rich)
         | (usize::from(shape.method_reads) << 1)
         | (usize::from(shape.result_dependencies) << 2)
-        | (usize::from(shape.registries) << 3);
+        | (usize::from(shape.registries) << 3)
+        | (usize::from(shape.check_known_scalars) << 4);
     if index == 0 {
         return NAMESPACE_WIRE.as_ref().map_err(Clone::clone);
     }
@@ -340,6 +347,7 @@ fn namespace_writer(shape: &NamespaceShape) -> Result<&'static PreparedWireReade
                 shape.method_reads,
                 shape.result_dependencies,
                 shape.registries,
+                shape.check_known_scalars,
             );
             PreparedWireReader::create(&namespace_root(), &descriptions, "checked namespace")
         })

@@ -92,6 +92,22 @@ def positive_token(value: Type[Positive]) -> str:
     return "positive"
 
 
+def positive_token(value: Type[int]) -> str:
+    return "unconstrained"
+
+
+def charge_kind(value: Positive) -> str:
+    return "positive charge"
+
+
+def charge_kind(value: int) -> str:
+    return "int charge"
+
+
+def accept_charge(value: Positive) -> int:
+    return value.0
+
+
 def user_id_token(value: Type[UserId]) -> str:
     return "user id"
 
@@ -125,6 +141,11 @@ pub def main() -> None:
     println(flavor_token(Flavor))
     println(count_token(int))
     println(positive_token(Positive))
+    println(positive_token(int))
+    positive: Positive = 5
+    println(charge_kind(5))
+    println(charge_kind(positive))
+    println(accept_charge(5))
     println(user_id_token(UserId))
     println(source_kind(Renderable))
     traits: list[Type[Renderable]] = [Renderable, return_renderable_token()]

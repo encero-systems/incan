@@ -1,0 +1,63 @@
+# behavior: API Markdown prints the alias a return type and an alias target were written with, and the checked type when no alias was written (#1033; RFC 107)
+# cli-commands:
+#   tools metadata api src/main.incn --format markdown
+# expect-stdout:
+#   # tools_metadata_api_markdown_alias_spellings API
+#
+#   Version: `0.1.0`
+#
+#   ## Module `main`
+#
+#   ### `Count`
+#
+#   ```incan
+#   pub type Count = int
+#   ```
+#
+#   ### `Total`
+#
+#   ```incan
+#   pub type Total = Count
+#   ```
+#
+#   ### `Tally`
+#
+#   ```incan
+#   pub model Tally
+#   ```
+#
+#   ### `counted`
+#
+#   ```incan
+#   pub def counted(target: Type[Count], value: Count) -> Type[Count]
+#   ```
+#
+#   ### `plain`
+#
+#   ```incan
+#   pub def plain(value: int) -> int
+#   ```
+#
+
+pub type Count = int
+
+pub type Total = Count
+
+
+pub model Tally:
+    pub n: int
+
+    pub def total(self) -> Total:
+        return self.n
+
+
+pub def counted(target: Type[Count], value: Count) -> Type[Count]:
+    return target
+
+
+pub def plain(value: int) -> int:
+    return value
+
+
+def main() -> None:
+    println(Tally(n=1).total())

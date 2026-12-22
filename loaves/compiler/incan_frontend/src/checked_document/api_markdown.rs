@@ -190,7 +190,10 @@ pub fn api_type_alias_markdown(alias: &ApiTypeAlias) -> String {
             "pub type {}{} = {}",
             alias.name,
             format_type_params(&alias.type_alias.type_params),
-            format_type_ref(&alias.type_alias.target)
+            alias
+                .target_surface_type_name
+                .clone()
+                .unwrap_or_else(|| format_type_ref(&alias.type_alias.target))
         ),
         "public type alias",
         Vec::new(),
@@ -299,6 +302,7 @@ pub fn format_api_function_signature(function: &ApiFunction) -> String {
         &function.type_params,
         &function.params,
         &function.return_type,
+        function.return_surface_type_name.as_deref(),
         function.ownership.as_ref(),
     )
 }
@@ -310,6 +314,7 @@ pub(super) fn format_function_signature(
     type_params: &[TypeParamExport],
     params: &[ParamExport],
     return_type: &TypeRef,
+    return_surface: Option<&str>,
     ownership: Option<&crate::library_manifest::OwnershipExport>,
 ) -> String {
     let prefix = if is_async { "async def" } else { "def" };
@@ -317,7 +322,7 @@ pub(super) fn format_function_signature(
         "{prefix} {name}{}({}) -> {}{}",
         format_type_params(type_params),
         format_params(params),
-        format_type_ref(return_type),
+        return_surface.map_or_else(|| format_type_ref(return_type), str::to_owned),
         format_result_source(ownership, params)
     )
 }
@@ -338,7 +343,10 @@ pub fn format_api_method_signature(owner: &str, method: &ApiMethod) -> String {
         method.name,
         format_type_params(&method.type_params),
         params.join(", "),
-        format_type_ref(&method.return_type),
+        method
+            .return_surface_type_name
+            .clone()
+            .unwrap_or_else(|| format_type_ref(&method.return_type)),
         format_result_source(method.ownership.as_ref(), &method.params)
     )
 }

@@ -1,0 +1,12 @@
+"""A sibling module whose overload set keys on its own model."""
+
+pub model Schema:
+    pub name: str
+
+
+pub def pick(target: Type[Schema]) -> Schema:
+    return Schema(name="picked")
+
+
+pub def pick(target: Type[int]) -> int:
+    return 1
