@@ -11,7 +11,7 @@ use incan_semantics_core::{IncanPrimitiveType, IncanType, NumericTypeId};
 use crate::carrier_operands::element_plan_operand;
 use crate::dictionary_key_text::dictionary_key_text;
 use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, value_type};
-use crate::layout_types::{collection_leaf, shared_receiver_type};
+use crate::layout_types::collection_leaf;
 use crate::lists::list_type_for_leaf;
 use crate::models::runtime_storage_marker;
 use crate::plan_indices::table_position;
@@ -104,12 +104,11 @@ pub fn collection_arguments(ty: &PlanType) -> Vec<PlanType> {
     }
 }
 
-/// Name the typed runtime wrapper after collection layout admission. Dictionary indexing supplies a formatter, so
-/// it uses a distinct symbol from the two-argument lookup in seed compiler plans.
+/// Name the typed runtime wrapper after collection layout admission. Lookups by key are declared by
+/// `hashed_lookups`, which borrows the key.
 pub fn collection_name(ty: &PlanType, operation: &str) -> Result<String, String> {
     match (collection_owned(ty), operation) {
         (PlanType::Set(_), _) => Ok(format!("{operation}_set")),
-        (PlanType::Dict(..), "get" | "borrow_mut") => Ok(format!("{operation}_dict_with_key_text")),
         (PlanType::Dict(..), _) => Ok(format!("{operation}_dict")),
         _ => Err("unsupported Body IR noncollection runtime operation".into()),
     }
@@ -194,33 +193,14 @@ fn emit_collection_result(
     Ok(())
 }
 
-/// Supply the same missing-key formatter for ordinary indexing and indexing under a static guard.
-pub(crate) fn dictionary_index_formatter_reference(
-    collection: &PlanType,
-    operation: &str,
-) -> Result<Option<(PlanType, PlanType)>, String> {
-    let (PlanType::Dict(key, _) | PlanType::DictRef(key, _) | PlanType::DictMutRef(key, _)) = collection else {
-        return Ok(None);
-    };
-    if !matches!(operation, "get" | "borrow_mut") {
-        return Ok(None);
-    }
-    let key = leaf_type(key);
-    let reference = shared_receiver_type(key.clone())?;
-    Ok(Some((key, reference)))
-}
-
 /// Declare one hashed collection operation from its checked carrier and exact runtime signature.
 pub(crate) fn collection_declaration(
     ty: &PlanType,
     operation: &str,
-    mut parameters: Vec<PlanType>,
+    parameters: Vec<PlanType>,
     return_type: PlanType,
     span: &SourceSpan,
 ) -> Result<ExternalFunction, String> {
-    if let Some((_, reference)) = dictionary_index_formatter_reference(ty, operation)? {
-        parameters.push(crate::dictionary_key_text::formatter_pointer(reference));
-    }
     Ok(ExternalFunction {
         path: format!("incan_native_runtime::{}", collection_name(ty, operation)?),
         type_arguments: collection_arguments(ty),
@@ -388,7 +368,7 @@ pub fn transfer_collection(
     Ok(())
 }
 
-/// Project one typed dictionary operation onto its native runtime signature.
+/// Project one typed whole-dictionary read onto its native runtime signature.
 pub fn dictionary_method_signature(
     ty: &PlanType,
     method: DictMethodId,
@@ -399,12 +379,6 @@ pub fn dictionary_method_signature(
             "unsupported Body IR dictionary Method {method:?} on non-dictionary"
         ));
     };
-    if method == DictMethodId::Get {
-        if arity != 3 {
-            return Err(format!("unsupported Body IR dictionary method arity {method:?}"));
-        }
-        return Ok(("default".into(), collection_arguments(ty), leaf_type(&value)));
-    }
     if arity != 1 {
         return Err(format!("unsupported Body IR dictionary method arity {method:?}"));
     }

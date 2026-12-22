@@ -212,7 +212,7 @@ pub def describe_local_callable_target() -> Description:
     ])
 
 pub def describe_local_decl() -> Description:
-    """Record a local's identity, type, scope, and source origin."""
+    """Record a local's identity, type, inferred loan, scope, and source origin."""
     return model_description(b"\x84\x94\x6c\x4d\x1b\x93\x00", "incan.graph.executable/1/LocalDecl", [
         ModelField(identity=b"\xa5\x61\x45\x27\x0c\xe6", name="id", storage="record@41bbcf7a3323", canonical=true),
         ModelField(identity=b"\x82\xa3\x53\x7f\xf0\xdb", name="name", storage="option<string>", canonical=true),
@@ -221,6 +221,7 @@ pub def describe_local_decl() -> Description:
             storage="option<record@28cdd429f7ec>", canonical=true,
         ),
         ModelField(identity=b"\x4f\x9d\xb7\xf8\xe5\x06", name="ty", storage="enum@b0e0f36c4c22", canonical=true),
+        ModelField(identity=b"\xe9\xe5\x36\x06\x14\x2e", name="inferred_loan", storage="boolean", canonical=true),
         ModelField(identity=b"\x18\x1f\xdd\x46\xfc\x4a", name="origin", storage="enum@bd6af58db27a", canonical=true),
         ModelField(identity=b"\x5f\x16\x1c\x91\x49\x88", name="scope", storage="record@d91dc21d6981", canonical=true),
         ModelField(identity=b"\x37\xa0\x02\x5a\xa1\xf2", name="span", storage="record@74a6fa8e9339", canonical=true),

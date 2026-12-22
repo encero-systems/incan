@@ -309,7 +309,7 @@ fn stored_operations_declare_the_calls_they_lower() -> Result<(), Box<dyn std::e
         &native,
         "add_indexed_set",
         &[
-            "incan_native_runtime::borrow_mut_dict_with_key_text",
+            "incan_std_primitives::collections::dict_get_mut_with_key_text",
             "incan_native_runtime::insert_set",
         ],
     )?;
@@ -323,8 +323,8 @@ fn stored_operations_declare_the_calls_they_lower() -> Result<(), Box<dyn std::e
         &["incan_std_primitives::collections::dict_get_with_key_text"],
     )?;
     for (name, method) in [
-        ("nested_default", "incan_native_runtime::default_dict"),
-        ("nested_optional", "incan_native_runtime::optional_dict"),
+        ("nested_default", "incan_std_primitives::collections::dict_find_or"),
+        ("nested_optional", "incan_std_primitives::collections::dict_find"),
         ("nested_keys", "incan_native_runtime::keys_dict"),
         ("nested_values", "incan_native_runtime::values_dict"),
     ] {
@@ -337,7 +337,7 @@ fn stored_operations_declare_the_calls_they_lower() -> Result<(), Box<dyn std::e
     verify_body_externals(
         &native,
         "append_entries",
-        &["incan_native_runtime::get_dict_with_key_text"],
+        &["incan_std_primitives::collections::dict_get_with_key_text"],
     )?;
     verify_body_externals(
         &native,
@@ -401,7 +401,7 @@ fn verify_oven_collection_declarations(native: &CheckedNativeCompilation) -> Res
             "incan_std_primitives::collections::list_contains",
         ],
     )?;
-    verify_body_externals(native, "remember_child", &["incan_native_runtime::append_list"])?;
+    verify_static_change(native, "remember_child", "incan_native_runtime::append_list")?;
     verify_body_externals(native, "remembered_labels", &["incan_native_runtime::length_list"])?;
     verify_body_externals(native, "remembered_slice", &["incan_native_runtime::slice_list_view"])?;
     verify_body_externals(native, "default_label_queue", &[])?;
@@ -431,7 +431,7 @@ fn verify_frozen_operations(native: &CheckedNativeCompilation) -> Result<(), Box
         native,
         "indexed_frozen_byte_length",
         &[
-            "incan_native_runtime::frozen_list_items",
+            "incan_native_runtime::borrow_frozen_list",
             "incan_native_runtime::length_frozen_bytes",
         ],
     )?;
@@ -440,7 +440,7 @@ fn verify_frozen_operations(native: &CheckedNativeCompilation) -> Result<(), Box
         "const_frozen_lengths",
         &[
             "incan_native_runtime::frozen_list_length_ref",
-            "incan_native_runtime::frozen_list_items",
+            "incan_native_runtime::borrow_frozen_list",
             "incan_native_runtime::length_frozen_bytes",
         ],
     )?;
@@ -521,7 +521,36 @@ fn verify_body_externals(
     name: &str,
     accessors: &[&str],
 ) -> Result<(), Box<dyn std::error::Error>> {
+    verify_externals(native, name, |header| header.name.ends_with(name), accessors)
+}
+
+/// Demand a checked function that changes a static's collection where it is stored: under the static's guard it runs
+/// an accessor of its own, and that accessor requests `operation`.
+fn verify_static_change(
+    native: &CheckedNativeCompilation,
+    name: &str,
+    operation: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let accessor = format!("{name}__incan_projected_write");
     let body = claim_fixture_body(native, |header| header.name.ends_with(name))?;
+    assert!(
+        body.blocks.iter().any(|block| {
+            matches!(&block.terminator.kind, TerminatorKind::Call(callee, ..)
+                if matches!(&callee.kind, CalleeKind::StaticMethod(_, method) if method.contains(&accessor)))
+        }),
+        "{name} did not change its static under the guard"
+    );
+    verify_externals(native, name, |header| header.name.contains(&accessor), &[operation])
+}
+
+/// Demand the checked function that `matches_owner` selects and verify the exact native call paths it requested.
+fn verify_externals(
+    native: &CheckedNativeCompilation,
+    name: &str,
+    matches_owner: impl Fn(&CallableHeader) -> bool,
+    accessors: &[&str],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let body = claim_fixture_body(native, matches_owner)?;
     let calls = body
         .blocks
         .iter()

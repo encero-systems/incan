@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_semantics_core::{IncanCallableParamKind, IncanInputAccess};
 
+use super::closure_reads::FrameClosures;
 use super::{Candidate, FieldTypes, FixedFrames, IncanType, Signatures, bir, consumed_reads};
 
 /// Whether `parameter` is a plain collection input a frame may own: an immutable, required, ordinary list, set or
@@ -43,6 +44,7 @@ pub(super) fn retain_owned_inputs(
     field_types: &FieldTypes,
     selected: &HashSet<incan_semantics_core::CanonicalSymbolId>,
     restored: &[bool],
+    closures: &FrameClosures,
     lent: &HashSet<Candidate>,
 ) {
     for (module_index, module) in modules.iter_mut().enumerate() {
@@ -71,7 +73,15 @@ pub(super) fn retain_owned_inputs(
                 continue;
             }
             let locals = owned.iter().map(|&(_, local)| local).collect::<Vec<_>>();
-            let consumed = consumed_reads::consumed_inputs(body, signatures, field_types, lent, &locals);
+            let consumed = consumed_reads::consumed_inputs(
+                &body.block.stmts,
+                &body.locals,
+                signatures,
+                field_types,
+                lent,
+                closures.of(module_index, body_index),
+                &locals,
+            );
             for (index, local) in owned {
                 if consumed.contains(&local) {
                     body.params[index].native_owned = true;
@@ -92,7 +102,7 @@ fn result_may_borrow(body: &bir::Body, parameter: &bir::CallableParam) -> bool {
 }
 
 /// Whether `ty` holds a shared or exclusive reference, directly or inside a type argument or tuple element.
-fn holds_reference(ty: &IncanType) -> bool {
+pub(super) fn holds_reference(ty: &IncanType) -> bool {
     match ty {
         IncanType::Ref(_) | IncanType::RefMut(_) => true,
         IncanType::Generic { args, .. } => args.iter().any(holds_reference),

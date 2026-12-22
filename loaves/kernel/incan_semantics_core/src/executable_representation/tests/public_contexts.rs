@@ -682,6 +682,7 @@ const PUBLIC_CONTEXTS_BODY_CASES: &[SourceMutRow<Body>] = &[
                 name: Some("local".into()),
                 identity: Some(Box::new(local_identity)),
                 ty: IncanType::Primitive(IncanPrimitiveType::Int),
+                inferred_loan: false,
                 origin: crate::body_ir::LocalOrigin::UserBinding,
                 scope: ScopeId(0),
                 span: exported.span,

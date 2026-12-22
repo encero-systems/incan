@@ -170,6 +170,7 @@ fn governed_frame(module: &mut BodyIrModule, name: &str, is_async: bool) -> (Str
         name: Some("value".into()),
         identity: None,
         ty: body.return_type.clone(),
+        inferred_loan: false,
         origin: LocalOrigin::Parameter,
         scope: body.block.scope,
         span: body.span,

@@ -475,6 +475,9 @@ struct BodyBuilder<'type_info, 'source> {
     field_transfer_candidates: HashSet<(bir::LocalId, CanonicalSymbolId)>,
     /// Unguarded carrier bindings whose payload may transfer once the carrier is dead along the selected arm.
     pattern_transfer_candidates: HashSet<bir::LocalId>,
+    /// The candidates whose carrier is an input. Whether the frame owns that input is settled with the shared reads,
+    /// so the liveness pass records only that nothing reads the carrier after the payload.
+    input_payload_candidates: HashSet<bir::LocalId>,
     /// Checked derived Clone calls whose source tree contains only effect-free storage.
     unobservable_clone_calls: HashSet<HirSourceSpan>,
     /// `mut` parameters of non-`Copy` type: the callee borrows the caller's value (#2022), so it never drops one.

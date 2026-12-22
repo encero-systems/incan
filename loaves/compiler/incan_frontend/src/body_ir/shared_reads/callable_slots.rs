@@ -44,6 +44,9 @@ struct Slots {
     optional: HashSet<Storage>,
     flow: HashMap<Storage, HashSet<Flow>>,
     lending: HashSet<Input>,
+    /// Inputs that take a list, a set or a dictionary without a written mode. A function value always receives a
+    /// reference to such a value and copies it itself when it keeps it. An owned native collection is taken by value.
+    collections: HashSet<Input>,
     /// Pattern locals keep the callable ABI of the payload they read.
     pattern_locals: HashSet<Storage>,
     pending: Vec<Input>,
@@ -93,6 +96,18 @@ impl Slots {
         for (index, access) in inputs.iter().enumerate() {
             if *access == IncanInputAccess::InferredShared {
                 self.require_lending(Input(storage.clone(), index));
+            }
+            if *access == IncanInputAccess::Inferred
+                && !params[index].native_owned
+                && matches!(
+                    params[index].ty.collection(),
+                    Some((
+                        CollectionTypeId::List | CollectionTypeId::Set | CollectionTypeId::Dict,
+                        _
+                    ))
+                )
+            {
+                self.collections.insert(Input(storage.clone(), index));
             }
         }
         self.inputs.insert(storage, inputs);
@@ -392,18 +407,25 @@ fn publish_settled_slots(
                 && let Some(body) = &mut nominal.field_default_body
             {
                 let frame = Frame::FieldDefaults(module_index, declaration_index);
-                publish_body(slots, frame, body);
+                publish_body(slots, frame, body, false);
                 for parameter in &mut body.params {
                     if let bir::CallableParamDefault::Source(computation) = &mut parameter.default {
-                        publish_invocations(slots, frame, &mut computation.stmts);
+                        publish_invocations(slots, frame, &body.locals, &mut computation.stmts, false);
                     }
                 }
             }
         }
+        let decorated = module
+            .decorated_bindings
+            .iter()
+            .filter_map(|binding| binding.original_body.canonical.as_ref())
+            .collect::<HashSet<_>>();
         for (body_index, body) in module.bodies.iter_mut().enumerate() {
-            if !super::super::body_is_selected(body, selected) {
-                publish_body(slots, Frame::Body(module_index, body_index), body);
+            if super::super::body_is_selected(body, selected) {
+                continue;
             }
+            let wrapper = body.canonical.as_ref().is_some_and(|owner| decorated.contains(owner));
+            publish_body(slots, Frame::Body(module_index, body_index), body, wrapper);
         }
     }
 }
@@ -488,19 +510,33 @@ fn collect(
     }
 }
 
-/// Update declaration parameters and physical locals together, then consume their checked slots at each call.
-fn publish_body(slots: &Slots, frame: Frame, body: &mut bir::Body) {
+/// Update declaration parameters and physical locals together, then consume their checked slots at each call. A
+/// `wrapper` calls the function value that replaces its decorated declaration.
+fn publish_body(slots: &Slots, frame: Frame, body: &mut bir::Body, wrapper: bool) {
     for local in &mut body.locals {
         slots.publish(&Storage::Local(frame, local.id), &mut local.ty);
     }
     for parameter in &mut body.params {
         slots.publish(&Storage::Local(frame, parameter.local), &mut parameter.ty);
     }
-    publish_invocations(slots, frame, &mut Arc::make_mut(&mut body.block).stmts);
+    let statements = &mut Arc::make_mut(&mut body.block).stmts;
+    publish_invocations(slots, frame, &body.locals, statements, wrapper);
 }
 
-/// Apply the settled input modes at calls inside an ordinary frame or a deferred default computation.
-fn publish_invocations(slots: &Slots, frame: Frame, statements: &mut [bir::Statement]) {
+/// Apply the settled input modes at calls inside an ordinary frame or a deferred default computation. A temporary
+/// that holds the whole argument stays a move: it can hold a range that the call turns into the list. A `wrapper` lends
+/// only what its function value's signature lends, because its own inputs must keep that signature.
+fn publish_invocations(
+    slots: &Slots,
+    frame: Frame,
+    locals: &[bir::LocalDecl],
+    statements: &mut [bir::Statement],
+    wrapper: bool,
+) {
+    let stored = |place: &bir::Place| {
+        let local = place.local_id().and_then(|local| locals.get(local.index()));
+        !place.projection.is_empty() || local.is_some_and(|local| !matches!(local.origin, bir::LocalOrigin::Temporary))
+    };
     walk_calls_mut(statements, &mut |statement| {
         if let bir::StatementKind::Call {
             callee: bir::Callee::Function(bir::CallableTarget::Local(target)),
@@ -511,9 +547,11 @@ fn publish_invocations(slots: &Slots, frame: Frame, statements: &mut [bir::State
             && let Some(binding) = target.binding.slot_arguments()
         {
             for (argument, bound) in args.iter_mut().zip(binding) {
-                if slots.lending.contains(&Input(storage.clone(), bound.slot))
-                    && let bir::ArgumentElement::One(bir::Operand::Place(read)) = argument
+                let input = Input(storage.clone(), bound.slot);
+                if let bir::ArgumentElement::One(bir::Operand::Place(read)) = argument
                     && matches!(read.fact, bir::OwnershipFact::Clone | bir::OwnershipFact::Move)
+                    && (slots.lending.contains(&input)
+                        || (!wrapper && slots.collections.contains(&input) && stored(&read.place)))
                 {
                     read.fact = bir::OwnershipFact::Borrow;
                     read.last_use = false;

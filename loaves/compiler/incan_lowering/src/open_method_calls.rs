@@ -130,11 +130,13 @@ pub(crate) fn lower_open_method_call(
                 parameter.native_owned,
                 parameter.input_access,
             )?;
-            Ok(if parameter.mutable || parameter.native_owned {
-                storage
-            } else {
-                read_only_list_slot(storage)
-            })
+            Ok(
+                if parameter.mutable || parameter.native_owned || parameter.native_vector {
+                    storage
+                } else {
+                    read_only_list_slot(storage)
+                },
+            )
         })
         .collect::<Result<Vec<_>, String>>()?;
     let reference = if header.mutable {

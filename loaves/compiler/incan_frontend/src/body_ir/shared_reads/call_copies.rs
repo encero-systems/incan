@@ -1,8 +1,11 @@
 //! Materialize a call-scoped copy of a projection before an overlapping owner transfers.
 
-use super::{Candidate, FieldTypes, HashMap, HashSet, Signatures, bir, call_argument_slot, call_parameter, place_type};
+use super::{
+    Candidate, FieldTypes, HashMap, HashSet, Signatures, argument_type, bir, call_argument_slot, call_input,
+    call_parameter, place_type,
+};
 use crate::typechecker::{CallInputOverlaps, OverlapRepair};
-use incan_semantics_core::{HirSourceSpan, IncanInputAccess, IncanType};
+use incan_semantics_core::{HirSourceSpan, IncanInputAccess};
 
 /// One fresh owned value and its last-use point, both part of the call's existing execution scope.
 pub(super) struct CallCopy {
@@ -49,10 +52,11 @@ pub(super) fn prepare(
             }
             continue;
         }
-        let Some(parameter) = call_parameter(callee, projected, signatures, candidates) else {
+        let Some(input) = call_input(callee, projected, signatures, candidates) else {
             continue;
         };
-        let shared = parameter.shared_owner(candidates);
+        let parameter = input.parameter;
+        let shared = input.shared_owner(candidates, || argument_type(args, 0, locals, field_types));
         let lends = shared.is_some();
         if (lends && parameter.result_holds_loan)
             || (!lends && !takes_argument(callee, projected, signatures, candidates))
@@ -70,10 +74,10 @@ pub(super) fn prepare(
         if !(exclusive || moves) || !field_types.places.overlaps(&view.place, &taken.place, locals) {
             continue;
         }
-        let Some(ty) = projection_type(&view.place, locals, field_types) else {
+        let Some(ty) = place_type(&view.place, locals, field_types) else {
             continue;
         };
-        if shared.is_some_and(|referent| referent != &ty) {
+        if shared.is_some_and(|referent| *referent != ty) {
             continue;
         }
         let Some(from) = view.place.local_id().and_then(|id| locals.get(id.index())) else {
@@ -88,6 +92,7 @@ pub(super) fn prepare(
             name: None,
             identity: None,
             ty,
+            inferred_loan: false,
             origin: bir::LocalOrigin::Temporary,
             scope: from.scope,
             span: pair.projected_span,
@@ -140,22 +145,6 @@ pub(super) fn takes_argument(
                 IncanInputAccess::Owned | IncanInputAccess::Inferred
             )
     })
-}
-
-/// Read a structural tuple field using the same closed layout that established its Body IR projection.
-fn projection_type(place: &bir::Place, locals: &[bir::LocalDecl], fields: &FieldTypes) -> Option<IncanType> {
-    let [
-        bir::PlaceElem::Field {
-            name, structural: true, ..
-        },
-    ] = place.projection.as_slice()
-    else {
-        return place_type(place, locals, fields);
-    };
-    let IncanType::Tuple(slots) = &locals.get(place.local_id()?.index())?.ty else {
-        return None;
-    };
-    slots.get(name.parse::<usize>().ok()?).cloned()
 }
 
 /// Open each modified call's execution scope around its prepared copy, including in deferred call frames.

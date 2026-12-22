@@ -1,9 +1,11 @@
-//! A frame declares each native call that lowering selects for its storage: every body here is lowered through the
-//! same declaration and claims as an authored frame, so an undeclared call refuses it.
+//! A frame declares each native call that lowering selects for its storage. Every body here is lowered the way an
+//! authored frame is.
 
 use std::sync::Arc;
 
-use incan_mir_plan_native::{CalleeKind, Function, TerminatorKind};
+use incan_mir_plan_native::{
+    CalleeKind, Function, ListLeaf, PlanType, Projection, RvalueKind, TerminatorKind, TupleElement, source_span,
+};
 use incan_semantics_core::body_ir::{
     AggregateKind, ArgumentBinding, ArgumentElement, Block, Body, BodyIrModule, BoundArgument, CallableParam,
     CallableParamDefault, CallableTarget, Callee, DictEntry, GlobalPlace, GlobalWritePolicy, IterProtocol, LocalDecl,
@@ -19,10 +21,12 @@ use super::bodies::empty_body;
 use super::enum_layouts::source_enum;
 use super::model_types::nominal;
 use crate::decorator_caches::DecoratorFrame;
-use crate::function_frames::FrameSelection;
+use crate::function_frames::{FrameSelection, LoweredFrame};
+use crate::list_iteration::is_shared_item;
 use crate::namespace_executable::NamespaceBodyDemand;
 use crate::native_type_identity::constructor_index;
 use crate::program_context::synthetic_program_context;
+use crate::slice_inputs::slice_element_declaration;
 
 fn integer() -> IncanType {
     IncanType::Primitive(IncanPrimitiveType::Int)
@@ -104,13 +108,13 @@ fn push(body: &mut Body, kind: StatementKind) {
     Arc::make_mut(&mut body.block).stmts.push(Statement { span, kind });
 }
 
-/// Lower `body` in `module` through its own declaration.
-fn lowered(module: &BodyIrModule, body: &Body) -> Result<Function, String> {
+/// Lower `body` in `module`.
+fn lowered(module: &BodyIrModule, body: &Body) -> Result<LoweredFrame, String> {
     lowered_for(module, body, &[])
 }
 
 /// Lower the instance of `body` that `type_arguments` selects.
-fn lowered_for(module: &BodyIrModule, body: &Body, type_arguments: &[IncanType]) -> Result<Function, String> {
+fn lowered_for(module: &BodyIrModule, body: &Body, type_arguments: &[IncanType]) -> Result<LoweredFrame, String> {
     let constructors = Arc::new(constructor_index(&module.nominal_declarations));
     let mut program = synthetic_program_context(module, constructors);
     program.body_indices = crate::body_index::body_index(module);
@@ -123,14 +127,18 @@ fn lowered_for(module: &BodyIrModule, body: &Body, type_arguments: &[IncanType])
         type_arguments,
         role: DecoratorFrame::Normal,
     };
-    let (function, ..) = selection
+    selection
         .prepare(" ", &[])
         .open(NamespaceBodyDemand::OrdinaryFrame {
             page_miss: "declared read fixture",
         })?
         .lower(&mut Vec::new())
-        .map_err(|why| why.to_string())?;
-    Ok(function)
+        .map_err(|why| why.to_string())
+}
+
+/// Name the native functions that `frame` declares.
+fn declared(frame: &LoweredFrame) -> Vec<&str> {
+    frame.1.iter().map(|external| external.path.as_str()).collect()
 }
 
 /// Count the calls of the native function `path`.
@@ -198,7 +206,7 @@ fn a_changing_loop_declares_the_borrow_of_each_item() -> Result<(), String> {
         ("set", generic("Set".to_owned(), vec![integer()])),
     ];
     for (kind, element) in elements {
-        let function = lowered(&module, &changing_loop(element)).map_err(|why| format!("{kind}: {why}"))?;
+        let (function, ..) = lowered(&module, &changing_loop(element)).map_err(|why| format!("{kind}: {why}"))?;
         assert_eq!(
             calls_of(&function, "incan_native_runtime::borrow_list_mut"),
             1,
@@ -214,6 +222,53 @@ fn a_changing_loop_declares_the_borrow_of_each_item() -> Result<(), String> {
     nested.stmts.push(nested.stmts[0].clone());
     let storage = crate::frame_storage_inputs::FrameStorage::of(&body);
     assert_eq!(storage.polls.len(), 1, "one classification per cursor slot");
+    Ok(())
+}
+
+/// The body of `def read(table: Borrowed[Dict[str, str]]) -> None`, which binds a shared alias of its table.
+fn aliasing_a_table() -> Body {
+    let text = || IncanType::Primitive(IncanPrimitiveType::Str);
+    let shared = IncanType::Ref(Box::new(generic("Dict".to_owned(), vec![text(), text()])));
+    let mut body = function("read");
+    let table = parameter(&mut body, "table", shared.clone(), false);
+    let alias = local(&mut body, shared);
+    push(
+        &mut body,
+        StatementKind::Assign {
+            place: Place::from_local(alias),
+            rvalue: Rvalue::Use(Operand::place(Place::from_local(table), OwnershipFact::Borrow, false)),
+        },
+    );
+    body
+}
+
+/// A shared alias of a dictionary is no loop's iterator, so binding it starts no native walk.
+#[test]
+fn an_alias_of_a_dictionary_starts_no_walk() -> Result<(), String> {
+    let frame = lowered(&declarations(), &aliasing_a_table())?;
+    assert_eq!(declared(&frame), Vec::<&str>::new());
+    Ok(())
+}
+
+/// A loop item is lent in the form the list accessor returns, in a closed frame and in a generic callable's open
+/// template alike, and an item of the element's own type is a copy.
+#[test]
+fn a_lent_loop_item_has_the_form_its_list_accessor_returns() -> Result<(), String> {
+    let parameter = PlanType::Parameter(0, "T".into());
+    let elements = [
+        PlanType::Applied("crate::MapEntry".into(), vec![parameter.clone(), PlanType::Int]),
+        parameter,
+        PlanType::Model(0, "Entry".into()),
+        PlanType::Enum(0, "Shape".into()),
+        PlanType::String,
+        PlanType::List(ListLeaf::Int, 1),
+        PlanType::Tuple(vec![TupleElement::Int, TupleElement::Int]),
+    ];
+    for element in elements {
+        let lent = slice_element_declaration(&element, &source_span("app.incn", 1, 1))?.return_type;
+        assert!(is_shared_item(&lent, &element), "{element:?} lent as {lent:?}");
+        assert!(!is_shared_item(&element, &element), "{element:?} copied");
+    }
     Ok(())
 }
 
@@ -309,7 +364,11 @@ fn a_literal_declares_the_copy_of_a_guarded_static_field() -> Result<(), String>
         let stored = local(&mut body, ty);
         let place = Place::from_local(stored);
         push(&mut body, StatementKind::Assign { place, rvalue });
-        lowered(&module, &body).map_err(|why| format!("{kind}: {why}"))?;
+        let frame = lowered(&module, &body).map_err(|why| format!("{kind}: {why}"))?;
+        let copies = declared(&frame)
+            .into_iter()
+            .filter(|path| *path == "incan_native_runtime::clone_list");
+        assert_eq!(copies.count(), 1, "{kind}");
     }
     Ok(())
 }
@@ -360,7 +419,47 @@ fn a_call_declares_the_loan_of_a_static_argument() -> Result<(), String> {
             may_panic: false,
         },
     );
-    lowered(&module, &caller).map(drop)
+    let frame = lowered(&module, &caller)?;
+    assert_eq!(declared(&frame), ["core::convert::AsRef::as_ref"]);
+    Ok(())
+}
+
+/// `len(text)` on a `mut text: str` input that the body leaves unchanged borrows the caller's text through the input.
+#[test]
+fn a_shared_loan_reads_through_an_exclusive_text_input() -> Result<(), String> {
+    let text = IncanType::Primitive(IncanPrimitiveType::Str);
+    let mut body = function("width");
+    let input = parameter(&mut body, "text", text.clone(), true);
+    let view = local(&mut body, IncanType::Ref(Box::new(text)));
+    push(
+        &mut body,
+        StatementKind::Assign {
+            place: Place::from_local(view),
+            rvalue: Rvalue::Use(Operand::place(Place::from_local(input), OwnershipFact::Borrow, false)),
+        },
+    );
+    let frame = lowered(&declarations(), &body)?;
+    assert!(
+        declared(&frame).is_empty(),
+        "the text was copied: {:?}",
+        declared(&frame)
+    );
+    let loans: Vec<_> = frame
+        .0
+        .blocks
+        .iter()
+        .flat_map(|block| &block.statements)
+        .filter_map(|statement| match &statement.kind {
+            incan_mir_plan_native::StatementKind::Assign(_, value) => Some(&value.kind),
+            _ => None,
+        })
+        .filter_map(|value| match value {
+            RvalueKind::Borrow(source) => Some(&source.projection),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(loans, [&Projection::Deref(PlanType::String)]);
+    Ok(())
 }
 
 /// `item == key` in a generic body compares a tuple or list instance by the operator's own contract.
@@ -382,14 +481,23 @@ fn a_generic_comparison_declares_its_structural_instance() -> Result<(), String>
             may_panic: false,
         },
     );
-    for (kind, argument) in [
-        ("tuple", IncanType::Tuple(vec![integer(), integer()])),
-        ("list", list_of(integer())),
-        ("text", IncanType::Primitive(IncanPrimitiveType::Str)),
+    for (kind, argument, comparison) in [
+        (
+            "tuple",
+            IncanType::Tuple(vec![integer(), integer()]),
+            "core::cmp::PartialEq::eq",
+        ),
+        ("list", list_of(integer()), "incan_native_runtime::equal_list"),
+        (
+            "text",
+            IncanType::Primitive(IncanPrimitiveType::Str),
+            "incan_native_runtime::equal_text",
+        ),
     ] {
         let arguments = [argument];
         let instance = crate::type_parameters::instantiate(&body, &arguments, &[])?;
-        lowered_for(&module, &instance, &arguments).map_err(|why| format!("{kind}: {why}"))?;
+        let frame = lowered_for(&module, &instance, &arguments).map_err(|why| format!("{kind}: {why}"))?;
+        assert_eq!(declared(&frame), [comparison], "{kind}");
     }
     Ok(())
 }

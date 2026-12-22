@@ -166,10 +166,15 @@ pub fn list_not_contains<T: PartialEq>(list: &[T], value: &T) -> bool {
 /// Whether a set contains a value.
 ///
 /// Takes `&HashSet` rather than a slice because the point of the set is the hashed lookup; accepting a slice would
-/// quietly turn `value in set` into a linear scan.
+/// quietly turn `value in set` into a linear scan. The value is any borrowed form of the element, so a `str` view finds
+/// a stored text without an owned copy of it.
 #[inline]
 #[must_use]
-pub fn set_contains<T: Eq + Hash>(set: &HashSet<T>, value: &T) -> bool {
+pub fn set_contains<T, Q>(set: &HashSet<T>, value: &Q) -> bool
+where
+    T: Borrow<Q> + Eq + Hash,
+    Q: Eq + Hash + ?Sized,
+{
     set.contains(value)
 }
 
@@ -184,10 +189,14 @@ pub fn set_not_contains<T: Eq + Hash>(set: &HashSet<T>, value: &T) -> bool {
 ///
 /// Dict membership tests keys, not values: `key in dict` asks whether the mapping has an entry for `key`. The name
 /// says so rather than leaving it to be inferred from the receiver, which is the same reason Body IR names the
-/// operation `DictContainsKey`.
+/// operation `DictContainsKey`. The key is borrowed as [`set_contains`] borrows its value.
 #[inline]
 #[must_use]
-pub fn dict_contains_key<K: Eq + Hash, V>(dict: &HashMap<K, V>, key: &K) -> bool {
+pub fn dict_contains_key<K, Q, V>(dict: &HashMap<K, V>, key: &Q) -> bool
+where
+    K: Borrow<Q> + Eq + Hash,
+    Q: Eq + Hash + ?Sized,
+{
     dict.contains_key(key)
 }
 
@@ -408,6 +417,48 @@ where
     }
 }
 
+/// Copy the value `d[key]` selects out of storage that a guard protects, so the copy outlives the guard.
+///
+/// The probe and missing-key formatter follow [`dict_get_with_key_text`]'s contract.
+///
+/// ## Panics
+/// - `KeyError: '{key}' not found in dict` if missing.
+#[inline]
+pub fn dict_copy_with_key_text<K, Q, V>(map: &HashMap<K, V>, key: &Q, key_text: fn(&Q) -> String) -> V
+where
+    K: Borrow<Q> + Eq + Hash,
+    Q: Eq + Hash + ?Sized,
+    V: Clone,
+{
+    dict_get_with_key_text(map, key, key_text).clone()
+}
+
+/// Copy the value stored for a key, or answer `None`. Backs `d.get(key)`, which borrows its key as
+/// [`dict_get_with_key_text`] does.
+#[inline]
+#[must_use]
+pub fn dict_find<K, Q, V>(map: &HashMap<K, V>, key: &Q) -> Option<V>
+where
+    K: Borrow<Q> + Eq + Hash,
+    Q: Eq + Hash + ?Sized,
+    V: Clone,
+{
+    map.get(key).cloned()
+}
+
+/// Copy the value stored for a key, or answer the default. Backs `d.get(key, default)`: the key is only read, while the
+/// default is taken by value because the call can return it.
+#[inline]
+#[must_use]
+pub fn dict_find_or<K, Q, V>(map: &HashMap<K, V>, key: &Q, default: V) -> V
+where
+    K: Borrow<Q> + Eq + Hash,
+    Q: Eq + Hash + ?Sized,
+    V: Clone,
+{
+    map.get(key).cloned().unwrap_or(default)
+}
+
 /// Get a mutable dict value by key, the place `d[key]` names when a method call, an assignment or a loop changes the
 /// stored value in place.
 ///
@@ -434,9 +485,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        __private, HashMap, HashSet, dict_contains_key, dict_get, dict_get_mut, dict_not_contains_key, list_concat,
-        list_contains, list_count, list_extend, list_get, list_index, list_not_contains, list_remove, list_repeat,
-        list_slice, list_swap, set_contains, set_not_contains,
+        __private, HashMap, HashSet, dict_contains_key, dict_copy_with_key_text, dict_find, dict_find_or, dict_get,
+        dict_get_mut, dict_not_contains_key, list_concat, list_contains, list_count, list_extend, list_get, list_index,
+        list_not_contains, list_remove, list_repeat, list_slice, list_swap, set_contains, set_not_contains,
     };
 
     #[test]
@@ -469,6 +520,30 @@ mod tests {
 
         assert!(dict_contains_key(&dict, &"key".to_string()));
         assert!(!dict_contains_key(&dict, &"42".to_string()));
+    }
+
+    /// Every hashed lookup takes its key borrowed, so a `str` view probes text storage and the owned default is the
+    /// only value a lookup keeps.
+    #[test]
+    fn hashed_lookups_probe_text_storage_with_a_borrowed_view() {
+        let set = HashSet::from(["a".to_string()]);
+        assert!(set_contains(&set, "a") && !set_contains(&set, "b"));
+
+        let dict = HashMap::from([("a".to_string(), 1)]);
+        assert!(dict_contains_key(&dict, "a") && !dict_contains_key(&dict, "b"));
+        assert_eq!(dict_find(&dict, "a"), Some(1));
+        assert_eq!(dict_find(&dict, "b"), None);
+        assert_eq!(dict_find_or(&dict, "a", 7), 1);
+        assert_eq!(dict_find_or(&dict, "b", 7), 7);
+        assert_eq!(dict_copy_with_key_text(&dict, "a", str::to_owned), 1);
+    }
+
+    /// The copying read reports a missing key with the text its formatter gives, as the lending read does.
+    #[test]
+    #[should_panic(expected = "KeyError: 'b' not found in dict")]
+    fn a_copied_dictionary_value_reports_its_missing_key() {
+        let dict = HashMap::from([("a".to_string(), 1)]);
+        let _ = dict_copy_with_key_text(&dict, "b", str::to_owned);
     }
 
     #[test]

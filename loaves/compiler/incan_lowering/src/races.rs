@@ -10,7 +10,8 @@ use incan_semantics_core::body_ir::{
 use crate::async_::{BoxedFutureDeclaration, await_future, construct_planned_future, future_constructor_name};
 use crate::checked_values::scalar_place;
 use crate::closure_evaluator::ClosureEvaluator;
-use crate::closure_lifting::{adopt_lifted, bind_closure_input, lifted_frame, synthesize};
+use crate::closure_inputs::bind_closure_input;
+use crate::closure_lifting::{adopt_lifted, lifted_frame, synthesize};
 use crate::frame::{Builder, place_type, read_place, temporary};
 use crate::generator_expressions::step_pointer;
 use crate::helper_sites::HelperSite;

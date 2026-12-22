@@ -12,11 +12,8 @@ use crate::call_arguments::{lacks_exclusive_parameter, stored_parameter_type_for
 use crate::checked_values::{indexed_location, line_starts};
 use crate::classes::frame_type;
 use crate::closures::{local_representation, parameter_representation};
-use crate::generators::generator_shape;
-use crate::lists::list_parameter_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::pair_generators::selected_pair_storage;
-use crate::tuple_iterators::zip_shape;
 
 /// The frame's checked local carriers in slot order, excluding the native generator handle and later temporaries.
 #[allow(clippy::too_many_arguments)]
@@ -65,18 +62,7 @@ pub(super) fn frame_local_storage<T>(
                 return Err("unsupported Body IR explicit input iteration storage".into());
             }
         }
-        ty = selected_pair_storage(ty, index, pairs);
-        if taking.contains(&index) {
-            // A checked move preserves an admitted generator or zip carrier's existing ownership. Only an owned list
-            // needs the consuming list cursor representation; borrowed or unsupported carriers cannot supply it.
-            ty = match ty {
-                PlanType::List(leaf, depth) => PlanType::ListIntoIter(leaf, depth),
-                PlanType::Generator(..) | PlanType::ZipIterator(..) => ty,
-                _ => return Err("unsupported Body IR consuming iteration outside an owned list".into()),
-            };
-        } else if iterators.contains(&index) {
-            ty = iterator_storage(ty)?;
-        }
+        ty = storage.cursor(index, selected_pair_storage(ty, index, pairs))?;
         for parameter in &body.params {
             if parameter.local == local.id {
                 let represented = parameter_representation(body, local.id.index(), ty)?;
@@ -86,18 +72,6 @@ pub(super) fn frame_local_storage<T>(
         locals.push(finish(ty, &local.span));
     }
     Ok(locals)
-}
-
-/// A builtin cursor keeps a copyable frozen handle, a zip or generator poll reference, or a list view.
-fn iterator_storage(ty: PlanType) -> Result<PlanType, String> {
-    if let PlanType::FrozenCollectionRef(name, arguments) = ty {
-        return Ok(PlanType::FrozenCollection(name, arguments));
-    }
-    let ty = zip_shape(&ty).map_or(ty, |(left, right)| PlanType::ZipIteratorMutRef(left, right));
-    match generator_shape(&ty) {
-        Some((leaf, depth)) => Ok(PlanType::GeneratorMutRef(leaf, depth)),
-        None => Ok(list_parameter_type(&ty, false)),
-    }
 }
 
 /// Resolve a frame local, retaining its location and Body IR's own unsupported-construct explanation on failure.
