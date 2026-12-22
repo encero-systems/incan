@@ -1,0 +1,9 @@
+[project]
+name = "refused_incomplete_match_on_a_dependency_model_field"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+outcomes = { path = "deps/outcomes" }

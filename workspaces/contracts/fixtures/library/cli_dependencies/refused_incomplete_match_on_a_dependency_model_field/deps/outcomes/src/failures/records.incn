@@ -1,0 +1,7 @@
+"""The record of one failure."""
+
+from loaf.failures.kinds import Kind
+
+
+pub model Failure:
+    pub kind: Kind
