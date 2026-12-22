@@ -121,6 +121,7 @@ def handed_on_{index}[E](result: Result[int, {ty}]) -> Result[str, {ty}]:
         }
         assert_eq!(copies(body), 0, "{name}: {shown}");
     }
+    assert_concrete_payload_transfers()?;
     Ok(())
 }
 
@@ -274,4 +275,112 @@ def measured(result: Result[str, int]) -> Result[int, int]:
         "the inner Result is taken by value"
     );
     Ok(())
+}
+
+/// A concrete non-Copy payload follows the same fixed owning frame as an open type; retaining callers copy at entry.
+fn assert_concrete_payload_transfers() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"model Held:
+    pub name: str
+
+@derive(Copy)
+model Small:
+    pub count: int
+
+def copied(item: Result[Small, str]) -> Small:
+    match item:
+        Ok(value) => return value
+        Err(_) => return Small(count=0)
+
+def take(item: Result[Held, str]) -> Held:
+    match item:
+        Ok(value) => return value
+        Err(_) => return Held(name="missing")
+
+def take_option(item: Option[Held]) -> Held:
+    match item:
+        Some(value) => return value
+        None => return Held(name="missing")
+
+def borrowed(item: Borrowed[Result[Held, str]]) -> Held:
+    match item:
+        Ok(value) => return value
+        Err(_) => return Held(name="missing")
+
+def fresh() -> Held:
+    return take(Ok(Held(name="a")))
+
+def retained(item: Result[Held, str]) -> int:
+    value = take(item)
+    if item.is_err():
+        return 0
+    return len(value.name)
+"#;
+    let module = settled(source)?;
+    for name in ["take", "take_option"] {
+        let value = body(&module, name)?;
+        assert_eq!(
+            value.params[0].input_access,
+            IncanInputAccess::Inferred,
+            "{}",
+            value.render_snapshot()
+        );
+        assert!(
+            payloads(value)
+                .iter()
+                .all(|fact| *fact == (bir::OwnershipFact::Move, false))
+        );
+        assert_eq!(copies(value), 0);
+    }
+    assert_eq!(
+        crate::typechecker::settled_call_access(body(&module, "borrowed")?, 0).ok_or("missing borrowed slot")?,
+        IncanInputAccess::Shared
+    );
+    assert_eq!(
+        body(&module, "copied")?.params[0].input_access,
+        IncanInputAccess::InferredShared
+    );
+    assert_eq!(copies(body(&module, "fresh")?), 0);
+    assert_eq!(copies(body(&module, "retained")?), 1);
+    let plan = super::borrowed_plans::lowered(source)?;
+    for (name, expected) in [
+        ("take", 0),
+        ("take_option", 0),
+        ("fresh", 0),
+        ("retained", 1),
+        ("borrowed", 1),
+    ] {
+        assert_eq!(native_clone_calls(&plan, name)?, expected, "{name}");
+    }
+    Ok(())
+}
+
+/// Count native source copies, including those hidden by carrier lowering. Constructing owned text from a literal
+/// creates a new value and is excluded from copies of existing storage.
+pub(super) fn native_clone_calls(plan: &incan_lowering::Plan, name: &str) -> Result<usize, String> {
+    use incan_mir_plan_native::{CalleeKind, TerminatorKind};
+    let function = plan
+        .functions
+        .iter()
+        .find(|function| function.name == name)
+        .ok_or_else(|| format!("missing native frame {name}"))?;
+    Ok(function
+        .blocks
+        .iter()
+        .filter(|block| {
+            let TerminatorKind::Call(callee, arguments, ..) = &block.terminator.kind else {
+                return false;
+            };
+            match &callee.kind {
+                CalleeKind::CloneEnum(..) | CalleeKind::CloneModel(..) => true,
+                CalleeKind::External(path) => {
+                    path.starts_with("incan_native_runtime::clone_")
+                        && arguments
+                            .iter()
+                            .any(|argument| !matches!(argument.kind, incan_mir_plan_native::OperandKind::Literal(_)))
+                }
+                CalleeKind::Instantiated(path, _) => path == "core::clone::Clone::clone",
+                _ => false,
+            }
+        })
+        .count())
 }
