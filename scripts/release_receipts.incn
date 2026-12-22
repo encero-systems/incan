@@ -158,7 +158,11 @@ pub def write_receipt(
         )
         json_result(value.set("stage_seed", stage))?
     if not verification.is_null():
-        json_result(value.set("verification", verification))?
+        # A stage records what it installed; a qualified release records what it verified.
+        field = match run.options.build_stage:
+            true => "stage_installation"
+            false => "verification"
+        json_result(value.set(field, verification))?
     if let Some(evidence) = driver_evidence:
         evidence.attach(value)?
     return write_json(run.paths.output.joinpath(RELEASE_RECEIPT), value)

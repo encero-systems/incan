@@ -534,7 +534,7 @@ def test_release_arguments_refuse_ambiguous_or_unbounded_invocations() -> Result
         "usage: release.incn SHA OUT [--keep-trees] [--retain-verified-home] [--prove-fixed-point] "
         + "[--seed-source SHA] [--seed-bridge SHA] [--stage-seed-release DIR] [--jobs N] [--timeout SECONDS] "
         + "[--reference-cache DIR] "
-        + "[--stamp-signer | --verify-installed BUNDLE | --verify-pinned BUNDLE | --fixed-point-only]"
+        + "[--stamp-signer | --verify-installed BUNDLE | --verify-pinned BUNDLE | --fixed-point-only | --build-stage]"
     )
     assert refused_release([SHA]) == usage
     assert refused_release([SHA, "out", "--reference-cache"]) == "--reference-cache needs the directory of reusable seed censuses"
