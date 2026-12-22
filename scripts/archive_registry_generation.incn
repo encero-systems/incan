@@ -35,13 +35,13 @@ pub model PreparedRegistryGeneration:
 
 
 @derive(Clone)
-model RegistryEntry:
+pub model RegistryEntry:
     """A selected published unit, its native locator and physical entry directory."""
 
-    row: JsonValue
-    external: JsonValue
-    directory: Path
-    artifact: Path
+    pub row: JsonValue
+    pub external: JsonValue
+    pub directory: Path
+    pub artifact: Path
 
 
 pub def prepare_registry_generation(
@@ -220,10 +220,12 @@ def registry_entries(closure: JsonValue, directory: Path) -> Result[Dict[str, Re
     return Ok(result)
 
 
-def require_new_payload(entry: RegistryEntry) -> Result[None, str]:
-    """Rejoin the ordinary compiled result to the selected regular native file at the transport boundary."""
-    physical = io_result(entry.artifact.resolve())?
-    if physical.0 != entry.artifact.0 or digest(physical)? != manifest_string(entry.external, "payload_digest")?:
+pub def require_new_payload(entry: RegistryEntry) -> Result[None, str]:
+    """
+    Rejoin the ordinary compiled result to the selected regular native file at the transport boundary. The file itself
+    is never a link; the directories that hold the producer's output may be reached through one.
+    """
+    if entry.artifact.is_symlink() or digest(entry.artifact)? != manifest_string(entry.external, "payload_digest")?:
         return Err(f"{entry.artifact.0}: compiled registry payload disagrees with its producer")
     return Ok(None)
 
