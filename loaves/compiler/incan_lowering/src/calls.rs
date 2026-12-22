@@ -58,6 +58,7 @@ fn lower_checked_call(
     else {
         return Err("expected Body IR Call".into());
     };
+    crate::static_native_calls::prove_locked_callables(module, builder, args, matches!(callee, Callee::Method(_)))?;
     match callee {
         Callee::Function(CallableTarget::Named(target)) => {
             lower_named_target(module, builder, target, args, destination, span)

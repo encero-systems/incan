@@ -104,6 +104,21 @@ def recursive_read(n: int) -> int:
             "for row in ROWS:\n        ROWS.append(\"c\")\n        total += len(row)",
             1,
         ),
+        (
+            "earlier_static_read",
+            "for row in ROWS:\n        total += len(row) + len(OTHER)",
+            0,
+        ),
+        (
+            "later_static_read",
+            "for row in OTHER:\n        total += len(row) + len(ROWS)",
+            0,
+        ),
+        (
+            "nested_inner_write",
+            "for left in ROWS:\n        for right in OTHER:\n            total += len(left) + len(right)\n        OTHER.append(\"d\")",
+            1,
+        ),
     ];
     let mut failures = Vec::new();
     for (name, body, expected) in cases {
@@ -121,6 +136,13 @@ def recursive_read(n: int) -> int:
                 if count != expected {
                     failures.push(format!("{name}: {count} != {expected}"));
                 }
+                // OTHER precedes ROWS in the global lock order, whichever loop reads which first.
+                let order = guard_order(&plan, "observed")?;
+                if ["nested", "earlier_static_read", "later_static_read"].contains(&name)
+                    && order.get(..2) != Some(&["OTHER".to_string(), "ROWS".to_string()][..])
+                {
+                    failures.push(format!("{name}: guards taken as {order:?}"));
+                }
             }
             Err(error) => failures.push(format!("{name}: {error}")),
         }
@@ -131,6 +153,38 @@ def recursive_read(n: int) -> int:
     eprintln!("static-loop linked_list: copies=0 item-copy-sites=0");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
+}
+
+/// The statics whose loop guards the frame takes, in the order it takes them.
+fn guard_order(plan: &incan_lowering::Plan, name: &str) -> Result<Vec<String>, String> {
+    use incan_mir_plan_native::{CalleeKind, TerminatorKind};
+    let frame = plan
+        .functions
+        .iter()
+        .find(|frame| frame.name == name)
+        .ok_or("missing guard-order frame")?;
+    let mut order = Vec::new();
+    for block in &frame.blocks {
+        let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
+            continue;
+        };
+        let (CalleeKind::External(path) | CalleeKind::Instantiated(path, _)) = &callee.kind else {
+            continue;
+        };
+        let Some(binding) = path
+            .strip_suffix("__read_guard")
+            .and_then(|accessor| accessor.rsplit('_').next())
+        else {
+            continue;
+        };
+        let bytes = (0..binding.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(binding.get(at..at + 2).unwrap_or("zz"), 16))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        order.push(String::from_utf8(bytes).map_err(|error| error.to_string())?);
+    }
+    Ok(order)
 }
 
 /// Count native selected-element and method-result copying operations, including inside guarded observers.
@@ -215,4 +269,122 @@ fn linked_list_plan() -> Result<incan_lowering::Plan, Box<dyn std::error::Error>
     let mut producer = incan_semantics_core::body_ir::BodyIrModule::declarations_only(owner);
     producer.static_declarations.push(declaration);
     super::borrowed_plans::lower_modules(source, &[module, producer])
+}
+
+/// A call that lends a static exclusively keeps its guard while the callee may call a Callable argument, so each such
+/// Callable is proven to leave that static alone, or the call is refused. A model method on a static takes the same
+/// route as a Rust function or method that changes static storage in place.
+#[test]
+fn locked_statics_hold_only_callables_proven_not_to_reach_them() -> Result<(), Box<dyn std::error::Error>> {
+    let declarations = r#"model Basket:
+    items: list[int]
+
+    def update(mut self, keep: Callable[(int) -> bool]) -> None:
+        if keep(1):
+            self.items.append(1)
+
+static ALPHA: list[int] = [1]
+static BASKET: Basket = Basket(items=[3, 1, 2])
+static ZETA: list[int] = [1]
+
+def basket_size() -> int:
+    return len(BASKET.items)
+"#;
+    let cases = [
+        ("unrelated", "BASKET.update((row) => row > 1)", None),
+        ("later_static", "BASKET.update((row) => row > len(ZETA))", None),
+        (
+            "same_static",
+            "BASKET.update((row) => len(BASKET.items) > 0)",
+            Some("argument 1 reads `BASKET`"),
+        ),
+        (
+            "reached_static",
+            "BASKET.update((row) => basket_size() > 0)",
+            Some("reads `BASKET`"),
+        ),
+        (
+            "earlier_static",
+            "BASKET.update((row) => row > len(ALPHA))",
+            Some("reads `ALPHA`, whose lock is taken before"),
+        ),
+        (
+            "unknown_target",
+            "mut keep: Callable[(int) -> bool] = (row) => row > 1\n    BASKET.update(keep)\n    keep = (row) => row > 2",
+            None,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, call, expected) in cases {
+        let source = format!("{declarations}\ndef observed() -> None:\n    {call}\n");
+        let outcome = super::borrowed_plans::lowered(&source)
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        eprintln!("locked-static {name}: {outcome:?}");
+        match (expected, &outcome) {
+            (None, Ok(())) => {}
+            (Some(reason), Err(error)) if error.contains(reason) && error.contains("store it back") => {}
+            _ => failures.push(format!("{name}: {outcome:?}")),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+/// A method called on a static runs while that static stays locked. A method whose body, or a source body it calls,
+/// names its own static again is refused at compile time; one that only uses `self` is accepted.
+#[test]
+fn static_methods_that_reach_their_own_static_are_refused() -> Result<(), Box<dyn std::error::Error>> {
+    let declarations = r#"model Basket:
+    items: list[int]
+
+    def grow(mut self) -> None:
+        self.items.append(len(BASKET.items))
+
+    def tally(self) -> int:
+        return basket_size()
+
+    def describe(self) -> str:
+        return f"{self}"
+
+    def add(mut self) -> None:
+        self.items.append(len(self.items))
+
+    def __str__(self) -> str:
+        return f"basket of {len(BASKET.items)}"
+
+static BASKET: Basket = Basket(items=[3, 1, 2])
+
+def basket_size() -> int:
+    return len(BASKET.items)
+"#;
+    let cases = [
+        ("own_self", "BASKET.add()", None),
+        ("direct", "BASKET.grow()", Some("`grow` reads `BASKET`, which would")),
+        (
+            "helper",
+            "total: int = BASKET.tally()",
+            Some("`tally` reads `BASKET` through `basket_size`"),
+        ),
+        (
+            "format_hook",
+            "text: str = BASKET.describe()",
+            Some("`describe` reads `BASKET` through `__str__`"),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, call, expected) in cases {
+        let source = format!("{declarations}\ndef observed() -> None:\n    {call}\n");
+        let outcome = super::borrowed_plans::lowered(&source)
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        eprintln!("static-method {name}: {outcome:?}");
+        match (expected, &outcome) {
+            (None, Ok(())) => {}
+            (Some(reason), Err(error)) if error.contains(reason) && error.contains("in a method, use `self`") => {}
+            _ => failures.push(format!("{name}: {outcome:?}")),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
 }

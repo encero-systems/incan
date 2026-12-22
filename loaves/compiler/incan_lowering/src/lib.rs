@@ -225,6 +225,7 @@ mod static_native_calls;
 mod static_observations;
 mod static_projection_forwarder;
 mod static_projections;
+mod static_reach;
 mod static_sdk_forwarder;
 mod static_storage;
 mod stored_collection_abi;
