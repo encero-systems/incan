@@ -142,18 +142,23 @@ pub fn open_graph_executable_scope(
     Ok(bindings)
 }
 
-/// Keep the selected scope encoded in the leased store view until decoding its requested bindings.
+/// Restore a scope from the store's authenticated selection, comparing its already computed complete value digest.
+/// The digest and view must come from the same `select_executable_scope` result; no raw view grants admission.
 pub fn open_mapped_graph_executable_scope(
     reader: &internal_models::PreparedWireReader,
-    view: &internal_models::MappedView,
+    selected: &internal_models::ExecutableScopeSelection,
     source: &str,
     digest: &str,
 ) -> Result<SharedIdentities, crate::checker_records::NamespacePlanningError> {
     use crate::checker_records::NamespacePlanningError;
 
-    if hex::encode(Sha256::digest(view.0.as_bytes())) != digest {
+    if selected.value_digest != digest {
         return Err(NamespacePlanningError::Admission(scope_digest_mismatch().to_string()));
     }
+    let view = selected
+        .value
+        .as_ref()
+        .ok_or_else(|| NamespacePlanningError::Projection("scope selection omitted its authenticated value".into()))?;
     let entries = internal_models::decode_executable_scope_view(reader, view, &source.to_owned())?;
     let bindings = restore_executable_scope_entries(entries)
         .map_err(|error| NamespacePlanningError::Projection(error.to_string()))?;
@@ -859,6 +864,7 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
         let decoded = open_graph_executable_scope(bytes, source, digest)?;
         let original = decoded.encoded_scope(source).ok_or("restored scope lost its record")?;
         assert_eq!(original.as_slice(), bytes.as_slice());
+        scope_bytes::verify_mapped_record(source, digest, bytes.as_slice())?;
         assert!(decoded.encoded_scope("src/other.incn").is_none());
         scope_bytes::verify_mutations(&decoded, source)?;
         let mut changed = Arc::clone(&decoded);

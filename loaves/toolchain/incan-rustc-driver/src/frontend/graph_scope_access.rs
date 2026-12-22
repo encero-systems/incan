@@ -10,7 +10,6 @@ use incan_frontend::checker_records::{ExecutableScopeWitness, NamespacePlanningE
 use incan_frontend::typechecker::executable_frames::open_mapped_graph_executable_scope;
 use incan_semantics_core::body_ir::SharedIdentities;
 use internal_models::{ExecutableSnapshot, PreparedWireReader};
-use sha2::{Digest, Sha256};
 
 use crate::byte_lengths::recorded_length;
 
@@ -103,17 +102,17 @@ impl ScopeReader {
         let prior = retained.as_ref().map_or(&None, |scope| &scope.revision);
         let selected = internal_models::select_executable_scope(snapshot, &address.module, &address.digest, prior)
             .map_err(NamespacePlanningError::from)?;
-        let bindings = match (selected.value, retained) {
+        let bindings = match (&selected.value, retained) {
             (None, Some(retained)) => retained.bindings,
-            (Some(view), Some(retained)) => {
-                authenticate_retained_scope(view.0.as_bytes(), &address.digest, retained.bindings)
+            (Some(_), Some(retained)) => {
+                authenticate_retained_scope(&selected.value_digest, &address.digest, retained.bindings)
                     .map_err(NamespacePlanningError::Admission)?
             }
-            (Some(view), None) => {
+            (Some(_), None) => {
                 let reader = EXECUTABLE_SCOPES
                     .as_ref()
                     .map_err(|detail| NamespacePlanningError::Admission(detail.clone()))?;
-                open_mapped_graph_executable_scope(reader, &view, &address.module, &address.digest)?
+                open_mapped_graph_executable_scope(reader, &selected, &address.module, &address.digest)?
             }
             (None, None) => {
                 return Err(NamespacePlanningError::Projection(
@@ -278,17 +277,17 @@ impl GraphScopeAccess {
     }
 }
 
-/// Verify exactly the bytes that originally produced these bindings, after selecting their key in the pinned graph.
+/// Compare the complete value digest the store authenticated at this exact key with the resident binding owner.
 fn authenticate_retained_scope(
-    encoded: &[u8],
+    observed: &str,
     digest: &str,
     bindings: SharedIdentities,
 ) -> Result<SharedIdentities, String> {
     let _verify = tracing::trace_span!(
-        target: "incan::invocation", "incan_rustc_driver::authenticate_resident_executable_scope", bytes = encoded.len(),
+        target: "incan::invocation", "incan_rustc_driver::authenticate_resident_executable_scope",
     )
     .entered();
-    if hex::encode(Sha256::digest(encoded)) != digest {
+    if observed != digest {
         return Err("checked executable scope disagrees with its selected digest".into());
     }
     Ok(bindings)
@@ -337,9 +336,10 @@ mod tests {
         let bytes = b"exact admitted scope";
         let digest = hex::encode(Sha256::digest(bytes));
         let bindings = SharedIdentities::default();
-        let restored = authenticate_retained_scope(bytes, &digest, Arc::clone(&bindings))?;
+        let restored = authenticate_retained_scope(&digest, &digest, Arc::clone(&bindings))?;
         assert!(Arc::ptr_eq(&restored, &bindings));
-        assert!(authenticate_retained_scope(b"replaced scope frame", &digest, bindings).is_err());
+        let replaced = hex::encode(Sha256::digest(b"replaced scope frame"));
+        assert!(authenticate_retained_scope(&replaced, &digest, bindings).is_err());
         Ok(())
     }
 }

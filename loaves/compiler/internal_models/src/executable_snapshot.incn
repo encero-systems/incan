@@ -5,7 +5,8 @@ from std.primitives.crumb.values import Value
 from std.primitives.views import MappedView
 from pub::incan_platform.store import Lookup, Snapshot, locate_value, read_frame, read_manifest
 from pub::incan_platform.store.disk import root as disk_root
-from pub::incan_platform.store.index import Location
+from pub::incan_platform.store.index import Location, view_digest
+from std.primitives.hex import hexlify
 from crumb_rows import ModelField, model_description, required_value
 from graph_crumb_fields import decode_graph_row, encode_graph_row, integer as signed, number, text
 from records import RecordKey, encode_record_key
@@ -30,9 +31,10 @@ pub model ExecutableSnapshot:
 
 
 pub model ExecutableScopeSelection:
-    """The exact frame digest selected for a scope, with the authenticated view when opened."""
+    """The selected frame revision, complete authenticated value digest, and its optional mapped bytes."""
 
     pub revision: bytes
+    pub value_digest: str
     pub value: Option[MappedView]
 
 
@@ -80,10 +82,16 @@ pub def select_executable_scope(
     location = executable_scope_location(selected, key)?
     if let Some(revision) = retained:
         if revision == location.digest:
-            return Ok(ExecutableScopeSelection(revision=location.digest, value=None))
+            return Ok(ExecutableScopeSelection(revision=location.digest, value_digest=digest.clone(), value=None))
     match store_result(read_frame(selected.graph.root, key, location)):
         Ok(Lookup.Found(value)) =>
-            return Ok(ExecutableScopeSelection(revision=location.digest, value=Some(value.view)))
+            # Shared and inline extents already authenticate the complete value under this exact digest.
+            observed = match location.is_shared() or location.inline_value:
+                true => hexlify(location.digest)
+                false => hexlify(view_digest(value.view))
+            return Ok(ExecutableScopeSelection(
+                revision=location.digest, value_digest=observed, value=Some(value.view),
+            ))
         Ok(_) => return Err(ExecutableScopeFault.Admission("selected executable scope frame is absent"))
         Err(reason) => return Err(ExecutableScopeFault.Admission(reason))
 

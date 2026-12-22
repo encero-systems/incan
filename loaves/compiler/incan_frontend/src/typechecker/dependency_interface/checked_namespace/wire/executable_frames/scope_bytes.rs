@@ -43,3 +43,46 @@ pub(super) fn verify_mutations(
     assert!(bindings.encoded_scope(source).is_some());
     Ok(())
 }
+
+/// Exercise real mapped admission and keep its record alive after both the caller's view and decoded scope retire.
+#[cfg(test)]
+pub(super) fn verify_mapped_record(source: &str, digest: &str, bytes: &[u8]) -> Result<(), String> {
+    let envelope = internal_models_native::encode_graph_namespace_value(&internal_models_native::GraphNamespaceValue {
+        module: source.to_owned(),
+        interface: b"fixture interface".to_vec(),
+        body_ir: bytes.to_vec(),
+        lowering_inputs: Vec::new(),
+        package_roots: Vec::new(),
+        call_reads: Vec::new(),
+        call_reads_known: true,
+        identity_proof: Vec::new(),
+        stored_callable_evidence: Vec::new(),
+    })
+    .map_err(|error| format!("{error:?}"))?;
+    let view = internal_models_native::decode_owned_namespace_view(&envelope)
+        .map_err(|error| format!("{error:?}"))?
+        .body_ir;
+    let address = view.0.as_bytes().as_ptr();
+    let selected = internal_models::ExecutableScopeSelection {
+        revision: Vec::new(),
+        value_digest: digest.to_owned(),
+        value: Some(view.clone()),
+    };
+    let reader = internal_models::prepare_executable_scope_reader()?;
+    let scope = super::open_mapped_graph_executable_scope(&reader, &selected, source, digest)?;
+    let record = Arc::clone(scope.encoded_scope(source).ok_or("mapped scope lost its record")?);
+    assert_eq!(
+        record.as_slice().as_ptr(),
+        address,
+        "mapped scope admission must copy zero payload bytes"
+    );
+    drop(selected);
+    drop(view);
+    drop(scope);
+    assert_eq!(
+        record.as_slice(),
+        bytes,
+        "the record must retain its independent immutable backing"
+    );
+    Ok(())
+}
