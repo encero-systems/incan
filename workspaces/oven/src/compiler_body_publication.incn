@@ -91,6 +91,7 @@ from compiler_source_projection import (
     SourceProjection,
     compiled_owner_source,
     compiler_generation_record,
+    dependency_interface_record,
     declaration_index_key,
     import_declaration_indexes,
     owner_census_key,
@@ -733,9 +734,18 @@ def stage_compiled_body_sources(
     scope = ReadScope(snapshot=transaction.id, profile=CHECKER_PROFILE)
     mut source = PreparedBodyRecordSource.open(scope)
     mut prepared, _ = transaction, 0
-    generation = compiler_generation_record(origin, compiler, unit.declared_registries())
+    mut bindings: list[str] = []
+    mut interfaces: list[RecordKey] = []
+    if let Some(selected_interfaces) = unit.checked_interfaces:
+        provider_inputs = selected_interfaces.as_ref()
+        bindings = provider_inputs.bindings
+        for package in sorted([name for name in provider_inputs.packages.keys()]):
+            record = dependency_interface_record(package, provider_inputs.packages[package])
+            stage_source_record(prepared, source, record)?
+            interfaces.append(record.key)
+    generation = compiler_generation_record(origin, compiler, unit.declared_registries(), bindings)
     stage_source_record(prepared, source, generation)?
-    source.bind_compiler(generation.key)
+    source.bind_compiler(generation.key, interfaces)
     projecting = begin_work()
     mut lookup_modules: set[str] = set()
     for groups in methods.groups.values():

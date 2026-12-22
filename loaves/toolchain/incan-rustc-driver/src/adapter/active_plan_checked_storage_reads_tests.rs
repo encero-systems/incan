@@ -51,6 +51,73 @@ fn an_element_of_a_shared_list_is_read_alone() -> Result<(), Box<dyn std::error:
     assert_eq!(whole("element")?, 0);
     assert_eq!(whole("field")?, 1, "the row that holds the name");
     assert_eq!(whole("kept")?, 1, "the list that the frame keeps");
+    for size in [10, 1_000] {
+        assert_sized_element_reads(size)?;
+    }
+    Ok(())
+}
+
+/// Execute exactly `size` element reads from each storage kind without copying a whole collection. A guarded static
+/// may copy its selected text; one getter per iteration bounds that work to `size` elements rather than `size` lists.
+fn assert_sized_element_reads(size: usize) -> Result<(), Box<dyn std::error::Error>> {
+    let items = "\"v\",".repeat(size);
+    let source = format!(
+        r#"
+const FIXED: FrozenList[str] = [{items}]
+static SHARED: list[str] = [{items}]
+
+def frozen() -> tuple[int, int]:
+    mut total = 0
+    mut reads = 0
+    for index in range({size}):
+        total += len(FIXED[index])
+        reads += 1
+    return (total, reads)
+
+def shared() -> tuple[int, int]:
+    mut total = 0
+    mut reads = 0
+    for index in range({size}):
+        total += len(SHARED[index])
+        reads += 1
+    return (total, reads)
+
+def kept() -> int:
+    held = SHARED.clone()
+    return len(held) + len(SHARED)
+
+def main() -> int:
+    assert frozen() == ({size}, {size})
+    assert shared() == ({size}, {size})
+    assert kept() == {size} * 2
+    return 0
+"#
+    );
+    let plan = checked_plan(&source, &format!("shared-element-count-{size}"))?;
+    assert_eq!(whole_values(&plan, &source, "frozen")?, 0);
+    assert_eq!(whole_values(&plan, &source, "shared")?, 0);
+    assert_eq!(whole_values(&plan, &source, "kept")?, 1);
+    let first = source
+        .lines()
+        .position(|line| line.starts_with("def shared("))
+        .ok_or("missing shared reader")?;
+    let last = source
+        .lines()
+        .position(|line| line.starts_with("def kept("))
+        .ok_or("missing copy control")?;
+    let lines = i64::try_from(first + 1)?..i64::try_from(last + 1)?;
+    let getters = plan
+        .functions
+        .iter()
+        .filter(|frame| lines.contains(&frame.span.line))
+        .flat_map(|frame| &frame.blocks)
+        .filter(|block| {
+            matches!(&block.terminator.kind,
+            TerminatorKind::Call(callee, ..) if matches!(&callee.kind,
+                CalleeKind::Instantiated(path, _) if path == "incan_native_runtime::get_list"))
+        })
+        .count();
+    assert_eq!(getters, 1, "one element getter in the loop, executed {size} times");
     Ok(())
 }
 
@@ -66,6 +133,16 @@ static GRID: list[list[str]] = [["a"], ["b"]]
 static TABLE: dict[str, int] = {"k": 1}
 static SEEN: set[str] = {"s"}
 static STATE: State = State(names=["n", "m"], table={"k": 1}, seen={"s"})
+static SLICED: list[str] = ["a", "bb", "ccc", "dddd"]
+
+def sliced(start: int, stop: int, stride: int) -> int:
+    return len(SLICED[start:stop:stride])
+
+def reversed(stride: int) -> list[str]:
+    return SLICED[::stride]
+
+def projected(stop: int) -> list[str]:
+    return STATE.names[0:stop]
 
 def listed(name: str) -> str:
     ROWS.append(name)
@@ -120,6 +197,10 @@ def kept(name: str) -> int:
     return len(before)
 
 def main() -> int:
+    assert sliced(1, 4, 2) == 2
+    assert sliced(-3, -1, 1) == 2
+    assert reversed(-1) == ["dddd", "ccc", "bb", "a"]
+    assert projected(1) == ["n"]
     assert listed("c") == "c" and len(ROWS) == 1
     keyed("c")
     assert len(TABLE) == 3 and len(SEEN) == 2
@@ -419,6 +500,79 @@ fn a_text_of_a_tuple_is_read_in_place() -> Result<(), Box<dyn std::error::Error>
             ("kept", 1, 1),
         ],
     )
+}
+
+/// Interpolation lends each text to the result, while an explicit clone and a returned field retain their owner.
+#[test]
+fn interpolated_texts_are_lent_to_one_result() -> Result<(), Box<dyn std::error::Error>> {
+    const SOURCE: &str = r#"
+model Label:
+    pub text: str
+
+static LABEL: Label = Label(text="static")
+
+def shown(pair: tuple[str, int]) -> str:
+    return f"{pair[0]}!"
+
+def many(pair: tuple[str, int], names: list[str], other: str) -> str:
+    return f"{pair[0]}:{names[0]}:{other}:{pair[0]}"
+
+def static_text() -> str:
+    return f"{LABEL.text}:{LABEL.text}"
+
+def explicit(pair: tuple[str, int]) -> str:
+    return f"{pair[0].clone()}!"
+
+def generic[T with Display](text: T) -> str:
+    return f"{text}/{text}"
+
+def number(value: int) -> str:
+    return f"{value}!"
+
+def exclusive(mut text: str) -> str:
+    return f"{text}/{text}"
+
+def replace(mut names: list[str]) -> str:
+    names[0] = "changed"
+    return "done"
+
+def ordered(mut names: list[str]) -> str:
+    return f"{names[0]}:{replace(names)}:{names[0]}"
+
+def reassigned() -> str:
+    mut text = "a"
+    text = f"{text}b"
+    return text
+
+def kept(pair: tuple[str, int]) -> str:
+    return pair[0]
+
+def main() -> int:
+    pair = ("one", 2)
+    assert shown(pair) == "one!"
+    assert many(pair, ["two"], "three") == "one:two:three:one"
+    assert static_text() == "static:static"
+    assert explicit(pair) == "one!" and kept(pair) == "one"
+    assert generic("word") == "word/word" and number(7) == "7!"
+    mut text = "lent"
+    assert exclusive(text) == "lent/lent" and text == "lent"
+    mut names = ["old"]
+    assert ordered(names) == "old:done:changed"
+    assert reassigned() == "ab"
+    return 0
+"#;
+    assert_owned_answers(
+        SOURCE,
+        &[
+            ("shown", 1, 1),
+            ("many", 1, 1),
+            ("explicit", 1, 2),
+            ("kept", 1, 1),
+            ("generic", 1, 1),
+            ("number", 1, 2),
+        ],
+    )?;
+    verify_checked_program(SOURCE, "borrowed-interpolated-texts")
 }
 
 /// Frames that ask a dictionary for what its keys and values hold, and controls that need a list of them.

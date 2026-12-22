@@ -64,6 +64,31 @@ impl<'a> SharedDisplayPath<'a> {
         span: &SourceSpan,
         display: impl FnOnce(&mut Builder, Place) -> Result<Place, String>,
     ) -> Result<Option<Place>, String> {
+        Self::with_static_action(
+            builder,
+            source,
+            span,
+            PlanType::String,
+            Vec::new(),
+            structured_display_type,
+            |frame, selected, _| {
+                let text = display(frame, selected)?;
+                Ok(read_place(text, true, span))
+            },
+        )
+    }
+
+    /// Observe indexed static storage under its guard, passing caller-evaluated inputs to the action and returning
+    /// only its declared result. Input loans end with this call; a reference into the guarded storage cannot escape.
+    pub(crate) fn with_static_action(
+        builder: &mut Builder,
+        source: &'a SourcePlace,
+        span: &SourceSpan,
+        result: PlanType,
+        inputs: Vec<(PlanType, Operand)>,
+        accepts: impl FnOnce(&PlanType) -> bool,
+        action: impl FnOnce(&mut Builder, Place, Vec<Operand>) -> Result<Operand, String>,
+    ) -> Result<Option<Place>, String> {
         if source.global().is_none() || !source.projection.iter().any(|step| matches!(step, PlaceElem::Index(_))) {
             return Ok(None);
         }
@@ -73,7 +98,7 @@ impl<'a> SharedDisplayPath<'a> {
         let Some(path) = Self::select(builder, observation.selected.clone(), &source.projection)? else {
             return Ok(None);
         };
-        if !structured_display_type(&path.selected) {
+        if !accepts(&path.selected) {
             return Ok(None);
         }
         let mut parameters = Vec::new();
@@ -90,10 +115,18 @@ impl<'a> SharedDisplayPath<'a> {
                 parameters.push((ty, value));
             }
         }
-        let output = observation.emit(builder, PlanType::String, parameters, span, |frame, root| {
+        let mut action_inputs = Vec::with_capacity(inputs.len());
+        for (ty, value) in inputs {
+            action_inputs.push(read_place(
+                plan_place(plan_index(parameters.len()) + 2, span),
+                true,
+                span,
+            ));
+            parameters.push((ty, value));
+        }
+        let output = observation.emit(builder, result, parameters, span, |frame, root| {
             let selected = path.project(frame, root, arguments.into_iter(), span)?;
-            let text = display(frame, selected)?;
-            Ok(read_place(text, true, span))
+            action(frame, selected, action_inputs)
         })?;
         Ok(Some(output))
     }

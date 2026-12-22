@@ -350,7 +350,8 @@ fn project_access(
     Ok((guarded_static_call(builder, slot, name, exclusive)?, operands))
 }
 
-/// Keep structural tuple ordinals and pass every dynamic subscript exactly once.
+/// Keep structural tuple ordinals and pass every dynamic index or slice component exactly once. Source locals belong
+/// to the caller; the guarded frame must refer only to its own remapped input slots.
 fn projection_inputs(
     builder: &mut Builder,
     source: &SourcePlace,
@@ -363,22 +364,47 @@ fn projection_inputs(
         let projected = projected_type(builder, container.clone(), step)?;
         let step = match step {
             PlaceElem::Index(index) if !is_tuple_type(&container) => {
-                let evaluated = value_operand(builder, index, span)?;
-                let fact = input_fact(&evaluated, &value_type(builder, &evaluated)?);
-                operands.push(evaluated);
-                let slot = local_id(operands.len())?;
-                PlaceElem::Index(Box::new(SourceOperand::place(
-                    SourcePlace::from_local(slot),
-                    fact,
-                    true,
-                )))
+                PlaceElem::Index(Box::new(projection_input(builder, index, operands, span)?))
             }
+            PlaceElem::Slice { start, end, step } => PlaceElem::Slice {
+                start: projection_bound(builder, start, operands, span)?,
+                end: projection_bound(builder, end, operands, span)?,
+                step: projection_bound(builder, step, operands, span)?,
+            },
             _ => step.clone(),
         };
         container = projected;
         place.projection.push(step);
     }
     Ok(place)
+}
+
+/// Evaluate a projected operation's caller operand before locking and bind it to a synthetic frame input.
+fn projection_input(
+    builder: &mut Builder,
+    value: &SourceOperand,
+    operands: &mut Vec<Operand>,
+    span: &SourceSpan,
+) -> Result<SourceOperand, String> {
+    let evaluated = value_operand(builder, value, span)?;
+    let fact = input_fact(&evaluated, &value_type(builder, &evaluated)?);
+    operands.push(evaluated);
+    let slot = local_id(operands.len())?;
+    Ok(SourceOperand::place(SourcePlace::from_local(slot), fact, true))
+}
+
+/// Preserve omitted and constant slice bounds; capture every caller-local component in the caller's frame.
+fn projection_bound(
+    builder: &mut Builder,
+    value: &Option<Box<SourceOperand>>,
+    operands: &mut Vec<Operand>,
+    span: &SourceSpan,
+) -> Result<Option<Box<SourceOperand>>, String> {
+    match value.as_deref() {
+        None => Ok(None),
+        Some(SourceOperand::Constant(_)) => Ok(value.clone()),
+        Some(value) => Ok(Some(Box::new(projection_input(builder, value, operands, span)?))),
+    }
 }
 
 /// Transfer owned values and exclusive references while retaining ordinary native copies.

@@ -88,6 +88,13 @@ pub enum CheckedProductRefusal:
     Unavailable(str)
 
 
+pub model CheckedInterfaces:
+    """One request's shared selected interfaces: alias bindings for its context and canonical package identities."""
+
+    pub bindings: list[str] = []
+    pub packages: Dict[str, str] = {}
+
+
 pub model UnitDescription:
     """One unit: its source, its package and every Loaf it reaches."""
 
@@ -180,6 +187,8 @@ pub model UnitDescription:
     pub runtime_sysroot: str = ""
     # Source-independent semantic context and private independently validated callable products.
     pub checked_context: Option[str] = None
+    # Request-local semantic provider identities shared by capture and checked-record publication; never serialized.
+    pub checked_interfaces: Option[Rc[CheckedInterfaces]] = None
     pub checked_products: Option[str] = None
     # Request-local evidence. It does not participate in the descriptor or unit key.
     pub checked_product_refusal: Option[CheckedProductRefusal] = None

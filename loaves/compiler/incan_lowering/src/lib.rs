@@ -91,6 +91,7 @@ mod frozen_equality;
 mod frozen_key_probes;
 mod frozen_list_equality;
 mod frozen_plan;
+mod fstring_lowering;
 mod function_frames;
 mod function_items;
 mod generator_adapters;

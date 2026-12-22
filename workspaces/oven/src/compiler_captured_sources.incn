@@ -22,6 +22,7 @@ from compiler_source_projection import (
     captured_root_key,
     captured_source_key,
     compiler_generation_record,
+    dependency_interface_record,
     positioned_source_key,
     project_source_file,
     raw_source_key,
@@ -205,7 +206,13 @@ model SourceStaging:
 
     def generation(mut self, compiler: str) -> Result[None, str]:
         """Stage the compiler generation every checked record reads."""
-        generation = compiler_generation_record(self.origin, compiler, self.unit.declared_registries())
+        mut bindings: list[str] = []
+        if let Some(selected) = self.unit.checked_interfaces:
+            interfaces = selected.as_ref()
+            bindings = interfaces.bindings
+            for package in sorted([name for name in interfaces.packages.keys()]):
+                self.staged(dependency_interface_record(package, interfaces.packages[package]))?
+        generation = compiler_generation_record(self.origin, compiler, self.unit.declared_registries(), bindings)
         slot = encode_record_key(generation.key)?
         if stage_changed_projection(self.selected, self.prepared, slot, generation, self.positioned)?:
             self.changed.append(generation.key)
