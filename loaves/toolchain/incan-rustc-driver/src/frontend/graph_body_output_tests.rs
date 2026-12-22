@@ -110,7 +110,11 @@ fn identity_less_overloads_publish_union_of_fallback_reads() -> Result<(), Box<d
         });
     }
 
-    output.publish(&incan_frontend::checker_records::GraphBodyRecords::default(), None)?;
+    output.publish(
+        &incan_frontend::checker_records::GraphBodyRecords::default(),
+        None,
+        None,
+    )?;
     let report = std::fs::read(super::checker_report_path(&path))?;
     assert_eq!(internal_models::decode_checker_counts(&report)?.all_declarations, 2);
     let bytes = std::fs::read(super::compiled_row_path(&path, 0))?;
@@ -373,7 +377,11 @@ fn bodies_without_their_own_body_ir_row_are_fallback_owners() -> Result<(), Box<
     let output_path = scratch
         .canonicalize()?
         .join(format!("bodies{}", ranked_executable_suffix()));
-    output.publish(&incan_frontend::checker_records::GraphBodyRecords::default(), None)?;
+    output.publish(
+        &incan_frontend::checker_records::GraphBodyRecords::default(),
+        None,
+        None,
+    )?;
     let selected = internal_models_native::compiled_body_rows::published_namespace_view(&super::compiled_row_path(
         &output_path,
         0,
@@ -463,7 +471,11 @@ fn library_census_preserves_unavailable_owners(root: &std::path::Path) -> Result
     output.include_restored_imports(&restored, &indexes, |_| Vec::new())?;
     assert_eq!(output.fallbacks.len(), 1);
     assert_eq!(output.fallbacks[0].name, "retained");
-    output.publish(&incan_frontend::checker_records::GraphBodyRecords::default(), None)?;
+    output.publish(
+        &incan_frontend::checker_records::GraphBodyRecords::default(),
+        None,
+        None,
+    )?;
     let census = std::fs::read(output_path.join(internal_models_native::IMPORT_ORDER_FILE))?;
     let visited = internal_models_native::read_import_closures(&census)?;
     assert_eq!(visited.len(), 1);

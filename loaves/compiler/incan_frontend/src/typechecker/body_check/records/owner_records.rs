@@ -308,6 +308,7 @@ impl TypeChecker {
                 frame.body.clone(),
                 frame.coordinates.clone(),
                 frame.meaning.clone(),
+                frame.native_meaning.clone(),
             ))
         });
         let layout = positions.bindings.scopes;
@@ -349,7 +350,9 @@ impl TypeChecker {
     /// Compare in the same completed module phase that produced the frame. Earlier callables have not seen the
     /// declaration and scope identities of their later siblings during statement admission.
     pub(in crate::typechecker) fn finish_graph_body_frames(&mut self, program: &Program) {
-        for (owner, expected, mut body, coordinates, meaning) in std::mem::take(&mut self.pending_graph_frames) {
+        for (owner, expected, mut body, coordinates, meaning, native_meaning) in
+            std::mem::take(&mut self.pending_graph_frames)
+        {
             let Some(local) = self.checked_body(owner).map(|view| &view.local) else {
                 continue;
             };
@@ -385,9 +388,14 @@ impl TypeChecker {
                     )
                     .is_some())
             {
-                self.type_info
-                    .reused_callable_bodies
-                    .insert(owner, crate::typechecker::SelectedCallableBody { body, meaning });
+                self.type_info.reused_callable_bodies.insert(
+                    owner,
+                    crate::typechecker::SelectedCallableBody {
+                        body,
+                        meaning,
+                        native_meaning,
+                    },
+                );
             }
             if let Some(digest) = current {
                 self.completed_graph_body_digests.insert(owner, digest);

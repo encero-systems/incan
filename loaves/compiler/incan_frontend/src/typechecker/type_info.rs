@@ -308,4 +308,7 @@ pub(crate) struct SelectedCallableBody {
     pub(crate) body: incan_semantics_core::body_ir::Body,
     /// The producer's docstring-free checked meaning, absent in older graph frames.
     pub(crate) meaning: Option<String>,
+    /// The same owner's final native meaning and exact prepared scope, admitted with its physical inputs.
+    pub(crate) native_meaning:
+        Option<std::sync::Arc<incan_semantics_core::executable_representation::PreparedNativeMeaning>>,
 }

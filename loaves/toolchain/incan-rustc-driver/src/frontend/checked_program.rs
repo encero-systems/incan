@@ -954,6 +954,8 @@ mod tests {
         let (callables, start) = retain_linked_loaf_declarations(&mut modules, 1, 1);
         modules[4].loaf_callables = callables;
         let mut program = CheckedProgram {
+            pending_graph_output: None,
+            native_meanings: Default::default(),
             signature_documentation: None,
             native_documentation: Default::default(),
             body_evaluations: 0,
