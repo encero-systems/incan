@@ -252,10 +252,7 @@ impl ResolvedType {
     /// Return the signature retained for an explicitly annotated callable storage slot.
     pub fn stored_callable_signature(&self) -> Option<&Self> {
         if let Self::Generic(base, arguments) = self
-            && matches!(
-                base.as_str(),
-                incan_semantics_core::OWNED_CALLABLE_STORAGE | incan_semantics_core::MUTABLE_CALLABLE_STORAGE
-            )
+            && incan_semantics_core::is_callable_storage(base)
             && let [signature] = arguments.as_slice()
         {
             return Some(signature);

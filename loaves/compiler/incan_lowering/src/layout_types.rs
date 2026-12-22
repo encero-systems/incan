@@ -244,10 +244,8 @@ fn generic_source_type(
     if let Some(value) = explicit_ownership_type(constructors, nominals, enums, unions, base, arguments, intrinsics)? {
         return Ok(Some(value));
     }
-    if matches!(
-        base,
-        OWNED_CALLABLE_STORAGE | MUTABLE_CALLABLE_STORAGE | incan_semantics_core::BORROWING_CALLABLE_STORAGE
-    ) && let [contract] = arguments
+    if incan_semantics_core::is_callable_storage(base)
+        && let [contract] = arguments
     {
         let IncanType::Function { params, .. } = contract else {
             return Err("invalid owned callable storage signature".into());
@@ -260,9 +258,10 @@ fn generic_source_type(
                 *physical = resolve(&optional_input(parameter.ty.clone()))?;
             }
         }
-        let callable = match base {
-            MUTABLE_CALLABLE_STORAGE => PlanType::ExclusiveClosure(signature),
-            incan_semantics_core::BORROWING_CALLABLE_STORAGE => PlanType::BorrowingClosure(signature),
+        let callable = match (base, incan_semantics_core::native_callable_auto_traits(base)) {
+            (_, Some((send, sync))) => PlanType::NativeClosure(signature, send, sync),
+            (MUTABLE_CALLABLE_STORAGE, _) => PlanType::ExclusiveClosure(signature),
+            (incan_semantics_core::BORROWING_CALLABLE_STORAGE, _) => PlanType::BorrowingClosure(signature),
             _ => PlanType::Closure(signature),
         };
         return Ok(Some(callable));

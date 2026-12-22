@@ -478,6 +478,10 @@ mod tests {
             crate::OWNED_CALLABLE_STORAGE,
             crate::MUTABLE_CALLABLE_STORAGE,
             crate::BORROWING_CALLABLE_STORAGE,
+            crate::NATIVE_LOCAL_CALLABLE_STORAGE,
+            crate::NATIVE_SEND_CALLABLE_STORAGE,
+            crate::NATIVE_SYNC_CALLABLE_STORAGE,
+            crate::NATIVE_SEND_SYNC_CALLABLE_STORAGE,
         ] {
             let stored = crate::types::generic(storage.to_string(), vec![callback.clone()]);
             assert_eq!(signature([&stored], &str_type).as_ref(), Some(&source));

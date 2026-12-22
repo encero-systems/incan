@@ -164,6 +164,15 @@ fn callable_and_frame_inputs_share_access_selection() -> Result<(), String> {
     let lending =
         crate::callable_values::CallableView::declare(PlanType::LendingClosure(signature.clone()), &signature)?;
     assert_eq!(lending.carrier(), &PlanType::LendingClosureRef(signature));
+    let callback = incan_semantics_core::function_type(Vec::new(), IncanType::Primitive(IncanPrimitiveType::Int));
+    for (send, sync) in [(false, false), (true, false), (false, true), (true, true)] {
+        let storage = incan_semantics_core::generic(
+            incan_semantics_core::native_callable_storage(send, sync).into(),
+            vec![callback.clone()],
+        );
+        let expected = PlanType::NativeClosure(vec![PlanType::Int], send, sync);
+        assert_eq!(crate::layout_types::context_free_type(&storage)?, expected);
+    }
     Ok(())
 }
 

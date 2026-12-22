@@ -396,6 +396,9 @@ fn render_rust_arg<'a>(
     names: Option<&dyn Fn(&'a str) -> &'a str>,
     preserve_provider: bool,
 ) -> String {
+    if let Some(signature) = ty.stored_callable_signature() {
+        return render_rust_arg(signature, names, preserve_provider);
+    }
     let nested = |ty| render_rust_arg(ty, names, preserve_provider);
     let nominal = |name| names.map_or(name, |spell| spell(name));
     match ty {
