@@ -1,5 +1,6 @@
-# behavior: a consumer that omits an argument whose dependency default constructs one of the dependency's private models is refused at check time for the missing argument
-# expect-diagnostic: INCAN-T0001
+# behavior: A consumer omits a public callable parameter whose declaration-owned default constructs a private provider model
+# expect-stdout:
+#   16
 
 from pub::shapes import limit
 

@@ -27,3 +27,36 @@ pub def handles(reader: Reader = Reader()) -> int:
         How many handles share the reader's state.
     """
     return Rc.strong_count(reader.state)
+
+
+pub def defaults(
+    flag: bool = true, count: int = 3, ratio: float = 1.5, label: str = "hi",
+    items: list[int] = [], table: dict[str, int] = {}, names: set[str] = set(),
+    pair: tuple[int, str] = (2, "t"), optional: Option[int] = None,
+) -> int:
+    """Use each declared value type when a consumer omits its default."""
+    assert flag and count == 3 and ratio == 1.5 and label == "hi"
+    assert len(items) == 0 and len(table) == 0 and len(names) == 0
+    assert pair == (2, "t") and optional is None
+    return count
+
+
+pub def packs(head: int = 2, *tail: int, **named: int) -> int:
+    """Keep the ordinary default beside empty or populated rest packs."""
+    return head + len(tail) + len(named)
+
+
+pub def positions(a: int = 2, /, b: int = 3, *, c: int = 4) -> int:
+    """Keep defaults for positional-only, ordinary and keyword-only parameters."""
+    return a + b + c
+
+
+pub model Defaults:
+    """A dependency-owned method with omitted defaults."""
+
+    pub number: int = 7
+
+    pub def read(self, other: Option[int] = None, label: str = "label") -> int:
+        """Read with a defaulted Option and string supplied by the declaring frame."""
+        assert other is None
+        return self.number + len(label)

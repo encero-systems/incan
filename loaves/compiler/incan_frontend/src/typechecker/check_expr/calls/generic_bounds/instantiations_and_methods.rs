@@ -272,7 +272,12 @@ impl TypeChecker {
             &method_info.type_param_bound_details,
             &type_bindings,
         );
-        let slots = CallParameterSlots::new(&contextual_params);
+        let dependency_alias = method_info.alias_of.is_some()
+            && method_info.identity.as_ref().is_some_and(|identity| {
+                matches!(&identity.origin, incan_semantics_core::SymbolOrigin::Package { library, .. }
+                    if self.project_library.as_deref() != Some(library.as_str()))
+            });
+        let slots = CallParameterSlots::new(&contextual_params).with_dependency_alias(dependency_alias);
         let arg_types = self.check_call_arg_types_binding_closures_last(args, &slots, &type_bindings);
         let arg_types = self
             .view_argument_types(method_info.identity.as_ref(), &contextual_params, args, &arg_types)
