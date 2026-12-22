@@ -11,7 +11,9 @@ use incan_lang::lang::surface::result_methods::ResultMethodId;
 use incan_lang::lang::types::collections::CollectionTypeId;
 
 use super::call_proofs::{Checks, Conjunction, Proof};
-use super::derived_reads::{derived_temporaries_proof, lend_temporaries, observing_temporaries};
+use super::derived_reads::{
+    derived_temporaries_proof, initialized_value_proof, lend_temporaries, observing_temporaries,
+};
 use super::{
     Candidate, FieldTypes, HashSet, IncanType, ReadContext, Signatures, argument_uses, bir, closure_reads, place_type,
     place_uses, projection_uses, uses, walk, walk_calls_mut, walk_neighbors,
@@ -271,7 +273,30 @@ fn loops_keep_items(statements: &[bir::Statement], result: &ReadContext<'_>) -> 
     })
 }
 
-/// Prove that a method's result is only read, exempting the one call that produces it and its own drop.
+/// The user binding initialized by a whole-value rename of a method's answer, without changing its payload type.
+fn named_payload(statement: &bir::Statement, result: &ReadContext<'_>) -> Option<bir::LocalId> {
+    let bir::StatementKind::Assign {
+        place,
+        rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),
+    } = &statement.kind
+    else {
+        return None;
+    };
+    if read.place != bir::Place::from_local(result.local) || !place.projection.is_empty() {
+        return None;
+    }
+    let local = place.local_id()?;
+    let declaration = result.locals.get(local.index())?;
+    (matches!(declaration.origin, bir::LocalOrigin::UserBinding)
+        && result
+            .locals
+            .get(result.local.index())
+            .is_some_and(|source| source.ty == declaration.ty))
+    .then_some(local)
+}
+
+/// Prove that a method's result is only read, following its checked rename into a named payload and exempting the one
+/// call that produces it and its own drop.
 fn result_proof(statements: &[bir::Statement], result: &ReadContext<'_>, checks: Checks<'_>) -> Proof {
     if !loops_keep_items(statements, result) {
         return false.into();
@@ -294,7 +319,10 @@ fn result_proof(statements: &[bir::Statement], result: &ReadContext<'_>, checks:
                     (calls == 1 && !args.iter().any(|argument| argument_uses(argument, result))).into()
                 }
                 bir::StatementKind::Drop { local } if *local == result.local => true.into(),
-                _ => closure_reads::statement_proof(statement, next, result, checks),
+                _ => named_payload(statement, result).map_or_else(
+                    || closure_reads::statement_proof(statement, next, result, checks),
+                    |local| initialized_value_proof(statements, &ReadContext { local, ..*result }, checks),
+                ),
             });
         });
         conditions.finish()
@@ -399,6 +427,7 @@ pub(super) fn lend_results(
             bir::StatementKind::Call {
                 destination: Some(place),
                 callee,
+                args,
                 ..
             } if carrier_method(callee) == Some(CarrierMethod::Payload) => {
                 let context = ReadContext {
@@ -414,6 +443,15 @@ pub(super) fn lend_results(
                 if let Some(result) = lendable_result(place, &context)
                     && result_proof(statements, &result, Checks::current(candidates)).holds(candidates)
                 {
+                    let mut named = HashSet::new();
+                    walk(statements, &mut |statement| {
+                        named.extend(named_payload(statement, &result))
+                    });
+                    // A named answer outlives the receiver/default temporaries. Each must already borrow stable
+                    // storage.
+                    if !named.is_empty() && !payload_inputs_are_lent(args, &body.locals) {
+                        return;
+                    }
                     lent.insert(result.local);
                     lent.extend(observing_temporaries(
                         statements,
@@ -423,6 +461,17 @@ pub(super) fn lend_results(
                         field_types,
                         candidates,
                     ));
+                    for local in named {
+                        lent.insert(local);
+                        lent.extend(observing_temporaries(
+                            statements,
+                            &body.locals,
+                            local,
+                            signatures,
+                            field_types,
+                            candidates,
+                        ));
+                    }
                 }
             }
             _ => {}
@@ -435,15 +484,36 @@ pub(super) fn lend_results(
     lend_temporaries(statements, &mut body.locals, &lent);
     walk_calls_mut(statements, &mut |statement| {
         if let bir::StatementKind::Assign {
+            place,
             rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),
-            ..
         } = &mut statement.kind
-            && read.fact == bir::OwnershipFact::Move
             && read.place.projection.is_empty()
             && read.place.local_id().is_some_and(|local| lent.contains(&local))
         {
-            read.fact = bir::OwnershipFact::Borrow;
+            read.fact = if place.projection.is_empty() && place.local_id().is_some_and(|local| lent.contains(&local)) {
+                bir::OwnershipFact::Copy
+            } else if read.fact == bir::OwnershipFact::Move {
+                bir::OwnershipFact::Borrow
+            } else {
+                read.fact
+            };
             read.last_use = false;
         }
     });
+}
+
+/// A named selection can retain a payload only from stable shared inputs. An owned temporary or mutable input needs
+/// its own snapshot because its storage can end or change before the selected binding's last use.
+fn payload_inputs_are_lent(args: &[bir::ArgumentElement], locals: &[bir::LocalDecl]) -> bool {
+    args.iter().take(2).all(|argument| {
+        let Some(bir::Operand::Place(read)) = argument.as_one() else {
+            return false;
+        };
+        read.place.projection.is_empty()
+            && read
+                .place
+                .local_id()
+                .and_then(|local| locals.get(local.index()))
+                .is_some_and(|local| matches!(local.ty, IncanType::Ref(_)) || local.inferred_loan)
+    })
 }

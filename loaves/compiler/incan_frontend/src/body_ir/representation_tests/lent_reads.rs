@@ -410,6 +410,7 @@ def stored(slots: list[Option[str]]) -> list[str]:
             "{name}"
         );
     }
+    super::named_payloads::assert_named_carrier_payloads()?;
     Ok(())
 }
 

@@ -29,6 +29,7 @@ mod index_order;
 mod lent_reads;
 mod metadata;
 mod module_path_newtypes;
+mod named_payloads;
 mod native_defaults;
 mod native_payloads;
 mod never_defaults;

@@ -192,23 +192,38 @@ pub(super) fn lend_temporaries(
 /// Prove a compiler temporary's complete use while exempting its one checked initialization. A caller may retain
 /// that temporary as a reference only when every subsequent operation is already valid for a shared parameter.
 pub(super) fn temporary_is_read_only(statements: &[bir::Statement], context: &ReadContext<'_>) -> bool {
+    initialized_value_proof(statements, context, Checks::current(context.candidates)).holds(context.candidates)
+}
+
+/// Prove the uses of a value with one checked place initialization. Keep conditional call dependencies in the proof so
+/// a named carrier payload and a compiler temporary follow the same fixed-point read policy.
+pub(super) fn initialized_value_proof(
+    statements: &[bir::Statement],
+    context: &ReadContext<'_>,
+    checks: Checks<'_>,
+) -> Proof {
     let mut initializations = 0;
-    let mut accepted = true;
+    let mut accepted = Conjunction::default();
     walk(statements, &mut |statement| match &statement.kind {
         bir::StatementKind::Assign {
             place,
             rvalue: bir::Rvalue::Use(bir::Operand::Place(_)),
-        } if place.local_id() == Some(context.local) && place.projection.is_empty() => initializations += 1,
-        bir::StatementKind::Assign { place, .. } if place.local_id() == Some(context.local) => accepted = false,
+        } if place.local_id() == Some(context.local) && place.projection.is_empty() => {
+            initializations += 1;
+        }
+        bir::StatementKind::Assign { place, .. } if place.local_id() == Some(context.local) => {
+            accepted.add(false.into());
+        }
         bir::StatementKind::Drop { local } if *local == context.local => {}
         _ => {
-            let checks = Checks::current(context.candidates);
-            accepted &= carrier_reads::method_call_proof(statements, statement, context, checks)
-                .unwrap_or_else(|| statement_proof(statement, context, checks))
-                .holds(context.candidates);
+            accepted.add(
+                carrier_reads::method_call_proof(statements, statement, context, checks)
+                    .unwrap_or_else(|| statement_proof(statement, context, checks)),
+            );
         }
     });
-    accepted && initializations == 1
+    accepted.add((initializations == 1).into());
+    accepted.finish()
 }
 
 /// Prove one derived temporary and every item it yields without counting the temporary initialization or item
