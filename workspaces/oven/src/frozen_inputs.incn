@@ -24,6 +24,7 @@ model Selection:
     payloads: Dict[str, InstalledPayload] = {}
     observations: Dict[str, str] = {}
     registry: Dict[str, str] = {}
+    registry_observations: Dict[str, str] = {}
     registry_catalog: str = ""
     registry_stores: Dict[str, bool] = {}
 
@@ -55,7 +56,8 @@ model Selection:
                 "identity": registry_identity,
                 "compiler": f"{REGISTRY_COMPLETION}:{rustc}:{rustc_observation}",
             }
-        if self.registry != selected_registry:
+        if self.registry != selected_registry or len(selected_registry) == 0:
+            self.registry_observations = {}
             self.registry_catalog = ""
             self.registry_stores = {}
         self.registry = selected_registry
@@ -91,12 +93,14 @@ model Selection:
         return Ok(Some(document.value.clone()))
 
     def observation(self, path: Path) -> Option[str]:
-        """Return the filesystem generation admitted with one frozen document or payload."""
+        """Return the observation admitted by this installation or its unchanged registry catalog."""
+        if let Some(stamp) = self.registry_observations.get(path.0):
+            return Some(stamp)
         return self.observations.get(path.0)
 
     def admit(mut self, path: str, stamp: str) -> None:
-        """Add one subordinate immutable observation to this installation selection."""
-        self.observations[path] = stamp
+        """Keep a subordinate observation while its admitted registry and compiler selection stays current."""
+        self.registry_observations[path] = stamp
 
     def cached_registry_store(self, catalog: str, entries: str) -> Option[bool]:
         """Answer only after this process has derived the selected closure's stores from its sealed catalog."""

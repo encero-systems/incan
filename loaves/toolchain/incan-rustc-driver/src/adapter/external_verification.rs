@@ -194,6 +194,13 @@ fn verify_signature<'tcx>(
     external: &ExternalFunction,
     expected: Option<(Vec<Ty<'tcx>>, Ty<'tcx>)>,
 ) -> Result<(), PlanError> {
+    if external
+        .type_arguments
+        .iter()
+        .any(|ty| matches!(ty, crate::plan::PlanType::BorrowingClosure(_)))
+    {
+        verify_borrowed_callback(tcx, def, external)?;
+    }
     callees::verify_bounds(tcx, def, args)?;
     callees::verify_return_abi(tcx, def, args, &external.return_type, &external.path)?;
     let signature = tcx
@@ -226,4 +233,53 @@ fn verify_signature<'tcx>(
         });
     }
     Ok(())
+}
+
+/// Bind a borrowed callback only where the Rust declaration proves it cannot leave the call. A single
+/// callable type parameter is passed as the only input and the result is independent owned storage.
+/// The generic predicate check below retains outlives restrictions that the native MIR storage erases.
+fn verify_borrowed_callback(tcx: TyCtxt<'_>, def: DefId, external: &ExternalFunction) -> Result<(), PlanError> {
+    use crate::plan::PlanType;
+    use rustc_hir::LangItem;
+
+    let signature = tcx
+        .fn_sig(def)
+        .instantiate_identity()
+        .skip_normalization()
+        .skip_binder();
+    let takes_callback = matches!(external.parameters.as_slice(), [PlanType::BorrowingClosure(_)])
+        && matches!(external.type_arguments.as_slice(), [PlanType::BorrowingClosure(_)])
+        && matches!(&signature.inputs()[..], [input] if matches!(input.kind(), ty::Param(_)));
+    let result_is_owned = matches!(
+        external.return_type,
+        PlanType::Unit | PlanType::Int | PlanType::Float | PlanType::Bool | PlanType::String
+    );
+    let allowed_traits = [
+        LangItem::Sized,
+        LangItem::MetaSized,
+        LangItem::PointeeSized,
+        LangItem::Fn,
+        LangItem::FnMut,
+        LangItem::FnOnce,
+    ];
+    let declarations = tcx.predicates_of(def);
+    let predicates_are_call_scoped = declarations.parent.is_none()
+        && declarations
+            .predicates
+            .iter()
+            .all(|(clause, _)| match clause.kind().skip_binder() {
+                ty::ClauseKind::Trait(predicate) => allowed_traits
+                    .iter()
+                    .any(|&item| tcx.is_lang_item(predicate.def_id(), item)),
+                ty::ClauseKind::Projection(projection) => tcx.is_lang_item(projection.def_id(), LangItem::FnOnceOutput),
+                _ => false,
+            });
+    if takes_callback && result_is_owned && !signature.safety().is_unsafe() && predicates_are_call_scoped {
+        return Ok(());
+    }
+    Err(PlanError::Unsupported {
+        function: external.path.clone(),
+        reason: "a borrowed callback requires a single call-scoped Rust callable input and an independent owned result"
+            .into(),
+    })
 }

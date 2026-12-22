@@ -25,6 +25,7 @@ from engine_state import service_generation
 from engine_wire import Refusal, RefusalKind, zero_id
 from jec import begin as begin_work, record as record_work
 from observation import trace
+from native_macro_handoff import retire_native_macro_worker
 from request_environment import begin_environment, begin_request, end_environment
 from request_directory import serve_from, served
 from store_path_conversion import store_path
@@ -100,7 +101,9 @@ pub class Settlement:
         """Own the worker's store context until its coordinator closes the private stream."""
         fault_at(FaultBoundary.Waiting)
         mut settlement = Settlement(store=store, producer=producer, records=records, channel=channel)
-        return settlement.serve()
+        result = settlement.serve()
+        retire_native_macro_worker()
+        return result
 
     def serve(mut self) -> Result[None, Refusal]:
         """

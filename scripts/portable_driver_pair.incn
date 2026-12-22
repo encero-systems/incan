@@ -4,7 +4,7 @@ from rust::std::fs import symlink_metadata
 from rust::std::os::unix::fs import PermissionsExt
 from std.fs import Path
 from std.json import JsonValue
-from driver_evidence import DriverEvidence
+from driver_evidence import DriverEvidence, driver_macro_receipt_name, driver_sdk_receipt_name
 from release_helpers import manifest_string, read_json
 from release_support import digest
 from relink_driver import paired_driver_suffix
@@ -114,13 +114,14 @@ def bind_binary(
     binary: str, archive_member: str,
 ) -> Result[JsonValue, str]:
     """Join each Fact to its retained scan and installed executable before writing either receipt member."""
+    payload_count = len(required_array(captured.fact, "payload")?)
     if (
         manifest_string(captured.fact, "schema")? != "incan.bakery.unit/1"
         or manifest_string(captured.fact, "identity")? != manifest_string(diagnostic, "unit_identity")?
         or manifest_string(captured.fact, "kind")? != "rust binary"
         or manifest_string(captured.fact, "name")? != f"rust binary\t{binary}\t"
         or len(required_array(captured.fact, "reaches")?) != 0
-        or len(required_array(captured.fact, "payload")?) != 2
+        or payload_count not in [2, 3, 4]
     ):
         return Err(f"portable driver Fact does not name the selected {binary}")
     scan_name = f"{binary}.d"

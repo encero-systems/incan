@@ -1,0 +1,63 @@
+model Col:
+    """Supply one input model for both overload sets."""
+    name: str
+
+
+model IntCol:
+    """Expose the output selected for the integer overload."""
+    src: str
+
+
+model FloatCol:
+    """Expose the output selected for the floating-point overload."""
+    src: str
+
+
+def registered[F](label: str) -> Callable[(F) -> F]:
+    """Select the signature-preserving decorator for this label."""
+    if label == "cast":
+        return (func) => verify_name(func, "cast")
+    assert label == "token_cast"
+    return (func) => verify_name(func, "token_cast")
+
+
+def verify_name[F](func: F, expected: str) -> F:
+    """Check this callable against the label passed at its decorator site."""
+    assert func.__name__ == expected
+    return func
+
+
+@registered("cast")
+def cast[T with Int](expr: Col) -> IntCol:
+    """Select the integer result through a generic bound."""
+    return IntCol(src="int " + expr.name)
+
+
+@registered("cast")
+def cast[T with Float](expr: Col) -> FloatCol:
+    """Select the floating-point result through a generic bound."""
+    return FloatCol(src="float " + expr.name)
+
+
+@registered("token_cast")
+def token_cast(expr: Col, target: Type[int]) -> IntCol:
+    """Select the integer result through a value-level type token."""
+    return IntCol(src="token int " + expr.name)
+
+
+@registered("token_cast")
+def token_cast(expr: Col, target: Type[float]) -> FloatCol:
+    """Select the floating-point result through a value-level type token."""
+    return FloatCol(src="token float " + expr.name)
+
+
+safe_token_cast = alias token_cast
+
+
+def main() -> None:
+    """Exercise both decorated overload sets and the alias to the token overloads."""
+    println(cast[Int](Col(name="q")).src)
+    println(cast[Float](Col(name="p")).src)
+    println(token_cast(Col(name="r"), int).src)
+    println(token_cast(Col(name="s"), float).src)
+    println(safe_token_cast(Col(name="t"), int).src)

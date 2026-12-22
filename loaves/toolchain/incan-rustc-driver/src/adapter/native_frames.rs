@@ -1,6 +1,7 @@
 //! Executable frames read by the serial native MIR query. Signatures outlive the executable allocations.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Mutex;
 
 use rustc_hir::def::DefKind;
@@ -34,27 +35,48 @@ pub(super) struct MirFrames {
 
 impl MirFrames {
     /// Select precisely the injected callable or closure bodies that read each frame, preserving stock MIR owners.
-    pub(super) fn new(tcx: TyCtxt<'_>, functions: Vec<FunctionSlot>, by_name: &HashMap<String, usize>) -> Self {
+    pub(super) fn new(
+        tcx: TyCtxt<'_>,
+        owners: impl Iterator<Item = LocalDefId>,
+        functions: Vec<FunctionSlot>,
+        by_name: &HashMap<String, usize>,
+    ) -> Self {
         let readers = functions
             .iter()
             .map(|function| Readers::of(function))
             .collect::<Vec<_>>();
         let mut remaining = vec![0; readers.len()];
         let mut queries = HashMap::new();
-        for def in tcx.hir_body_owners() {
+        let mut admit = |def, index, kind| {
+            if let Some(kind) = kind
+                && let Entry::Vacant(slot) = queries.entry(def)
+            {
+                remaining[index] += 1;
+                slot.insert((index, kind));
+            }
+        };
+        let mixed = super::late_hir::active();
+        if mixed {
+            super::late_hir::visit_mir_owners(|name, def, callback| {
+                let Some(&index) = by_name.get(name) else { return };
+                admit(def, index, readers[index].root);
+                if let Some(callback) = callback {
+                    admit(callback, index, readers[index].child);
+                }
+            });
+        }
+        // Rustc still enumerates primary closures nested in early declarations.
+        for def in owners {
             let Some((name, kind)) = owner(tcx, def) else {
                 continue;
             };
             let Some(&index) = by_name.get(name.as_str()) else {
                 continue;
             };
-            if let Some(query) = if kind == DefKind::Fn {
-                readers[index].root
-            } else {
-                readers[index].child
-            } {
-                remaining[index] += 1;
-                queries.insert(def, (index, query));
+            if kind == DefKind::Closure {
+                admit(def, index, readers[index].child);
+            } else if !mixed {
+                admit(def, index, readers[index].root);
             }
         }
         let frames = functions
@@ -112,14 +134,24 @@ impl MirFrames {
 
 /// Identify an injected function or a closure's named parent using the same scope as signature lookup.
 pub(super) fn owner(tcx: TyCtxt<'_>, def: LocalDefId) -> Option<(rustc_span::Symbol, DefKind)> {
-    let item = def.to_def_id();
-    let kind = tcx.def_kind(item);
-    let name = match kind {
-        DefKind::Fn if declared_at_root(tcx, def) => tcx.opt_item_name(item),
-        DefKind::Closure => tcx.opt_item_name(tcx.parent(item)),
-        _ => None,
+    let kind = tcx.def_kind(def);
+    let callable = if kind == DefKind::Closure {
+        tcx.opt_local_parent(def)?
+    } else {
+        def
     };
-    name.map(|name| (name, kind))
+    function_name(tcx, callable).map(|name| (name, kind))
+}
+
+/// Resolve an injected callable by the mixed bindings or the standalone root's declaration.
+pub(super) fn function_name(tcx: TyCtxt<'_>, def: LocalDefId) -> Option<rustc_span::Symbol> {
+    if let Some(name) = super::late_hir::adopted_name(def) {
+        return Some(name);
+    }
+    if tcx.def_kind(def) == DefKind::Fn && super::late_hir::owns(def).unwrap_or_else(|| declared_at_root(tcx, def)) {
+        return tcx.opt_item_name(def.to_def_id());
+    }
+    None
 }
 
 /// The source shape decides whether native MIR replaces its root, its injected child, or both.

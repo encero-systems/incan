@@ -29,6 +29,8 @@ static NEXT_STAGING: AtomicU64 = AtomicU64::new(0);
 static CONTENT_IDENTITIES: LazyLock<Mutex<HashMap<(PathBuf, String), String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+pub(crate) mod governed;
+
 /// One shared carrier and the exact native inputs whose implementations it already carries.
 struct Library {
     path: PathBuf,
@@ -36,15 +38,18 @@ struct Library {
 }
 
 /// The exact native recipe and the input generations that must survive a carrier's compilation.
+#[derive(serde::Deserialize, serde::Serialize)]
 struct Recipe {
     key: String,
     inputs: Inputs,
+    /// The absolute C driver selected for a non-Darwin carrier link.
+    linker: Option<PathBuf>,
 }
 
 /// What the caller's installation supplies to development carriers. Oven selects it from the home and the toolchain
 /// manifest (`--installed-native`, `--installed-home`, `--installed-extern`, `--link-tool`); this driver only applies
 /// it, because a carrier's recipe and index name the inputs rustc reports while the carrier compiles in this process.
-#[derive(Default, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
 pub(crate) struct InstalledNative {
     /// The home's carrier store. Without it, only the pinned test harness gets a carrier, in the development store.
     pub(crate) store: Option<PathBuf>,
@@ -77,16 +82,37 @@ pub(crate) fn libraries(
     if !store.is_absolute() || !carriers.is_absolute() {
         return Err(refusal("the shared native store must be absolute"));
     }
+    fs::create_dir_all(carriers).map_err(io_error)?;
+    select_libraries(roots, externs, identity, installed, |root, artifact, shared| {
+        prepared(
+            root,
+            artifact,
+            externs,
+            directories,
+            identity,
+            carriers,
+            installed,
+            shared,
+        )
+        .map(Some)
+    })
+}
+
+/// Walk the installed roots once in recipe order, withholding later roots until a missing carrier is ready.
+fn select_libraries(
+    roots: BTreeSet<&str>,
+    externs: &[(String, PathBuf)],
+    identity: &DriverIdentity,
+    installed: &InstalledNative,
+    mut select: impl FnMut(&str, &Path, &[(String, PathBuf)]) -> Result<Option<Library>, DriverError>,
+) -> Result<Vec<(String, PathBuf)>, DriverError> {
     if identity.target.ends_with("-apple-darwin") && std::env::var_os("SDKROOT").is_none_or(|sdk| sdk.is_empty()) {
         return Ok(Vec::new());
     }
-    fs::create_dir_all(carriers).map_err(io_error)?;
     let mut roots = roots.into_iter().collect::<Vec<_>>();
     roots.sort_by_key(|root| (shared_rank(root), *root));
     let mut shared = Vec::new();
     let mut covered = BTreeSet::new();
-
-    // ---- Reached installed native implementations ----
     for root in roots {
         let Some(artifact) = native_library(root, externs, identity)? else {
             continue;
@@ -98,17 +124,10 @@ pub(crate) fn libraries(
         {
             continue;
         }
-        let library = prepared(
-            root,
-            artifact,
-            externs,
-            directories,
-            identity,
-            carriers,
-            installed,
-            &shared,
-        )?;
-        covered.extend(library.inputs.iter().map(|(path, _)| path.clone()));
+        let Some(library) = select(root, artifact, &shared)? else {
+            break;
+        };
+        covered.extend(library.inputs.into_iter().map(|(path, _)| path));
         shared.push((format!("incan_debug_shared_{}", shared.len()), library.path));
     }
     Ok(shared)
@@ -249,7 +268,7 @@ fn prepared(
         .create(true)
         .read(true)
         .write(true)
-        .open(store.join(format!("{}.lock", recipe.key)))
+        .open(store.join(format!(".{}.json.incan.lock", recipe.key)))
         .map_err(io_error)?;
     lock.lock().map_err(io_error)?;
 
@@ -320,8 +339,9 @@ fn recipe(
 
     // ---- Selected link tools, target and inherited native link configuration ----
     let mut tools = Vec::new();
-    for tool in link_tools(&sdk, &identity.target, installed)? {
-        let input = observed(&tool)?;
+    let selected_tools = link_tools(&sdk, &identity.target, installed)?;
+    for tool in &selected_tools {
+        let input = observed(tool)?;
         tools.push(content_identity(store, &input)?);
         inputs.push(input);
     }
@@ -333,7 +353,7 @@ fn recipe(
     ]
     .map(|name| (name, std::env::var_os(name)));
     let description = format!(
-        "incan.native-shared/3\n{root}\n{}\n{}\n{}\n{}\n{environment:?}\n{content:?}\n{tools:?}\n{system:?}\n{system_content:?}",
+        "incan.native-shared/4\n{root}\n{}\n{}\n{}\n{}\n{environment:?}\n{content:?}\n{tools:?}\n{system:?}\n{system_content:?}",
         identity.sysroot.display(),
         identity.toolchain,
         identity.target,
@@ -342,6 +362,11 @@ fn recipe(
     Ok(Recipe {
         key: hex::encode(Sha256::digest(description.as_bytes())),
         inputs,
+        linker: if identity.target.ends_with("-apple-darwin") {
+            None
+        } else {
+            selected_tools.into_iter().next()
+        },
     })
 }
 
@@ -461,13 +486,9 @@ fn build(
     shared: &[(String, PathBuf)],
 ) -> Result<Library, DriverError> {
     // ---- Source-free shared-library invocation ----
-    let name = format!("incan_debug_shared_{}", &recipe.key[..16]);
-    let extension = if identity.target.contains("apple-darwin") {
-        "dylib"
-    } else {
-        "so"
-    };
-    let output = staging.join(format!("lib{name}.{extension}"));
+    let (name, filename) = carrier_name(&recipe, identity);
+    let output = staging.join(&filename);
+    let darwin = identity.target.ends_with("-apple-darwin");
     let mut args = vec![
         "incan-rustc-driver".into(),
         "--sysroot".into(),
@@ -477,23 +498,29 @@ fn build(
         "--crate-type=dylib".into(),
         "--edition=2024".into(),
         "-Cprefer-dynamic".into(),
-        "-Crpath".into(),
         "-Cdebuginfo=0".into(),
         "--cap-lints=allow".into(),
         "-o".into(),
         output.display().to_string(),
         "incan-shared-native".into(),
     ];
-    if identity.target.ends_with("-apple-darwin") {
+    if darwin {
         let linker = crate::adapter::development_linker().map_err(io_error)?;
         args.push(format!("-Clinker={}", linker.display()));
         args.push("-Clinker-flavor=ld".into());
+        // The published carrier moves out of staging. Its consumers search the admitted content directory.
+        args.push("-Clink-arg=-install_name".into());
+        args.push(format!("-Clink-arg=@rpath/{filename}"));
         args.push(format!(
             "-Clink-arg={}{}",
             crate::adapter::stable_link::STORE_ARGUMENT,
             store.display()
         ));
+    } else if let Some(linker) = &recipe.linker {
+        args.push(format!("-Clinker={}", linker.display()));
     }
+
+    args.extend(crate::adapter::absolute_rpaths(shared, identity, darwin));
 
     // ---- Existing implementations and preceding shared carriers ----
     let all = externs.iter().chain(shared).cloned().collect::<Vec<_>>();
@@ -519,11 +546,22 @@ fn build(
     })
 }
 
+/// Derive rustc's crate and file names from the exact selected recipe.
+fn carrier_name(recipe: &Recipe, identity: &DriverIdentity) -> (String, String) {
+    let name = format!("incan_debug_shared_{}", &recipe.key[..16]);
+    let extension = if identity.target.ends_with("-apple-darwin") {
+        "dylib"
+    } else {
+        "so"
+    };
+    let filename = format!("lib{name}.{extension}");
+    (name, filename)
+}
+
 /// Publish by the completed library's content digest, then atomically install its generation-guarded index.
 fn publish(store: &Path, index: &Path, library: Library, home: Option<&Path>) -> Result<Library, DriverError> {
     // ---- Content-addressed native output ----
-    let bytes = fs::read(&library.path).map_err(io_error)?;
-    let digest = hex::encode(Sha256::digest(&bytes));
+    let digest = crate::adapter::stable_link::file_digest(&library.path).map_err(io_error)?;
     let directory = store.join(&digest);
     fs::create_dir_all(&directory).map_err(io_error)?;
     let name = library
@@ -532,7 +570,7 @@ fn publish(store: &Path, index: &Path, library: Library, home: Option<&Path>) ->
         .ok_or_else(|| refusal("shared library has no filename"))?;
     let path = directory.join(name);
     if path.exists() {
-        if fs::read(&path).map_err(io_error)? != bytes {
+        if crate::adapter::stable_link::file_digest(&path).map_err(io_error)? != digest {
             // A content-addressed cache entry is regenerable: atomically repair exactly these verified bytes.
             fs::rename(&library.path, &path).map_err(io_error)?;
         }
@@ -659,6 +697,7 @@ mod relocation_tests {
             inputs: vec![observed(
                 &moved.join("toolchains/0.6.0/native/libincan_native_runtime.rlib"),
             )?],
+            linker: None,
         };
         let store = moved.join("cache/native-shared");
         let read = cached(&store.join(format!("{}.json", recipe.key)), &recipe, Some(&moved))

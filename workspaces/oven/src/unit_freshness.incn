@@ -19,7 +19,10 @@ from home import unit_ledger
 from loaf_local_graph import unique
 from loaf_sources import unit_source_files
 from manifest_vocabulary import manifest_vocabulary
+from macro_policy import RELAXED_MACRO_REFUSAL, macro_cache_policy
 from observation import Ledger, ReachRead, load_ledger, observe, trace
+from rust_macro_inputs import declared_macro_inputs
+from rust_freshness import recorded_sources
 from pub::incan_platform.trace import Operation
 pub from pub::incan_platform.native_source_evidence import fingerprint
 from jec import begin, record as record_work
@@ -41,6 +44,7 @@ from standard_producers import stale_standard_refusal
 from unit_sources import SourceGraph, recorded_imports, source_graph
 from compiler_facts import admit_fact, fact_identity, rust_fact_identity
 from compiler_observations import CompilerObservations
+from rust_library_item_paths import declaration_set, mixed_rust_graph
 from rust_target import compiler_version, deployment_target, inherited_deployment_selection
 from apple_sdk import selected_sdk
 from request_environment import get_or
@@ -85,6 +89,9 @@ pub def published_artifact_files(directory: Path, package: str) -> Result[list[P
     published = directory.joinpath(f"{artifact_stem(package)}.incnchecked")
     if published.is_file():
         files.append(published)
+    graph = mixed_rust_graph(directory.joinpath(f"lib{native_crate_name(package)}.rlib"))
+    if graph.is_file():
+        files.extend([graph, declaration_set(graph)])
     return Ok(files)
 
 
@@ -205,6 +212,11 @@ pub def unit_key_and_reach(
     unit: UnitDescription, toolchain: Toolchain, compiler: str = "",
 ) -> Result[tuple[Key, Option[SourceGraph]], str]:
     """Return the native key and the exact scoped graph used to derive it from the same source ledger."""
+    if unit.native_refusal != "":
+        return Ok((Key(
+            digest="", parts=[], provenance=[unit.project_root, unit.source], refusal=unit.native_refusal,
+            descriptor=descriptor_digest(unit)?,
+        ), None))
     match identified_unit(unit, toolchain, compiler):
         Ok(resolved) => return Ok(resolved)
         Err(reason) =>
@@ -257,7 +269,29 @@ def identified_unit(
     # Revalidation receives the reusable base and derives the unit-specific SDK dimension once again.
     key.compiler = base_compiler
     key.source_modules = collected_project_modules(unit, graph)
+    if unit.mixed_rust is None:
+        bind_native_macro_cache_key(unit, key)?
     return Ok((key, graph))
+
+
+def bind_native_macro_cache_key(unit: UnitDescription, mut key: Key) -> Result[None, str]:
+    """Keep a deterministic native result valid only for the declared input bytes and its external mode policy."""
+    root = Path(unit.project_root)
+    policies, relaxed = macro_cache_policy(root)?
+    inputs = declared_macro_inputs(root)?
+    if len(policies) > 0 or len(inputs) > 0:
+        mut ledger = source_ledger(unit)
+        sources = recorded_sources(inputs, root, ledger)?
+        ledger.save()?
+        facts = ["incan.oven.native-macro-cache/1"] + policies + sources
+        boundary = fingerprint(facts)?
+        replay = key.replayed()
+        key.digest = "sha256:" + fingerprint([key.digest, boundary])?
+        key.replay = "sha256:" + fingerprint([replay, boundary])?
+        key.parts.append(f"native-macro-authority {boundary}")
+    if relaxed:
+        key.refusal = RELAXED_MACRO_REFUSAL
+    return Ok(None)
 
 
 def collected_project_modules(unit: UnitDescription, graph: Option[SourceGraph]) -> Option[list[str]]:
@@ -494,6 +528,8 @@ pub def description_digest(unit: UnitDescription, producers: bool = true) -> Res
         record_identity.append(f"project-library={library}")
     if unit.program_checks:
         record_identity.append("program-checks")
+    if unit.mixed_rust_digest != "":
+        record_identity.append(f"mixed-rust={unit.mixed_rust_digest}")
     if unit.vocabulary:
         scope = entry_scope(Path(unit.source_root).joinpath("lib.incn"), Path(unit.project_root))
         record_identity.append(f"vocabulary-source-root={scope}")
@@ -665,6 +701,7 @@ pub def unit_key_with(
             parts=key.parts,
             codegen=key.codegen,
             provenance=[unit.project_root, unit.source],
+            refusal=unit.mixed_rust_refusal,
             descriptor=descriptor,
             compiler=key.compiler,
             replay=replay,

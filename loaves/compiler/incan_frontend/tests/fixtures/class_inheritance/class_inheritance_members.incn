@@ -1,0 +1,105 @@
+class Parent:
+    """Supply members that remain available through inherited receivers."""
+    pub value: int
+    offset: int = 10
+
+    pub property reported -> int:
+        return self.value + self.offset
+
+    pub def read(self) -> int:
+        """Read the receiver's selected implementation of the inherited property."""
+        return self.reported
+
+    pub def read_if(self, enabled: bool) -> int:
+        """Call an inherited method through a receiver alias inside a branch."""
+        if enabled:
+            alias = self
+            return alias.read()
+        return 0
+
+    def adjusted(self) -> int:
+        """Expose the default offset to another method in the declaring class."""
+        return self.offset
+
+    pub def readings(self, extra: Option[int] = None) -> list[int]:
+        """Read the inherited default offset with and without an optional adjustment."""
+        match extra:
+            Some(amount) => return [self.adjusted() + amount]
+            None => return [self.adjusted()]
+
+    pub def read_with(self, amount: int) -> int:
+        """Select the inherited overload with an integer increment."""
+        return self.value + amount
+
+    pub def read_with(self, label: str) -> int:
+        """Select the inherited overload with a text label."""
+        return self.value + len(label)
+
+    pub def combined_read(self) -> int:
+        """Dispatch both overload calls through the current receiver."""
+        return self.read_with(3) + self.read_with("four")
+
+    @staticmethod
+    pub def increment() -> int:
+        """Expose a static member through descendant class names."""
+        return 10
+
+class Child extends Parent:
+    """Inherit parent members while adding a defaulted tag."""
+    pub tag: int = 0
+
+    @staticmethod
+    pub def new(value: int) -> Child:
+        """Construct the child through an inherited field."""
+        return Child(value=value)
+
+class Grandchild extends Child:
+    """Override the inherited property and both method overloads."""
+    pub property reported -> int:
+        return self.value + self.tag + 13
+
+    pub def read_with(self, amount: int) -> int:
+        """Include the descendant tag when dispatch selects the integer overload."""
+        return self.value + self.tag + amount
+
+    pub def read_with(self, label: str) -> int:
+        """Include the descendant tag when dispatch selects the text overload."""
+        return self.value + self.tag + len(label)
+
+@derive(Eq)
+class Forward extends Later:
+    """Inherit fields and methods from a class declared later in the module."""
+    pub tag: int = 2
+
+    pub def plus(self, extra: int) -> int:
+        """Supply an inherited field read for the alias and partial binding."""
+        return self.value + extra
+
+    add = alias plus
+    eighteen = partial plus(extra=18)
+
+class Later:
+    """Provide the default field and method for a forward-declared subclass."""
+    pub value: int = 7
+
+    pub def read(self) -> int:
+        """Read the inherited default field through the subclass receiver."""
+        return self.value
+
+
+def main() -> None:
+    """Exercise inherited defaults, overrides, overloads, and receiver aliases."""
+    println(Child.new(7).reported)
+    derived = Grandchild(value=7)
+    println(derived.reported)
+    println(derived.read())
+    println(Forward().read() + Forward().tag)
+    println(Forward() == Forward())
+    println(Forward().eighteen())
+    println(Child(value=0).readings()[0])
+    println(Child(value=0).readings(Some(2))[0])
+    println(Child.increment())
+    println(Child(value=7).read_with(3))
+    println(Child(value=7).read_with("four"))
+    println(Grandchild(value=7, tag=1).combined_read())
+    println(derived.read_if(true))

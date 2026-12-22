@@ -1,0 +1,109 @@
+"""Selected Plan page transport and native admission notes."""
+
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.primitives.hash import sha256
+from pub::incan_mir_plan import (
+    ADMITTED_MODULE_NOTE, MAX_PLAN_MODULE_SELECTION_BYTES, POSITIONED_MODULE_PAGE, WHOLE_ADMISSION_SELECTOR,
+    WholeModuleAdmission, decode_whole_module_admission,
+)
+from pub::incan_platform.error_text import io_result
+from pub::internal_models_bindings import single_row_reference_prefix
+from files import parse_json, read
+from publication import publish, publish_binary
+
+# A selected staged page names its segment, offset, length, and digest on one tab-separated line.
+pub const FRAME_LIST: str = "frames.list"
+
+
+pub def stage_native_plan_frames(records: Path, cache: Path) -> Result[None, str]:
+    """Rebind admitted native Plan reads to exact page bytes inside the compiler's input grant."""
+    inventory = records.joinpath(FRAME_LIST)
+    admissions = records.joinpath("admissions")
+    mut kept: set[str] = set()
+    if inventory.is_file() and admissions.is_dir():
+        selected = selected_native_frames(admissions)?
+        mut rebound: list[str] = []
+        for line in read(inventory)?.split("\n"):
+            if line == "":
+                continue
+            fields = line.split("\t")
+            if len(fields) != 5:
+                return Err("malformed selected Plan frame list")
+            name, segment, start, size, digest = fields[0], fields[1], fields[2], fields[3], fields[4]
+            if name in selected:
+                if selected[name] != digest or not canonical_digest(digest):
+                    return Err("positioned Plan frame differs from its admitted page digest")
+                frame = cache.joinpath(digest)
+                publish_native_plan_frame(frame, Path(segment), start, size, digest)?
+                kept.add(digest)
+                rebound.append(f"{name}\t{frame.0}\t0\t{size}\t{digest}\n")
+        publish(inventory, "".join(rebound))?
+    elif inventory.exists():
+        io_result(inventory.unlink())?
+    for frame in io_result(cache.iterdir())?:
+        if frame.name() not in kept:
+            io_result(frame.unlink())?
+    return Ok(None)
+
+
+def selected_native_frames(admissions: Path) -> Result[Dict[str, str], str]:
+    """Select only the positioned backing pages the detached native compiler reopens."""
+    mut selected: Dict[str, str] = {}
+    for entry in io_result(admissions.iterdir())?:
+        if entry.name().endswith(ADMITTED_MODULE_NOTE):
+            if let Some(note) = positioned_admission_at(entry)?:
+                name = hexlify(note.module.encode("utf-8")) + POSITIONED_MODULE_PAGE
+                selected[name] = note.digest
+    return Ok(selected)
+
+
+def publish_native_plan_frame(frame: Path, segment: Path, start: str, size: str, digest: str) -> Result[None, str]:
+    """Transfer one bounded range once per grant without exposing its Bakery segment to the compiler."""
+    if frame.is_file():
+        return Ok(None)
+    offset = parse_json(start)?.as_int().unwrap_or(-1)
+    length = parse_json(size)?.as_int().unwrap_or(-1)
+    if offset < 0 or length <= 0 or length > int(MAX_PLAN_MODULE_SELECTION_BYTES):
+        return Err("selected Plan frame range is invalid")
+    file = io_result(segment.open("rb"))?
+    _ = io_result(file.seek(offset, 0))?
+    bytes = io_result(file.read_exact(length))?
+    actual = hexlify(sha256.digest(bytes))
+    if actual != digest:
+        return Err("selected Plan frame changed before the native compiler could read it")
+    return publish_binary(frame, bytes)
+
+
+pub def canonical_digest(value: str) -> bool:
+    """Accept the lowercase SHA-256 spelling used by the lowering codec as a safe page filename."""
+    encoded = value.encode("utf-8")
+    if len(encoded) != 64:
+        return false
+    for byte in encoded:
+        octet = int(byte)
+        if not (48 <= octet and octet <= 57) and not (97 <= octet and octet <= 102):
+            return false
+    return true
+
+
+pub def positioned_admission_at(entry: Path) -> Result[Option[WholeModuleAdmission], str]:
+    """Read only the prefix for an ordinary note and bound the actual compact bytes before decoding."""
+    if entry.is_symlink():
+        return Err("module admission is not an ordinary staged file")
+    file = io_result(entry.open("rb"))?
+    length = io_result(file.seek(0, 2))?
+    _ = io_result(file.seek(0, 0))?
+    prefix = io_result(file.read_exact(min([length, 32])))?
+    if not single_row_reference_prefix(prefix, WHOLE_ADMISSION_SELECTOR.to_vec()):
+        return Ok(None)
+    if length > int(MAX_PLAN_MODULE_SELECTION_BYTES):
+        return Err("whole-module admission exceeds the Plan record byte limit")
+    companion = entry.parent().joinpath(entry.name() + ".placement")
+    if companion.exists() or companion.is_symlink():
+        return Err("whole-module admission has a stale placement companion")
+    _ = io_result(file.seek(0, 0))?
+    encoded = io_result(file.read_exact(length))?
+    if encoded[:len(prefix)] != prefix or io_result(file.seek(0, 2))? != length:
+        return Err("whole-module admission changed while reading its selected bytes")
+    return Ok(Some(decode_whole_module_admission(encoded)?))

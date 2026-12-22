@@ -1,0 +1,49 @@
+def add_offset(value: int) -> int:
+    """Keep a private helper in the dependency of an exported method body."""
+    return value + 10
+
+
+pub trait Score:
+    """Require a score through trait dispatch."""
+    def score(self) -> int
+
+
+pub class Parent with Score:
+    """Publish inherited methods with a concrete declaring receiver."""
+    pub value: int
+
+    def adjusted(self) -> int:
+        """Call the receiver hook before applying the private offset helper."""
+        return add_offset(self.hook())
+
+    pub def hook(self) -> int:
+        """Provide the base implementation of the overridable hook."""
+        return self.value
+
+    pub property reported -> int:
+        return self.adjusted()
+
+    pub def read(self) -> int:
+        """Read the computed property through a published method."""
+        return self.reported
+
+    def score(self) -> int:
+        """Expose the computed property through trait dispatch."""
+        return self.reported
+
+    pub def with_offset(self, offset: int) -> int:
+        """Publish the integer overload with an inherited receiver."""
+        return self.hook() + offset
+
+    pub def with_offset(self, label: str) -> int:
+        """Publish the text overload with an inherited receiver."""
+        return self.hook() + len(label)
+
+
+pub class Middle extends Parent with Score:
+    """Inherit the published receiver methods while replacing their hook."""
+    pub tag: int
+
+    pub def hook(self) -> int:
+        """Include the subclass tag when inherited methods call the hook."""
+        return self.value + self.tag

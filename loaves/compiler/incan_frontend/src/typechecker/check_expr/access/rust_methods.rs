@@ -360,7 +360,12 @@ impl TypeChecker {
             impl_self_type: Some("native::Map<K, V>".into()),
             signature: RustFunctionSig {
                 receiver_contract: None,
-                bounds: Vec::new(),
+                bounds: vec![incan_lang::interop::RustTraitBound {
+                    self_type: "K".into(),
+                    path: "core::borrow::Borrow".into(),
+                    type_arguments: vec!["Q".into()],
+                    associated_type_bindings: Vec::new(),
+                }],
                 type_params: vec!["Q".into()],
                 params: vec![
                     incan_lang::interop::RustParam {
@@ -393,7 +398,7 @@ impl TypeChecker {
             let argument_types = [ResolvedType::Str];
             let written = vec![written];
             let specialized = checker.specialize_rust_method_signature(&method.signature, path, &written);
-            let result = checker.validate_rust_method_call(path, &specialized, &args, &argument_types, true, span);
+            let result = checker.validate_rust_method_call(path, &specialized, &args, &argument_types, span);
             assert!(
                 checker.errors.is_empty(),
                 "written arguments must validate: {:?}",
@@ -642,7 +647,6 @@ impl TypeChecker {
             &effective_sig,
             call.args,
             call.arg_types,
-            call.preserves_lookup_arg_shape,
             call.span,
         );
         let ret = Self::substitute_rust_self_type(ret, call.rust_path);

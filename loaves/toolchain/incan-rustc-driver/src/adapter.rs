@@ -3,6 +3,7 @@
 use crate::error::PlanError;
 use crate::identity::DriverIdentity;
 use crate::native_crates::native_roots;
+use crate::native_macro_reach::NativeMacroReach;
 use crate::plan::{CalleeKind, Carrier, Plan, PlanType, TerminatorKind};
 use crate::spans::Sources;
 use crate::{bodies, callees, declarations, types, union_debug, validation, value_enum_serde};
@@ -24,7 +25,12 @@ mod callbacks;
 mod completed_codegen;
 mod development_allocator;
 mod external_verification;
+mod late_adoptions;
+mod late_clone_groups;
+mod late_closure;
+mod late_hir;
 mod library_verification;
+mod mixed;
 mod native_frames;
 mod native_object_products;
 mod rustc_queries;
@@ -32,13 +38,17 @@ pub(crate) mod stable_link;
 
 pub(crate) use active_plan::PlanReader;
 pub(crate) use external_verification::VerifiedExternals;
+pub(crate) use late_hir::active as mixed_active;
+pub(crate) use late_hir::is_incan as mixed_incan_definition;
+pub(crate) use late_hir::item as mixed_plan_item;
 use library_verification::{
     add_source_backed_declarations, has_opaque_return_abi, instantiate_generic_externals, native_bridge_items,
     native_static_items, verify_library_argument_profiles, verify_library_enum, verify_library_layouts,
     verify_planned_clone_bounds,
 };
+pub(crate) use mixed::{MixedBodies, MixedCompiler, MixedDeclarations, MixedInputs, MixedRustSource};
 pub(crate) use native_object_products::PREDECESSOR_LOCATOR;
-pub(crate) use rustc_queries::{active_plan, recover};
+pub(crate) use rustc_queries::{active_plan, mixed_layout_type, recover};
 use rustc_queries::{
     ensure_no_active_plan, install_active_plan, mir_built, native_alias_type, native_function_signature, refuse,
     replace_active_plan,
@@ -83,7 +93,7 @@ pub enum DriverError {
 struct Callbacks {
     /// The unstable features the unit's description declares; this session enables them and no others.
     features: Vec<String>,
-    library_facades: Vec<crate::library_exports::LibraryFacade>,
+    library_facades: Arc<Vec<crate::library_exports::LibraryFacade>>,
     search: Vec<rustc_session::search_paths::SearchPath>,
     shared: Vec<String>,
     development: bool,
@@ -101,6 +111,17 @@ struct Callbacks {
     /// The optional Plan census collected while the executable frames are still available.
     plan_census: Result<Option<crate::native_plan_report::PlanCensus>, String>,
     external_verification: external_verification::VerifiedExternals,
+    /// Select native macros after the synthetic root's exact extern declarations exist, before expansion.
+    macro_selection: Option<MacroSelection>,
+    deferred: Option<(NativeMacroReach, Plan)>,
+}
+
+/// Candidate bindings and the compiler identity from the same native invocation that will use them.
+struct MacroSelection {
+    externs: Vec<(String, PathBuf)>,
+    search: Vec<PathBuf>,
+    sysroot: PathBuf,
+    host: String,
 }
 
 /// Compile a plan supplied directly by an Incan caller function into a native binary.
@@ -129,13 +150,16 @@ pub fn compile(
     installed: &crate::native_shared::InstalledNative,
     kind: UnitKind,
     overflow_checks: bool,
-    library_facades: Vec<crate::library_exports::LibraryFacade>,
+    library_facades: Arc<Vec<crate::library_exports::LibraryFacade>>,
     plan_record_report: Option<&Path>,
     compact_definitions: Vec<incan_mir_plan_native::AdmittedDefinition>,
     previous_link_locator: Option<&Path>,
     captured_sources: Option<PathBuf>,
     captured_texts: BTreeMap<String, String>,
-) -> Result<(), DriverError> {
+    contained: bool,
+    admitted_carriers: Option<Vec<(String, PathBuf)>>,
+    admitted_objects: Option<&Path>,
+) -> Result<Option<(NativeMacroReach, Plan)>, DriverError> {
     ensure_no_active_plan()?;
     let mut timing = crate::native_timing::Timing::requested();
     force_plan_failure_once()?;
@@ -153,28 +177,61 @@ pub fn compile(
         ));
     }
     let shared = match shared_store {
+        Some(_) if contained => admitted_carriers
+            .ok_or_else(|| DriverError::Invocation("governed development compile has no selected carriers".into()))?,
         Some(store) => {
             let mut roots = native_roots(&plan);
             if kind == UnitKind::Test {
                 roots.insert("test");
             }
-            crate::native_shared::libraries(roots, externs, dependency_search_paths, identity, store, installed)?
+            let selection = NativeMacroReach::select(
+                externs
+                    .iter()
+                    .filter(|(name, _)| roots.contains(name.as_str()))
+                    .map(|(_, path)| path.clone()),
+                externs,
+                dependency_search_paths,
+                &identity.sysroot,
+                &identity.target,
+            )
+            .map_err(DriverError::Invocation)?;
+            let needs_macro_host = !selection.macros.is_empty();
+            if needs_macro_host {
+                // Carrier production itself enters rustc. First obtain the whole unit's native selection without it.
+                Vec::new()
+            } else {
+                crate::native_shared::libraries(roots, externs, dependency_search_paths, identity, store, installed)?
+            }
         }
         None => Vec::new(),
     };
     timing.mark("shared_dependencies");
 
     // ---- Fresh rustc session and planned MIR ----
-    let _capture =
-        crate::spans::captured_source_scope(captured_sources, captured_texts).map_err(DriverError::Invocation)?;
+    let _capture = crate::spans::captured_source_scope(
+        captured_sources,
+        captured_texts,
+        crate::spans::CapturedSourceNames::Files,
+    )
+    .map_err(DriverError::Invocation)?;
     let reader = PlanReader::new(plan, plan_record_report, compact_definitions).map_err(DriverError::Invocation)?;
     reader.write_fingerprint_report()?;
     *FAILURE.lock().map_err(|_| DriverError::State)? = None;
     let all = externs.iter().chain(&shared).cloned().collect::<Vec<_>>();
-    let mut args = compilation_arguments(crate_name, output, identity, kind, overflow_checks, &all);
+    let mut args = compilation_arguments(
+        crate_name,
+        output,
+        identity,
+        kind,
+        overflow_checks,
+        &all,
+        "2024",
+        SYNTHETIC_SOURCE_NAME,
+    );
     let search = crate::native_search::dependencies(&all, dependency_search_paths);
     let links_sysroot = access.links_sysroot() && kind != UnitKind::Library;
     append_native_linkage(&mut args, &shared, identity, shared_store, links_sysroot)?;
+
     args.extend_from_slice(rustc_args);
     let private = match plan_record_report {
         Some(report)
@@ -194,11 +251,13 @@ pub fn compile(
         }
         _ => None,
     };
-    let stores_objects = shared_store.is_some() && identity.target.ends_with("-apple-darwin");
+    let stores_objects =
+        shared_store.is_some() && (identity.target.ends_with("-apple-darwin") || admitted_objects.is_some());
     let mut completed = native_object_products::LinkCapture::issue(
         private.as_ref().zip(shared_store).filter(|_| stores_objects),
         &mut args,
         previous_link_locator,
+        admitted_objects,
     );
     timing.mark("native_arguments");
     let mut callbacks = Callbacks {
@@ -216,10 +275,20 @@ pub fn compile(
         reader: Some(Arc::new(reader)),
         plan_census: Ok(None),
         external_verification: std::mem::take(&mut *compilation),
+        macro_selection: (!contained).then(|| MacroSelection {
+            externs: all,
+            search: dependency_search_paths.to_vec(),
+            sysroot: identity.sysroot.clone(),
+            host: identity.target.clone(),
+        }),
+        deferred: None,
     };
     let compiled = run_plan_compiler(&args, &mut callbacks);
     *compilation = std::mem::take(&mut callbacks.external_verification);
     compiled?;
+    if let Some(reach) = callbacks.deferred {
+        return Ok(Some(reach));
+    }
 
     // ---- Completed loader witnesses ----
     if let Some(held) = &private {
@@ -233,7 +302,7 @@ pub fn compile(
         capture.store_result(output);
     }
     callbacks.timing.mark("loader_witness");
-    Ok(())
+    Ok(None)
 }
 
 /// Admit the plan and the crate name before acquiring native compilation state.
@@ -281,13 +350,19 @@ fn write_validation_report(plan: &Plan, kind: UnitKind) -> Result<(), DriverErro
 }
 
 /// Run the ordinary compiler and collect its typed failure while the caller holds the compilation lease.
+/// Discovery-only macro handoffs end before code generation; their teardown belongs to the discovery phase.
 fn run_plan_compiler(args: &[String], callbacks: &mut Callbacks) -> Result<(), DriverError> {
     let capture = crate::native_timing::Capture::begin();
     crate::native_crates::release_extern_crates();
     let result = rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(args, callbacks));
     crate::native_crates::release_extern_crates();
     capture.finish(callbacks.codegen_started.map(|started| started.elapsed()));
-    callbacks.timing.mark("rustc_codegen_link_teardown");
+    let boundary = if callbacks.deferred.is_some() {
+        "rustc_macro_reach_teardown"
+    } else {
+        "rustc_codegen_link_teardown"
+    };
+    callbacks.timing.mark(boundary);
     if let Some(error) = FAILURE.lock().map_err(|_| DriverError::State)?.take() {
         return Err(DriverError::Plan(error));
     }
@@ -540,6 +615,8 @@ fn compilation_arguments(
     kind: UnitKind,
     overflow_checks: bool,
     externs: &[(String, PathBuf)],
+    edition: &str,
+    source: &str,
 ) -> Vec<String> {
     let overflow = if overflow_checks { "yes" } else { "no" };
     let optimization = optimization_level(overflow_checks);
@@ -551,7 +628,7 @@ fn compilation_arguments(
         "--crate-name".into(),
         crate_name.into(),
         "--edition".into(),
-        "2024".into(),
+        edition.into(),
         "--cap-lints".into(),
         "allow".into(),
         "-C".into(),
@@ -564,7 +641,7 @@ fn compilation_arguments(
         output.to_string_lossy().into_owned(),
         // A named input is never read: the callback installs the source-free root without consuming stdin. Its name
         // is stable because authored spans are loaded from the plan and remapped independently.
-        SYNTHETIC_SOURCE_NAME.into(),
+        source.into(),
     ];
     if kind == UnitKind::Library {
         args.extend(["--crate-type".into(), "lib".into()]);
@@ -641,7 +718,7 @@ fn sysroot_linkage(identity: &DriverIdentity) -> Vec<String> {
 /// installation's carrier store, and the toolchain's standard library directory. A viewed copy of the executable loads
 /// them wherever it is placed. Proc-macro and other compile-time libraries are never loaded at run time, so their
 /// directories are not searched.
-fn absolute_rpaths(linked: &[(String, PathBuf)], identity: &DriverIdentity, darwin: bool) -> Vec<String> {
+pub(crate) fn absolute_rpaths(linked: &[(String, PathBuf)], identity: &DriverIdentity, darwin: bool) -> Vec<String> {
     let mut directories: Vec<PathBuf> = vec![identity.sysroot.join("lib/rustlib").join(&identity.target).join("lib")];
     for (_, path) in linked {
         let shared = matches!(path.extension().and_then(|e| e.to_str()), Some("dylib" | "so"));
@@ -664,616 +741,4 @@ fn absolute_rpaths(linked: &[(String, PathBuf)], identity: &DriverIdentity, darw
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        PrivateOutput, UnitKind, debuginfo, incremental_session, native_incremental, optimization_level,
-        split_debuginfo,
-    };
-    use std::path::{Path, PathBuf};
-
-    const CALLABLE_LENDING_SOURCE: &str = r#"def twice(callback: (int) -> bool) -> bool:
-    if callback(3):
-        return callback(5)
-    return false
-
-pub def forward(callback: (int) -> bool) -> bool:
-    return twice(callback)
-
-pub def read(value: Borrowed[int]) -> bool:
-    show: (int) -> bool = (item) => value < item
-    if show(1):
-        return true
-    return twice(show)
-
-class Cart:
-    """Own the list the closure updates."""
-
-    pub items: list[str]
-
-pub def add_twice(mut cart: Cart) -> None:
-    """Call the same writable closure twice."""
-    mut items = cart.items
-    add: (str) -> None = (item) => items.append(item)
-    add("plum")
-    add("fig")
-    println(cart.items)
-
-def call_twice(callback: (str) -> None) -> None:
-    """Invoke the callback twice without retaining it."""
-    callback("plum")
-    callback("fig")
-
-pub def forward_twice(mut cart: Cart) -> None:
-    """Observe the list after the forwarded writable callable's final use."""
-    mut items = cart.items
-    add: (str) -> None = (item) => items.append(item)
-    call_twice(add)
-    call_twice(add)
-    println(cart.items)
-
-pub def forward_in_one_arm(mut cart: Cart, flag: bool) -> None:
-    """Read the owner after forwarding on one continuing arm."""
-    mut items = cart.items
-    add: (str) -> None = (item) => items.append(item)
-    if flag:
-        call_twice(add)
-        println(cart.items)
-
-def make_transform() -> (str) -> str:
-    """Return a callable whose environment the caller owns."""
-    suffix = 1
-    return (item) => f"{item}-{suffix}"
-
-def after_mixed_capture() -> None:
-    """Mark the interval after the loan ends but before owner cleanup."""
-    println("after mixed capture")
-
-def after_mixed_scope() -> None:
-    """Mark the first statement after both local bindings have left scope."""
-    println("after mixed scope")
-
-pub def mixed_direct(mut cart: Cart, flag: bool) -> None:
-    if flag:
-        transform = make_transform()
-        mut items = cart.items
-        add: (str) -> None = (item) => items.append(transform(item))
-        add("plum")
-        println(cart.items)
-        after_mixed_capture()
-    after_mixed_scope()
-
-pub def mixed_forwarded(mut cart: Cart, flag: bool) -> None:
-    transform = make_transform()
-    mut items = cart.items
-    add: (str) -> None = (item) => items.append(transform(item))
-    if flag:
-        call_twice(add)
-        println(cart.items)
-    after_mixed_capture()
-
-pub def mixed_repeated(mut cart: Cart, count: int) -> None:
-    transform = make_transform()
-    mut items = cart.items
-    add: (str) -> None = (item) => items.append(transform(item))
-    for _iteration in range(count):
-        call_twice(add)
-    add("final")
-    println(cart.items)
-    after_mixed_capture()
-
-def admit_update(callback: (str) -> None) -> bool:
-    callback("guard")
-    return true
-
-pub def mixed_guard(mut cart: Cart, flag: bool) -> None:
-    transform = make_transform()
-    mut items = cart.items
-    add: (str) -> None = (item) => items.append(transform(item))
-    match flag:
-        true if admit_update(add) => println(cart.items)
-        _ => println(cart.items)
-    after_mixed_capture()
-
-pub def owned(limit: int) -> bool:
-    """Call an erased closure that captures an owned scalar."""
-    permits: (int) -> bool = (item) => limit < item
-    return permits(5)
-"#;
-
-    /// Compile direct writable, lent shared, and cloneable erased callable environments.
-    #[test]
-    fn callable_lending_preserves_native_capture_access() -> Result<(), Box<dyn std::error::Error>> {
-        use incan_frontend::body_ir::{BodyIrContext, ContextModules, ProviderOperationCatalog, build_body_ir_module};
-        use incan_frontend::{lexer, parser, typechecker::TypeChecker};
-        use incan_lowering::{PlanAdmissions, SourceInputs, UnitPlanning, unit_plan};
-
-        let source = CALLABLE_LENDING_SOURCE;
-        let directory = tempfile::tempdir()?;
-        let file = directory.path().join("lib.incn");
-        std::fs::write(&file, source)?;
-        let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
-        let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
-        let mut checker = TypeChecker::new();
-        checker
-            .check_program(&program)
-            .map_err(|errors| format!("{errors:?}"))?;
-        let providers = ProviderOperationCatalog::new();
-        let module = build_body_ir_module(
-            &program,
-            &[],
-            checker.type_info(),
-            &BodyIrContext {
-                modules: ContextModules::default(),
-                provider_operations: &providers,
-                registry_package: None,
-                library_package: None,
-                include_inline_tests: false,
-            },
-        );
-        let inputs = SourceInputs {
-            sources: vec![source.to_owned()],
-            files: vec![file.to_string_lossy().into_owned()],
-            ..Default::default()
-        };
-        let UnitPlanning::Complete(Some(plan)) = unit_plan(
-            &[module],
-            &inputs,
-            0,
-            "library",
-            &mut Vec::new(),
-            &mut PlanAdmissions::default(),
-        )?
-        else {
-            return Err("missing native callable plan".into());
-        };
-        assert_callable_environments(&plan)?;
-        for name in ["mixed_direct", "mixed_forwarded", "mixed_repeated", "mixed_guard"] {
-            assert_mixed_callable_owner(&plan, name)?;
-        }
-        assert!(
-            plan.externals
-                .iter()
-                .any(|external| external.path == "incan_native_runtime::append_list"),
-            "missing the native list append"
-        );
-        let unit = describe_callable_fixture(&file)?;
-        let dependencies = crate::frontend::dependencies(&unit, &[])?;
-        let output = directory.path().join("libcallable_lending.rlib");
-        super::compile(
-            plan,
-            "callable_lending",
-            &output,
-            &crate::identity::verify_loaded_test_sysroot()?,
-            &dependencies.externs,
-            &dependencies.directories,
-            &[],
-            &unit.toolchain_access,
-            None,
-            &Default::default(),
-            UnitKind::Library,
-            false,
-            Vec::new(),
-            None,
-            Vec::new(),
-            None,
-            None,
-            Default::default(),
-        )?;
-        assert!(output.is_file());
-        Ok(())
-    }
-
-    /// Identify the caller's owned payload and its copied view in the writable environment constructor.
-    fn assert_mixed_callable_owner(plan: &crate::plan::Plan, name: &str) -> Result<(), Box<dyn std::error::Error>> {
-        use crate::plan::{CalleeKind, OperandKind, PlanType, Projection, RvalueKind, StatementKind, TerminatorKind};
-
-        let frame = plan
-            .functions
-            .iter()
-            .find(|function| function.name == name)
-            .ok_or(name)?;
-        let prefix = format!("__incan_closure_{name}_");
-        let constructor = plan
-            .functions
-            .iter()
-            .find(|function| function.name.starts_with(&prefix) && function.name.ends_with("_new"))
-            .ok_or("missing mixed environment constructor")?;
-        assert!(
-            matches!(constructor.return_type, PlanType::ExclusiveClosure(_)),
-            "{name}"
-        );
-        assert!(
-            constructor
-                .parameters
-                .iter()
-                .any(|capture| crate::plan::exclusive_capture(&capture.ty)),
-            "{name}"
-        );
-        let slot = constructor
-            .parameters
-            .iter()
-            .position(|capture| matches!(capture.ty, PlanType::ClosureRef(_)))
-            .ok_or("mixed environment must borrow the callable owner")?;
-        let (view, environment, continued, cleanup) = frame
-            .blocks
-            .iter()
-            .find_map(|block| {
-                let TerminatorKind::Call(callee, arguments, environment, continued, unwind) = &block.terminator.kind
-                else {
-                    return None;
-                };
-                let (CalleeKind::Planned(callee), crate::plan::Unwind::Cleanup(cleanup)) = (&callee.kind, unwind)
-                else {
-                    return None;
-                };
-                if callee != &constructor.name {
-                    return None;
-                }
-                match &arguments.get(slot)?.kind {
-                    OperandKind::Copy(view) => Some((view.local, environment.local, *continued, *cleanup)),
-                    _ => None,
-                }
-            })
-            .ok_or("missing mixed environment call with borrowed capture and cleanup")?;
-        let owner = frame
-            .blocks
-            .iter()
-            .flat_map(|block| &block.statements)
-            .find_map(|statement| match &statement.kind {
-                StatementKind::Assign(result, value) if result.local == view => match &value.kind {
-                    RvalueKind::ClosureObject(owner) if owner.projection == Projection::Whole => Some(owner.local),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .ok_or("missing whole callable owner for mixed environment")?;
-        let owner_local = usize::try_from(owner)
-            .ok()
-            .and_then(|owner| frame.locals.get(owner))
-            .ok_or("missing callable owner local for mixed environment")?;
-        assert!(matches!(owner_local.ty, PlanType::Closure(_)), "{name}");
-        assert_mixed_callable_drops(frame, environment, owner, continued, cleanup)
-    }
-
-    /// Follow both constructor outcomes and all continuing paths. The owner outlives the loan on normal and call
-    /// unwind edges, including the carried state across a loop backedge.
-    fn assert_mixed_callable_drops(
-        frame: &crate::plan::Function,
-        environment: i64,
-        owner: i64,
-        continued: i64,
-        cleanup: i64,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        use crate::plan::{CalleeKind, OperandKind, Projection, RvalueKind, StatementKind, TerminatorKind, Unwind};
-
-        let mut pending = vec![
-            (continued, Some(environment), true, false),
-            (cleanup, None, true, false),
-        ];
-        let mut visited = std::collections::HashSet::new();
-        let mut saw_return = false;
-        let mut saw_unwind = false;
-        while let Some((index, mut environment_live, mut owner_live, mut marked)) = pending.pop() {
-            if !visited.insert((index, environment_live, owner_live, marked)) {
-                continue;
-            }
-            let block = usize::try_from(index)
-                .ok()
-                .and_then(|index| frame.blocks.get(index))
-                .ok_or("missing mixed closure block")?;
-            // The checked expression first initializes a temporary, then moves its environment to its binding.
-            for statement in &block.statements {
-                if let StatementKind::Assign(destination, value) = &statement.kind
-                    && let RvalueKind::Use(operand) = &value.kind
-                    && let OperandKind::Move(source) = &operand.kind
-                    && Some(source.local) == environment_live
-                {
-                    assert_eq!(source.projection, Projection::Whole);
-                    assert_eq!(destination.projection, Projection::Whole);
-                    environment_live = Some(destination.local);
-                }
-            }
-            match &block.terminator.kind {
-                TerminatorKind::Goto(target) => pending.push((*target, environment_live, owner_live, marked)),
-                TerminatorKind::SwitchBool(_, no, yes) => {
-                    pending.push((*no, environment_live, owner_live, marked));
-                    pending.push((*yes, environment_live, owner_live, marked));
-                }
-                TerminatorKind::AssertOverflow(_, _, _, _, target, unwind) => {
-                    pending.push((*target, environment_live, owner_live, marked));
-                    if let Unwind::Cleanup(target) = unwind {
-                        pending.push((*target, environment_live, owner_live, marked));
-                    }
-                }
-                TerminatorKind::Call(callee, _, _, target, unwind) => {
-                    if matches!(&callee.kind, CalleeKind::CallExclusiveClosure(_))
-                        || matches!(&callee.kind, CalleeKind::Planned(name) if name == "call_twice" || name == "admit_update")
-                    {
-                        assert!(
-                            environment_live.is_some() && owner_live,
-                            "{} lost a live environment between calls",
-                            frame.name
-                        );
-                    }
-                    if matches!(&callee.kind, CalleeKind::Planned(name) if name == "after_mixed_capture") {
-                        assert!(
-                            environment_live.is_none() && owner_live,
-                            "{} bypassed mixed capture separation",
-                            frame.name
-                        );
-                        marked = true;
-                    }
-                    if matches!(&callee.kind, CalleeKind::Planned(name) if name == "after_mixed_scope") {
-                        assert!(
-                            marked && !owner_live,
-                            "{} keeps the callable beyond its scope",
-                            frame.name
-                        );
-                    }
-                    pending.push((*target, environment_live, owner_live, marked));
-                    if let Unwind::Cleanup(target) = unwind {
-                        pending.push((*target, environment_live, owner_live, marked));
-                    }
-                }
-                TerminatorKind::Drop(place, target, _) => {
-                    if Some(place.local) == environment_live {
-                        assert!(owner_live, "{} destroys the loan out of order", frame.name);
-                        environment_live = None;
-                    }
-                    if place.local == owner {
-                        assert!(
-                            owner_live && environment_live.is_none() && (block.cleanup || marked),
-                            "{} destroys the callable owner outside its cleanup edge",
-                            frame.name
-                        );
-                        owner_live = false;
-                    }
-                    pending.push((*target, environment_live, owner_live, marked));
-                }
-                TerminatorKind::Return => {
-                    assert!(
-                        marked && environment_live.is_none() && !owner_live,
-                        "{} misses normal cleanup",
-                        frame.name
-                    );
-                    saw_return = true;
-                }
-                TerminatorKind::UnwindResume => {
-                    assert!(
-                        environment_live.is_none() && !owner_live,
-                        "{} misses unwind cleanup",
-                        frame.name
-                    );
-                    saw_unwind = true;
-                }
-                TerminatorKind::Unreachable => {}
-                _ => return Err(format!("unexpected mixed closure edge in {}", frame.name).into()),
-            }
-        }
-        assert!(saw_return && saw_unwind, "{} needs normal and unwind exits", frame.name);
-        Ok(())
-    }
-
-    /// Use the ordinary unit description to admit derives and runtime libraries for the fixture.
-    fn describe_callable_fixture(
-        source: &Path,
-    ) -> Result<incan_driver::unit::UnitDescription, Box<dyn std::error::Error>> {
-        let selected_path = |variable| {
-            std::env::var_os(variable)
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from)
-        };
-        let oven = if let Some(engine) = selected_path("OVEN_ENGINE_BINARY") {
-            engine.with_file_name("oven")
-        } else {
-            let home = selected_path("INCAN_HOME")
-                .or_else(|| {
-                    ["HOME", "USERPROFILE"]
-                        .into_iter()
-                        .find_map(selected_path)
-                        .map(|home| home.join(".incan"))
-                })
-                .ok_or("no Incan home for the callable fixture")?;
-            home.join("bin").join("oven")
-        };
-        let output = std::process::Command::new(&oven)
-            .arg("describe-unit")
-            .arg(source)
-            .args(["--unattended", "--profile", "release"])
-            .output()
-            .map_err(|error| format!("cannot run {} for the callable fixture: {error}", oven.display()))?;
-        if !output.status.success() {
-            return Err(format!(
-                "could not describe callable fixture: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )
-            .into());
-        }
-        Ok(incan_driver::unit::UnitDescription::parse(&output.stdout, source)?)
-    }
-
-    /// Check the actual native carriers and captures before compiling the fixture.
-    fn assert_callable_environments(plan: &crate::plan::Plan) -> Result<(), Box<dyn std::error::Error>> {
-        use crate::plan::PlanType;
-
-        let helper = plan
-            .functions
-            .iter()
-            .find(|function| function.name == "twice")
-            .ok_or("missing call-only helper")?;
-        assert!(
-            matches!(helper.parameters.as_slice(), [parameter] if matches!(parameter.ty, PlanType::ExclusiveClosure(_)))
-        );
-        for owner in ["read", "forward"] {
-            let constructor_prefix = format!("__incan_borrowed_callable_{owner}_");
-            let envelope = plan
-                .functions
-                .iter()
-                .find(|function| function.name.starts_with(&constructor_prefix) && function.name.ends_with("_new"))
-                .ok_or_else(|| {
-                    let names: Vec<_> = plan
-                        .functions
-                        .iter()
-                        .filter_map(|function| {
-                            function
-                                .name
-                                .starts_with("__incan_borrowed_callable_")
-                                .then_some(&function.name)
-                        })
-                        .collect();
-                    format!("missing {owner} lending envelope among {names:?}")
-                })?;
-            assert!(
-                matches!(envelope.return_type, PlanType::ExclusiveClosure(_)),
-                "{} has lending carrier {:?}",
-                envelope.name,
-                envelope.return_type
-            );
-            let [capture] = envelope.parameters.as_slice() else {
-                return Err(format!("{} has {} captures", envelope.name, envelope.parameters.len()).into());
-            };
-            assert!(
-                matches!(capture.ty, PlanType::ClosureRef(_) | PlanType::BorrowingClosureRef(_)),
-                "{} capture is {:?}",
-                envelope.name,
-                capture.ty
-            );
-        }
-        let write = plan
-            .functions
-            .iter()
-            .find(|function| function.name.starts_with("__incan_closure_add_twice_") && function.name.ends_with("_new"))
-            .ok_or("missing direct writable constructor")?;
-        assert!(matches!(write.return_type, PlanType::ExclusiveClosure(_)));
-        assert!(
-            matches!(write.parameters.as_slice(), [capture] if crate::plan::exclusive_capture(&capture.ty)),
-            "direct writable constructor must retain an exclusive capture"
-        );
-        assert!(plan.functions.iter().any(|function| {
-            function.name.starts_with("__incan_closure_owned_")
-                && function.name.ends_with("_new")
-                && matches!(function.return_type, PlanType::Closure(_))
-                && matches!(function.parameters.as_slice(), [capture] if capture.ty == PlanType::Int)
-        }));
-        Ok(())
-    }
-
-    /// Two builds of one program compile to the same private output whatever output each was asked for, so rustc's
-    /// output filenames, an input of every codegen unit, are the same between edits; one compilation holds it at a
-    /// time.
-    #[test]
-    fn a_program_with_native_reuse_compiles_to_one_private_output() -> Result<(), Box<dyn std::error::Error>> {
-        let units = tempfile::tempdir()?;
-        let arguments = |requested: &str| {
-            vec![
-                "incan-rustc-driver".to_owned(),
-                "-o".to_owned(),
-                requested.to_owned(),
-                "lib.incn".to_owned(),
-            ]
-        };
-        let report = units.path().join("native-report");
-        let prepare = |args: &mut Vec<String>| native_incremental(args, "oven", "pinned-rustc", "target", &report, &[]);
-        let (mut first, mut contender, mut second) = (
-            arguments("/staging/one/oven"),
-            arguments("/staging/contender/oven"),
-            arguments("/staging/two/oven"),
-        );
-        let held = prepare(&mut first)?.ok_or("the private output is free")?;
-        let incremental_arguments = |args: &[String]| {
-            args.iter()
-                .filter(|argument| argument.starts_with("incremental="))
-                .count()
-        };
-        assert_eq!(incremental_arguments(&first), 1);
-        assert!(prepare(&mut contender)?.is_none());
-        assert_eq!(contender[2], "/staging/contender/oven");
-        assert_eq!(
-            incremental_arguments(&contender),
-            0,
-            "a compilation without the native output lease must not write its predecessor's incremental root"
-        );
-        drop(held);
-        let _again = prepare(&mut second)?.ok_or("the private output is free again")?;
-        assert_eq!(first, second);
-        assert!(Path::new(&first[2]).starts_with(units.path()));
-        Ok(())
-    }
-
-    /// The executable reaches the requested output, and the unit objects the development link already stored by
-    /// content do not stay behind to be written again in place by the next build.
-    #[test]
-    fn a_private_output_publishes_its_executable_and_keeps_no_stored_objects() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let (units, staging) = (tempfile::tempdir()?, tempfile::tempdir()?);
-        let held = PrivateOutput::acquire(units.path(), "oven", "abc")?.ok_or("the private output is free")?;
-        let mut arguments = vec!["-o".to_owned(), String::new()];
-        held.redirect(&mut arguments);
-        let executable = Path::new(&arguments[1]).to_path_buf();
-        std::fs::write(&executable, b"executable")?;
-        let object = executable.with_file_name("oven.unit.rcgu.o");
-        std::fs::write(&object, b"object")?;
-        let requested = staging.path().join("oven");
-        held.publish(&requested, true)?;
-        assert_eq!(std::fs::read(&requested)?, b"executable");
-        assert!(!executable.exists());
-        assert!(!object.exists());
-        Ok(())
-    }
-
-    /// A program's incremental session is named by the crates it links as well as by its crate and compiler: the same
-    /// linked crates name the same session; a linked crate that changed, such as a Rust facet built under another
-    /// `-C metadata`, names a new one, since rustc stops on a session naming a crate whose identity changed; and the
-    /// session named for the earlier crates is removed.
-    #[test]
-    fn a_program_s_incremental_session_is_named_by_the_crates_it_links() -> Result<(), Box<dyn std::error::Error>> {
-        let (units, crates) = (tempfile::tempdir()?, tempfile::tempdir()?);
-        let library = crates.path().join("libfacet.rlib");
-        std::fs::write(&library, b"facet built under one metadata")?;
-        let linked = vec![("facet".to_owned(), library.clone())];
-        let first = incremental_session(units.path(), "oven", "abc", &linked)?;
-        assert!(first.is_dir());
-        assert_eq!(incremental_session(units.path(), "oven", "abc", &linked)?, first);
-        std::fs::write(&library, b"facet built under another metadata")?;
-        let second = incremental_session(units.path(), "oven", "abc", &linked)?;
-        assert_ne!(second, first, "a changed linked crate kept the earlier session");
-        assert!(second.is_dir());
-        assert!(!first.exists(), "the session named for the earlier crates was kept");
-        Ok(())
-    }
-
-    /// Debug-profile units retain debug metadata; release units, libraries included, emit none.
-    #[test]
-    fn debug_metadata_follows_unit_profile() {
-        assert_eq!(debuginfo(true), "2");
-        assert_eq!(debuginfo(false), "0");
-    }
-
-    /// Only Apple targets split a development executable's debug information: elsewhere the split names would make a
-    /// warm and a cold build differ.
-    #[test]
-    fn split_debug_information_follows_the_target() {
-        assert_eq!(
-            split_debuginfo(UnitKind::Program, "2", "aarch64-apple-darwin"),
-            Some("unpacked")
-        );
-        assert_eq!(
-            split_debuginfo(UnitKind::Test, "2", "x86_64-apple-darwin"),
-            Some("unpacked")
-        );
-        assert_eq!(
-            split_debuginfo(UnitKind::Program, "2", "x86_64-unknown-linux-gnu"),
-            None
-        );
-        assert_eq!(split_debuginfo(UnitKind::Test, "2", "aarch64-unknown-linux-gnu"), None);
-        assert_eq!(split_debuginfo(UnitKind::Program, "0", "aarch64-apple-darwin"), None);
-        assert_eq!(split_debuginfo(UnitKind::Library, "2", "aarch64-apple-darwin"), None);
-    }
-
-    /// Debug compilation remains fast while release compilation retains optimized native code.
-    #[test]
-    fn optimization_follows_unit_profile() {
-        assert_eq!(optimization_level(true), "0");
-        assert_eq!(optimization_level(false), "3");
-    }
-}
+mod tests;

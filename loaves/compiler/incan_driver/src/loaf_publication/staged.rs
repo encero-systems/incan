@@ -172,6 +172,11 @@ impl Write for CheckedArchive {
 }
 
 impl StagedLoafPublication {
+    /// Identify the private directory that the handoff owner must move into the native worker's product exchange.
+    pub fn directory_name(&self) -> &str {
+        &self.directory
+    }
+
     /// Give an already written handoff ownership of this staging directory.
     pub fn transfer(mut self) {
         if let Some(scratch) = self.scratch.as_mut() {

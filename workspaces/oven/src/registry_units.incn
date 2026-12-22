@@ -6,6 +6,7 @@ from semver_req import compare_version_order, parse_version
 from error_text import intake_result
 pub from pub::incan_registry_contract import RegistryRequest as RegistrySelection
 from pub::incan_registry_contract.registry_offers import RegistryOffers
+pub from registry_demand import RegistryDemand
 from registry_runtime_demand import RuntimeRegistryDemand, restrict_demands
 
 # The two routes a crate the registry does not publish has, appended to its refusal.
@@ -55,21 +56,6 @@ pub model RegistryUnit:
         if not intake_result(version_matches(selection.requirement, self.version, self.loaf))?:
             return Ok(false)
         return Ok(len([feature for feature in selection.features if feature not in self.features]) == 0)
-
-
-pub model RegistryDemand:
-    """A registry requirement in its consumer's compilation domain."""
-
-    pub selection: RegistrySelection
-    pub domain: str
-    # Whether the root project itself declares the requirement; a path dependency's own requirement is indirect.
-    pub direct: bool = true
-
-    pub def key(self) -> str:
-        """Retain distinct requirements while deduplicating equivalent requests deterministically."""
-        features = sorted(self.selection.features)
-        prefix = f"{self.domain}:{self.selection.loaf}:{self.selection.requirement}"
-        return f"{prefix}:{features}:{self.selection.default_features}"
 
 
 pub model ReusedRegistryUnit:

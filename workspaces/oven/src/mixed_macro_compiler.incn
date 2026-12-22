@@ -1,0 +1,76 @@
+"""Frame the compiler grant for the Rust half of a mixed unit."""
+
+from rust::std::process import Command
+from std.fs import Path
+from core_process import CompilerOutput, capture_compiler
+from rust_macro_compiler import capture_rust_compiler
+from rust_macro_files import macro_receipt_name
+from rust_macro_inputs import macro_artifacts
+from rust_manifest import RustFacet, package_environment
+from target_selection import cross_target
+from toolchain import Toolchain
+from unit import UnitDescription
+from unit_compiler_reads import unit_compiler_reads
+
+
+pub def mixed_macro_process(unit: UnitDescription, toolchain: Toolchain) -> Result[bool, str]:
+    """Whether the mixed compilation must start fresh with one macro authority decision."""
+    if unit.mixed_rust is None:
+        return Ok(false)
+    project = Path(unit.project_root)
+    artifacts = macro_artifacts(project, [native.path for native in unit.externs], toolchain)?
+    return Ok(artifacts is not None)
+
+
+pub def capture_mixed_compiler(
+    mut command: BorrowedMut[Command], unit: UnitDescription, toolchain: Toolchain, descriptor: Path, output: Path,
+    analysis_only: bool = false,
+) -> Result[CompilerOutput, str]:
+    """Start an integrated Rust and Incan compilation under the same macro grant as its dependency discovery."""
+    if let Some(selected) = unit.mixed_rust:
+        if mixed_macro_process(unit, toolchain)?:
+            reads = unit_compiler_reads(unit, toolchain, descriptor)?
+            mut flags = selection_arguments(unit, selected) + ["--out-dir", output.parent().0]
+            if analysis_only:
+                flags.extend(["--emit", "metadata"])
+            else:
+                flags.extend(["--emit", f"link,dep-info={dependency_path(output).0}"])
+            settings = package_environment(unit.project_root, selected, selected.crate_name)
+            return capture_rust_compiler(
+                command, toolchain.driver, flags, settings, unit.package, Some(toolchain),
+                extra_reads=reads.files + [native.path for native in toolchain.externs],
+                receipt_path=Some(output.parent().joinpath(macro_receipt_name())),
+                unit_driver=true, extra_directories=reads.directories,
+            )
+    return capture_compiler(command).map_err((error) => str(error))
+
+
+pub def dependency_path(output: Path) -> Path:
+    """The compiler records dependency evidence beside its staged mixed artifact."""
+    return Path(output.0 + ".rust.d")
+
+
+pub def feature_arguments(unit: UnitDescription) -> list[str]:
+    """Use the package features already selected for the Incan half of this compilation."""
+    mut arguments: list[str] = []
+    for feature in unit.active_features:
+        arguments.extend(["--cfg", f"feature=\"{feature}\""])
+    return arguments
+
+
+pub def selection_arguments(unit: UnitDescription, selected: RustFacet) -> list[str]:
+    """Frame the same Rust input, crate kind and dependency bindings for its dep-info request."""
+    kind = match unit.kind:
+        "program" => "bin"
+        _ => "lib"
+    mut arguments = [selected.library, "--crate-name", selected.crate_name, "--crate-type", kind]
+    arguments.extend(["--edition", selected.edition] + feature_arguments(unit))
+    if unit.profile == "release":
+        arguments.extend(["-C", "opt-level=3"])
+    for native in unit.externs:
+        arguments.extend(["--extern", f"{native.name}={native.path}"])
+    for directory in unit.search:
+        arguments.extend(["-L", f"dependency={directory}"])
+    if cross_target() != "":
+        arguments.extend(["--target", cross_target()])
+    return arguments

@@ -98,13 +98,15 @@ pub model ProjectIntent:
     pub rust_type: str = ""
     # Whether the Rust facet declares build-time behavior. Intake admits `false`; `true` needs an exact bound fact.
     pub rust_build_script: bool = false
+    # Extra owner-relative files the Rust compiler's procedural macros may read.
+    pub rust_macro_inputs: list[str] = []
     # Fully normalized Rust-facet dependency slots for each root environment after production overrides are applied.
     pub environment_rust_inputs: Dict[str, list[RustInputRequest]] = {}
     # The selected local edges for an environment that changes production dependency intent.
     pub environment_local_dependencies: Dict[str, list[LocalDependency]] = {}
     # The declared package features by name.
     pub features: Dict[str, FeatureDeclaration] = {}
-    # The source root `[build] source-root` names, project-relative, when it names one.
+    # One explicit Incan source root relative to the project.
     pub source_root: Option[str] = None
     # The contract model bundles `[tool.incan.metadata] model-bundles` names, project-relative.
     pub contract_models: list[str] = []

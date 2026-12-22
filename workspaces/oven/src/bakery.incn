@@ -78,11 +78,13 @@ from bakery_records import (
     encode_fact,
     encode_unit_variants,
     executable_member,
+    macro_invocation_receipt,
     record_key,
     staging_root,
     store_failure,
 )
 from bakery_roots import collect, preview_collection
+from rust_macro_files import macro_receipt_name
 from view_lock import read_view_lock, read_view_locks
 pub from view_directory import view_directory
 from view_directory import admit_view, admit_views, clone, is_record, view_file
@@ -489,9 +491,9 @@ def remember_sealed_payload(store: Path, file: Borrowed[FactFile]) -> None:
 
 
 def sealed_unit_rows(current: Snapshot, fact: Fact, provenance: str, repairing: bool) -> Result[bytes, str]:
-    """Retain distinct executable payloads in the existing atomic unit row."""
+    """Retain distinct executable payloads and their invocation receipts in one atomic unit row."""
     encoded = encode_fact(fact, provenance)?
-    previous = rows_before_seal(current, fact.identity, repairing)?
+    mut previous = rows_before_seal(current, fact.identity, repairing)?
     executable = match executable_member(fact):
         Some(file) => file
         None =>
@@ -502,17 +504,32 @@ def sealed_unit_rows(current: Snapshot, fact: Fact, provenance: str, repairing: 
     if len(previous) == 0:
         return Ok(encoded)
     mut by_digest: dict[str, UnitVariant] = {}
-    for variant in previous:
+    for index in range(len(previous)):
+        variant = previous[index]
         if let Some(retained) = executable_member(variant.fact):
             if retained.path != executable.path or variant.fact.kind != fact.kind or variant.fact.name != fact.name:
                 return Err("an existing executable payload names a different unit layout")
-            if len(previous) > 1 and retained.digest == executable.digest:
-                if not same_variant_members(variant.fact, fact):
+            if retained.digest == executable.digest:
+                keep = len(previous) > 1 or len(variant.receipts) > 0
+                if same_variant_members(variant.fact, fact):
+                    if let Some(digest) = new_invocation_receipt(variant, fact):
+                        previous[index].receipts = sorted(variant.receipts + [digest])
+                        return encode_unit_variants(previous)
+                    if keep:
+                        return encode_unit_variants(previous)
+                elif keep:
                     return Err(f"executable {retained.digest} names different unit payload members")
-                return encode_unit_variants(previous)
             by_digest[retained.digest] = variant
     by_digest[executable.digest] = UnitVariant(fact=fact, encoded=encoded)
     return encode_unit_variants([by_digest[digest] for digest in sorted([key for key in by_digest.keys()])])
+
+
+def new_invocation_receipt(variant: Borrowed[UnitVariant], fact: Borrowed[Fact]) -> Option[str]:
+    """Return additional receipt evidence only when this variant does not already retain those bytes."""
+    if let Some(digest) = macro_invocation_receipt(fact):
+        if Some(digest) != macro_invocation_receipt(variant.fact) and digest not in variant.receipts:
+            return Some(digest)
+    return None
 
 
 def rows_before_seal(current: Snapshot, identity: str, repairing: bool) -> Result[list[UnitVariant], str]:
@@ -532,12 +549,14 @@ def rows_before_seal(current: Snapshot, identity: str, repairing: bool) -> Resul
 
 
 def same_variant_members(first: Fact, second: Fact) -> bool:
-    """Require the same frozen executable's members and reachability on republication."""
+    """Compare frozen members and reachability, allowing only the invocation receipt's bytes to differ."""
     if len(first.files) != len(second.files) or sorted(first.reaches) != sorted(second.reaches):
         return false
     for index in range(len(first.files)):
         left = first.files[index]
         right = second.files[index]
+        if left.path == macro_receipt_name() and left.path == right.path and not left.program and not right.program:
+            continue
         if (
             left.path != right.path
             or left.digest != right.digest
@@ -869,11 +888,11 @@ def verify_record(store: Path, key: str, value: bytes) -> list[str]:
     for variant in variants:
         if record_key(variant.fact.identity) != key:
             return [failure(StoreFailure.Integrity, key, "unit names another identity").message()]
-        for file in variant.fact.files:
-            if file.digest not in checked and not payload_intact(store, file.digest):
-                path = payload_path(store, file.digest)
+        for digest in [file.digest for file in variant.fact.files] + variant.receipts:
+            if digest not in checked and not payload_intact(store, digest):
+                path = payload_path(store, digest)
                 damaged.append(failure(StoreFailure.Integrity, path.0, "unit payload is damaged").message())
-            checked.add(file.digest)
+            checked.add(digest)
     return damaged
 
 
@@ -926,7 +945,10 @@ pub def bakery_command(request: int, installed: list[Path] = []) -> Result[i32, 
     if retire_export_views()?:
         trace("bakery: removed the retired export views under cache/codegraph-exports")
     println(
-        f"kept {collected.kept} units, removed {collected.removed}, dropped {collected.roots_dropped} roots, " + f"cleared {collected.staging_cleared} staging directories, reclaimed {collected.layouts_removed} layouts and {collected.payloads_removed} payloads ({collected.bytes_reclaimed} bytes)",
+        f"kept {collected.kept} units, removed {collected.removed}, dropped {collected.roots_dropped} roots, "
+        + f"cleared {collected.staging_cleared} staging directories ({collected.staging_bytes} bytes), "
+        + f"reclaimed {collected.layouts_removed} layouts and {collected.payloads_removed} payloads "
+        + f"({collected.bytes_reclaimed} bytes)",
     )
     return Ok(0)
 
@@ -1006,6 +1028,10 @@ def preserve_unit_damage(store: Path, identity: str, view: Snapshot) -> Result[b
                             if file.digest not in damaged and not payload_current(store, file):
                                 quarantine_payload(store, file.digest).map_err(store_failure)?
                                 damaged.add(file.digest)
+                        for digest in variant.receipts:
+                            if digest not in damaged and not payload_intact(store, digest):
+                                quarantine_payload(store, digest).map_err(store_failure)?
+                                damaged.add(digest)
                     return Ok(len(damaged) > 0)
                 Lookup.Deleted => return Ok(false)
                 Lookup.Absent => return Ok(false)

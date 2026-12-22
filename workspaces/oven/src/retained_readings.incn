@@ -83,14 +83,20 @@ pub def installed_digest(source: Path) -> Result[str, str]:
     A toolchain file such as the pinned `rustc_driver` library belongs to the installation, not to a project, so a
     new project or checkout finds the digest instead of hashing the file again.
     """
+    digest, _observed = installed_digest_observation(source)?
+    return Ok(digest)
+
+
+pub def installed_digest_observation(source: Path) -> Result[tuple[str, Observation], str]:
+    """Return a file's digest and the same selected physical observation used by its retained reading."""
     mut receipt = file_reading(source, INSTALLED_DIGEST)?
     if let Some(value) = receipt.recalled():
         if let Some(digest) = value.as_str():
-            return Ok(digest)
+            return Ok((digest, receipt.observed))
     receipt.before_read()
     digest = file_digest(source)?
     receipt.retain(JsonValue.string(digest))
-    return Ok(digest)
+    return Ok((digest, receipt.observed))
 
 
 pub def recall(source: Path, selection: str, stamp: str, kind: ReadingKind = ReadingKind.Digest) -> Option[JsonValue]:
