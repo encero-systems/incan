@@ -20,16 +20,6 @@ from pub::incan_platform.probes import ProcessResource, process_table
 from pub::incan_platform.process_lease import held
 from driver_evidence_fixture import assert_driver_evidence
 from release_census_fields import reference_census_jobs
-from native_build import (
-    LOWERING_RESERVATION_BYTES,
-    PROJECT_RESERVATION_BYTES,
-    STANDARD_RESERVATION_BYTES,
-    StandardGeneration,
-    StandardProfile,
-    overlapping_project_capacity,
-    standard_build_waves,
-    standard_profiles,
-)
 from release_support import (
     FAMILIES,
     TOOLCHAIN_DIRECTORY,
@@ -54,7 +44,6 @@ from release_support import (
     release_process_tree,
     record_tree_sample,
     release_rust_cache_root,
-    reserved_admitted,
     require_candidate_census,
     run_step,
     same_bytes,
@@ -79,7 +68,7 @@ from verify_installation import (
     require_pristine_relocation_inputs,
     require_shipped_standard_sources,
 )
-from relink_driver import absolute_manifest
+from relink import absolute_manifest
 from release_source import validate_seed_bridge
 from release_receipts import release_receipt
 from registry_checksums import REGISTRY_CHECKSUMS, checksummed_closure, is_sha256, prepare_seed_registry
@@ -112,24 +101,17 @@ total: 8 passed, 0 failed, 0 pending
 """
 
 
-def test_release_build_admission_uses_declared_lowering_project_and_standard_memory() -> Result[None, str]:
-    """Lowering reserves 6 GiB while project and standard work reserve 2 GiB under one shared budget."""
-    gib = 1073741824
-    assert LOWERING_RESERVATION_BYTES == 6 * gib
-    assert PROJECT_RESERVATION_BYTES == 2 * gib
-    assert STANDARD_RESERVATION_BYTES == 2 * gib
-    reservations = [LOWERING_RESERVATION_BYTES, PROJECT_RESERVATION_BYTES, STANDARD_RESERVATION_BYTES]
-    assert reserved_admitted(reservations, [0, 1, 2], [], 3, 10 * gib) == [0, 1, 2]
-    assert reserved_admitted(reservations, [1, 2], [LOWERING_RESERVATION_BYTES], 3, 8 * gib) == [1]
-    waves = standard_build_waves()
-    assert "vocab" not in waves[0]
-    assert "system" in waves[0]
-    assert waves[1] == ["codecs", "compression", "data"]
-    assert waves[2] == ["vocab"]
-    assert waves[3] == ["interop"]
-    assert overlapping_project_capacity(4, 10 * gib) == Some((3, 8 * gib))
-    assert overlapping_project_capacity(1, 10 * gib) == None
-    assert overlapping_project_capacity(4, 3 * gib) == None
+def test_release_deployment_memory_matches_platform() -> Result[None, str]:
+    """Keep the release's seed-compatible cgroup readings byte-identical to Platform's implementation."""
+    root = repository_from_working_directory()?
+    script = read(root.joinpath("scripts/release_deployment_memory.incn"))?
+    platform = read(root.joinpath("loaves/platform/src/probes.incn"))?
+    declarations = [block for block in script.strip().split("\n\n\n") if not block.startswith('"""')]
+    assert len(declarations) > 0, "missing the release deployment probes"
+    for block in declarations:
+        assert block in platform, block.split("\n")[0]
+    constants = [line for line in script.split("\n") if line.startswith("const CGROUP")]
+    assert constants == [line for line in platform.split("\n") if line.startswith("const CGROUP")]
     return Ok(None)
 
 
@@ -145,9 +127,6 @@ def test_release_census_shares_compilation_without_dropping_a_family() -> Result
     assert reference_census_jobs(3, false) == 3
     worker = reference_worker_arguments(Path("source"), Path("out"), Path("home"), Path("lsp"), 4, 120, Path("cache"))
     assert worker == [
-        "run",
-        "source/scripts/release.incn",
-        "--",
         "--reference-census",
         "source",
         "out",
@@ -157,7 +136,7 @@ def test_release_census_shares_compilation_without_dropping_a_family() -> Result
         "120",
         "cache",
     ]
-    assert reference_worker_arguments(Path("s"), Path("o"), Path("h"), Path("l"), 3, 120, Path("c"), false)[8] == "3"
+    assert reference_worker_arguments(Path("s"), Path("o"), Path("h"), Path("l"), 3, 120, Path("c"), false)[5] == "3"
     return Ok(None)
 
 
@@ -435,13 +414,6 @@ def verifier_process_count(oven: str) -> Result[int, str]:
     return Ok(len(engines))
 
 
-def test_release_profiles_keep_seed_consumption_and_candidate_shipping_distinct() -> Result[None, str]:
-    """The seed generation needs release providers; the candidate ships release and debug providers."""
-    assert standard_profiles(StandardGeneration.SourceClosure) == [StandardProfile.Release]
-    assert standard_profiles(StandardGeneration.Candidate) == [StandardProfile.Release, StandardProfile.Debug]
-    return Ok(None)
-
-
 def test_release_arguments_keep_fixed_point_and_process_budgets_explicit() -> Result[None, str]:
     """The two operands and optional retention, proof, jobs, and timeout choices parse in any option position."""
     options = parse_release_options(
@@ -560,7 +532,8 @@ def test_release_arguments_refuse_ambiguous_or_unbounded_invocations() -> Result
     """Missing operands, abbreviated SHAs, unknown options, and nonpositive budgets fail closed."""
     usage = (
         "usage: release.incn SHA OUT [--keep-trees] [--retain-verified-home] [--prove-fixed-point] "
-        + "[--seed-source SHA] [--seed-bridge SHA] [--jobs N] [--timeout SECONDS] [--reference-cache DIR] "
+        + "[--seed-source SHA] [--seed-bridge SHA] [--stage-seed-release DIR] [--jobs N] [--timeout SECONDS] "
+        + "[--reference-cache DIR] "
         + "[--stamp-signer | --verify-installed BUNDLE | --verify-pinned BUNDLE | --fixed-point-only]"
     )
     assert refused_release([SHA]) == usage

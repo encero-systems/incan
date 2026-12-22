@@ -5,7 +5,7 @@ from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.environ import get_or
 from std.fs import Path
-from pub::incan_platform.probes import DeploymentMemory, deployment_memory, deployment_memory_usage
+from release_deployment_memory import DeploymentMemory, deployment_memory, deployment_memory_usage
 from check_support import read
 
 const GIB: int = 1073741824

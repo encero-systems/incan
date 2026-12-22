@@ -1,8 +1,10 @@
 """Own the release's overlapping reference census and the final handoff from the seed home."""
 
+from rust::std::env import current_exe
 from std.fs import Path
 from check_support import io_result, write
 from reference_cache import reference_cache_root
+from relink_seed_standard import SEED_STANDARD_SOURCE
 from release_helpers import reclaim_release_scratch
 from release_receipts import phase
 from release_residents import ReleaseResidents
@@ -26,7 +28,11 @@ pub def seed_projection_scratch(paths: ReleasePaths, keep_trees: bool) -> list[P
     """The seed-projected checkouts the release can retire after the qualified compiler and registry are ready."""
     if keep_trees:
         return []
-    return [paths.output.joinpath(SEED_TOOL_SOURCE), paths.output.joinpath(SEED_BRIDGE_SOURCE)]
+    return [
+        paths.output.joinpath(SEED_TOOL_SOURCE),
+        paths.output.joinpath(SEED_BRIDGE_SOURCE),
+        paths.lane.joinpath(SEED_STANDARD_SOURCE),
+    ]
 
 
 pub def finish_seed[T](run: ReleaseRun, worker: BackgroundStep, outcome: Result[T, str]) -> Result[tuple[T, Path], str]:
@@ -74,12 +80,13 @@ def cancelled_reference(worker: BackgroundStep, message: str) -> str:
 
 
 pub def start_reference_census(run: ReleaseRun, environment: Dict[str, str]) -> Result[BackgroundStep, str]:
-    """Start the seed census worker with bounded case concurrency and phase-private timing output."""
+    """Start the census through the same seed-built executable with phase-private output and bounded case concurrency."""
     write(run.paths.output.joinpath("reference-timings.tsv"), "")?
+    executable = current_exe().map_err((error) => f"cannot locate the seed-built release command: {error}")?
     worker = release_step(
         run,
         "reference-worker",
-        run.seed_oven.0,
+        executable.to_string_lossy().into_owned(),
         reference_worker_arguments(
             run.paths.source,
             run.paths.output,

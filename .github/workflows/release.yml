@@ -113,6 +113,7 @@ jobs:
           FROM_SOURCE: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
           STAMP: ${{ startsWith(github.ref, 'refs/tags/v') && '--stamp-signer' || '' }}
           PINNED_BUNDLE: ${{ steps.seed.outputs.bundle }}
+          SELFBUILD_SEED_SOURCE: ${{ steps.seed.outputs.source }}
         run: |
           # The line is qualified under 65536 open files; `incan toolchain pack` holds about 18,000 at its peak until
           # #3759 bounds it. The macOS runner starts a job at 10240, and its kernel ceilings keep the soft limit below
@@ -150,7 +151,7 @@ jobs:
           else
             mode=(--verify-pinned "$PINNED_BUNDLE")
           fi
-          incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" "${mode[@]}" \
+          env -u INCAN_STDLIB incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" "${mode[@]}" \
             --jobs "$jobs" --timeout 3600
       - name: Name the release phase and gates that were running
         if: always()
@@ -345,6 +346,7 @@ jobs:
           key: release-v1-${{ matrix.target }}-${{ hashFiles('build-toolchain.comic') }}-${{ github.sha }}
           restore-keys: release-v1-${{ matrix.target }}-${{ hashFiles('build-toolchain.comic') }}-
       - name: Install the released build seed
+        id: seed
         uses: ./.github/actions/install-build-toolchain
         with:
           target: ${{ matrix.target }}
@@ -356,6 +358,8 @@ jobs:
           path: ${{ runner.temp }}/signed
       - name: Install the signed bundle with its stamped incan and verify the installation
         timeout-minutes: 330
+        env:
+          SELFBUILD_SEED_SOURCE: ${{ steps.seed.outputs.source }}
         run: |
           # The line is qualified under 65536 open files (#3759). The macOS runner starts a job at 10240, and its
           # kernel ceilings keep the soft limit below 65536, so the step raises the ceilings first and fails at once
@@ -388,7 +392,7 @@ jobs:
             sampler=$!
             trap 'kill "$sampler" 2>/dev/null || true' EXIT
           fi
-          incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" \
+          env -u INCAN_STDLIB incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" \
             --verify-installed "$RUNNER_TEMP/signed" --jobs "$jobs" --timeout 3600
       - name: Name the release phase and gates that were running
         if: always()

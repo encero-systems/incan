@@ -15,7 +15,7 @@ from pub::incan_platform.probes import process_table
 from pub::incan_platform.resident_processes import remove_resident_scratch
 from release_residents import ReleaseResidents
 from release_support import ReleaseTrace
-from oven_tests import (
+from oven_test_program import (
     CUSTODY_INTERVAL_MS,
     HEADROOM_BYTES,
     LOWERING_RESERVATION_BYTES,
@@ -140,10 +140,10 @@ def test_verification_phases_reserve_their_complete_parallel_work() -> Result[No
         VerificationPhase.RustFacets,
         VerificationPhase.DriverIntegration,
         VerificationPhase.Census,
-        VerificationPhase.Memory,
         VerificationPhase.ReleaseScripts,
+        VerificationPhase.Memory,
     ]
-    gib = [2, 48, 12, 6, 26, 6, 24]
+    gib = [2, 48, 12, 6, 26, 24, 6]
     assert [plan.reservation for plan in plans] == [amount * GIB for amount in gib]
     positions = [position for position in range(len(plans))]
     assert admitted([plan.reservation for plan in plans], positions, [], len(plans), 0) == positions
@@ -216,7 +216,7 @@ def test_only_the_installed_oven_step_prepares_the_settled_protocol() -> Result[
 
     # The native package build leaves this invocation to installed verification.
     scripts = repository_from_working_directory()?.joinpath("scripts")
-    assert "oven_test_library_step" not in read(scripts.joinpath("release.incn"))?
+    assert "oven_test_library_step" not in read(scripts.joinpath("release_program.incn"))?
     assert "oven-test-library" not in read(scripts.joinpath("native_build.incn"))?
     return Ok(None)
 

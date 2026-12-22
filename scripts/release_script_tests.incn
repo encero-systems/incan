@@ -7,7 +7,7 @@ from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.resident_processes import remove_resident_scratch
 from check_support import io_result, make_directory, read, write
-from oven_tests import (
+from oven_test_program import (
     Invocation, PROJECT_RESERVATION_BYTES, PoolOutcome, file_lines, host_memory, listed_tests,
     release_builder_bakery, run_script_pool, shared_memory,
 )

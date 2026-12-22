@@ -13,7 +13,7 @@ from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from check_support import io_result, make_directory, read, write
 from pub::incan_platform.resident_processes import remove_resident_scratch
-from oven_tests import run_all_failures
+from oven_test_program import run_all_failures
 from release_residents import ReleaseResidents
 from release_verifier_teardown import finish_installed_verifier
 from verify_installation import Installation, verification_invocations, verification_phase_plans

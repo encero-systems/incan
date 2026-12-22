@@ -1,0 +1,30 @@
+"""Select the previous release's standard modules for the first candidate driver build."""
+
+from native_build import NativeContext
+from check_support import make_directory
+from release_helpers import command_text
+
+pub const SEED_STANDARD_SOURCE: str = "seed-standard-source"
+
+
+pub def seed_standard_context(context: NativeContext, seed: str) -> Result[NativeContext, str]:
+    """Use the seed's standard modules with the candidate's Rust support and complete package catalog."""
+    revision = command_text("git", ["-C", context.repo.0, "rev-parse", "--verify", "HEAD^{commit}"])?.strip()
+    root = context.lane.joinpath(SEED_STANDARD_SOURCE).joinpath(revision).joinpath(seed)
+    seed_directories = command_text(
+        "git", ["-C", context.repo.0, "ls-tree", "-r", "-d", "--name-only", seed, "--", "loaves/stdlib"],
+    )?
+    directories = seed_directories.split("\n")
+    sources = [directory for directory in directories if directory.endswith("/src") and len(directory.split("/")) == 4]
+    if len(sources) == 0:
+        return Err(f"the seed has no standard module sources at {seed}")
+    if not root.exists():
+        make_directory(root.parent())?
+        _ = command_text("git", ["clone", "--quiet", "--shared", "--no-checkout", context.repo.0, root.0])?
+        _ = command_text("git", ["-C", root.0, "checkout", "--quiet", "--detach", revision])?
+        arguments = ["-C", root.0, "restore", f"--source={seed}", "--staged", "--worktree", "--"] + sources
+        _ = command_text("git", arguments)?
+    _ = command_text("git", ["-C", root.0, "diff", "--exit-code", seed, "--"] + sources)?
+    mut standards = context.with_repo(root)
+    standards.stdlib = root.joinpath("loaves/stdlib").0
+    return Ok(standards)
