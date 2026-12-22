@@ -3,10 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::{
-    ModuleDependencyInterface, NominalBoundTable, PublicLibraryTypeIdentity, TraitInfo, TransitiveLayout, TypeChecker,
-    TypeInfo,
-};
+use super::{ModuleDependencyInterface, NominalBoundTable, TraitInfo, TransitiveLayout, TypeChecker, TypeInfo};
 use crate::diagnostics::CompileError;
 use crate::typechecker::TypeAliasTarget;
 use crate::typechecker::collect::declaration_scopes::RegisteredLibraries;
@@ -17,7 +14,7 @@ pub(super) type CompiledBases = Arc<Mutex<HashMap<Vec<String>, Arc<OnceLock<Arc<
 /// Immutable results of the existing compiled-library installer. Layout cells remain shared and lazy.
 #[derive(Debug)]
 pub(super) struct CompiledBase {
-    identities: Arc<HashMap<String, PublicLibraryTypeIdentity>>,
+    identities: Arc<super::super::public_library_types::LibraryIdentityBase>,
     types: Arc<HashMap<String, Vec<TransitiveLayout<TypeInfo>>>>,
     traits: Arc<HashMap<String, Vec<TransitiveLayout<TraitInfo>>>>,
     aliases: Arc<HashMap<String, TypeAliasTarget>>,
@@ -37,6 +34,7 @@ mod tests {
     /// A second consumer of the same closure shares the prepared maps instead of replaying their rows.
     #[test]
     fn compiled_bases_preserve_installed_rows() -> Result<(), Box<dyn std::error::Error>> {
+        canonical_binding_index_tracks_its_owners();
         let directory = tempfile::tempdir()?;
         let loaves = crate::typechecker::collect::loaf_imports::lazy_layout_tests::shapes(directory.path())?;
         let source = "from pub::shapes import Outer\nfrom pub::base import Inner\n\npub model Other:\n    pub name: str\n\npub def make() -> Outer:\n    return Outer(inner=Inner(value=1))\n";
@@ -106,6 +104,50 @@ mod tests {
         assert_eq!(types(&actual), types(&second));
         Ok(())
     }
+
+    /// The reverse directory visits only matching qualified routes and follows local overrides, mutation and reuse.
+    fn canonical_binding_index_tracks_its_owners() {
+        use crate::typechecker::public_library_types::{LibraryTypeRows, PublicLibraryTypeIdentity};
+        let identity = PublicLibraryTypeIdentity::new("provider", &["Value".into()]);
+        let other = PublicLibraryTypeIdentity::new("other", &["Value".into()]);
+        let names = |rows: &LibraryTypeRows, identity: &PublicLibraryTypeIdentity| {
+            let mut visited = Vec::new();
+            rows.find_canonical(identity, |name| {
+                visited.push(name.to_owned());
+                None::<()>
+            });
+            visited.sort();
+            visited
+        };
+        let mut builder = LibraryTypeRows::default();
+        builder.install("pub::provider::Value".into(), identity.clone());
+        for number in 0..1000 {
+            builder.install(format!("pub::other::Value{number}"), other.clone());
+        }
+        let base = Arc::new(builder.into_base());
+        let mut rows = LibraryTypeRows::default();
+        rows.install_base(Arc::clone(&base));
+        assert_eq!(rows.iter().count(), 1001);
+        assert_eq!(names(&rows, &identity), ["pub::provider::Value"]);
+        rows.insert("local".into(), identity.clone());
+        rows.insert("pub::alias::Value".into(), identity.clone());
+        assert_eq!(names(&rows, &identity), ["pub::alias::Value", "pub::provider::Value"]);
+        rows.remove("pub::provider::Value");
+        assert_eq!(names(&rows, &identity), ["pub::alias::Value"]);
+        rows.install_base(Arc::clone(&base));
+        assert_eq!(names(&rows, &identity), ["pub::alias::Value"]);
+        if let Some(value) = rows.get_mut("pub::alias::Value") {
+            *value = other.clone();
+        }
+        assert!(names(&rows, &identity).is_empty());
+        rows.install("pub::alias::Value".into(), identity.clone());
+        let copy = rows.clone();
+        rows.clear();
+        assert!(names(&rows, &identity).is_empty());
+        assert_eq!(names(&copy, &identity), ["pub::alias::Value"]);
+        rows.install_base(base);
+        assert_eq!(names(&rows, &identity), ["pub::provider::Value"]);
+    }
 }
 
 impl TypeChecker {
@@ -152,7 +194,7 @@ impl TypeChecker {
             builder.cache_transitive_pub_export_semantics(library);
         }
         Arc::new(CompiledBase {
-            identities: Arc::new(builder.public_library_type_identities.into_entries()),
+            identities: Arc::new(builder.public_library_type_identities.into_base()),
             types: Arc::new(builder.transitive_pub_types.into_entries()),
             traits: Arc::new(builder.transitive_pub_traits.into_entries()),
             aliases: Arc::new(builder.type_aliases.into_entries()),
