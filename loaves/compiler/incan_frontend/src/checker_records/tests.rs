@@ -513,6 +513,111 @@ fn library_bodies_bind_fields_of_an_unimported_sibling_model() -> Result<(), Box
         "the reader has no local record: {:?}",
         checker.local_record_refusal(owner)
     );
+    nested_library_field_reader("incan_platform")?;
+    Ok(())
+}
+
+/// Reproduce a library class whose field exposes a reexported sibling model, with and without a consumer package.
+fn nested_library_field_reader(library: &str) -> Result<(), Box<dyn std::error::Error>> {
+    // ---- Provider: sibling model and the class that reexports it ----
+    let ranges = program("pub model QueueRange:\n    pub head: int = 0\n    pub tail: int = 1\n")?;
+    let mut ranges_checker = TypeChecker::new();
+    ranges_checker.set_current_package_identity(Some(library.into()));
+    ranges_checker.set_current_module_path(Some(vec!["ranges".into()]));
+    ranges_checker
+        .check_test_program(&ranges)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let ranges_interface = ranges_checker.seal_current_module_dependency_interface(
+        "ranges",
+        &ranges,
+        Arc::from(crate::module::exported_symbols(&ranges)),
+        true,
+    );
+    let state = program(
+        r#"pub from ranges import QueueRange
+
+pub class ReleaseState:
+    pub positions: QueueRange
+
+    @staticmethod
+    pub def open() -> Result[Self, str]:
+        return Ok(ReleaseState(positions=QueueRange()))
+"#,
+    )?;
+    let mut state_checker = TypeChecker::new();
+    state_checker.set_current_package_identity(Some(library.into()));
+    state_checker.set_current_module_path(Some(vec!["state".into()]));
+    state_checker.register_dependency_module_path_segments("ranges", vec!["ranges".into()]);
+    state_checker.select_dependency_interfaces(vec![Arc::clone(&ranges_interface)]);
+    state_checker
+        .check_test_program_with_imports(&state, &[("ranges", &ranges)])
+        .map_err(|errors| format!("{errors:?}"))?;
+    let state_interface = state_checker.seal_current_module_dependency_interface(
+        "state",
+        &state,
+        Arc::from(crate::module::exported_symbols(&state)),
+        true,
+    );
+    // ---- Consumer: reach model fields through the returned class ----
+    let reader = program(
+        r#"from state import ReleaseState
+
+def advance() -> Result[int, str]:
+    mut graph = ReleaseState.open()?
+    count = graph.positions.tail - graph.positions.head
+    return Ok(count)
+"#,
+    )?;
+    let owner = reader
+        .declarations
+        .iter()
+        .find(|owner| matches!(owner.node, crate::ast::Declaration::Function(_)))
+        .ok_or("missing nested-field reader")?
+        .span;
+    // ---- Records: produce and restore under both consumer identities ----
+    for package in [Some(library), None] {
+        let mut checker = TypeChecker::new();
+        checker.set_current_package_identity(package.map(str::to_owned));
+        checker.set_current_module_path(Some(vec!["reader".into()]));
+        checker.register_dependency_module_path_segments("state", vec!["state".into()]);
+        checker.select_dependency_interfaces(vec![Arc::clone(&state_interface)]);
+        checker
+            .check_test_program_with_imports(&reader, &[("state", &state), ("ranges", &ranges)])
+            .map_err(|errors| format!("{errors:?}"))?;
+        if checker.available_local_record(owner).is_none() {
+            return Err(format!(
+                "nested-field reader ({package:?}) has no local record: {:?}",
+                checker.local_record_refusal(owner)
+            )
+            .into());
+        }
+        if checker.available_final_record(owner).is_none() {
+            return Err(format!(
+                "nested-field reader ({package:?}) has no final record: {:?}",
+                checker.final_record_refusal(owner)
+            )
+            .into());
+        }
+        let records = checked_graph_record_outputs(&reader, &checker, &["reader".into()])?
+            .into_iter()
+            .map(|output| match output {
+                CheckedOwnerRecordOutput::Value(value) => selected_graph_record(value),
+                _ => Err("nested-field reader did not publish its graph record".into()),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut warm = TypeChecker::new();
+        warm.set_current_package_identity(package.map(str::to_owned));
+        warm.set_current_module_path(Some(vec!["reader".into()]));
+        warm.register_dependency_module_path_segments("state", vec!["state".into()]);
+        warm.select_dependency_interfaces(vec![Arc::clone(&state_interface)]);
+        warm.set_graph_body_records(GraphBodyRecords::new(records)?);
+        warm.check_test_program_with_imports(&reader, &[("state", &state), ("ranges", &ranges)])
+            .map_err(|errors| format!("{errors:?}"))?;
+        assert!(
+            warm.restored_body_record(owner),
+            "nested-field reader ({package:?}) was checked again"
+        );
+    }
     Ok(())
 }
 
