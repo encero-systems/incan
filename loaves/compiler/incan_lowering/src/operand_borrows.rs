@@ -24,6 +24,7 @@ use crate::list_values::{checked_list_argument, has_slice_projection, list_borro
 use crate::lists::is_list;
 use crate::lists::{list_element, require_list_shape};
 use crate::numerics::numeric_carrier;
+use crate::static_observations::StaticObservation;
 use crate::static_storage::{read_static, snapshot_owns, static_carrier};
 use crate::strings::CheckedTextHelper;
 use crate::text_ownership::drop_borrowed_text_temporaries;
@@ -248,6 +249,19 @@ pub(crate) fn lower_text_helper(
     if arguments.len() != helper.arity() {
         return Err("invalid Body IR string helper arity".into());
     }
+    if let [argument] = arguments
+        && let Some(SourceOperand::Place(read)) = argument.as_one()
+        && read.fact == OwnershipFact::Borrow
+        && let Some(observation) = StaticObservation::for_place(builder, &read.place, span)?
+        && observation.selected == PlanType::String
+    {
+        let text = observation.emit(builder, helper.result().clone(), Vec::new(), span, |frame, source| {
+            let input = borrow_string(frame, source, span);
+            let answer = helper.emit(frame, vec![input], span)?;
+            Ok(read_place(answer, snapshot_owns(helper.result()), span))
+        })?;
+        return assign_text_helper_result(builder, helper.result(), text, destination, span);
+    }
     let incoming = builder.owned.clone();
     let mut operands = Vec::with_capacity(arguments.len());
     for argument in arguments {
@@ -276,12 +290,22 @@ pub(crate) fn lower_text_helper(
     };
     // Literal arguments belong to this call, including when its source branch is skipped elsewhere.
     drop_borrowed_text_temporaries(builder, &incoming, text.local, span);
+    assign_text_helper_result(builder, helper.result(), text, destination, span)
+}
+
+/// Transfer one checked text helper's owned or scalar answer to its source destination, or drop a discarded owner.
+fn assign_text_helper_result(
+    builder: &mut Builder,
+    result: &PlanType,
+    text: Place,
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<(), String> {
     match destination {
         Some(place) => {
             let output = scalar_place(builder, place, span)?;
             forget_owned(builder, text.local);
             drop_owned(builder, output.local, span);
-            let result = helper.result();
             let owns_result = *result == PlanType::String || is_list(result);
             let local = output.local;
             builder.emit(plan_assign(

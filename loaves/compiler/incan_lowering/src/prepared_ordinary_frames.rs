@@ -1031,7 +1031,7 @@ impl PreparedOrdinaryFrames {
         let mut keys = BTreeSet::new();
         let mut cells = Vec::new();
         for (slot, storage) in self.context.static_declarations.iter().enumerate() {
-            if storage.initial.is_literal_collection() {
+            if storage.initial.has_literal_guarded_storage() {
                 let source = static_source_position(
                     owners,
                     &static_owner(storage),

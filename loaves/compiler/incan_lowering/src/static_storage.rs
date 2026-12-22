@@ -55,11 +55,11 @@ use crate::type_parameters::merge_instance_requests;
 mod literal_initializer;
 pub(crate) use literal_initializer::LiteralStatic;
 
-/// Plan computed statics and effect-free literal lists or dictionaries as guarded adapter cells (RFC 052).
+/// Plan computed statics and effect-free owned literals as guarded adapter cells (RFC 052).
 ///
 /// A computed initializer body returns the first value, and its module gets a declaration-order initializer. Literal
-/// dictionaries construct their checked entries without entering that module initialization protocol. A continuation
-/// starts at the first newly resolved declaration so preserved authored cells are never lowered twice.
+/// text and collections construct their checked contents without entering that module initialization protocol. A
+/// continuation starts at the first newly resolved declaration so preserved authored cells are never lowered twice.
 #[allow(clippy::too_many_arguments)]
 pub fn lower_computed_statics(
     module: &BodyIrModule,
@@ -126,7 +126,7 @@ pub fn lower_computed_statics(
                 )?;
                 cells.push(cell);
             }
-            initial if initial.is_literal_collection() => {
+            initial if initial.has_literal_guarded_storage() => {
                 let owner = static_owner(declaration);
                 let mut file = "";
                 for (index, candidate) in owners.iter().enumerate() {

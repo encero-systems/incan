@@ -279,9 +279,9 @@ pub fn enters_module_initialization(body: &Body) -> bool {
     }
 }
 
-/// Keep computed values and literal collections in guarded cells without making literals effectful.
+/// Keep computed values and owned literals in guarded cells without making literals effectful.
 pub fn has_native_static_cell(declaration: &StaticDeclaration) -> bool {
-    declaration.initial.is_literal_collection()
+    declaration.initial.has_literal_guarded_storage()
         || matches!(declaration.initial, StaticInitializer::Computed(_))
         || linked_static(declaration).is_some_and(|accessors| accessors.guarded.is_some())
 }
