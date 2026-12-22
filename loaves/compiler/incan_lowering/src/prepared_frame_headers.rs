@@ -85,17 +85,18 @@ impl DeclaredFrame {
         helpers: &[Function],
         record: Option<ProductExtent>,
     ) -> Result<Self, String> {
-        let declared = |(position, function): (usize, &Function)| DeclaredFunction {
-            header: FrameHeader::from(function),
-            product: record.map(|record| NativeProduct::Retained {
-                record,
-                function: position,
-            }),
+        let declared = |(position, function): (usize, &Function)| {
+            Ok::<_, String>(DeclaredFunction {
+                header: FrameHeader::from(function),
+                product: record
+                    .map(|record| NativeProduct::retained(record, position, function))
+                    .transpose()?,
+            })
         };
         Ok(Self {
-            function: declared((0, function)),
+            function: declared((0, function))?,
             externals: distinct_calls(externals)?,
-            helpers: (1..).zip(helpers).map(declared).collect(),
+            helpers: (1..).zip(helpers).map(declared).collect::<Result<_, _>>()?,
         })
     }
 }
