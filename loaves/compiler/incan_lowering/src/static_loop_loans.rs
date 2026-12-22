@@ -1,12 +1,13 @@
 //! Prove whole-loop static effects from checked bodies and retain native guard owners on existing cleanup paths.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use incan_mir_plan_native::plan::static_loan_accessor;
 use incan_mir_plan_native::{ExternalFunction, Place, PlanType, RvalueKind, SourceSpan, assign};
 use incan_semantics_core::body_ir::{
-    AssertionKind, Block, Body, BodyIrModule, BuiltinFnId, CallableTarget, Callee, LocalId, Operand, OwnershipFact,
-    Place as SourcePlace, PlaceElem, Rvalue, ScopeId, Statement, StatementKind, StorageAccess,
+    AssertionKind, Block, Body, BodyIrModule, BuiltinFnId, CallableTarget, Callee, GlobalPlace, LocalId, Operand,
+    OwnershipFact, Place as SourcePlace, PlaceElem, Rvalue, ScopeId, Statement, StatementKind, StaticDeclaration,
+    StorageAccess,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, canonical_module_identity};
 
@@ -24,6 +25,9 @@ use crate::static_storage::static_carrier;
 pub(crate) struct LoopSource {
     pub(crate) place: SourcePlace,
     pub(crate) adapter: LoopAdapter,
+    /// Every static the loop and its callees read, its own sources included, in the global lock order. The loop
+    /// takes all of these guards at its entry, so its body reads under held leases and acquires no further lock.
+    pub(crate) guards: Vec<GlobalPlace>,
 }
 
 /// Immediate adapters keep only references or scalar ordering state under the same loop loan.
@@ -115,12 +119,18 @@ pub(crate) fn prepare(module: &BodyIrModule, builder: &mut Builder, block: &Bloc
             let mut proof = LoopProof {
                 module,
                 visited: BTreeSet::new(),
+                reads: BTreeMap::new(),
                 frame,
                 loop_scope: Some(body.scope),
                 iterators: &iterators,
                 initialization_effects: &initialization_effects,
             };
             if proof.statements(&block.stmts[start + 1..=end]) {
+                let Some(guards) = loop_guards(&builder.program.statics, &source, proof.reads) else {
+                    continue;
+                };
+                let mut source = source;
+                source.guards = guards;
                 let slot = builder.plan_local(local);
                 let global = source.place.global().ok_or("static loop lost its source declaration")?;
                 let slot_source = static_slot(&builder.program.statics, global)?;
@@ -186,6 +196,7 @@ fn original_source(
                 LoopSource {
                     place: source.clone(),
                     adapter: LoopAdapter::Plain,
+                    guards: Vec::new(),
                 },
                 None,
             )
@@ -483,6 +494,8 @@ fn local_in_scope(frame: &Body, local: LocalId, scope: ScopeId) -> bool {
 struct LoopProof<'a> {
     module: &'a BodyIrModule,
     visited: BTreeSet<CanonicalSymbolId>,
+    /// Each static the proven statements read, once, whatever the number of reads.
+    reads: BTreeMap<CanonicalSymbolId, GlobalPlace>,
     frame: &'a Body,
     loop_scope: Option<ScopeId>,
     iterators: &'a BTreeSet<LocalId>,
@@ -516,9 +529,13 @@ impl LoopProof<'_> {
     fn statements(&mut self, statements: &[Statement]) -> bool {
         visit_frame_statements(statements, &mut |statement| {
             let mut accesses_proven = true;
+            let mut read_statics = Vec::new();
             statement.kind.visit_storage_accesses(|access| match access {
                 StorageAccess::Destination(place) if place.global().is_some() || self.escapes_loop(place) => accesses_proven = false,
                 StorageAccess::Operand(Operand::Place(read), access) => {
+                    if let Some(global) = read.place.global() {
+                        read_statics.push(global);
+                    }
                     if read.place.global().and_then(|global| canonical_module_identity(&global.identity))
                         .is_some_and(|owner| self.initialization_effects.contains(&owner))
                     {
@@ -535,6 +552,9 @@ impl LoopProof<'_> {
                 _ => {}
             });
             if !accesses_proven { return Err(()); }
+            for global in read_statics {
+                self.reads.entry(global.identity.clone()).or_insert_with(|| global.clone());
+            }
             match &statement.kind {
                 StatementKind::Assign { rvalue: Rvalue::Format(parts), .. } if parts.iter().any(|part| {
                     matches!(part, incan_semantics_core::body_ir::FormatPart::Expr { operand, .. } if !self.native_operand(operand))
@@ -661,7 +681,7 @@ impl LoopProof<'_> {
     }
 }
 
-/// Acquire the admitted iterator's guard and lend its whole payload. The guard joins the frame's ordinary owner
+/// Acquire the admitted iterator's guards and lend its whole payload. Each guard joins the frame's ordinary owner
 /// ledger before any poll or source body code, so return and unwind already release it.
 pub(crate) fn lend_source(builder: &mut Builder, iterator: i64, span: &SourceSpan) -> Result<Option<Place>, String> {
     let Some(source) = builder.static_loop_candidates.get(&iterator) else {
@@ -670,25 +690,73 @@ pub(crate) fn lend_source(builder: &mut Builder, iterator: i64, span: &SourceSpa
     let source = LoopSource {
         place: source.place.clone(),
         adapter: source.adapter.clone(),
+        guards: source.guards.clone(),
     };
-    let payload = acquire_root(builder, iterator, &source.place, span)?;
+    let left = source.place.global().ok_or("static loop source has no cell")?;
+    let right = match &source.adapter {
+        LoopAdapter::Zip(right) => Some(right.global().ok_or("static zip has no second cell")?),
+        _ => None,
+    };
+    // A source's first read may run its module initializer, which must not run under another guard.
+    for root in std::iter::once(left).chain(right) {
+        let declaration = &builder.program.statics[static_slot(&builder.program.statics, root)?];
+        if is_computed_static(declaration) {
+            let owner = static_owner(declaration);
+            initialize_module_statics(builder, &owner, span)?;
+        }
+    }
+    let (mut payload, mut paired) = (None, None);
+    for global in &source.guards {
+        let guard = acquire_guard(builder, iterator, global, span)?;
+        if global.identity == left.identity {
+            payload = Some(guard_payload(builder, guard.clone(), global, span)?);
+        }
+        if right.is_some_and(|right| right.identity == global.identity) {
+            paired = Some(guard_payload(builder, guard, global, span)?);
+        }
+    }
+    let payload = payload.ok_or("static loop lost its source guard")?;
     if matches!(source.adapter, LoopAdapter::Plain) {
         if source.place.projection.is_empty() {
             return Ok(Some(payload));
         }
         return crate::static_loop_slices::select(builder, &source.place, payload, span).map(Some);
     }
-    crate::static_loop_adapters::select(builder, iterator, &source, payload, span).map(Some)
+    crate::static_loop_adapters::select(builder, &source, payload, paired, span).map(Some)
 }
 
-/// Own one actual static lock before lending its payload. Zip and nested loops retain independent shared leases.
-pub(crate) fn acquire_root(
+/// The guards a proven loop takes at its entry: its sources and every static its body reads, each once, in the one
+/// global lock order. A read of a static without a lock takes no guard. `None` keeps the loop's snapshot.
+fn loop_guards(
+    statics: &[StaticDeclaration],
+    source: &LoopSource,
+    mut reads: BTreeMap<CanonicalSymbolId, GlobalPlace>,
+) -> Option<Vec<GlobalPlace>> {
+    for root in std::iter::once(&source.place).chain(match &source.adapter {
+        LoopAdapter::Zip(right) => Some(right),
+        _ => None,
+    }) {
+        let global = root.global()?;
+        reads.entry(global.identity.clone()).or_insert_with(|| global.clone());
+    }
+    let mut guards = Vec::with_capacity(reads.len());
+    for global in reads.into_values() {
+        if !has_native_static_cell(&statics[static_slot(statics, &global).ok()?]) {
+            continue;
+        }
+        guards.push((crate::static_native_calls::lock_order(&global.identity)?, global));
+    }
+    guards.sort_by(|left, right| left.0.cmp(&right.0));
+    Some(guards.into_iter().map(|(_, global)| global).collect())
+}
+
+/// Own one actual static lock in the frame's owner ledger. A same-thread enclosing loan of this storage is shared.
+fn acquire_guard(
     builder: &mut Builder,
     iterator: i64,
-    source: &SourcePlace,
+    global: &GlobalPlace,
     span: &SourceSpan,
 ) -> Result<Place, String> {
-    let global = source.global().ok_or("static loop source has no cell")?;
     let slot = static_slot(&builder.program.statics, global)?;
     let declaration = &builder.program.statics[slot];
     if !has_native_static_cell(declaration) {
@@ -710,17 +778,14 @@ pub(crate) fn acquire_root(
             ))
         )
     };
-    if is_computed_static(declaration) {
-        initialize_module_statics(builder, &static_owner(declaration), span)?;
-    }
     let root = static_carrier(builder, global)?;
-    let guard_type = PlanType::Applied("incan_native_runtime::StaticReadGuard".into(), vec![root.clone()]);
+    let guard_type = PlanType::Applied("incan_native_runtime::StaticReadGuard".into(), vec![root]);
     let guard = temporary(builder, guard_type.clone(), span);
     let acquisition = ExternalFunction {
         path,
         type_arguments: Vec::new(),
         parameters: Vec::new(),
-        return_type: guard_type.clone(),
+        return_type: guard_type,
         span: span.clone(),
     };
     builder
@@ -728,6 +793,18 @@ pub(crate) fn acquire_root(
         .emit_unowned(builder, Vec::new(), guard.clone(), span)?;
     builder.owned.push(guard.local);
     builder.static_loop_owners.push((iterator, guard.local));
+    Ok(guard)
+}
+
+/// Lend the whole payload a held guard protects, bounded by that guard.
+fn guard_payload(
+    builder: &mut Builder,
+    guard: Place,
+    global: &GlobalPlace,
+    span: &SourceSpan,
+) -> Result<Place, String> {
+    let root = static_carrier(builder, global)?;
+    let guard_type = PlanType::Applied("incan_native_runtime::StaticReadGuard".into(), vec![root.clone()]);
     let guard_ref_type = PlanType::ScalarRef(vec![guard_type]);
     let guard_ref = temporary(builder, guard_ref_type.clone(), span);
     builder.emit(assign(guard_ref.clone(), RvalueKind::Borrow(guard), span));

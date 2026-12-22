@@ -104,6 +104,21 @@ def recursive_read(n: int) -> int:
             "for row in ROWS:\n        ROWS.append(\"c\")\n        total += len(row)",
             1,
         ),
+        (
+            "earlier_static_read",
+            "for row in ROWS:\n        total += len(row) + len(OTHER)",
+            0,
+        ),
+        (
+            "later_static_read",
+            "for row in OTHER:\n        total += len(row) + len(ROWS)",
+            0,
+        ),
+        (
+            "nested_inner_write",
+            "for left in ROWS:\n        for right in OTHER:\n            total += len(left) + len(right)\n        OTHER.append(\"d\")",
+            1,
+        ),
     ];
     let mut failures = Vec::new();
     for (name, body, expected) in cases {
@@ -121,6 +136,13 @@ def recursive_read(n: int) -> int:
                 if count != expected {
                     failures.push(format!("{name}: {count} != {expected}"));
                 }
+                // OTHER precedes ROWS in the global lock order, whichever loop reads which first.
+                let order = guard_order(&plan, "observed")?;
+                if ["nested", "earlier_static_read", "later_static_read"].contains(&name)
+                    && order.get(..2) != Some(&["OTHER".to_string(), "ROWS".to_string()][..])
+                {
+                    failures.push(format!("{name}: guards taken as {order:?}"));
+                }
             }
             Err(error) => failures.push(format!("{name}: {error}")),
         }
@@ -131,6 +153,38 @@ def recursive_read(n: int) -> int:
     eprintln!("static-loop linked_list: copies=0 item-copy-sites=0");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
+}
+
+/// The statics whose loop guards the frame takes, in the order it takes them.
+fn guard_order(plan: &incan_lowering::Plan, name: &str) -> Result<Vec<String>, String> {
+    use incan_mir_plan_native::{CalleeKind, TerminatorKind};
+    let frame = plan
+        .functions
+        .iter()
+        .find(|frame| frame.name == name)
+        .ok_or("missing guard-order frame")?;
+    let mut order = Vec::new();
+    for block in &frame.blocks {
+        let TerminatorKind::Call(callee, ..) = &block.terminator.kind else {
+            continue;
+        };
+        let (CalleeKind::External(path) | CalleeKind::Instantiated(path, _)) = &callee.kind else {
+            continue;
+        };
+        let Some(binding) = path
+            .strip_suffix("__read_guard")
+            .and_then(|accessor| accessor.rsplit('_').next())
+        else {
+            continue;
+        };
+        let bytes = (0..binding.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(binding.get(at..at + 2).unwrap_or("zz"), 16))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        order.push(String::from_utf8(bytes).map_err(|error| error.to_string())?);
+    }
+    Ok(order)
 }
 
 /// Count native selected-element and method-result copying operations, including inside guarded observers.

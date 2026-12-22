@@ -131,13 +131,18 @@ fn guarded_roots(
         observation.initialize(builder, span)?;
         roots.push(GuardedRoot {
             identity: global.identity.clone(),
-            order: StableDeclarationId::from_canonical(&global.identity, None, None)
-                .ok_or("invalid native static declaration identity")?,
+            order: lock_order(&global.identity).ok_or("invalid native static declaration identity")?,
             observation,
         });
     }
     roots.sort_by(|left, right| left.order.cmp(&right.order));
     Ok(roots)
+}
+
+/// The one order every guard on a static is taken in, by every thread and in every compilation: a static's
+/// declaration identity, which names its owning library and module in every compilation that sees it.
+pub(crate) fn lock_order(identity: &CanonicalSymbolId) -> Option<StableDeclarationId> {
+    StableDeclarationId::from_canonical(identity, None, None)
 }
 
 /// Borrow the parameter slot recorded for this written input, leaving validation to the ordinary slot binder.

@@ -7,7 +7,7 @@ use crate::frame::{Builder, read_place, temporary};
 use crate::layout_types::shared_receiver_type;
 use crate::lists::{list_element, list_shape};
 use crate::slice_inputs::shared_list_view;
-use crate::static_loop_loans::{LoopAdapter, LoopSource, acquire_root};
+use crate::static_loop_loans::{LoopAdapter, LoopSource};
 use crate::static_storage::static_carrier;
 
 const ENUMERATED: &str = "incan_native_runtime::EnumeratedListView";
@@ -63,13 +63,13 @@ pub(crate) fn pair_item(builder: &Builder, iterator: i64) -> Result<Option<PlanT
     item(&PlanType::Applied(path.into(), args))
 }
 
-/// Construct only an immediate view, after acquiring each exact source guard. Sorted pointers become one owner
-/// released before those guards; no source element is copied during construction.
+/// Construct only an immediate view over the payloads of its already held source guards. Sorted pointers become one
+/// owner released before those guards; no source element is copied during construction.
 pub(crate) fn select(
     builder: &mut Builder,
-    iterator: i64,
     source: &LoopSource,
     left: Place,
+    paired: Option<Place>,
     span: &SourceSpan,
 ) -> Result<Place, String> {
     let (left, element) = shared_list_view(builder, left, span)?;
@@ -79,8 +79,8 @@ pub(crate) fn select(
     let (path, operation) = match &source.adapter {
         LoopAdapter::Enumerate => (ENUMERATED, "incan_native_runtime::enumerate_list_view"),
         LoopAdapter::Sorted => (SORTED, "incan_native_runtime::sorted_list_view"),
-        LoopAdapter::Zip(right) => {
-            let root = acquire_root(builder, iterator, right, span)?;
+        LoopAdapter::Zip(_) => {
+            let root = paired.ok_or("static zip lost its second guard")?;
             let (right, element) = shared_list_view(builder, root, span)?;
             args.push(element.clone());
             parameters.push(PlanType::SliceRef(vec![element]));
