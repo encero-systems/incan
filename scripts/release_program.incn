@@ -106,7 +106,7 @@ from build_toolchain_pin import PIN_FILE, read_pin
 from release_fixed_point import record_fixed_point_candidate, retained_fixed_point_candidate
 from bundle_sizes import RECORDS, report_bundle_sizes
 from release_pin import adopt_pinned_bundle, require_pinned_source
-from release_seed import STAGE_INSTALLED, select_release_seed, stage_installation
+from release_seed import STAGE_INSTALLED, pinned_source, projected_seed_source, select_release_seed, stage_installation
 from release_receipts import (
     FIXED_POINT_PHASE,
     FIXED_POINT_RESUME,
@@ -487,13 +487,12 @@ def prepare_release(options: ReleaseOptions, retained: Option[ReleasePaths] = No
     mut seed = ReleaseSeed()
     if retained is None and options.verified_bundle == "":
         document = command_text("git", ["-C", root.0, "show", f"{options.source_sha}:{PIN_FILE}"])?
-        projected = get_or(SEED_SOURCE_OPTION, "")
+        pin = read_pin(document)?
+        projected = projected_seed_source(root, get_or(SEED_SOURCE_OPTION, ""), pinned_source(pin, target)?)?
         requested = match options.seed_source == "":
             true => projected
             false => options.seed_source
-        seed = select_release_seed(
-            read_pin(document)?, target, requested, seed_home, seed_lsp, options.stage_seed_release,
-        )?
+        seed = select_release_seed(pin, target, requested, seed_home, seed_lsp, options.stage_seed_release)?
         if options.build_stage and seed.stage_bundle != "":
             return Err("--build-stage requires the published seed")
         if projected != "" and projected != seed.source:
