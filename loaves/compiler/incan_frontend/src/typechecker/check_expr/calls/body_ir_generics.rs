@@ -506,7 +506,8 @@ impl TypeChecker {
         }
     }
 
-    /// Read only the exact SDK bridge's associated arguments from an already checked future or callable shape.
+    /// Read only the exact SDK bridge's associated arguments from an already checked future or callable shape: a
+    /// function item or a callable value.
     fn body_ir_runtime_bridge_arguments(
         &self,
         bound: &TypeBoundInfo,
@@ -517,7 +518,8 @@ impl TypeChecker {
         {
             return self.await_output_type_from_type(actual).map(|output| vec![output]);
         }
-        let ResolvedType::Function(parameters, output) = actual else {
+        // A callable value passed on carries its signature in its callable storage.
+        let ResolvedType::Function(parameters, output) = actual.stored_callable_signature().unwrap_or(actual) else {
             return None;
         };
         if parameters.is_empty()
@@ -635,3 +637,7 @@ pub(super) fn concrete(ty: &ResolvedType) -> bool {
         _ => true,
     }
 }
+
+#[cfg(test)]
+#[path = "body_ir_generics/runtime_bridge_tests.rs"]
+mod runtime_bridge_tests;

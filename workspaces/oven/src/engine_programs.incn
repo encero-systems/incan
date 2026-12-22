@@ -15,6 +15,7 @@ from check_pages import check_page_directory, keep_check_pages
 from compiler_body_publication import LoweringDemandWork, PreparedSourceInputs, source_origin
 from compiler_body_values import reached_body_owners
 from compiler_plan_values import LOWERING_PROFILE
+from compiler_signature_documentation import SignatureDocSelection
 from compiler_source_projection import SourceProjection
 from compiler_worker import relay_preparation_console
 from compiler_graph_records import (
@@ -449,9 +450,10 @@ def obtain_record_program(
     key = linkage_key(native_key, shared_link)?
     binary = program_binary(ready)
     # 3. The native producer owns the payload claim. Checked records follow the graph that authorized them.
+    documents = SignatureDocSelection()
     mut selection = select_bodies(
         admission, request.view, ready, epoch.inputs, request.listing_refusals, request.record_writer,
-        validated, pinned=request.rust_graph,
+        validated, pinned=request.rust_graph, documents=documents,
     )?
     recheck_provider_callers = selection.recheck_provider_callers
     graph = selection.reading.graph
@@ -498,7 +500,7 @@ def obtain_record_program(
         recheck_provider_callers=recheck_provider_callers,
         recompile=recompile,
         plan_reads=selected.plan_reads,
-        for_execution=request.for_execution,
+        for_execution=request.for_execution, documentation=documents,
     )?
     plan_counts, completed_plan_events = read_completed_plan_report(produced, plan_report, request.report_lowering)?
     if produced.code != 0:
@@ -519,6 +521,7 @@ def obtain_record_program(
     mut outcome = settle_record_program(
         request, epoch, graph, projected, captured_sources, selection.reached, selection.reading.unmarked, selected,
         produced, key, binary, body_output, records, plan_report, plan_counts, completed_plan_events, provider_shapes,
+        documents,
     )?
     if request.report_lowering:
         reads, demands = installed_read_report(plan_report)?
@@ -534,6 +537,7 @@ def settle_record_program(
     mut selected: SelectedProgramRecords,
     produced: Made, key: Key, binary: Path, body_output: Path, records: Path, plan_report: Path, plan_counts: PlanRecordCounts,
     completed_plan_events: Option[CompletedPlanEvents], provider_shapes: ProviderCallShapeSelection,
+    documents: SignatureDocSelection,
 ) -> Result[ProgramOutcome, str]:
     """
     Stage one successful unit, its compiler records and its index under their existing publication rules. Every
@@ -559,7 +563,7 @@ def settle_record_program(
     if produced.native_bakes == 1 or produced.checked_output is not None:
         bodies, counts, module_reuses = stage_program_bodies(
             request, produced, request_transaction, graph, projected, captured_sources, cutoff,
-            selected, body_output, records, plan_report, completed_plan_events, provider_shapes,
+            selected, body_output, records, plan_report, completed_plan_events, provider_shapes, documents,
         )?
         if let Some(stale) = bodies.stale:
             return Ok(ProgramOutcome(code=0, stale=Some(stale), console=request.console))
@@ -1110,7 +1114,7 @@ def standalone_selector(epoch: Borrowed[BuildEpoch], producer: str) -> Result[Op
 
 
 def program_retry(view: Option[NativeUnit], indexed: Option[NativeUnit], identity: str) -> Option[NativeUnit]:
-    """Pin the held view's payload, else the admitted index's, each only while it names this Unit (`find_sole`)."""
+    """Pin the held view's payload or the admitted index's while it names this unit."""
     for selected in [view, indexed]:
         if let Some(unit) = selected:
             if unit.identity == identity:

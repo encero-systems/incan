@@ -234,10 +234,13 @@ impl TypeChecker {
         members: &[ResolvedType],
         span: Span,
     ) -> ResolvedType {
-        let mut candidates = members.iter().filter_map(|member| match member {
-            ResolvedType::Function(inputs, result) if inputs.len() == params.len() => Some((inputs, result)),
-            _ => None,
-        });
+        let mut candidates =
+            members
+                .iter()
+                .filter_map(|member| match member.stored_callable_signature().unwrap_or(member) {
+                    ResolvedType::Function(inputs, result) if inputs.len() == params.len() => Some((inputs, result)),
+                    _ => None,
+                });
         if let Some((inputs, result)) = candidates.next()
             && candidates.next().is_none()
         {

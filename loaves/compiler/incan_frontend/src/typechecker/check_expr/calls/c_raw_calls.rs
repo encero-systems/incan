@@ -1,5 +1,6 @@
 //! Raw C binding symbol calls: signatures, span and output-slot arguments, and resource arguments.
 
+use super::args::CallParameterSlots;
 use super::{
     CAbiOutputSlot, CAbiRawCallResult, CBindingRawCall, CBindingSymbol, CBindingType, COutputMode, CResourceAccess,
     CallArg, CallableParam, CompileError, Expr, HashSet, ParamKind, PendingCAbiOutputSlot, ResolvedType, Span, Spanned,
@@ -62,6 +63,7 @@ impl TypeChecker {
         }
 
         let parameters = Self::c_raw_call_parameters(&binding, &symbol);
+        let slots = CallParameterSlots::new(&parameters);
         let raw_argument_spans = args
             .iter()
             .filter_map(|argument| match argument {
@@ -70,19 +72,12 @@ impl TypeChecker {
             })
             .collect::<Vec<_>>();
         self.c_abi_raw_argument_spans.extend(raw_argument_spans.iter().copied());
-        let arg_types = self.check_call_arg_types_for_params(args, &parameters);
+        let arg_types = self.check_call_arg_types_for_slots(args, &slots);
         for argument in raw_argument_spans {
             self.c_abi_raw_argument_spans.remove(&argument);
         }
         let mut type_bindings = std::collections::HashMap::new();
-        self.validate_checked_c_callable_arg_bindings(
-            &callable,
-            &parameters,
-            args,
-            &arg_types,
-            &mut type_bindings,
-            span,
-        );
+        self.validate_checked_c_callable_arg_slots(&callable, &slots, args, &arg_types, &mut type_bindings, span);
         if !self.validate_c_raw_span_arguments(&symbol, args, span) {
             return Some(ResolvedType::Unknown);
         }

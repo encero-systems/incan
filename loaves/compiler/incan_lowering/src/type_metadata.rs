@@ -5,7 +5,7 @@ use incan_semantics_core::SemanticSourceTargetKind;
 use incan_semantics_core::body_ir::{Place as SourcePlace, TypeMetadataOperation, TypeMetadataTarget};
 
 use crate::checked_values::scalar_place;
-use crate::frame::{Builder, drop_owned, literal, place_type, read_place, track_rvalue_moves};
+use crate::frame::{Builder, drop_owned, literal, place_type, read_place, text_literal, track_rvalue_moves};
 use crate::models::model_type;
 use crate::plan_indices::{plan_index, table_position};
 use crate::reflection::emit_field_metadata;
@@ -19,6 +19,9 @@ pub fn lower_type_metadata(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    if target.operation == TypeMetadataOperation::SignatureTypeDisplay {
+        return lower_signature_type_display(builder, target, destination, span);
+    }
     if target.member.kind != SemanticSourceTargetKind::Method {
         return Err("unsupported Body IR type metadata without a generated method identity".into());
     }
@@ -68,6 +71,7 @@ pub fn lower_type_metadata(
             };
             (literal(Constant::Int(plan_index(fields.len())), span), PlanType::Int)
         }
+        TypeMetadataOperation::SignatureTypeDisplay => return Err("unsupported nominal metadata operation".into()),
     };
     let Some(place) = destination else {
         return Err("unsupported Body IR discarded type metadata".into());
@@ -86,5 +90,39 @@ pub fn lower_type_metadata(
     if text {
         builder.owned.push(local);
     }
+    Ok(())
+}
+
+/// Close the checked type and bake its display text into the concrete instance without observing a runtime value.
+fn lower_signature_type_display(
+    builder: &mut Builder,
+    target: &TypeMetadataTarget,
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    if !target.is_signature_type_display() {
+        return Err("unsupported Body IR signature type descriptor authority".into());
+    }
+    let closed = substitute(&target.receiver_type, &builder.type_parameters, &builder.type_arguments)?;
+    let names = |name| {
+        builder
+            .nominals()
+            .iter()
+            .find(|nominal| nominal.name == name)
+            .map_or(name, |nominal| nominal.canonical.declaration_name.as_str())
+    };
+    let name = closed.display_with_nominal_names(&names).to_string();
+    let destination = destination
+        .as_ref()
+        .ok_or("discarded Body IR signature type descriptor")?;
+    let output = scalar_place(builder, destination, span)?;
+    if place_type(&builder.locals, &output) != PlanType::FrozenStr {
+        return Err("invalid Body IR signature type descriptor carrier".into());
+    }
+    builder.emit(plan_assign(
+        output,
+        RvalueKind::FrozenText(text_literal(&name, span)),
+        span,
+    ));
     Ok(())
 }

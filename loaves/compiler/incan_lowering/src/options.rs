@@ -19,9 +19,10 @@ use incan_semantics_core::body_ir::{
     ArgumentElement, Body, BodyIrModule, LoafCallable, Operand, OwnershipFact, Place as SourcePlace, StaticInitializer,
 };
 use incan_semantics_core::body_ir::{Constant as SourceConstant, Pattern, ResultVariantKind};
-use incan_semantics_core::{CanonicalSymbolId, IncanType, SymbolOrigin, generic};
+use incan_semantics_core::{CanonicalSymbolId, IncanType, OPTIONAL_CALLABLE_INPUT, SymbolOrigin, generic};
 
 use crate::body_index::BodyIndex;
+use crate::callable_optionals::optional_input;
 use crate::carrier_operands::boundary_plan_operand;
 use crate::carrier_reads::{CarrierRead, visit_carrier_reads};
 use crate::checked_values::scalar_place;
@@ -579,8 +580,16 @@ fn retain_carrier_with_inventory(
             for argument in args {
                 retain_carrier_with_inventory(constructors, module, declarations, argument, file, inventory)?;
             }
+            if let IncanType::Function { params, .. } = ty.callable_view_signature()
+                && !matches!(ty, IncanType::Function { .. })
+            {
+                for parameter in params.iter().filter(|parameter| parameter.has_default) {
+                    let optional = optional_input(parameter.ty.clone());
+                    retain_carrier_with_inventory(constructors, module, declarations, &optional, file, inventory)?;
+                }
+            }
             let kind = collection_type(base);
-            let is_option = kind == Some(CollectionTypeId::Option);
+            let is_option = kind == Some(CollectionTypeId::Option) || base == OPTIONAL_CALLABLE_INPUT;
             let is_result = kind == Some(CollectionTypeId::Result);
             if !is_option && !is_result && !ty.is_union() {
                 return Ok(());
@@ -651,6 +660,7 @@ fn retain_carrier_with_inventory(
             declaration.carrier = carrier;
             declaration.semantic_key = Some(semantic_key);
             declaration.source_type = ty.to_string();
+            declaration.closure_items = carrier_closure_items(&declaration);
             declarations.push(declaration);
         }
         IncanType::Function { params, return_type } => {
@@ -665,6 +675,18 @@ fn retain_carrier_with_inventory(
         _ => {}
     }
     Ok(())
+}
+
+/// Name one private callable object alias for each owning callable a carrier's payloads hold, in payload order.
+fn carrier_closure_items(declaration: &EnumDeclaration) -> Vec<String> {
+    declaration
+        .variants
+        .iter()
+        .flat_map(|variant| variant.fields.iter())
+        .enumerate()
+        .filter(|(_, field)| matches!(field, PlanType::Closure(_)))
+        .map(|(index, _)| format!("{}_callable_{index}", declaration.name))
+        .collect()
 }
 
 /// Evaluate an owned replacement before dropping its old field, keeping the enclosing owner initialized.
@@ -714,6 +736,7 @@ pub fn carrier_payload_value(builder: &mut Builder, place: Place, span: &SourceS
         | PlanType::EnumRef(..)
         | PlanType::ValidationErrorRef => return Ok(read_place(place, false, span)),
         PlanType::Tuple(_) => return clone_tuple_operand(builder, place, span),
+        PlanType::Closure(signature) => return crate::callable_values::cloned_closure(builder, place, signature, span),
         _ => {}
     }
     let reference_type = match &ty {

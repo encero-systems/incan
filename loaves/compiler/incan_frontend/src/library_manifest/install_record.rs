@@ -6,11 +6,12 @@
 //! declaration records so that installing reads it instead of decoding the whole manifest. The record is in the
 //! manifest's own published forms: names, paths, canonical identities and type origins.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use incan_semantics_core::body_ir::RuntimeCallableBinding;
+use internal_models_native::library_fact_archive::decode_documentation_sections;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,12 +20,9 @@ use super::compiler_records::{CompilerRecord, RecordFamily, record_address, scop
 use super::executable_surface::ExecutableSurface;
 use super::fact_set::{PathLookup, PublishedFactSet};
 use super::{
-    AliasExport, CanonicalIdentityExport, LibraryIdentityGraph, LibraryManifest, LibraryManifestError,
-    NominalTypeOriginExport, TypeParamExport, TypeRef,
+    AliasExport, CanonicalIdentityExport, LibraryIdentityGraph, LibraryManifestError, NominalTypeOriginExport,
+    TypeParamExport, TypeRef,
 };
-
-/// Version of the Oven library-facts sidecar, including optional independently addressed values.
-pub const LOAF_FACTS_SCHEMA: &str = "incan.loaf-facts/1";
 
 /// Open the exact install row identified by the library publication and its authenticated record directory.
 pub fn read_published_install_record(
@@ -69,7 +67,34 @@ pub(crate) struct PathInstallFacts {
     /// The manifest format covered by the Rust re-export index and a complete public namespace directory.
     pub(crate) rust_reexport_manifest_format: Option<u32>,
     lookup: PathLookup,
+    /// Anchor digests and their authenticated slots. A duplicate anchor has no unambiguous slot.
+    documentation: OnceLock<HashMap<[u8; 32], Option<usize>>>,
     set: Mutex<PublishedFactSet>,
+}
+
+/// Index the anchor digests already authenticated by this archive's directory receipt.
+fn documentation_slots(set: &PublishedFactSet) -> HashMap<[u8; 32], Option<usize>> {
+    let family = RecordFamily::Documentation.as_str();
+    let mut slots = HashMap::new();
+    for (slot, key) in set.keys().enumerate() {
+        let Some((kind, address)) = key.split_once('/') else {
+            continue;
+        };
+        if kind != family {
+            continue;
+        }
+        let Some((_, name)) = address.split_once('/') else {
+            continue;
+        };
+        let mut digest = [0; 32];
+        if hex::decode_to_slice(name, &mut digest).is_ok() {
+            slots
+                .entry(digest)
+                .and_modify(|previous| *previous = None)
+                .or_insert(Some(slot));
+        }
+    }
+    slots
 }
 
 /// Authenticated path values that executable resolution and native lowering open separately.
@@ -127,7 +152,7 @@ impl PathInstallFacts {
             let (set, _) = PublishedFactSet::open_for_read(manifest_path, digest)?;
             (None, set)
         };
-        let (lookup, digest) = set.named_lookup()?;
+        let (lookup, digest) = set.named_lookup().map_err(LibraryManifestError::Invalid)?;
         let (record, indexed_rust_reexports, rust_reexport_manifest_format) = match install {
             Some(install) if install.path_lookup_digest == digest => {
                 if install.record.schema != INSTALL_RECORD_SCHEMA {
@@ -153,8 +178,33 @@ impl PathInstallFacts {
             indexed_rust_reexports,
             rust_reexport_manifest_format,
             lookup,
+            documentation: OnceLock::new(),
             set: Mutex::new(set),
         })
+    }
+
+    /// Read only the payload matching an anchor, keeping the path archive's directory and anchor index shared.
+    pub(crate) fn docstring(&self, anchor: &str) -> Result<Option<String>, LibraryManifestError> {
+        let mut set = self
+            .set
+            .lock()
+            .map_err(|_| LibraryManifestError::Invalid("record directory lock failed".into()))?;
+        let lookup = self.documentation.get_or_init(|| documentation_slots(&set));
+        let digest: [u8; 32] = Sha256::digest(anchor.as_bytes()).into();
+        let slot = match lookup.get(&digest) {
+            None => return Ok(None),
+            Some(None) => {
+                return Err(LibraryManifestError::Invalid(format!(
+                    "ambiguous documentation anchor '{anchor}'"
+                )));
+            }
+            Some(Some(slot)) => *slot,
+        };
+        let bytes = set
+            .read_slot(slot)
+            .map_err(|error| LibraryManifestError::Invalid(error.to_string()))?;
+        drop(set);
+        decode_documentation_sections(&bytes, anchor).map_err(LibraryManifestError::Invalid)
     }
 
     /// Decode only the named values requested by this checker.

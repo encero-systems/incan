@@ -13,6 +13,36 @@ pub(crate) static SHAPE_LAYOUT_TYPE_RECORDS_STORED_INSTANCE_REQUEST: Shape = Sha
     ]),
 };
 
+pub(crate) static SHAPE_LAYOUT_TYPE_RECORDS_STORED_CALLABLE_DEFAULT_INSTANCE: Shape = Shape {
+    selector: b"\xce\x30\x4c\xfd\xe4\x96\x00",
+    path: "incan.native-plan/5.layout_type_records.StoredCallableDefaultInstance",
+    body: ShapeBody::Record(&[
+        field(b"\x5e\x8c\x03\xa9\x4c\x78", "instance", "record@7818c1b26b0b"),
+        field(
+            b"\x03\x38\xc7\xb5\x82\xb1",
+            "default_sources",
+            "list<record@a05702a9e344>",
+        ),
+    ]),
+};
+
+pub(crate) static SHAPE_LAYOUT_TYPE_RECORDS_STORED_CALLABLE_DEFAULT_SOURCE: Shape = Shape {
+    selector: b"\xa0\x57\x02\xa9\xe3\x44\x00",
+    path: "incan.native-plan/5.layout_type_records.StoredCallableDefaultSource",
+    body: ShapeBody::Record(&[
+        field(b"\x65\x58\x83\x83\x31\xb7", "slot", "i64"),
+        field(b"\x95\x5e\xd1\x0b\x73\xd6", "supplier", "string"),
+        field(
+            b"\x03\x69\xad\x2f\x39\x16",
+            "supplier_type_arguments",
+            "list<enum@d306f4a06aec>",
+        ),
+        field(b"\xf3\x49\x12\xa1\xd0\xfc", "omitted", "list<i64>"),
+        field(b"\xba\x1c\x56\x6a\x4b\xad", "witness", "string"),
+        field(b"\x96\xbd\xf6\x72\xf1\xa8", "provider_item", "option<string>"),
+    ]),
+};
+
 pub(crate) static SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_CARRIER: Shape = Shape {
     selector: b".\x04\x85d\xff\xe2\x00",
     path: "incan.native-plan/5.layout_type_records.StoredLayoutCarrier",
@@ -854,12 +884,32 @@ pub(crate) static SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT: Shape =
     ]),
 };
 
+/// The native shared callable's canonical alternative identity.
+pub(crate) const CLOSURE: &[u8] = b"\xe9\x0da}+U";
 pub(crate) const EXCLUSIVE_CLOSURE: &[u8] = b"\x4b\x87\x66\xd5\xf3\xa5";
 pub(crate) const EXCLUSIVE_CLOSURE_REF: &[u8] = b"\x6f\x12\x65\xe7\x6b\xcf";
+/// Canonical member identity of the call-only owning environment.
+pub(crate) const LENDING_CLOSURE: &[u8] = b"\xb8\xc7\xed\x7c\xc4\xcc";
+/// Canonical member identity of a call-only environment's invocation view.
+pub(crate) const LENDING_CLOSURE_REF: &[u8] = b"\x20\xdb\xa6\x11\x50\x48";
 /// The existing canonical member identity for the exact uninhabited type.
 pub(crate) const NEVER: &[u8] = b"c\x00\xef\x80\x0b\xb8";
 /// The one-step extension of the two owned aggregate descriptions.
 pub(crate) const OWNED_NEVER_VARIANT: &[ShapeVariant] = &[variant(NEVER, "Never", &[])];
+/// Extend each aggregate description only when it holds a callable view.
+pub(crate) const AGGREGATE_CALLABLE_VARIANTS: &[ShapeVariant] = &[
+    variant(NEVER, "Never", &[]),
+    variant(
+        CLOSURE,
+        "Closure",
+        &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],
+    ),
+    variant(
+        EXCLUSIVE_CLOSURE,
+        "ExclusiveClosure",
+        &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],
+    ),
+];
 pub(crate) const EXCLUSIVE_TYPE_VARIANTS: &[ShapeVariant] = &[
     variant(
         EXCLUSIVE_CLOSURE,
@@ -884,4 +934,29 @@ pub(crate) const HASHED_TYPE_VARIANTS: &[ShapeVariant] = &[
         "HashedIterator",
         &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],
     ),
+];
+
+/// Retain the previous stored-callable layouts when a row also uses temporary native lending storage.
+pub(crate) const LENDING_TYPE_VARIANTS: &[ShapeVariant] = &[
+    EXCLUSIVE_TYPE_VARIANTS[0],
+    EXCLUSIVE_TYPE_VARIANTS[1],
+    variant(
+        LENDING_CLOSURE,
+        "LendingClosure",
+        &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],
+    ),
+    variant(
+        LENDING_CLOSURE_REF,
+        "LendingClosureRef",
+        &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],
+    ),
+];
+
+/// The type profile for a body needing both indexed hash traversal and lending storage.
+pub(crate) const HASHED_LENDING_TYPE_VARIANTS: &[ShapeVariant] = &[
+    HASHED_TYPE_VARIANTS[0],
+    HASHED_TYPE_VARIANTS[1],
+    HASHED_TYPE_VARIANTS[2],
+    LENDING_TYPE_VARIANTS[2],
+    LENDING_TYPE_VARIANTS[3],
 ];

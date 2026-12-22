@@ -73,6 +73,7 @@ fn optional_rust_record_field_retains_its_payload_layout() -> Result<(), Box<dyn
         registry_package: None,
         library_package: None,
         include_inline_tests: false,
+        stored_callable_contracts: None,
     };
     let module = super::build_module_seed(&program, &[], &facts, &context);
     let rendered = format!("{:?}", module.bodies);

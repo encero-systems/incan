@@ -77,6 +77,31 @@ pub const FROM_CRUMB_METHOD: &str = "from_crumb";
 
 /// Primitive reflection carrier returned by the generated stored shape member.
 pub const SHAPE_INFO: &str = "ShapeInfo";
+/// Primitive carriers used by checked callable reflection.
+pub mod signature {
+    pub const SIGNATURE: &str = "SignatureInfo";
+    pub const TYPE: &str = "TypeInfo";
+    pub const PARAMETER: &str = "ParameterInfo";
+    pub const RECEIVER: &str = "ReceiverInfo";
+    pub const CONTRACT: &str = "ContractInfo";
+    pub const DOC: &str = "DocInfo";
+    pub const DOC_PARAMETER: &str = "DocParameterInfo";
+    pub const DOC_RETURN: &str = "DocReturnInfo";
+    pub const LIST: &str = "SignatureList";
+
+    /// Nominal records that make up an immutable signature view.
+    pub const CARRIERS: &[&str] = &[
+        SIGNATURE,
+        TYPE,
+        PARAMETER,
+        RECEIVER,
+        CONTRACT,
+        DOC,
+        DOC_PARAMETER,
+        DOC_RETURN,
+        LIST,
+    ];
+}
 
 /// Native accessor prefix for one closed, immutable stored shape.
 pub const STORED_SHAPE_ACCESSOR_PREFIX: &str = "__incan_stored_shape_";

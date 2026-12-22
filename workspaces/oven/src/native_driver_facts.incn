@@ -70,6 +70,17 @@ def selected_binary_fact(store: Path, binary: Path) -> Result[Option[JsonValue],
             if find(store, executable.identity)? is not None:
                 return Err(f"the producing Bakery has no exact executable Fact for {binary.0}")
             return Ok(None)
+    mut expected_members = 2
+    receipt_name = f"{binary.name()}.{macro_receipt_name()}"
+    if let Some(receipt) = fact_member(fact, receipt_name):
+        if receipt.program:
+            return Err(f"the native macro compiler receipt is executable: {binary.0}")
+        expected_members = 3
+    sdk_name = macro_sdk_receipt(Path(receipt_name)).name()
+    if let Some(sdk) = fact_member(fact, sdk_name):
+        if expected_members != 3 or sdk.program:
+            return Err(f"the native Apple SDK receipt lacks a valid governed compiler receipt: {binary.0}")
+        expected_members = 4
     if (
         fact.identity != executable.identity
         or fact.name != rust_unit_name("binary", binary.name(), "")

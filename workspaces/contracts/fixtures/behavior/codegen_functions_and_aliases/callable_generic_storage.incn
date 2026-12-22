@@ -1,0 +1,71 @@
+# behavior: callable bounds retain functions, closures and adopters in generic fields and mutable parameters
+# expect-stdout:
+#   16
+#   10
+#   24
+#   18
+#   12
+#   34
+#   12
+#   27
+#   18
+
+from std.traits.callable import Callable
+
+
+model Holder[F with Callable[(int) -> int]]:
+    callback: F
+
+    def apply(mut self, value: int) -> int:
+        return self.callback(value) + (self.callback)(value)
+
+
+model Offset with Callable[(int) -> int]:
+    amount: int
+
+    def __call__(self, value: int) -> int:
+        return value + self.amount
+
+
+model Counter with Callable[(int) -> int]:
+    total: int
+
+    def __call__(mut self, value: int) -> int:
+        self.total += value
+        return self.total
+
+
+def twice(value: int) -> int:
+    return value * 2
+
+
+def apply[F with Callable[(int) -> int]](mut callback: F, value: int) -> int:
+    return callback(value)
+
+
+def forward[F with Callable[(int) -> int]](mut callback: F, value: int) -> int:
+    return apply(callback, value) + apply(callback, value + 1)
+
+
+def multiply_by(factor: int) -> Callable[(int) -> int]:
+    return (value) => factor * value
+
+
+def main() -> None:
+    factor = 3
+    mut named = Holder(callback=twice)
+    mut plain = Holder(callback=(value) => value + 1)
+    mut captured = Holder(callback=(value) => value * factor)
+    mut adopter = Holder(callback=Offset(amount=5))
+    mut counter = Holder(callback=Counter(total=0))
+    println(named.apply(4))
+    println(plain.apply(4))
+    println(captured.apply(4))
+    println(adopter.apply(4))
+    println(counter.apply(4))
+    println(counter.apply(6))
+
+    println(apply((value) => factor * value, 4))
+    mut callback = multiply_by(3)
+    println(forward(callback, 4))
+    println(callback(6))

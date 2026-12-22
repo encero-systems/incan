@@ -54,7 +54,8 @@ impl TypeChecker {
     /// Validate assignment statements, including declarations, reassignments, and local annotation compatibility.
     ///
     /// This is the frontend boundary for rejecting unsupported local type annotations before lowering. In particular,
-    /// trait-typed locals must not proceed to codegen because Rust has no valid bare trait type for `let` annotations.
+    /// trait-typed locals must not proceed to codegen without an admitted representation. A `Callable` annotation
+    /// keeps its declared invocation contract and uses the same checked value carrier as other callable boundaries.
     pub(super) fn check_assignment_binding(&mut self, assign: &AssignmentStmt, span: Span) {
         let target_span = assign.name_span;
         let new_local = Self::binding_introduces_name(assign.binding)
@@ -77,7 +78,8 @@ impl TypeChecker {
             self.refuse_rust_borrow_spellings(ty_ann);
             let annotation = self.canonical_borrow_annotation(ty_ann, explicit_borrows);
             let resolved = self.resolve_type_checked_for_input(annotation.as_ref().unwrap_or(ty_ann), defer_local);
-            self.canonical_borrow_type(resolved, explicit_borrows)
+            let resolved = self.canonical_borrow_type(resolved, explicit_borrows);
+            self.callable_value_annotation(resolved, &ty_ann.node, assign.binding == BindingKind::Mutable)
         });
         let explicit_mode = assign
             .ty
@@ -103,16 +105,22 @@ impl TypeChecker {
                     .map(|var_info| var_info.ty.clone())
             })
             .flatten();
-        let value_ty = if let Some(var_ty) = reassignment_ty.as_ref() {
-            // A write through an exclusive borrow expects its referent (RFC 164).
-            let expected = match var_ty {
-                ResolvedType::RefMut(referent) => referent.as_ref(),
-                other => other,
-            };
-            self.check_expr_with_expected(&assign.value, Some(expected))
-        } else {
-            self.check_new_binding_value(assign, annotated_ty.as_ref())
-        };
+        let (value_ty, collection) = self.check_stored_collection_value(
+            &assign.value,
+            reassignment_ty.as_ref().or(annotated_ty.as_ref()),
+            |checker| {
+                if let Some(var_ty) = reassignment_ty.as_ref() {
+                    // A write through an exclusive borrow expects its referent (RFC 164).
+                    let expected = match var_ty {
+                        ResolvedType::RefMut(referent) => referent.as_ref(),
+                        other => other,
+                    };
+                    checker.check_expr_with_expected(&assign.value, Some(expected))
+                } else {
+                    checker.check_new_binding_value(assign, annotated_ty.as_ref())
+                }
+            },
+        );
         let place_mode = (new_local && explicit_mode.is_none())
             .then(|| self.assignment_place_mode(assign, annotated_ty.as_ref(), &value_ty))
             .flatten();
@@ -138,6 +146,12 @@ impl TypeChecker {
         }
 
         if self.check_existing_assignment(assign, introduces_binding, &value_ty) {
+            let identity = self
+                .type_info
+                .resolved_write_identity(target_span, &assign.name)
+                .cloned();
+            self.attach_stored_collection(collection, identity.as_ref(), &assign.name);
+            self.note_stored_result_binding(&assign.name, &assign.value);
             return;
         }
 
@@ -166,6 +180,12 @@ impl TypeChecker {
         let ty = self.retain_qualified_assignment_binding_owner(assign, ty);
         let binding = Self::place_loan_binding(place_mode, declared_reference, &ty);
         self.declare_assignment_binding(assign, binding, is_mutable, introduces_binding, span);
+        let identity = self
+            .type_info
+            .resolved_write_identity(target_span, &assign.name)
+            .cloned();
+        self.attach_stored_collection(collection, identity.as_ref(), &assign.name);
+        self.note_stored_result_binding(&assign.name, &assign.value);
         self.retain_qualified_assignment_storage(assign, span);
         self.record_explicit_local_mode(assign, explicit_mode, is_mutable);
         if let Some(mode) = place_mode {
@@ -530,8 +550,8 @@ impl TypeChecker {
         }
     }
 
-    /// Settle a new local's declared or inferred carrier after its value has checked. Unsupported trait annotations
-    /// still report their source error while retaining the value type; inferred constructor sides keep their facts.
+    /// Settle a new local's declared or inferred carrier after its value has checked. Explicit callable views
+    /// check the supplied signature and receiver. Inferred constructor sides keep their facts.
     pub(super) fn new_assignment_binding_type(
         &mut self,
         assign: &AssignmentStmt,
@@ -573,8 +593,14 @@ impl TypeChecker {
                 self.refuse_write_through_read_only_binding(&assign.value, assign.value.span);
                 self.note_mut_param_exclusive_use(&assign.value);
             }
-            // Check value matches annotation
+            // A closure bound directly in this frame keeps its concrete invocation and capture facts.
+            let local_callable = self.concrete_local_callable_signature(&assign.value, &value_ty, &ann_ty);
+            let stored_callable = local_callable.is_none()
+                && ann_ty.stored_callable_signature().is_some()
+                && self.check_stored_callable(&assign.value, &value_ty, &ann_ty, &assign.name);
             if !borrows
+                && !stored_callable
+                && local_callable.is_none()
                 && !self.types_compatible(&value_ty, &ann_ty)
                 && !self.record_validated_newtype_coercion_if_possible(&value_ty, &ann_ty, assign.value.span)
             {
@@ -585,7 +611,13 @@ impl TypeChecker {
                     assign.value.span,
                 ));
             }
-            if trait_typed_local { value_ty } else { ann_ty }
+            if trait_typed_local {
+                value_ty
+            } else if let Some(signature) = local_callable {
+                signature.clone()
+            } else {
+                ann_ty
+            }
         } else {
             let settled = self.settle_open_constructor_side(&assign.value, value_ty.clone());
             if settled != value_ty {

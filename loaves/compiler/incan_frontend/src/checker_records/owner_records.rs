@@ -73,7 +73,8 @@ struct OwnerRecordContext<'f> {
 }
 
 impl OwnerRecordContext<'_> {
-    /// One owner's checked records, or the fallback that names why they are unavailable.
+    /// Project the owner's checked records or explain their absence. Keep the resolved dependency reads for the
+    /// namespace when the owner has no stable identity of its own.
     fn owner_record_output(
         &self,
         name: &str,
@@ -104,14 +105,7 @@ impl OwnerRecordContext<'_> {
                 .get(canonical)
                 .cloned()
         };
-        let Some(identity) = stable.map(|identity| identity.render_compact()) else {
-            return Ok(self.fallback(
-                name,
-                span,
-                None,
-                "checked owner has no stable declaration identity".into(),
-            ));
-        };
+        let identity = stable.map(|identity| identity.render_compact());
         let semantic_owner = self
             .identities_by_name
             .get(canonical.declaration_name.as_str())
@@ -129,11 +123,16 @@ impl OwnerRecordContext<'_> {
             });
         if method && semantic_owner.is_none() {
             let reason = "method has no exact checked dependency owner".into();
-            return Ok(self.fallback(name, span, Some(identity), reason));
+            return Ok(self.fallback(name, span, identity, reason));
         }
         let dependency_reads = match self.dependency_reads(canonical, semantic_owner, method) {
             Ok(reads) => reads,
-            Err(reason) => return Ok(self.fallback(name, span, Some(identity), reason)),
+            Err(reason) => return Ok(self.fallback(name, span, identity, reason)),
+        };
+        // The namespace still publishes this body and needs the reads of every declaration it names.
+        let Some(identity) = identity else {
+            let refusal = ("checked owner has no stable declaration identity".into(), Vec::new());
+            return Ok(self.fallback_with_refusals(name, span, None, refusal, dependency_reads));
         };
         if let Some(reason) = missing_record_reason(checker, span) {
             let refusals = checker

@@ -154,8 +154,7 @@ pub fn compile(
     plan_record_report: Option<&Path>,
     compact_definitions: Vec<incan_mir_plan_native::AdmittedDefinition>,
     previous_link_locator: Option<&Path>,
-    captured_sources: Option<PathBuf>,
-    captured_texts: BTreeMap<String, String>,
+    captured_sources: crate::spans::CapturedSourceInput,
     contained: bool,
     admitted_carriers: Option<Vec<(String, PathBuf)>>,
     admitted_objects: Option<&Path>,
@@ -208,12 +207,8 @@ pub fn compile(
     timing.mark("shared_dependencies");
 
     // ---- Fresh rustc session and planned MIR ----
-    let _capture = crate::spans::captured_source_scope(
-        captured_sources,
-        captured_texts,
-        crate::spans::CapturedSourceNames::Files,
-    )
-    .map_err(DriverError::Invocation)?;
+    let _capture = crate::spans::captured_source_scope(captured_sources, crate::spans::CapturedSourceNames::Files)
+        .map_err(DriverError::Invocation)?;
     let reader = PlanReader::new(plan, plan_record_report, compact_definitions).map_err(DriverError::Invocation)?;
     reader.write_fingerprint_report()?;
     *FAILURE.lock().map_err(|_| DriverError::State)? = None;
@@ -740,5 +735,7 @@ pub(crate) fn absolute_rpaths(linked: &[(String, PathBuf)], identity: &DriverIde
     args
 }
 
+#[cfg(test)]
+mod callable_fixture;
 #[cfg(test)]
 mod tests;

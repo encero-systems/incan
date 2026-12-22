@@ -15,6 +15,8 @@ pub(super) fn signature(function: &Function) -> Option<&[PlanType]> {
         PlanType::NativeClosure(signature, ..)
         | PlanType::ClosureOnce(signature)
         | PlanType::Closure(signature)
+        | PlanType::ExclusiveClosure(signature)
+        | PlanType::LendingClosure(signature)
         | PlanType::BorrowingClosure(signature) => Some(signature),
         _ => None,
     }
@@ -76,7 +78,13 @@ pub(super) fn construct<'tcx>(
     let Some((result, inputs)) = signature(function).and_then(<[_]>::split_last) else {
         owner.tcx.dcx().fatal("late closure has no checked signature")
     };
-    let call = owner.reserve(hir::ItemLocalId::ZERO);
+    let view = matches!(
+        function.return_type,
+        PlanType::Closure(_) | PlanType::ExclusiveClosure(_) | PlanType::LendingClosure(_)
+    )
+    .then(|| owner.reserve(hir::ItemLocalId::ZERO));
+    let parent = view.map_or(hir::ItemLocalId::ZERO, |id| id.local_id);
+    let call = owner.reserve(parent);
     let callee = box_new(owner, call.local_id);
     let definition = owner.reserve(call.local_id);
     let declaration = owner.signature(inputs.iter(), result, definition.local_id);
@@ -104,7 +112,20 @@ pub(super) fn construct<'tcx>(
     owner.children.insert(def, hir::MaybeOwner::NonOwner(definition));
     let args = tcx.arena.alloc_from_iter([*closure]);
     owner.nodes[definition.local_id].node = hir::Node::Expr(&args[0]);
-    expression(owner, call, hir::ExprKind::Call(callee, args))
+    let boxed = expression(owner, call, hir::ExprKind::Call(callee, args));
+    let Some(view) = view else { return boxed };
+    let constructor =
+        crate::cloneable_closures::view_constructor(tcx).unwrap_or_else(|error| tcx.dcx().fatal(error.to_string()));
+    let callee_id = owner.reserve(view.local_id);
+    let constructor = Res::Def(
+        DefKind::Ctor(rustc_hir::def::CtorOf::Struct, rustc_hir::def::CtorKind::Fn),
+        constructor,
+    );
+    let path = owner.path(callee_id.local_id, "View", constructor, true);
+    let callee = expression(owner, callee_id, hir::ExprKind::Path(hir::QPath::Resolved(None, path)));
+    let args = tcx.arena.alloc_from_iter([*boxed]);
+    owner.nodes[call.local_id].node = hir::Node::Expr(&args[0]);
+    expression(owner, view, hir::ExprKind::Call(callee, args))
 }
 
 /// Resolve the standard Box constructor from its language item without adding a source name or import.

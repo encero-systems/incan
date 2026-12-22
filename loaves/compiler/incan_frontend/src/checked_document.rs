@@ -3,6 +3,7 @@
 //! editor shows these rather than checking the document itself.
 
 pub mod api_markdown;
+mod callable_surfaces;
 pub mod editor_loaves;
 pub mod occurrences;
 pub mod previews;
@@ -46,8 +47,58 @@ pub fn editor_document(module: &ParsedModule, checker: &TypeChecker) -> EditorDo
         rusttypes,
         rust_symbols: rust_symbols(checker),
         rust_calls: rust_calls(type_info),
+        callable_surfaces: callable_surfaces::checked_callable_surfaces(module, type_info),
         previews: checked_previews(module, checker),
     }
+}
+
+/// Add the invocation guarantee after the complete declaring compilation has checked. The editor displays these
+/// exact facts at both declarations and selected references.
+pub fn append_stored_callable_previews(
+    document: &mut EditorDocument,
+    type_info: &TypeCheckInfo,
+    contracts: &crate::typechecker::StoredCallableContracts,
+    loaves: &crate::loaf_index::LoafIndex,
+) {
+    use incan_lang::interop::capabilities::CallableReceiver;
+    use incan_semantics_core::SemanticSourceTargetKind;
+
+    let added = document.occurrences.iter().filter_map(|occurrence| {
+        let identity = &occurrence.identity;
+        let stored = type_info.declarations.callable_view_fields.contains(identity);
+        let mode = contracts
+            .mode(identity)
+            .or_else(|| {
+                loaves.stored_callable_witness(identity).map(|witness| {
+                    if witness.mutable {
+                        CallableReceiver::Mutable
+                    } else {
+                        CallableReceiver::Shared
+                    }
+                })
+            })
+            .or_else(|| stored.then_some(CallableReceiver::Shared))?;
+        let location = if matches!(
+            identity.kind,
+            SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Method
+        ) {
+            "Returned callable"
+        } else {
+            "Stored callable"
+        };
+        let guarantee = if mode == CallableReceiver::Mutable {
+            "requires mutable access to call"
+        } else {
+            "can be called through read-only access"
+        };
+        Some(Preview {
+            kind: PreviewKind::StoredCallable,
+            span: occurrence.span,
+            target: None,
+            markdown: format!("`{}`\n\n{location} {guarantee}.", identity.declaration_name),
+        })
+    });
+    document.previews.extend(added);
 }
 
 /// Every variable and static the checker declared, with the kind of its type, in span order.

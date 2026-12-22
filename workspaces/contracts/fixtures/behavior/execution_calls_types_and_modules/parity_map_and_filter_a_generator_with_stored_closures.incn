@@ -34,8 +34,8 @@ def cost(item: Item) -> float:
 
 def generator_adapters() -> int:
     """Map and filter generated values with stored closures, then encode them."""
-    increment: (int) -> int = (value) => value + 1
-    accepted: (int) -> bool = (value) => value > 2
+    increment: Callable[(int) -> int] = (value) => value + 1
+    accepted: Callable[(int) -> bool] = (value) => value > 2
     values = (value for value in range(1, 5)).map(increment).filter(accepted).collect()
     return values[0] * 10 + values[1]
 

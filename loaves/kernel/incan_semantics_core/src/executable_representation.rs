@@ -37,7 +37,7 @@ pub use module_codec::{
 /// Bound optional relocation work independently of an executable owner's supported size.
 pub const MAX_OWNER_COORDINATES: usize = 128;
 use module_codec::{restore_trait_fields, trait_fields};
-pub use namespace_codec::{executable_owner_scopes, executable_scope_directory};
+pub use namespace_codec::{executable_owner_scopes, executable_scope_directory, visit_executable_namespace_scopes};
 pub use source_locations::{ExecutableDiagnosticFacts, PublicationSource, PublishedSource};
 use surface_build::malformed;
 pub use surface_build::{
@@ -129,7 +129,9 @@ use crate::body_ir::{
 /// Version 68 retains checked rename history and the reason a source declaration has no record namespace.
 /// Version 69 retains metadata for every stored model field. The checked reflection slots still select the public view.
 /// Version 70 retains checked primitive predicates for final-state reconstruction of newtypes.
-pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 70;
+/// Version 71 carries checked callable result dependencies in executable declaration frames.
+/// Version 72 retains checked provider-operation authority.
+pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 73;
 
 /// Only the binding-aware combined layout is admitted. Missing input authority cannot be reconstructed from a
 /// native ABI, and a prior layout cannot silently omit initializer transfers, explicit local obligations, returned

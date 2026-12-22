@@ -7,11 +7,11 @@ fn function_values_select_an_indirect_call_target() -> Result<(), Box<dyn std::e
 def three() -> int:
     return 3
 
-static MAKE: () -> int = three
-static HOLD: (int) -> int = (value) => value
+static MAKE: Callable[() -> int] = three
+static HOLD: Callable[(int) -> int] = (value) => value
 
 model Callback:
-    call: (int) -> int
+    call: Callable[(int) -> int]
 
 def stored_local() -> int:
     f = three
@@ -32,10 +32,10 @@ def borrowed_callable(callback: Callback) -> int:
     return (transform)(3)
 
 def indexed_value(slot: int) -> int:
-    fs: list[() -> int] = [three]
+    fs: list[Callable[() -> int]] = [three]
     return (fs[slot])()
 "#;
-    let (_, _, module) = super::checked_seed(source)?;
+    let (_, _, module) = super::seed::checked_callable_seed(source)?;
     let storage = module
         .static_declarations
         .iter()
@@ -79,7 +79,7 @@ fn closure_arguments_copy_a_lent_scalar_input() -> Result<(), Box<dyn std::error
 trait Stream[T]:
     def __next__(mut self) -> Option[T]: ...
 
-    def find(mut self, f: (T) -> bool) -> Option[T]:
+    def find(mut self, f: Callable[(T) -> bool]) -> Option[T]:
         while true:
             match self.__next__():
                 Some(item) =>

@@ -124,6 +124,26 @@ pub struct TypeMetadataTarget {
     pub operation: TypeMetadataOperation,
 }
 
+impl TypeMetadataTarget {
+    /// Authenticate the SDK owner and generated member before describing a specialized signature component.
+    pub fn is_signature_type_display(&self) -> bool {
+        use incan_lang::lang::magic_methods::{MagicMethodId, as_str};
+        use incan_lang::lang::stdlib;
+
+        self.operation == TypeMetadataOperation::SignatureTypeDisplay
+            && self.owner.kind == crate::SemanticSourceTargetKind::Model
+            && self.owner.declaration_name == stdlib::signature::SIGNATURE
+            && matches!(&self.owner.origin, crate::SymbolOrigin::Package { library, module_path }
+                if library == stdlib::STDLIB_PRIMITIVES_LOAF
+                    && module_path.as_slice() == stdlib::PRIMITIVE_REFLECTION_MODULE)
+            && self.member
+                == self.owner.generated_member(
+                    as_str(MagicMethodId::Signature),
+                    crate::SemanticSourceTargetKind::Method,
+                )
+    }
+}
+
 /// Metadata operations with no source-value receiver evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TypeMetadataOperation {
@@ -133,6 +153,8 @@ pub enum TypeMetadataOperation {
     FieldCount,
     /// The immutable table of reflection-visible field metadata for the concrete nominal type.
     Fields,
+    /// The display name of a checked signature type, after the enclosing callable's binders close.
+    SignatureTypeDisplay,
 }
 
 impl Callee {
@@ -149,6 +171,7 @@ impl Callee {
                     TypeMetadataOperation::ClassName => "class_name",
                     TypeMetadataOperation::FieldCount => "field_count",
                     TypeMetadataOperation::Fields => "fields",
+                    TypeMetadataOperation::SignatureTypeDisplay => "signature_type_display",
                 },
                 target.receiver_type
             ),
@@ -484,7 +507,72 @@ pub struct MethodTarget {
     pub binding: ArgumentBinding,
 }
 
+// The first commit after the dev.16 bootstrap cut, "seed-built compiler crates use the canonical language
+// vocabulary again (#3532)", replaces these copies with their incan_lang::lang::callables definitions.
+const CALLABLE_NAME: &str = "Callable"; // callables::NAME
+const CALLABLE_METHOD_NAME: &str = "__call__"; // callables::METHOD_NAME
+const CALLABLE_PACKAGE: &str = "incan_stdlib_primitives"; // callables::PACKAGE
+
+/// Recover a derived callable slot's unique standard declaration identity from its authenticated origin.
+pub fn callable_slot_owner(slot: &CanonicalSymbolId) -> Option<CanonicalSymbolId> {
+    use crate::{SemanticSourceTargetKind, SymbolNamespace};
+
+    if slot.kind != SemanticSourceTargetKind::Method
+        || slot.namespace != SymbolNamespace::Member
+        || slot.declaration_name != CALLABLE_METHOD_NAME
+        || slot.scope_discriminant.is_some()
+    {
+        return None;
+    }
+    standard_callable_origin(&slot.origin).then(|| CanonicalSymbolId {
+        namespace: SymbolNamespace::OrdinaryLexical,
+        origin: slot.origin.clone(),
+        declaration_name: CALLABLE_NAME.to_owned(),
+        kind: SemanticSourceTargetKind::Trait,
+        scope_discriminant: None,
+        declaration_span: slot.declaration_span,
+    })
+}
+
+/// Identify the checked standard callable declaration regardless of its source or admitted package origin.
+pub fn is_callable_trait_identity(identity: &CanonicalSymbolId) -> bool {
+    identity.kind == crate::SemanticSourceTargetKind::Trait
+        && identity.namespace == crate::SymbolNamespace::OrdinaryLexical
+        && identity.declaration_name == CALLABLE_NAME
+        && identity.scope_discriminant.is_none()
+        && standard_callable_origin(&identity.origin)
+}
+
+/// Check the one module and package allowed to declare the source capability.
+fn standard_callable_origin(origin: &crate::SymbolOrigin) -> bool {
+    use crate::SymbolOrigin;
+    use incan_lang::lang::callables;
+
+    match origin {
+        SymbolOrigin::Module(path) => callables::module_path_matches(path),
+        SymbolOrigin::Package { library, module_path } => {
+            library == CALLABLE_PACKAGE
+                && module_path
+                    .iter()
+                    .map(String::as_str)
+                    .eq(callables::MODULE_PATH[1..].iter().copied())
+        }
+        _ => false,
+    }
+}
+
 impl MethodTarget {
+    /// Return the standard trait declaration behind a compiler-derived callable method slot.
+    ///
+    /// The slot takes its origin and complete declaration span from its owner. The dependency is the trait's
+    /// contract. A function value supplies executable behavior itself, and an adopter supplies its own method body.
+    pub fn callable_trait_owner(&self) -> Option<CanonicalSymbolId> {
+        let [IncanType::Function { .. }] = self.trait_arguments.as_deref()? else {
+            return None;
+        };
+        callable_slot_owner(self.canonical.as_ref()?)
+    }
+
     /// Return the checker-selected builtin operation, separate from its canonical provenance.
     pub fn builtin_operation(&self) -> Option<BuiltinMethodId> {
         match self.operation {

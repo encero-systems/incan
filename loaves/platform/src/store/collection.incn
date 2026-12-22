@@ -219,7 +219,7 @@ pub def collect_layouts(root: Path) -> Result[Reclaimed, StoreError]:
 
 pub def collect_records(
     root: Path,
-    references: (str, bytes) -> Result[list[str], StoreError],
+    references: Callable[(str, bytes) -> Result[list[str], StoreError]],
     payloads: bool = true,
     working_bytes: int = COLLECTION_WORK_BYTES,
 ) -> Result[Reclaimed, StoreError]:
@@ -248,7 +248,7 @@ pub def collect_selected_records(
 
 
 def collect_scoped(
-    root: Path, references: (str, bytes) -> Result[list[str], StoreError], payloads: bool,
+    root: Path, marking: PayloadMarking, work: WorkBudget,
 ) -> Result[Reclaimed, StoreError]:
     """Trace and sweep within one scope shared by all marking passes."""
     # 1. Writers keep computing; canonical publication waits for this explicit maintenance operation.
@@ -479,8 +479,7 @@ def remember_holder(mut marked: Marked, latest: Snapshot, selected: Snapshot) ->
 def mark_snapshot(
     mut marked: Marked,
     view: Snapshot,
-    references: (str, bytes) -> Result[list[str], StoreError],
-    payloads: bool = true,
+    marking: Borrowed[PayloadMarking],
 ) -> Result[None, StoreError]:
     """Trace local and retained roots iteratively within the shared mark allowance."""
     mut roots = [MarkSelection(view=view)]
@@ -763,7 +762,7 @@ pub def inspect_payloads(
     root: Path,
     prefixes: list[str],
     expiring_home_keys: set[str],
-    references: (str, bytes) -> Result[list[str], StoreError],
+    references: Callable[(str, bytes) -> Result[list[str], StoreError]],
     working_bytes: int = COLLECTION_WORK_BYTES,
 ) -> Result[list[StoredPayload], StoreError]:
     """
@@ -806,7 +805,7 @@ def read_historical_parent(
     selected: Snapshot,
     prefixes: list[str],
     expiring_home_keys: set[str],
-    references: (str, bytes) -> Result[list[str], StoreError],
+    references: Callable[(str, bytes) -> Result[list[str], StoreError]],
     work: WorkBudget,
 ) -> Result[None, StoreError]:
     """Keep the original witness when a historical editor inherits an older parent unit."""
@@ -822,7 +821,7 @@ def read_payload_references(
     view: Snapshot,
     prefixes: list[str],
     expiring_home_keys: set[str],
-    references: (str, bytes) -> Result[list[str], StoreError],
+    references: Callable[(str, bytes) -> Result[list[str], StoreError]],
     historical: bool,
     work: WorkBudget,
 ) -> Result[None, StoreError]:

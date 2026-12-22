@@ -1,0 +1,3 @@
+"""Receipts and position or documentation reads from an admitted compiler archive."""
+
+pub from rust::internal_models_native::library_fact_archive import published_documentation_revisions

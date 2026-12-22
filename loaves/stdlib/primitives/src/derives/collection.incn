@@ -12,7 +12,7 @@ remains `Ok(None)`.
 """
 
 from rust::incan_std_primitives::errors import raise_value_error
-pub from std.traits.callable import Callable1, Callable2
+pub from std.traits.callable import Callable
 pub from loaf.derives.collection._protocols import Contains, Bool, Len
 
 
@@ -87,7 +87,7 @@ pub trait Iterator[T]:
         """
         return self
 
-    def map[U](self, f: (T) -> U) -> Iterator[U]:
+    def map[U](self, f: Callable[(T) -> U]) -> Iterator[U]:
         """
         Lazily transform each remaining item with `f`.
 
@@ -96,7 +96,7 @@ pub trait Iterator[T]:
         """
         return MapIterator[T, Self, U](source=self, f=f)
 
-    def filter(self, f: (T) -> bool) -> Iterator[T]:
+    def filter(self, f: Callable[(T) -> bool]) -> Iterator[T]:
         """
         Lazily keep only items for which `f(item)` returns `true`.
 
@@ -104,7 +104,7 @@ pub trait Iterator[T]:
         """
         return FilterIterator[T, Self](source=self, f=f)
 
-    def flat_map[U, Expanded with Iterable[U]](self, f: (T) -> Expanded) -> Iterator[U]:
+    def flat_map[U, Expanded with Iterable[U]](self, f: Callable[(T) -> Expanded]) -> Iterator[U]:
         """
         Lazily expand each source item into another iterable and flatten it.
 
@@ -155,7 +155,7 @@ pub trait Iterator[T]:
         """
         return ZipIterator[T, Self, U, Iterator[U]](left=self, right=other)
 
-    def take_while(self, f: (T) -> bool) -> Iterator[T]:
+    def take_while(self, f: Callable[(T) -> bool]) -> Iterator[T]:
         """
         Yield items while `f(item)` returns `true`.
 
@@ -164,7 +164,7 @@ pub trait Iterator[T]:
         """
         return TakeWhileIterator[T, Self](source=self, f=f, done=false)
 
-    def skip_while(self, f: (T) -> bool) -> Iterator[T]:
+    def skip_while(self, f: Callable[(T) -> bool]) -> Iterator[T]:
         """
         Discard items while `f(item)` returns `true`, then yield the rest.
 
@@ -203,7 +203,7 @@ pub trait Iterator[T]:
                     total += 1
                 None => return total
 
-    def reduce[U](mut self, init: U, f: (U, T) -> U) -> U:
+    def reduce[U](mut self, init: U, f: Callable[(U, T) -> U]) -> U:
         """
         Consume the iterator by repeatedly combining an accumulator and item.
 
@@ -211,7 +211,7 @@ pub trait Iterator[T]:
         """
         return self.fold(init, f)
 
-    def fold[U](mut self, init: U, f: (U, T) -> U) -> U:
+    def fold[U](mut self, init: U, f: Callable[(U, T) -> U]) -> U:
         """
         Consume the iterator into an accumulator.
 
@@ -224,7 +224,7 @@ pub trait Iterator[T]:
                     acc = f(acc, item)
                 None => return acc
 
-    def any(mut self, f: (T) -> bool) -> bool:
+    def any(mut self, f: Callable[(T) -> bool]) -> bool:
         """
         Consume items until `f(item)` returns `true`, or the iterator ends.
 
@@ -237,7 +237,7 @@ pub trait Iterator[T]:
                         return true
                 None => return false
 
-    def all(mut self, f: (T) -> bool) -> bool:
+    def all(mut self, f: Callable[(T) -> bool]) -> bool:
         """
         Consume items until `f(item)` returns `false`, or the iterator ends.
 
@@ -250,7 +250,7 @@ pub trait Iterator[T]:
                         return false
                 None => return true
 
-    def find(mut self, f: (T) -> bool) -> Option[T]:
+    def find(mut self, f: Callable[(T) -> bool]) -> Option[T]:
         """
         Consume items until one satisfies `f`.
 
@@ -264,7 +264,7 @@ pub trait Iterator[T]:
                         return Some(item)
                 None => return None
 
-    def for_each(mut self, f: (T) -> None) -> None:
+    def for_each(mut self, f: Callable[(T) -> None]) -> None:
         """
         Consume every remaining item, calling `f(item)` for side effects.
         """
@@ -307,7 +307,7 @@ pub trait FallibleIterator[T, E]:
         """
         ...
 
-    def map[U with Clone, MapFn with (Clone, Callable1[T, U])](self, f: MapFn) -> FallibleIterator[U, E]:
+    def map[U with Clone, MapFn with (Clone, Callable[(T) -> U])](self, f: MapFn) -> FallibleIterator[U, E]:
         """
         Lazily transform each successful item while preserving source failures.
 
@@ -322,7 +322,7 @@ pub trait FallibleIterator[T, E]:
             error_marker=None,
         )
 
-    def filter[Predicate with (Clone, Callable1[T, bool])](self, f: Predicate) -> FallibleIterator[T, E]:
+    def filter[Predicate with (Clone, Callable[(T) -> bool])](self, f: Predicate) -> FallibleIterator[T, E]:
         """
         Lazily keep successful items for which `f(item)` returns `true`.
 
@@ -336,7 +336,7 @@ pub trait FallibleIterator[T, E]:
             error_marker=None,
         )
 
-    def flat_map[U with Clone, Expand with (Clone, Callable1[T, list[U]])](
+    def flat_map[U with Clone, Expand with (Clone, Callable[(T) -> list[U]])](
         self,
         f: Expand,
     ) -> FallibleIterator[U, E]:
@@ -364,7 +364,7 @@ pub trait FallibleIterator[T, E]:
         """
         return TakeFallibleIterator[T, E, Self](source=self, remaining=n, item_marker=None, error_marker=None)
 
-    def inspect[Observer with (Clone, Callable1[T, None])](self, f: Observer) -> FallibleIterator[T, E]:
+    def inspect[Observer with (Clone, Callable[(T) -> None])](self, f: Observer) -> FallibleIterator[T, E]:
         """
         Lazily observe each successful item without changing it.
 
@@ -378,7 +378,7 @@ pub trait FallibleIterator[T, E]:
             error_marker=None,
         )
 
-    def map_err[F with Clone, ErrorMap with (Clone, Callable1[E, F])](self, f: ErrorMap) -> FallibleIterator[T, F]:
+    def map_err[F with Clone, ErrorMap with (Clone, Callable[(E) -> F])](self, f: ErrorMap) -> FallibleIterator[T, F]:
         """
         Lazily transform each emitted source error while preserving items and exhaustion.
 
@@ -393,7 +393,7 @@ pub trait FallibleIterator[T, E]:
             mapped_error_marker=None,
         )
 
-    def inspect_err[ErrorObserver with (Clone, Callable1[E, None])](
+    def inspect_err[ErrorObserver with (Clone, Callable[(E) -> None])](
         self,
         f: ErrorObserver,
     ) -> FallibleIterator[T, E]:
@@ -424,7 +424,7 @@ pub trait FallibleIterator[T, E]:
                 Some(item) => items.append(item)
                 None => return Ok(items)
 
-    def fold[U with Clone, Folder with (Clone, Callable2[U, T, U])](mut self, init: U, f: Folder) -> Result[U, E]:
+    def fold[U with Clone, Folder with (Clone, Callable[(U, T) -> U])](mut self, init: U, f: Folder) -> Result[U, E]:
         """
         Consume successful items into an accumulator or return the first source error.
 
@@ -486,7 +486,7 @@ pub model MapFallibleIterator[
     E,
     Source with FallibleIterator[T, E],
     Output,
-    StoredMapFn with (Clone, Callable1[T, Output]),
+    StoredMapFn with (Clone, Callable[(T) -> Output]),
 ] with FallibleIterator[Output, E]:
     """
     Lazy state for `FallibleIterator.map()`.
@@ -515,7 +515,7 @@ pub model FilterFallibleIterator[
     T,
     E,
     Source with FallibleIterator[T, E],
-    StoredPredicate with (Clone, Callable1[T, bool]),
+    StoredPredicate with (Clone, Callable[(T) -> bool]),
 ] with FallibleIterator[T, E]:
     """
     Lazy state for `FallibleIterator.filter()`.
@@ -545,7 +545,7 @@ pub model FlatMapFallibleIterator[
     E,
     Source with FallibleIterator[T, E],
     Output,
-    StoredExpand with (Clone, Callable1[T, list[Output]]),
+    StoredExpand with (Clone, Callable[(T) -> list[Output]]),
 ] with FallibleIterator[Output, E]:
     """
     Lazy state for `FallibleIterator.flat_map()`.
@@ -606,7 +606,7 @@ pub model InspectFallibleIterator[
     T,
     E,
     Source with FallibleIterator[T, E],
-    StoredObserver with (Clone, Callable1[T, None]),
+    StoredObserver with (Clone, Callable[(T) -> None]),
 ] with FallibleIterator[T, E]:
     """
     Lazy state for `FallibleIterator.inspect()`.
@@ -635,7 +635,7 @@ pub model MapErrFallibleIterator[
     E,
     Source with FallibleIterator[T, E],
     MappedError,
-    StoredErrorMap with (Clone, Callable1[E, MappedError]),
+    StoredErrorMap with (Clone, Callable[(E) -> MappedError]),
 ] with FallibleIterator[T, MappedError]:
     """
     Lazy `FallibleIterator.map_err()` adapter.
@@ -667,7 +667,7 @@ pub model InspectErrFallibleIterator[
     T,
     E,
     Source with FallibleIterator[T, E],
-    StoredErrorObserver with (Clone, Callable1[E, None]),
+    StoredErrorObserver with (Clone, Callable[(E) -> None]),
 ] with FallibleIterator[T, E]:
     """
     Lazy state for `FallibleIterator.inspect_err()`.
@@ -699,7 +699,7 @@ pub model MapIterator[T, Source with Iterator[T], U] with Iterator[U]:
     mapped item.
     """
     pub source: Source
-    pub f: (T) -> U
+    pub f: Callable[(T) -> U]
 
     def __next__(mut self) -> Option[U]:
         """
@@ -720,7 +720,7 @@ pub model FilterIterator[T, Source with Iterator[T]] with Iterator[T]:
     exhausted.
     """
     pub source: Source
-    pub f: (T) -> bool
+    pub f: Callable[(T) -> bool]
 
     def __next__(mut self) -> Option[T]:
         """
@@ -747,7 +747,7 @@ pub model FlatMapIterator[T, Source with Iterator[T], U, Nested with Iterator[U]
     never inspected while polling.
     """
     pub source: Source
-    pub f: (T) -> Nested
+    pub f: Callable[(T) -> Nested]
     pub current: Option[Nested] = None
     pub marker: Option[U] = None
 
@@ -877,7 +877,7 @@ pub model TakeWhileIterator[T, Source with Iterator[T]] with Iterator[T]:
     Lazy state for `Iterator.take_while()`.
     """
     pub source: Source
-    pub f: (T) -> bool
+    pub f: Callable[(T) -> bool]
     pub done: bool
 
     def __next__(mut self) -> Option[T]:
@@ -903,7 +903,7 @@ pub model SkipWhileIterator[T, Source with Iterator[T]] with Iterator[T]:
     Lazy state for `Iterator.skip_while()`.
     """
     pub source: Source
-    pub f: (T) -> bool
+    pub f: Callable[(T) -> bool]
     pub skipping: bool
 
     def __next__(mut self) -> Option[T]:

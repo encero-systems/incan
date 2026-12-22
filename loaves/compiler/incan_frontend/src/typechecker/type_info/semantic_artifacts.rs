@@ -192,6 +192,9 @@ pub struct ExpressionArtifacts {
     /// (`box.count = small` for an `i8` value and an `int` field). Lowering wraps such a value in the `Some` layers
     /// the destination adds and widens it to the numeric type the destination holds.
     pub value_destination_types: HashMap<crate::ast::Span, ResolvedType>,
+    /// An adapting nominal callable's checked adoption signature, keyed by the supplied value's span.
+    /// The nominal type remains the value's actual type until its checked adapter is constructed.
+    pub(crate) nominal_callable_projections: HashMap<crate::ast::Span, ResolvedType>,
     /// Explicitly admitted numeric conversions keyed by the complete boundary expression span. Unlike ordinary
     /// lossless destination adaptation, these facts authorize a source conversion that compatibility alone rejects.
     /// Body IR materializes the selected destination through its ordinary numeric assignment machinery.
@@ -219,6 +222,26 @@ pub struct ExpressionArtifacts {
     ///
     /// Lowering evaluates the target's receiver once, when the partial is built, and calls this method on it.
     pub local_partial_method_targets: HashMap<crate::ast::Span, String>,
+    /// Methods read from already evaluated nominal values, with the receiver access their declaration requires.
+    pub bound_method_values: HashMap<crate::ast::Span, BoundMethodValue>,
+    /// Callable descriptions selected by compiler-known signature queries.
+    pub(crate) signature_reflections:
+        HashMap<crate::ast::Span, crate::typechecker::signature_reflection::CheckedSignatureReflection>,
+}
+
+/// An instance method selected at a value read. Its resolved identity is retained at the same expression span.
+#[derive(Debug, Clone)]
+pub struct BoundMethodValue {
+    /// Declaration name after a source method alias is resolved.
+    pub method: String,
+    /// Whether reading the method lends its receiver exclusively until the value's last use.
+    pub mutable: bool,
+    /// Whether the receiver is a temporary the bound value owns, as in `make().send`, instead of a place it lends.
+    pub owned_receiver: bool,
+    /// The original signature retained when the read result has a decorator's caller-facing signature.
+    pub(crate) undecorated: Option<ResolvedType>,
+    /// Checked decorator applications specialized to this read's receiver and signature.
+    pub(crate) read_decorators: Vec<super::MethodReadDecorator>,
 }
 
 /// One accepted source call's independent inference scope; unresolved and conflicting groups grant no storage.

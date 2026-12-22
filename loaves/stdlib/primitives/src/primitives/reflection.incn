@@ -3,6 +3,9 @@
 from rust::std::primitive import str as NativeText
 from rust::std::str import Chars
 pub from loaf.primitives.io import ReadCursor as ByteView, read_cursor as byte_view
+from std.derives.collection import Iterator, Len
+from std.derives.copying import Clone
+from std.traits.indexing import Index
 
 
 pub type TextView = rusttype Chars:
@@ -88,6 +91,111 @@ pub model ShapeInfo:
 
 
 const EMPTY_DECLARATIONS: FrozenList[ShapeInfo] = []
+
+
+@derive(Clone)
+pub model TypeInfo:
+    """The display name of a checked type."""
+
+    pub name: FrozenStr
+
+
+@derive(Clone)
+pub model ParameterInfo:
+    """One caller-facing parameter of a checked callable."""
+
+    pub name: Option[str]
+    pub kind: str
+    pub value_type: TypeInfo
+    pub type_name: FrozenStr
+    pub required: bool
+    pub is_mut: bool
+    pub parent: Option[str]
+
+
+pub model SignatureIterator[T with Clone] with Iterator[T]:
+    """An iterator over a signature's entries in their original order."""
+
+    pub items: list[T]
+
+    def __next__(mut self) -> Option[T]:
+        """Take the next entry from this iterator's own storage."""
+        if len(self.items) == 0:
+            return None
+        return Some(self.items.pop())
+
+
+@derive(Clone)
+pub model SignatureList[T with Clone] with Len, Index[int, T]:
+    """A read-only sequence of entries from a reflected signature."""
+
+    items: list[T]
+
+    def __len__(self) -> int:
+        """Return the number of entries."""
+        return len(self.items)
+
+    def __getitem__(self, index: int) -> T:
+        """Read the entry at a signed index."""
+        return self.items[index].clone()
+
+    def __iter__(self) -> SignatureIterator[T]:
+        """Iterate through the entries in order."""
+        return SignatureIterator[T](items=self.items[::-1])
+
+
+pub type ParameterListInfo = SignatureList[ParameterInfo]
+
+
+pub model ReceiverInfo:
+    """The source and invocation access of a bound receiver."""
+
+    pub source: str
+    pub access: str
+
+
+pub model ContractInfo:
+    """A callable's declared contract."""
+
+    pub requires: FrozenList[str]
+    pub ensures: FrozenList[str]
+
+
+@derive(Clone)
+pub model DocParameterInfo:
+    """A docstring's description of one named parameter."""
+
+    pub name: str
+    pub description: str
+
+
+pub model DocReturnInfo:
+    """A docstring's return description and optional written type."""
+
+    pub type_name: Option[str]
+    pub description: str
+
+
+pub model DocInfo:
+    """The parsed docstring of a checked declaration."""
+
+    pub summary: Option[str]
+    pub description: Option[str]
+    pub parameters: SignatureList[DocParameterInfo]
+    pub returns: Option[DocReturnInfo]
+
+
+pub model SignatureInfo:
+    """The checked invocation contract visible through a callable value."""
+
+    pub parameters: ParameterListInfo
+    pub returns: TypeInfo
+    pub receiver: Option[ReceiverInfo]
+    pub type_parameters: SignatureList[TypeInfo]
+    pub name: Option[str]
+    pub identity: Option[str]
+    pub contract: Option[ContractInfo]
+    pub doc: Option[DocInfo]
 
 
 @derive(Eq)

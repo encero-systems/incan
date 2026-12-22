@@ -211,7 +211,7 @@ def recalled_page(
 
 pub def retain(
     directory: Path,
-    producer: (Path) -> Result[Toolchain, str],
+    producer: Callable[(Path) -> Result[Toolchain, str]],
     prepared: Option[Tuple[Toolchain, str]] = None,
 ) -> Result[Installation, str]:
     """
@@ -225,7 +225,7 @@ pub def retain(
 
 pub def readmit(
     directory: Path,
-    producer: (Path) -> Result[Toolchain, str],
+    producer: Callable[(Path) -> Result[Toolchain, str]],
     prepared: Option[Tuple[Toolchain, str]],
     intake: DriverCapabilityIntake,
     runtime: Option[RetainedRuntimeReceipt] = None,
@@ -253,7 +253,7 @@ pub def restore_selection(directory: Path, previous: Option[str]) -> Result[None
 
 def retain_generation(
     directory: Path,
-    producer: (Path) -> Result[Toolchain, str],
+    producer: Callable[(Path) -> Result[Toolchain, str]],
     prepared: Option[Tuple[Toolchain, str]],
     replace: bool,
     intake: DriverCapabilityIntake,

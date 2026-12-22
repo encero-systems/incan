@@ -7,7 +7,7 @@ pub def three() -> int:
     return 3
 
 
-pub static MAKE: () -> int = three
+pub static MAKE: Callable[() -> int] = three
 
 
 pub model Counter:

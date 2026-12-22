@@ -313,6 +313,7 @@ def describe_callable_representation() -> Description:
         ModelField(identity=b"\xcd\x2f\xc3\x0d\x93\xe4", name="closure_holding_locals", storage="list<record@41bbcf7a3323>", canonical=true),
         ModelField(identity=b"\x6f\xeb\xe5\x51\x98\x66", name="closure_holding_parameters", storage="list<record@41bbcf7a3323>", canonical=true),
         ModelField(identity=b"\xc1\x0a\xac\x4d\xb0\x7f", name="closure_holding_return", storage="boolean", canonical=true),
+        ModelField(identity=b"\x82\xdc\x9b\x07\xa6\x63", name="callable_result_dependency", storage="list<option<u64>>", canonical=true),
     ])
 
 def describe_callable_target() -> Description:
@@ -1208,11 +1209,12 @@ def describe_try_error_routing() -> Description:
     ])
 
 def describe_type_metadata_operation() -> Description:
-    """Distinguish type metadata queries for a class name, field count, or field list."""
+    """Distinguish nominal metadata queries and specialized callable type descriptions."""
     return enum_schema(b"\x08\xb4\x6c\x68\xca\xb8\x00", "incan.graph.executable/1/TypeMetadataOperation", [
         variant_schema(b"\x44\xf6\x4e\xda\xc6\x26", "ClassName", []),
         variant_schema(b"\xa7\x8a\xcb\x8e\xeb\xb4", "FieldCount", []),
         variant_schema(b"\x61\x6f\x48\xc1\xdb\x19", "Fields", []),
+        variant_schema(b"\x42\xb0\x6f\x7c\xc6\xd5", "SignatureTypeDisplay", []),
     ])
 
 def describe_type_metadata_target() -> Description:

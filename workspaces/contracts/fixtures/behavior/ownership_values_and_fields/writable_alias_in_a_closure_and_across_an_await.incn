@@ -21,13 +21,13 @@ class Cart:
 def add_twice(mut cart: Cart) -> None:
     """Call the same writable closure twice and then read its owner."""
     mut items = cart.items
-    add: (str) -> None = (item) => items.append(item)
+    add: Callable[(str) -> None] = (item) => items.append(item)
     add("plum")
     add("fig")
     println(cart.items)
 
 
-def call_twice(callback: (str) -> None) -> None:
+def call_twice(callback: Callable[(str) -> None]) -> None:
     """Invoke a callable twice without keeping it."""
     callback("plum")
     callback("fig")
@@ -36,7 +36,7 @@ def call_twice(callback: (str) -> None) -> None:
 def forward_twice(mut cart: Cart) -> None:
     """Forward a writable closure and observe both writes on its owner."""
     mut items = cart.items
-    add: (str) -> None = (item) => items.append(item)
+    add: Callable[(str) -> None] = (item) => items.append(item)
     call_twice(add)
     println(cart.items)
 
@@ -44,7 +44,7 @@ def forward_twice(mut cart: Cart) -> None:
 def show_twice(cart: Cart) -> None:
     """Forward a closure that reads a shared list alias on each call."""
     items = cart.items
-    show: (str) -> None = (item) => println(f"{item}: {len(items)}")
+    show: Callable[(str) -> None] = (item) => println(f"{item}: {len(items)}")
     call_twice(show)
 
 

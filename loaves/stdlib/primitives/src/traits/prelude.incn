@@ -5,6 +5,6 @@ Foundational traits prelude - Re-exports std.traits modules
 pub from loaf.traits.convert import From, Into, TryFrom, TryInto
 pub from loaf.traits.ops import Add, Sub, Mul, Div, Neg, Mod
 pub from std.derives.collection import Sum
-pub from crate.traits.error import Error
-pub from crate.traits.indexing import Index, IndexMut, Sliceable
-pub from crate.traits.callable import Callable0, Callable1, Callable2
+pub from loaf.traits.error import Error
+pub from loaf.traits.indexing import Index, IndexMut, Sliceable
+pub from loaf.traits.callable import Callable

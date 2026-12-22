@@ -1,0 +1,16 @@
+# behavior: a consumer constructs a published callable field and invokes it locally and through the provider
+# expect-stdout:
+#   8
+#   10
+
+from pub::buttons import Button
+
+
+def double(value: int) -> int:
+    return value * 2
+
+
+def main() -> None:
+    button = Button(callback=double)
+    println(button.click(4))
+    println(button.callback(5))

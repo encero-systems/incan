@@ -7,6 +7,7 @@ use super::{
     union_debug, validation, value_enum_serde,
 };
 use incan_lang::lang::derives::{self, DeriveId};
+use rustc_middle::ty::{self, Ty, TypeFoldable, TypeFolder, TypeSuperFoldable, TypeVisitableExt};
 
 /// Append source-backed carrier and nominal declarations in their established order. The shared source cache maps
 /// each declaration span before construction; typed failures return to the callback's existing fatal boundary.
@@ -234,18 +235,43 @@ fn verify_library_layout(
         }
         let native = field.ty(tcx, arguments).skip_normalization();
         let expected = crate::types::native_type(tcx, &planned.ty)?;
-        // An elided lifetime in a published callback has the provider's binder name. Compare the same binder
-        // relationships after anonymization, as for an external function's parameter signature.
-        let matches = if matches!(planned.ty, PlanType::FunctionPointer(_)) {
-            tcx.erase_and_anonymize_regions(native) == tcx.erase_and_anonymize_regions(expected)
-        } else {
-            native == expected
-        };
-        if !matches {
+        if !same_field_layout(tcx, native, expected, &planned.ty) {
             mismatched.push(slot);
         }
     }
     Ok(mismatched)
+}
+
+/// Match a published callable's binders wherever they occur in a field. Direct callable carriers already compare
+/// erased free regions. A containing layout keeps its free region arguments and only anonymizes nested binders.
+fn same_field_layout<'tcx>(tcx: TyCtxt<'tcx>, native: Ty<'tcx>, expected: Ty<'tcx>, planned: &PlanType) -> bool {
+    if native == expected {
+        return true;
+    }
+    if matches!(
+        planned,
+        PlanType::FunctionPointer(_) | PlanType::Closure(_) | PlanType::ExclusiveClosure(_)
+    ) {
+        return tcx.erase_and_anonymize_regions(native) == tcx.erase_and_anonymize_regions(expected);
+    }
+    native.has_bound_regions()
+        && expected.has_bound_regions()
+        && native.fold_with(&mut LayoutBinders(tcx)) == expected.fold_with(&mut LayoutBinders(tcx))
+}
+
+/// Rename bound variables uniformly through the field's whole type while retaining free region arguments.
+struct LayoutBinders<'tcx>(TyCtxt<'tcx>);
+
+impl<'tcx> TypeFolder<TyCtxt<'tcx>> for LayoutBinders<'tcx> {
+    /// Use the field verifier's interner for rewritten nested types.
+    fn cx(&self) -> TyCtxt<'tcx> {
+        self.0
+    }
+
+    /// Anonymize this binder without changing its region relationships, then visit the binders it contains.
+    fn fold_binder<T: TypeFoldable<TyCtxt<'tcx>>>(&mut self, binder: ty::Binder<'tcx, T>) -> ty::Binder<'tcx, T> {
+        self.0.anonymize_bound_vars(binder).super_fold_with(self)
+    }
 }
 
 /// Check the concrete SDK enum's argument count, bounds, ordered variants and instantiated payload types against

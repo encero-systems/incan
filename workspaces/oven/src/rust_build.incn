@@ -141,8 +141,8 @@ pub model RustBuild:
     pub substitutes: Dict[str, str] = {}
     # The Incan unit orchestrator supplies its compiler without a reverse module dependency.
     pub incan_compiler: Option[
-        (str, str, list[str], str, list[Tuple[str, str]], list[Tuple[str, str]], list[str], Toolchain, str,
-         ManifestReader, bool, Option[bool], Option[PreparationEvidence]) -> Result[PreparedUnitCompletion, str]
+        Callable[(str, str, list[str], str, list[Tuple[str, str]], list[Tuple[str, str]], list[str], Toolchain, str,
+         ManifestReader, bool, Option[bool], Option[PreparationEvidence]) -> Result[PreparedUnitCompletion, str]]
     ] = None
     # A requested Records proof collects successful provider work in this preparation only.
     pub provider_body_work: Option[ProviderBodyWork] = None
@@ -650,12 +650,20 @@ pub def extern_artifacts(arguments: list[str]) -> list[str]:
     return extern_paths(arguments)
 
 
+# Gates native library items that require their manifest's compiler capability grant.
+const UNSTABLE_LIBRARY_CFG: str = "incan_unstable_library"
+
+
 pub def library_arguments(declared: RustFacet) -> list[str]:
     """The crate selection shared by compilation and inspection; linking remains facet-owned."""
     mut arguments = [declared.library, "--crate-name", declared.crate_name]
     arguments = arguments + ["--crate-type", declared.kind, "--edition", declared.edition]
     if declared.kind == "proc-macro":
         arguments = arguments + ["--extern", "proc_macro"]
+    if declared.library_unstable():
+        features = ",".join(sorted(declared.library_features))
+        arguments.append(f"-Zallow-features={features}")
+        arguments.extend(["--cfg", UNSTABLE_LIBRARY_CFG])
     return arguments
 
 

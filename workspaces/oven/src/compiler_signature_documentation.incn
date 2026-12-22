@@ -1,0 +1,300 @@
+"""Witness the published documentation values read by checked callable signatures."""
+
+from rust::std::cell import RefCell
+from rust::std::ops import Deref, DerefMut
+from rust::std::rc import Rc
+from rust::incan_loaf_names import artifact_stem
+from std.fs import Path
+from std.json import JsonValue
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store import Snapshot, Transaction, get, keys_with_prefix, stage_delete, stage_put
+from pub::internal_models import CompiledBodyValue
+from pub::internal_models.checker_records import CHECKER_PROFILE, decode_owned_record
+from pub::internal_models.library_fact_archive import published_documentation_revisions
+from pub::internal_models.records import RecordKey, encode_record_key
+from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_source_text
+from bakery import candidate_facts, fact_member, payload_current, verify_fact
+from bakery_records import Fact
+from compiler_graph_records import REVERSE_EDGE, decode_record_key
+from compiler_source_projection import SourceFamily
+from compiler_prepared_records import PreparedBodyRecordSource
+from compiler_body_projection import add_namespace_read
+from error_text import json_result
+from files import json_text, parse_json, read
+from json_fields import required_text
+from store_path_conversion import payload_path
+from unit import UnitDescription
+from unit_freshness import ArtifactIdentities
+from unit_publication import verified_payload
+
+pub const SIGNATURE_DOCUMENTATION_FILE: str = ".incan-signature-documentation.json"
+const MODULE_READS: str = "incan.signature-documentation-readers/1"
+
+
+pub model SignatureDocRead:
+    """One selected publication and the revision of the checked sections read from it."""
+
+    pub provider: str
+    pub anchor: str
+    pub revision: str
+
+    pub def key(self, origin: str) -> RecordKey:
+        """Address the canonical declaration independently of its publication generation and import spelling."""
+        return documentation_key(origin, self.provider, self.anchor)
+
+    pub def json(self) -> JsonValue:
+        """Preserve exactly the checker-owned read in the graph and native selection."""
+        return JsonValue.object({
+            "provider": JsonValue.string(self.provider),
+            "anchor": JsonValue.string(self.anchor),
+            "revision": JsonValue.string(self.revision),
+        })
+
+
+model DocumentationValues:
+    """Selected values are shared by graph validation, executable replay and successful publication."""
+
+    revisions: Dict[str, str] = {}
+    files: ArtifactIdentities = ArtifactIdentities()
+
+    def gather(mut self, unit: Borrowed[UnitDescription], keys: list[RecordKey]) -> Result[None, str]:
+        """Resolve missing anchors once per provider in this request, without opening other providers."""
+        mut providers: Dict[str, set[str]] = {}
+        for key in keys:
+            if documentation_slot(key.identity, key.facet) not in self.revisions:
+                if key.identity not in providers:
+                    providers[key.identity] = set()
+                providers[key.identity].add(key.facet)
+        for provider in providers.keys():
+            anchors = sorted([anchor for anchor in providers[provider]])
+            values = selected_revisions(unit, provider, anchors, self.files)?
+            for index in range(len(anchors)):
+                self.revisions[documentation_slot(provider, anchors[index])] = values[index]
+        return Ok(None)
+
+
+pub model SignatureDocSelection:
+    """The authenticated documentation a request actually needs from its selected Loaves."""
+
+    state: Rc[RefCell[DocumentationValues]] = Rc.new(RefCell.new(DocumentationValues()))
+
+    pub def gather(self, unit: Borrowed[UnitDescription], keys: list[RecordKey]) -> Result[None, str]:
+        """Select missing documentation values through the shared request owner."""
+        mut held = self.state.as_ref().borrow_mut()
+        return held.deref_mut().gather(unit, keys)
+
+    pub def revision(self, key: Borrowed[RecordKey]) -> str:
+        """Return the revision gathered for this exact selector."""
+        held = self.state.as_ref().borrow()
+        return held.deref().revisions[documentation_slot(key.identity, key.facet)]
+
+    pub def matches(
+        self, unit: Borrowed[UnitDescription], reads: Borrowed[Dict[str, list[SignatureDocRead]]],
+    ) -> Result[bool, str]:
+        """Authorize a native result or checker report only if every witnessed value is still selected."""
+        mut keys: list[RecordKey] = []
+        for module in reads.keys():
+            keys.extend([read.key("") for read in reads[module]])
+        self.gather(unit, keys)?
+        for module in reads.keys():
+            for read in reads[module]:
+                if self.revision(read.key("")) != read.revision:
+                    return Ok(false)
+        self.verify()?
+        return Ok(true)
+
+    pub def verify(self) -> Result[None, str]:
+        """Require that selected artifact generations survived a selection or compilation."""
+        held = self.state.as_ref().borrow()
+        return held.deref().files.verify()
+
+    pub def matches_fact(self, unit: Borrowed[UnitDescription], store: Path, fact: Fact) -> Result[bool, str]:
+        """Check the selected native output's authenticated documentation member before a Bakery replay."""
+        if let Some(member) = fact_member(fact, SIGNATURE_DOCUMENTATION_FILE):
+            if not payload_current(store, member):
+                return Err("the retained signature documentation proof is damaged")
+            return self.matches(unit, read_signature_documentation(payload_path(store, member.digest))?)
+        return Ok(true)
+
+    pub def sole_matching_fact(
+        self, unit: Borrowed[UnitDescription], store: Path, identity: str,
+    ) -> Result[Option[Fact], str]:
+        """Select one current documentation variant. Multiple possible results still require a producer (RFC 124)."""
+        mut found: Option[Fact] = None
+        for fact in candidate_facts(store, identity)?:
+            if not self.matches_fact(unit, store, fact)?:
+                continue
+            if found is not None:
+                return Ok(None)
+            found = Some(fact)
+        match found:
+            Some(fact) => return Ok(Some(verify_fact(store, fact)?))
+            None => return Ok(None)
+
+
+def documentation_slot(provider: str, anchor: str) -> str:
+    """Address a revision in this request using the manifest binding before the declaration anchor."""
+    return f"{len(provider)}:{provider}{anchor}"
+
+
+def selected_revisions(
+    unit: Borrowed[UnitDescription], provider: str, anchors: list[str], files: ArtifactIdentities,
+) -> Result[list[str], str]:
+    """Resolve the binding to the same admitted archive the checker opens."""
+    for loaf in unit.loaves:
+        if loaf.key != provider:
+            continue
+        stem = str(artifact_stem(loaf.name))
+        dir = Path(loaf.dir)
+        marker = dir.joinpath(stem + ".incnlib")
+        _ = files.identity(marker)?
+        _ = files.identity(dir.joinpath(stem + ".incnfacts"))?
+        _ = files.identity(dir.joinpath(stem + ".incnrecords"))?
+        admitted = verified_payload(marker)?
+        return published_documentation_revisions(marker.0, admitted.payload, anchors)
+    # A removed binding cannot witness even an explicitly absent docstring.
+    return Ok(["unavailable" for _ in anchors])
+
+
+def documentation_key(origin: str, provider: str, anchor: str) -> RecordKey:
+    """The shared source key of one declaration's parsed documentation, including its absence."""
+    return RecordKey(
+        family=SourceFamily.PublishedDocumentation.value(), identity_profile=SOURCE_PROFILE, origin=origin,
+        identity=provider, facet=anchor, context="",
+    )
+
+
+def parse_read(value: JsonValue) -> Result[SignatureDocRead, str]:
+    """Decode a compiler-observed documentation selector and content revision."""
+    return Ok(SignatureDocRead(
+        provider=required_text(value, "provider")?, anchor=required_text(value, "anchor")?,
+        revision=required_text(value, "revision")?,
+    ))
+
+
+def parse_reads(value: JsonValue) -> Result[list[SignatureDocRead], str]:
+    """Read the exact documented declarations of one module."""
+    items = json_result(value.expect_array())?
+    return Ok([parse_read(item)? for item in items])
+
+
+def read_sets(text: str) -> Result[Dict[str, list[SignatureDocRead]], str]:
+    """Decode module-indexed evidence produced by the checker or retained with a unit."""
+    fields = json_result(parse_json(text)?.expect_object())?
+    return Ok({module: parse_reads(fields[module])? for module in fields.keys()})
+
+
+pub def read_signature_documentation(path: Path) -> Result[Dict[str, list[SignatureDocRead]], str]:
+    """Read the optional bounded proof. A unit that never queried a published docstring has none."""
+    if not path.is_file():
+        return Ok({})
+    size = path.stat().map_err((error) => error.message())?.size().map_err((error) => error.message())?
+    if size <= 0 or size > 67108864:
+        return Err(f"invalid signature documentation proof length {size}")
+    return read_sets(read(path)?)
+
+
+def checked_documentation_keys(fields: bytes, identity: str, origin: str) -> Result[list[RecordKey], str]:
+    """Read selectors from the owner's actual checked signature rows, including documented absence."""
+    decoded = decode_owned_record(fields, CHECKER_PROFILE, identity).map_err((error) => f"{error:?}")?
+    mut keys: list[RecordKey] = []
+    for field in decoded.fields:
+        if field.family == "signature-reflection":
+            if let Some(value) = parse_json(field.values[0])?.get("published_read"):
+                key = parse_read(value)?.key(origin)
+                if key not in keys:
+                    keys.append(key)
+    return Ok(keys)
+
+
+def module_key(origin: str, module: str = "") -> str:
+    """Index the documentation carried with one checked namespace, even when it has no reusable owners."""
+    return f"{MODULE_READS}\t{origin}\t{module}"
+
+
+def stage_documentation_modules(
+    mut transaction: Transaction, selected: Option[Snapshot], origin: str,
+    modules: list[str], reads: Borrowed[Dict[str, list[SignatureDocRead]]],
+) -> Result[None, str]:
+    """Replace published read sets and remove previous sets only when a newly checked module stopped reading them."""
+    mut previous: set[str] = set()
+    if let Some(graph) = selected:
+        previous = set(store_result(keys_with_prefix(graph, module_key(origin)))?)
+    for module in modules:
+        key = module_key(origin, module)
+        if module in reads:
+            encoded = json_text(JsonValue.array([read.json() for read in reads[module]]))?.encode("utf-8")
+            stage_put(transaction, key, encoded)
+        elif key in previous:
+            stage_delete(transaction, key)
+    return Ok(None)
+
+
+pub def retained_documentation_page(
+    selected: Borrowed[Snapshot], origin: str, complete_namespaces: Borrowed[Dict[str, str]],
+) -> Result[Option[bytes], str]:
+    """Travel with the selected namespace pages, excluding any module this request already invalidated."""
+    prefix = module_key(origin)
+    mut rows: Dict[str, JsonValue] = {}
+    for key in store_result(keys_with_prefix(selected, prefix))?:
+        name = key[len(prefix):]
+        if name in complete_namespaces:
+            if let Some(value) = store_result(get(selected, key))?:
+                text = value.decode("utf-8", "strict").map_err((error) => f"invalid documentation read set: {error}")?
+                rows[name] = parse_json(text)?
+    if len(rows) == 0:
+        return Ok(None)
+    return Ok(Some(json_text(JsonValue.object(rows))?.encode("utf-8")))
+
+
+pub def stage_current_documentation(
+    selected: Borrowed[Snapshot], mut transaction: Transaction, unit: Borrowed[UnitDescription], origin: str,
+    documents: SignatureDocSelection,
+) -> Result[list[RecordKey], str]:
+    """Stage exact changes before the reverse-edge cutoff selects checked and lowered readers."""
+    if len(unit.loaves) == 0:
+        return Ok([])
+    family = SourceFamily.PublishedDocumentation.value()
+    prefix = f"{REVERSE_EDGE}\t{family}\t{SOURCE_PROFILE}\t{origin}\t"
+    mut slots: set[str] = set()
+    for edge in store_result(keys_with_prefix(selected, prefix))?:
+        slots.add("\t".join(edge.split("\t")[1:6]) + "\t")
+    keys = [decode_record_key(slot)? for slot in sorted([slot for slot in slots])]
+    documents.gather(unit, keys)?
+    mut changed: list[RecordKey] = []
+    for key in keys:
+        encoded = encode_record_key(key)?
+        value = encode_source_text(documents.revision(key))?
+        if store_result(get(selected, encoded))? != Some(value):
+            stage_put(transaction, encoded, value)
+            changed.append(key)
+    return Ok(changed)
+
+
+pub def stage_checked_documentation(
+    mut transaction: Transaction, mut source: PreparedBodyRecordSource, unit: Borrowed[UnitDescription],
+    selected: Option[Snapshot], origin: str, modules: list[str], reads: Borrowed[Dict[str, list[SignatureDocRead]]],
+    values: Borrowed[list[CompiledBodyValue]],
+    mut dependencies: Dict[str, list[RecordKey]], documents: SignatureDocSelection,
+) -> Result[None, str]:
+    """Bind the compiler's observed revisions before any checked namespace or owner can claim them."""
+    if not documents.matches(unit, reads)?:
+        return Err("published signature documentation changed before compiler record settlement")
+    for module in reads.keys():
+        for read in reads[module]:
+            key = read.key(origin)
+            encoded = encode_record_key(key)?
+            value = encode_source_text(read.revision)?
+            if not source.holds(encoded):
+                source.add(encoded, value)
+                mut retained = false
+                if let Some(graph) = selected:
+                    retained = store_result(get(graph, encoded))? == Some(value)
+                if not retained:
+                    stage_put(transaction, encoded, value)
+            add_namespace_read(dependencies, module, key)
+    for value in values:
+        if value.module in reads:
+            keys = checked_documentation_keys(value.local, value.identity, origin)?
+            source.signature_documentation[value.identity] = keys
+    return stage_documentation_modules(transaction, selected, origin, modules, reads)

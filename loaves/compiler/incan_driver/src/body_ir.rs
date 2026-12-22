@@ -10,7 +10,7 @@ use incan_frontend::body_ir::{
 use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::typechecker::TypeCheckInfo;
-use incan_semantics_core::body_ir::BodyIrModule;
+use incan_semantics_core::body_ir::{BodyIrModule, callable_slot_owner};
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -202,6 +202,7 @@ fn lower_with_namespaces(
             &unit.package,
             library_package,
             unit.kind == UnitKind::Test,
+            analysis.get().stored_callable_contracts(),
         )?;
         for LoweredSource {
             index,
@@ -446,6 +447,7 @@ fn lower_component_wave(
     registry_package: &str,
     library_package: Option<&str>,
     include_inline_tests: bool,
+    stored_callable_contracts: &incan_frontend::typechecker::StoredCallableContracts,
 ) -> Result<Vec<LoweredSource>, BodyIrError> {
     let available = thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
@@ -484,6 +486,7 @@ fn lower_component_wave(
                             registry_package,
                             library_package,
                             include_inline_tests,
+                            stored_callable_contracts,
                         )?);
                     }
                     Ok(result)
@@ -518,6 +521,7 @@ fn lower_component(
     registry_package: &str,
     library_package: Option<&str>,
     include_inline_tests: bool,
+    stored_callable_contracts: &incan_frontend::typechecker::StoredCallableContracts,
 ) -> Result<Vec<LoweredSource>, BodyIrError> {
     // The context is read in place: the dependency Loaves' modules, the imported source modules, this component's
     // completed members and, while a cycle member is lowered, the declarations of the peers that follow it.
@@ -525,7 +529,9 @@ fn lower_component(
     let mut completed: Vec<BodyIrModule> = Vec::with_capacity(component.members.len());
     let mut changed_calls = Vec::with_capacity(component.members.len());
     let mut executables = Vec::with_capacity(component.members.len());
-    for (&index, restored) in component.members.iter().zip(retained) {
+    let mut pending = Vec::with_capacity(component.members.len());
+    pending.resize_with(component.members.len(), || None);
+    for (position, &index) in component.members.iter().enumerate() {
         let module = &modules[index];
         pending[position] = None;
         if let Some(restored) = retained[position].take() {
@@ -578,6 +584,7 @@ fn lower_component(
                 registry_package: Some(registry_package),
                 library_package,
                 include_inline_tests,
+                stored_callable_contracts: Some(stored_callable_contracts),
             };
             if let Some(directory) = std::env::var_os("INCAN_BODY_IR_FREE_BASELINE") {
                 incan_frontend::body_ir::verify_free_function_inputs(
@@ -805,12 +812,15 @@ pub fn checked_package_roots(
             declarations
                 .chain(references)
                 .chain(calls)
-                .chain(adoptions)
                 .chain(coercions)
                 .chain(info.declarations.body_ir_native_type_identities.values())
                 .filter(|identity| is_dependency(identity))
                 .cloned(),
         );
+        requested.extend(adoptions.filter_map(|method| match callable_slot_owner(method) {
+            Some(owner) => is_dependency(&owner).then_some(owner),
+            None => is_dependency(method).then(|| method.clone()),
+        }));
         requested.extend(
             incan_frontend::body_ir::registry_helper_identities(info)
                 .into_iter()

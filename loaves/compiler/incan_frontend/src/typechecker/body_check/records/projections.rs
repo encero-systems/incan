@@ -266,6 +266,16 @@ pub(super) fn project_expressions(
     fields: &mut Fields,
 ) -> Result<(), NodeBindingError> {
     let expressions = &local.expressions;
+    for (span, signature) in &expressions.signature_reflections {
+        let value =
+            serde_json::to_string(signature).map_err(|error| NodeBindingError::InvalidField(error.to_string()))?;
+        fields.push(vec![
+            "signature-reflection".into(),
+            positions.nodes.anchor(*span)?.path,
+            "checked".into(),
+            value,
+        ]);
+    }
     if expressions
         .namespace_name_spans
         .iter()
@@ -282,6 +292,7 @@ pub(super) fn project_expressions(
         ("body-expr", &expressions.body_ir_expr_types),
         ("assignment", &expressions.assignment_binding_types),
         ("destination", &expressions.value_destination_types),
+        ("nominal-callable", &expressions.nominal_callable_projections),
     ] {
         for (span, ty) in values {
             let selector = if selector == "expr" && expressions.unchecked_vocabulary_spans.contains(span) {

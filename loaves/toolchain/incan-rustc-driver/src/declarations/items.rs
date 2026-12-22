@@ -12,6 +12,7 @@ use super::{
 pub fn function(
     plan: &crate::plan::Plan,
     function: &Function,
+    lifted: Option<&Function>,
     span: Span,
 ) -> Result<Box<ast::Item>, crate::error::PlanError> {
     let inputs = function
@@ -23,7 +24,20 @@ pub fn function(
             ty: crate::closures::constructor_parameter_type(function, index, span),
             pat: Box::new(ast::Pat {
                 id: ast::DUMMY_NODE_ID,
-                kind: ast::PatKind::Ident(ast::BindingMode::NONE, ident(&parameter.name, span), None),
+                kind: ast::PatKind::Ident(
+                    if lifted.is_some()
+                        && matches!(
+                            crate::closures::capture_transfer(function, lifted, index),
+                            crate::closures::CaptureTransfer::BorrowOwned
+                        )
+                    {
+                        ast::BindingMode(ast::ByRef::No, ast::Mutability::Mut)
+                    } else {
+                        ast::BindingMode::NONE
+                    },
+                    ident(&parameter.name, span),
+                    None,
+                ),
                 span,
                 tokens: None,
             }),
@@ -71,7 +85,7 @@ pub fn function(
             define_opaque: None,
             body: Some(
                 crate::captured_generators::declaration_body(function, span)
-                    .or_else(|| crate::closures::declaration_body(function, span))
+                    .or_else(|| crate::closures::declaration_body(function, lifted, span))
                     .or_else(|| crate::shared_callables::declaration_body(function, span))
                     .or_else(|| crate::futures::declaration_body(function, span))
                     .unwrap_or_else(|| placeholder(span)),
@@ -125,7 +139,8 @@ fn generated_module(span: Span) -> Box<ast::Item> {
     module
 }
 
-/// Project the written Incan declarations before Rust expansion using the ordinary native declaration emitter.
+/// Project the written Incan declarations before Rust expansion. The mixed continuation adds lifted callables after
+/// checking bodies.
 pub(crate) fn mixed_items(
     krate: &mut ast::Crate,
     plan: &crate::plan::Plan,
@@ -133,7 +148,7 @@ pub(crate) fn mixed_items(
 ) -> Result<(), crate::error::PlanError> {
     let span = krate.spans.inner_span;
     for declaration in &plan.functions {
-        krate.items.push(function(plan, declaration, span)?);
+        krate.items.push(function(plan, declaration, None, span)?);
     }
     for model in &plan.models {
         krate.items.extend(model_items(plan, model, attributes, span)?);
@@ -309,11 +324,16 @@ pub(crate) fn model_items(
 /// contract. Callable signatures bind their own inputs and are deliberately not traversed.
 fn stores_exclusive_view(ty: &PlanType) -> bool {
     match ty {
+        PlanType::List(leaf, _) | PlanType::Set(leaf) => stores_exclusive_view(&super::list_leaf_type(leaf)),
+        PlanType::Dict(key, value) => {
+            stores_exclusive_view(&super::list_leaf_type(key)) || stores_exclusive_view(&super::list_leaf_type(value))
+        }
         PlanType::Tuple(elements) => elements
             .iter()
             .any(|element| stores_exclusive_view(&tuple_element_type(&element))),
         PlanType::NativeArray(elements, _) | PlanType::Boxed(elements) => elements.iter().any(stores_exclusive_view),
-        PlanType::TupleMutRef(_)
+        PlanType::ExclusiveClosure(_)
+        | PlanType::TupleMutRef(_)
         | PlanType::ScalarMutRef(_)
         | PlanType::StringMutRef
         | PlanType::EnumMutRef(..)

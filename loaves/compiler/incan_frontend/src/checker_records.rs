@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use incan_semantics_core::stable_identity::{StableDeclarationContext, StableDeclarationId};
+use incan_semantics_core::stable_identity::{StableDeclarationContext, StableDeclarationId, StableDeclarationLocation};
+use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin};
 
 mod owner_records;
 
@@ -103,6 +104,8 @@ pub struct GraphNamespaceHeader {
     pub source: String,
     /// Settled argument accesses imported by this namespace at publication.
     pub call_reads: Arc<[SettledCallRead]>,
+    /// Positioned receiver inputs this unchanged namespace contributes to the declaring compilation.
+    pub stored_callable_evidence: Arc<crate::typechecker::StoredCallableEvidence>,
     /// Ordered checker warnings of the exact positioned source this namespace represents.
     pub warnings: Arc<[crate::diagnostics::CompileError]>,
     /// Authenticated declaration surface. A downstream source check materializes its lookup tables on demand.
@@ -197,6 +200,7 @@ pub trait GraphBodyRecordSource: std::fmt::Debug + Send + Sync {
 /// Immutable eager fixtures or a keyed page source shared by module checkers in one compilation session.
 #[derive(Debug, Clone, Default)]
 pub struct GraphBodyRecords {
+    signature_documentation: Arc<internal_models_native::library_fact_archive::SignatureDocumentation>,
     eager: Arc<BTreeMap<String, GraphBodyRecord>>,
     current: Arc<BTreeMap<String, CompletedGraphBody>>,
     source: Option<Arc<dyn GraphBodyRecordSource>>,
@@ -317,6 +321,23 @@ pub fn record_row_artifact_field(row: &[String]) -> Option<String> {
 }
 
 impl GraphBodyRecords {
+    /// Bind the documentation read sets of namespaces the graph offered to this compilation.
+    pub fn with_signature_documentation(
+        mut self,
+        reads: internal_models_native::library_fact_archive::SignatureDocumentation,
+    ) -> Self {
+        self.signature_documentation = Arc::new(reads);
+        self
+    }
+
+    /// Retain the read set only for a namespace this activation restored without checking its source.
+    pub fn restored_signature_documentation(
+        &self,
+        source: &str,
+    ) -> Option<&BTreeSet<internal_models_native::library_fact_archive::SignatureDocumentationRead>> {
+        self.signature_documentation.get(source)
+    }
+
     /// Whether the active graph transport accepts independently addressed namespace preparation.
     pub fn publishes_namespace_planning(&self) -> bool {
         self.source
@@ -1094,8 +1115,13 @@ impl crate::typechecker::TypeChecker {
         dependency: &incan_semantics_core::CanonicalSymbolId,
         context: Option<&incan_semantics_core::CanonicalStableDeclarationContext>,
     ) -> Option<StableDeclarationId> {
-        if let Some(identity) = self.type_info().declarations.source_identities.get(dependency).cloned() {
-            return Some(identity);
+        let indexed = self.type_info().declarations.source_identities.get(dependency);
+        let project_field =
+            dependency.kind == SemanticSourceTargetKind::Field && matches!(dependency.origin, SymbolOrigin::Module(_));
+        if let Some(identity) = indexed
+            .filter(|identity| !project_field || matches!(identity.location, StableDeclarationLocation::Nested { .. }))
+        {
+            return Some(identity.clone());
         }
         if let Some(context) = context {
             return stable_member_identity(dependency, &context.owner, context.binding_ordinal);
@@ -1107,6 +1133,11 @@ impl crate::typechecker::TypeChecker {
             .get(dependency)
         {
             return stable_member_identity(dependency, owner, 0);
+        }
+        if project_field && let Some(owner) = self.project_field_owner(dependency) {
+            let mut identity = stable_member_identity(dependency, owner, 0)?;
+            identity.signature = indexed.and_then(|previous| previous.signature.clone());
+            return Some(identity);
         }
         let owner = self
             .symbols
@@ -1124,8 +1155,34 @@ impl crate::typechecker::TypeChecker {
         if let Some(owner) = owner {
             return stable_member_identity(dependency, owner, 0);
         }
+        if let Some(identity) = indexed {
+            return Some(identity.clone());
+        }
         let signature = self.imported_function_source_signature(dependency).ok()?;
         StableDeclarationId::from_canonical(dependency, signature, None)
+    }
+
+    /// Find a project field's unique enclosing declaration in the checked source module, including when its nominal
+    /// type has no lexical binding in the consumer.
+    fn project_field_owner(
+        &self,
+        field: &incan_semantics_core::CanonicalSymbolId,
+    ) -> Option<&incan_semantics_core::CanonicalSymbolId> {
+        let SymbolOrigin::Module(module) = &field.origin else {
+            return None;
+        };
+        let declarations = self.dependency_direct_member_identities.get(&module.join("_"))?;
+        let mut owners = declarations.values().filter(|owner| {
+            matches!(
+                owner.kind,
+                SemanticSourceTargetKind::Model | SemanticSourceTargetKind::Class
+            ) && owner.origin == field.origin
+                && owner.declaration_span.expansion == field.declaration_span.expansion
+                && owner.declaration_span.start <= field.declaration_span.start
+                && field.declaration_span.end <= owner.declaration_span.end
+        });
+        let owner = owners.next()?;
+        owners.all(|candidate| candidate == owner).then_some(owner)
     }
 }
 

@@ -64,7 +64,9 @@ pub def retain_rust_library_graph(
     ] + graph_arguments(
         materialized_arguments(arguments, native),
     )
-    invoke_rustc(toolchain.driver, inspected, environment, false, declared.crate_name, Some(toolchain))?
+    invoke_rustc(
+        toolchain.driver, inspected, environment, declared.library_unstable(), declared.crate_name, Some(toolchain),
+    )?
     # 3. A new graph cannot vouch for stale source, a changed native artifact or another observer generation.
     current = rust_library_producer_key(
         facet, directory, arguments, environment, request, toolchain,

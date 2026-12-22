@@ -1,6 +1,6 @@
 //! The two digests of a Loaf's installed compiler records (RFC 179).
 
-use super::{FactDigests, RecordContentVerification, RecordFamily, sha256_hex};
+use super::{FactDigests, FactSetReceipt, RecordContentVerification, RecordFamily, sha256_hex};
 use crate::api_metadata::{
     CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, CheckedApiPackageIdentity,
     collect_checked_api_metadata, materialize_checked_api_public_namespaces,
@@ -124,8 +124,9 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
         .ok_or("converter omitted the install family")?;
     assert_eq!(selected.key(), key);
     assert_eq!(selected.value, value);
-    let published: serde_json::Value = serde_json::from_slice(&facts)?;
-    assert_eq!(published["record_set_payload"], sha256_hex(&prepared.records));
+    assert!(facts.starts_with(b"CRMB"));
+    let published = FactSetReceipt::decode(&facts)?;
+    assert_eq!(published.record_set_payload, sha256_hex(&prepared.records));
     let mut baked = PublishedFactSet::open(&path)?;
     assert_eq!(baked.keys().len(), converted.records.len());
     for record in &converted.records {
@@ -139,8 +140,8 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
         verification.record(&key, &value)?;
     }
     verification.verify(&receipt.record_content)?;
-    assert_eq!(published["record_content"], converted.digests.record_content);
-    assert_eq!(published["semantic_facts"], converted.digests.semantic_facts);
+    assert_eq!(published.record_content, converted.digests.record_content);
+    assert_eq!(published.semantic_facts, converted.digests.semantic_facts);
     check_schema_refusals(&converted.records)?;
     let index = open()?;
     let read = index
@@ -221,7 +222,7 @@ fn replace_record_set(
     archive_path: &Path,
     receipt_path: &Path,
     records: &[super::CompilerRecord],
-    published: &serde_json::Value,
+    published: &FactSetReceipt,
     omitted: RecordFamily,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let changed = records
@@ -231,10 +232,10 @@ fn replace_record_set(
         .collect();
     let (archive, directory) = crate::library_manifest::fact_set::encode(changed)?;
     let mut receipt = published.clone();
-    receipt["record_directory"] = directory.into();
-    receipt["record_set_payload"] = sha256_hex(&archive).into();
+    receipt.record_directory = directory;
+    receipt.record_set_payload = sha256_hex(&archive);
     fs::write(archive_path, archive)?;
-    fs::write(receipt_path, serde_json::to_vec(&receipt)?)?;
+    fs::write(receipt_path, receipt.encode()?)?;
     Ok(())
 }
 

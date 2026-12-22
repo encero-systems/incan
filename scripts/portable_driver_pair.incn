@@ -138,6 +138,14 @@ def bind_binary(
         return Err(f"unexpected retained scan for {binary}")
     require_member(evidence.directory.joinpath(scan_relative), scan, None)?
     require_member(installed.joinpath(archive_member), executable, Some(captured.mode))?
+    if payload_count >= 3:
+        receipt_name = driver_macro_receipt_name(binary)
+        receipt = fact_member(captured.fact, receipt_name, false)?
+        require_member(evidence.directory.joinpath("binary").joinpath(receipt_name), receipt, None)?
+    if payload_count == 4:
+        sdk_name = driver_sdk_receipt_name(binary)
+        sdk = fact_member(captured.fact, sdk_name, false)?
+        require_member(evidence.directory.joinpath("binary").joinpath(sdk_name), sdk, None)?
     return Ok(JsonValue.object({
         "fact": captured.fact,
         "archive_member": JsonValue.string(archive_member),

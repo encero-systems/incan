@@ -525,6 +525,9 @@ impl<'a> Builder<'a> {
         incoming: Vec<usize>,
         consume: bool,
     ) -> Result<Vec<usize>, Unavailable> {
+        if self.bound_method_value(expression) {
+            return self.independent_closure_value(expression, incoming);
+        }
         if let Some(result) = self.retained_result(expression, incoming.clone(), false)? {
             return Ok(result.incoming);
         }
@@ -865,6 +868,15 @@ impl<'a> Builder<'a> {
         arguments: &[CallArg],
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
+        if self
+            .checker
+            .type_info
+            .expressions
+            .signature_reflections
+            .contains_key(&expression.span)
+        {
+            return Ok(incoming);
+        }
         if self
             .checker
             .type_info
