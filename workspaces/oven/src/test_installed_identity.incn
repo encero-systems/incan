@@ -111,6 +111,11 @@ pub def test_a_directory_named_like_a_registry_entry_gives_its_artifacts_no_iden
     select([Document(path=closure.0, stamp="closure-stamp", value=document)], [], [], [], closure.0, "closure", "rustc", "compiler")
     expected = "sha256:" + entry[7:]
     assert artifact_identity(artifact)? == expected
+    # Linking the admitted entry's artifact without a producer record binds its entry and its exact bytes.
+    assert not record_path(artifact).is_file()
+    named, content = publication(artifact)?
+    assert named == expected, "a linked registry artifact lost its entry identity"
+    assert content == file_digest(artifact)?, "a linked registry artifact lost its payload digest"
     physical = observe(artifact)?.stamp
     unrelated = observe(forged)?.stamp
     # A completed catalog adds observations; both the selected producer and the unadmitted file keep their identities.

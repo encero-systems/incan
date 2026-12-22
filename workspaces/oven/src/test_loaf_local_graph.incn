@@ -228,9 +228,19 @@ def registry_fixture(name: str, entry: str, dependencies: list[str], features: l
 
 
 pub def test_installed_registry_binding_follows_the_entry_and_payload() -> Result[None, str]:
-    """A relocated registry entry keeps its binding. Another entry at the old path or new bytes refuse (#4137)."""
+    """
+    A relocated registry entry keeps its binding. Another entry at the old path or new bytes refuse (#4137). A
+    toolchain reached through a directory link binds the same resolved standard sources.
+    """
     scratch = scratch_directory()?
-    return qualify_generation(scratch.path(), scratch.path(), check_installed_registry_binding)
+    direct = scratch.path().joinpath("direct")
+    make_directory(direct)?
+    qualify_generation(direct, direct, check_installed_registry_binding)?
+    installed = scratch.path().joinpath("installed")
+    make_directory(installed)?
+    linked = scratch.path().joinpath("linked")
+    io_result(linked.symlink_to(installed))?
+    return qualify_generation(linked, linked, check_installed_registry_binding)
 
 
 def check_installed_registry_binding(home: Path, root: Path) -> Result[None, str]:
@@ -245,12 +255,14 @@ def check_installed_registry_binding(home: Path, root: Path) -> Result[None, str
     pair = JsonValue.array([JsonValue.string("serde"), JsonValue.string("absolute:" + original.artifact)])
     write(receipt, json_text(JsonValue.object({"externs": JsonValue.array([pair])}))?)?
     make_directory(root.joinpath("stdlib"))?
-    stdlib = standard_library_dir()?
+    # Local facets name their projects by physical path, and the binding compares them with physical sources.
+    stdlib = io_result(standard_library_dir()?.resolve())?
+    provider = stdlib.joinpath("provider")
     declaration = JsonValue.object(
         {"loaf": JsonValue.string("crates-io/serde"), "req": JsonValue.string("1"), "features": JsonValue.array([])},
     )
     facet = LocalFacet(
-        project=stdlib.joinpath("provider").0, package="test_provider", domain=DependencyDomain.Target, features=[],
+        project=provider.0, package="test_provider", domain=DependencyDomain.Target, features=[],
         local=[], registry=[declaration], registry_aliases=["serde"],
     )
     readings = NativeClosureInput()

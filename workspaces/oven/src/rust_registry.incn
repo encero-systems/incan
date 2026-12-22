@@ -384,7 +384,7 @@ pub def bind_installed_standard_registry(
     readings: NativeClosureInput,
 ) -> Result[None, str]:
     """Keep every reached standard producer's installed registry bindings, regardless of the consumer root."""
-    return bind_standard_registry_facets(registry, standard_library_dir()?, facets, readings)
+    return bind_standard_registry_facets(registry, physical_standard_library()?, facets, readings)
 
 
 pub def bind_standard_registry_facets(
@@ -394,7 +394,8 @@ pub def bind_standard_registry_facets(
     readings: NativeClosureInput,
 ) -> Result[None, str]:
     """
-    Keep the installed producer's exact registry edges when rebuilding a standard source Loaf.
+    Keep the installed producer's exact registry edges when rebuilding a standard source Loaf. Facets name their
+    projects by physical path, so `stdlib` is the physical standard-library directory.
 
     1. Find the installed standard providers for the selected source graph.
     2. Bind their declared registry aliases to the exact catalog entries recorded at publication.
@@ -443,8 +444,15 @@ pub def bind_standard_registry_facets(
 
 pub def standard_source_root(root: Path) -> Result[bool, str]:
     """Whether a resolved source project is a child of the selected standard-library directory."""
-    standard = standard_library_dir()?.resolve().map_err((error) => f"cannot {error.message()}")?
-    return Ok(root.parent().0 == standard.0)
+    return Ok(root.parent().0 == physical_standard_library()?.0)
+
+
+def physical_standard_library() -> Result[Path, str]:
+    """
+    The selected standard-library directory by its physical path, as resolved source projects name their parent, also
+    when the toolchain directory is reached through a link.
+    """
+    return standard_library_dir()?.resolve().map_err((error) => f"cannot {error.message()}")
 
 
 pub def resolve_registry(

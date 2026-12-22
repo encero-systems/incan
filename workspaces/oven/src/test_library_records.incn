@@ -22,8 +22,7 @@ from engine_programs import prepare_program
 from features import FeatureRequest
 from files import make_directory, read, write
 from freshness_fixtures import make_executable
-from lowering_record_fixtures import engine_trace_records, stop_example_engine
-from json_fields import required_text
+from lowering_record_fixtures import metadata_native_starts, stop_example_engine
 from project_library import RootUnit, library_key, shared_library, with_project_library
 from rust_activation import ActivationPurpose
 from scratch import scratch_directory
@@ -140,12 +139,8 @@ def run_edited_library(binary: str, root: Path, store: Path, reader: Path, origi
     edited = Command.new(binary).args(arguments).current_dir(root.0).env("INCAN_BAKERY", store.0)
         .env("INCAN_ENGINE_TRACE", trace.0).output().map_err((error) => str(error))?
     assert edited.status.success(), str(from_utf8(edited.stderr).map_err((error) => str(error))?)
-    mut compiles = 0
-    for row in engine_trace_records(trace)?:
-        if required_text(row, "operation")? != "invocation" or required_text(row, "kind")? != "begin":
-            continue
-        if required_text(row, "function")?.endswith("::compile_unit"):
-            compiles += 1
+    native = metadata_native_starts(trace, reader, false, command="test")?
+    compiles = len([function for function in native if function.endswith("::compile_unit")])
     assert compiles == 2, f"one edited library and one test unit require two compiles, observed {compiles}"
     return Ok(None)
 

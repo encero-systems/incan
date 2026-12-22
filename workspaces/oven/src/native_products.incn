@@ -35,7 +35,8 @@ pub def publish_native_report(report: Path, destination: Path) -> Result[None, s
     """Publish completed report files, keeping the request's existing admission directory.
 
     Lowering already wrote admission notes before the native handoff copied the report. The native compiler
-    returns those notes with its own additions, so each completed note replaces its corresponding file.
+    returns that copy completed: each returned note replaces its corresponding file, and a note it withdrew, such as a
+    module's complete note that became partial, leaves the request's directory too.
     """
     for path in io_result(report.iterdir())?:
         target = destination.joinpath(path.name())
@@ -43,10 +44,15 @@ pub def publish_native_report(report: Path, destination: Path) -> Result[None, s
             if path.is_symlink() or not path.is_dir():
                 return Err(f"native admission report is not an ordinary directory: {path.0}")
             make_directory(target)?
+            mut returned: set[str] = set()
             for note in io_result(path.iterdir())?:
                 if not note.is_file():
                     return Err(f"native admission note is not a regular file: {note.0}")
+                returned.add(note.name())
                 publish_native_product(note, target.joinpath(note.name()))?
+            for published in io_result(target.iterdir())?:
+                if published.name() not in returned:
+                    io_result(published.unlink())?
         elif path.is_file():
             publish_native_product(path, target)?
     return Ok(None)
