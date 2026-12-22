@@ -65,22 +65,13 @@ pub def finish_seed[T](run: ReleaseRun, worker: Option[ReferenceWorker], outcome
         (None, Ok(value)) => Ok((value, None))
         (None, Err(message)) => Err(message)
     # 2. A successful handoff requires both the census and retirement.
-    conductor = seed_conductor_bakery(run)
-    mut bakeries: list[Path] = []
-    if conductor.is_dir():
-        bakeries.append(conductor)
     retirement = run.trace.begin("seed-resident-retirement")?
-    stopped = run.trace.finish_result(retirement, residents.retire(bakeries))
+    stopped = run.trace.finish_result(retirement, residents.retire())
     finished = traced_result(result, stopped)?
     # 3. The later comparison reads the census log at the output root.
     cleanup = run.trace.begin("reference-scratch")?
     run.trace.finish_result(cleanup, reclaim_release_scratch(run.paths.output, "reference-scratch", [scratch]))?
     return Ok(finished)
-
-
-pub def seed_conductor_bakery(run: ReleaseRun) -> Path:
-    """The projected seed conductor's private Bakery, registered for retirement before candidate production."""
-    return run.paths.output.joinpath("seed-conductor-bakery")
 
 
 def joined_reference[T](run: ReleaseRun, worker: ReferenceWorker, value: T) -> Result[tuple[T, Option[BaselineReport]], str]:

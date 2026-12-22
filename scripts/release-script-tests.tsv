@@ -23,6 +23,7 @@ test_release_pin_graph.incn	-	-	-
 test_release_seed.incn	-	-	-
 test_release_script_tests.incn	tool:/bin/sleep	-	-
 test_release_signer.incn	file:scripts/release-signer.json,file:.github/workflows/release.yml,file:workspaces/oven/src/release_stamp.incn	-	-
+test_release_source.incn	tool:git,file:scripts/registry-checksums.json	-	-
 test_release_storage.incn	-	-	-
 test_release_native_admission.incn	-	-	-
 test_release_support.incn	tool:/bin/sh,tool:/bin/ps,tool:/bin/kill,tool:/bin/sleep,tool:sleep,file:.github/workflows/release.yml,file:scripts/registry-checksums.json,file:scripts/release_deployment_memory.incn,file:loaves/platform/src/probes.incn	-	-
