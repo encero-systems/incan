@@ -51,6 +51,73 @@ fn an_element_of_a_shared_list_is_read_alone() -> Result<(), Box<dyn std::error:
     assert_eq!(whole("element")?, 0);
     assert_eq!(whole("field")?, 1, "the row that holds the name");
     assert_eq!(whole("kept")?, 1, "the list that the frame keeps");
+    for size in [10, 1_000] {
+        assert_sized_element_reads(size)?;
+    }
+    Ok(())
+}
+
+/// Execute exactly `size` element reads from each storage kind without copying a whole collection. A guarded static
+/// may copy its selected text; one getter per iteration bounds that work to `size` elements rather than `size` lists.
+fn assert_sized_element_reads(size: usize) -> Result<(), Box<dyn std::error::Error>> {
+    let items = "\"v\",".repeat(size);
+    let source = format!(
+        r#"
+const FIXED: FrozenList[str] = [{items}]
+static SHARED: list[str] = [{items}]
+
+def frozen() -> tuple[int, int]:
+    mut total = 0
+    mut reads = 0
+    for index in range({size}):
+        total += len(FIXED[index])
+        reads += 1
+    return (total, reads)
+
+def shared() -> tuple[int, int]:
+    mut total = 0
+    mut reads = 0
+    for index in range({size}):
+        total += len(SHARED[index])
+        reads += 1
+    return (total, reads)
+
+def kept() -> int:
+    held = SHARED.clone()
+    return len(held) + len(SHARED)
+
+def main() -> int:
+    assert frozen() == ({size}, {size})
+    assert shared() == ({size}, {size})
+    assert kept() == {size} * 2
+    return 0
+"#
+    );
+    let plan = checked_plan(&source, &format!("shared-element-count-{size}"))?;
+    assert_eq!(whole_values(&plan, &source, "frozen")?, 0);
+    assert_eq!(whole_values(&plan, &source, "shared")?, 0);
+    assert_eq!(whole_values(&plan, &source, "kept")?, 1);
+    let first = source
+        .lines()
+        .position(|line| line.starts_with("def shared("))
+        .ok_or("missing shared reader")?;
+    let last = source
+        .lines()
+        .position(|line| line.starts_with("def kept("))
+        .ok_or("missing copy control")?;
+    let lines = i64::try_from(first + 1)?..i64::try_from(last + 1)?;
+    let getters = plan
+        .functions
+        .iter()
+        .filter(|frame| lines.contains(&frame.span.line))
+        .flat_map(|frame| &frame.blocks)
+        .filter(|block| {
+            matches!(&block.terminator.kind,
+            TerminatorKind::Call(callee, ..) if matches!(&callee.kind,
+                CalleeKind::Instantiated(path, _) if path == "incan_native_runtime::get_list"))
+        })
+        .count();
+    assert_eq!(getters, 1, "one element getter in the loop, executed {size} times");
     Ok(())
 }
 
