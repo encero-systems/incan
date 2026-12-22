@@ -566,7 +566,7 @@ def main() -> int:
         &[
             ("shown", 1, 1),
             ("many", 1, 1),
-            ("explicit", 1, 2),
+            ("explicit", 1, 1),
             ("kept", 1, 1),
             ("generic", 1, 1),
             ("number", 1, 2),
