@@ -6,6 +6,10 @@
 #   4 generic
 #   5
 #   6 method
+#   a
+#   text
+#   debug
+#   copy
 
 from rust::std::rc import Rc
 
@@ -42,6 +46,29 @@ def settled(owner: Owner, start: Result[int, str]) -> Result[int, str]:
     return start.and_then(run)
 
 
+def tagged[T](value: T, text: str, index: int) -> str:
+    """Read the generic capture without consuming it."""
+    return text
+
+
+def named[T with Clone](value: T, text: str) -> str:
+    """Select a generic capture's storage in the closed instance."""
+    keep: Callable[(int) -> str] = (index) => tagged(value, text, index)
+    return keep(1)
+
+
+def debug_named[T with (Clone, Debug)](value: T) -> str:
+    """Keep a capture whose declaration supplies a second bound."""
+    keep: Callable[(int) -> str] = (index) => tagged(value, "debug", index)
+    return keep(1)
+
+
+def copy_named[T with Copy](value: T) -> str:
+    """Keep a scalar capture behind its generic Copy bound."""
+    keep: Callable[(int) -> str] = (index) => tagged(value, "copy", index)
+    return keep(1)
+
+
 def main() -> None:
     shared: Rc[int] = Rc.new(7)
     kept = Owner(shared=shared, label="kept")
@@ -56,3 +83,7 @@ def main() -> None:
         Ok(value) => println(value)
         Err(message) => println(message)
     println(Owner(shared=shared, label="method").described(6))
+    println(named(shared, "a"))
+    println(named("captured", "text"))
+    println(debug_named(shared))
+    println(copy_named(4))

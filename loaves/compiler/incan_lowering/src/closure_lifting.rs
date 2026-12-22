@@ -249,7 +249,7 @@ pub struct ClosureExpression<'a> {
 }
 
 impl ClosureExpression<'_> {
-    /// Whether checking found a captured value that cannot cross threads, so the environment promises no auto trait.
+    /// Whether checking selected an ordinary local environment without a stored view's auto traits.
     fn stays_in_thread(&self) -> bool {
         self.native_storage
             .as_ref()
@@ -324,7 +324,14 @@ pub fn lower_closure(
             sync,
             owned_receiver.is_some(),
         );
-        if closure.stays_in_thread() {
+        if closure
+            .native_storage
+            .as_ref()
+            .is_some_and(|storage| storage.move_capture)
+            && !capture_types.iter().any(borrowed_capture)
+        {
+            constructor.retain_native_result(send, sync);
+        } else if closure.stays_in_thread() {
             constructor.keep_in_thread();
         }
         Ok::<_, String>(constructor)

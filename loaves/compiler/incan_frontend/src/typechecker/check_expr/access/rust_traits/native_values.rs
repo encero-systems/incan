@@ -415,7 +415,8 @@ impl TypeChecker {
                 }
                 let owner = self.native_rust_signature_type(&bound.self_type, "");
                 let owner = self.rust_inference_type(&owner, &implementation.type_params);
-                let ResolvedType::Function(_, result) = substitute_resolved_type(&owner, bindings) else {
+                let owner = substitute_resolved_type(&owner, bindings);
+                let ResolvedType::Function(_, result) = owner.stored_callable_signature().unwrap_or(&owner) else {
                     continue;
                 };
                 for equality in &bound.associated_type_bindings {
@@ -424,7 +425,7 @@ impl TypeChecker {
                     }
                     let output = self.native_rust_signature_type(&equality.value_path, "");
                     let output = self.rust_inference_type(&output, &implementation.type_params);
-                    self.infer_type_param_bindings(&output, &result, bindings);
+                    self.infer_type_param_bindings(&output, result, bindings);
                 }
             }
         }
@@ -499,15 +500,28 @@ impl TypeChecker {
             if arguments.is_empty() {
                 return owner;
             }
+            // Keep existing source Option/Result and collection projections while restoring frozen native owners,
+            // whose inferred method calls still need their exact impl identity and tuple arguments. Structural
+            // arguments retain callable storage, which a diagnostic signature intentionally displays as a pointer.
             let arguments = arguments
                 .iter()
-                .map(render_rust_signature_argument)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let display = format!("{path}<{arguments}>");
-            // Keep existing source Option/Result and collection projections while restoring frozen native owners,
-            // whose inferred method calls still need their exact impl identity and tuple arguments.
-            owner = self.native_frozen_owner(&display, path, self.resolved_type_from_rust_display(&display));
+                .map(|argument| {
+                    map_resolved_type_leaves(argument, &|leaf| match leaf {
+                        ResolvedType::RustPath(path) if incan_lang::interop::rust_display_is_owned_string(path) => {
+                            Some(ResolvedType::Str)
+                        }
+                        _ => None,
+                    })
+                })
+                .collect::<Vec<_>>();
+            // Method selection needs the completed impl owner. Inference may trim a default allocator and project
+            // Vec<T> to List<T>, which would discard the native Deref implementation needed for slice methods.
+            let closed = match Self::rust_collection_id_from_display_base(path) {
+                Some(collection) => Self::resolved_structural_rust_arguments(collection, arguments)
+                    .unwrap_or_else(|arguments| ResolvedType::Generic(path.into(), arguments)),
+                None => ResolvedType::Generic(path.into(), arguments),
+            };
+            owner = self.native_frozen_owner(path, path, closed);
         }
         owner
     }
