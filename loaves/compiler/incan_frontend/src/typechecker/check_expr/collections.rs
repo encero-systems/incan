@@ -606,7 +606,7 @@ impl TypeChecker {
             _ => frozen_element,
         };
         let annotation_reported = frozen_element.is_none() && self.annotation_reports_unhashable_member(expected_elem);
-        let mut elem_ty = frozen_element.cloned().unwrap_or(ResolvedType::Unknown);
+        let mut elem_ty = expected_elem.cloned().unwrap_or(ResolvedType::Unknown);
         let mut member_types = Vec::with_capacity(elems.len());
         for (index, elem) in elems.iter().enumerate() {
             let observed = self.check_expr_with_expected(elem, expected_elem);
@@ -718,6 +718,39 @@ mod tests {
         match checker.body_ir_checked_value_type(Span::new(start, start + 2)) {
             Some(ResolvedType::Generic(_, elements)) => assert_eq!(elements, &[ResolvedType::Str]),
             other => return Err(format!("the empty list argument has type {other:?}")),
+        }
+        // A binder remains determined inside a reference-valued collection element.
+        let source = "def empty[T with PartialEq](values: list[Borrowed[T]]) -> bool:\n    return values == []\n";
+        let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let mut checker = TypeChecker::new();
+        checker
+            .check_test_program(&program)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let empty = source.rfind("[]").ok_or("the generic empty operand")?;
+        let partner = source.rfind("values").ok_or("the generic partner")?;
+        let empty_type = checker
+            .body_ir_checked_value_type(Span::new(empty, empty + 2))
+            .ok_or("missing generic empty operand type")?;
+        let partner_type = checker
+            .body_ir_checked_value_type(Span::new(partner, partner + 6))
+            .ok_or("missing generic partner type")?;
+        assert_eq!(empty_type, partner_type);
+
+        for empty in ["[]", "{}", "set()"] {
+            let source = format!("def test() -> bool:\n    return {empty} == {empty}\n");
+            let tokens = crate::lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
+            let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+            let errors = TypeChecker::new()
+                .check_test_program(&program)
+                .err()
+                .ok_or("untyped comparison was accepted")?;
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.message.contains("concrete element or entry type")),
+                "{errors:?}"
+            );
         }
         Ok(())
     }
