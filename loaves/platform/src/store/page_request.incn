@@ -25,7 +25,7 @@ model PageBackings:
 
 
 pub model PageRequest:
-    """Borrow the outer request's admissions or own a traversal-local inventory."""
+    """Borrow the live outer admissions, switching to a fresh local inventory if a retained cursor outlives them."""
 
     pub shared: bool
     pub serial: int
@@ -33,6 +33,7 @@ pub model PageRequest:
 
     pub def admit(mut self, path: StorePath, key: str) -> Result[StoreBacking, StoreIoError]:
         """Reuse only an observation made in this request, without probing on repeated hits."""
+        self.retain_owner()
         if self.shared:
             return shared_backings.admit(path, key)
         return self.local.admit(path, key)
@@ -45,10 +46,18 @@ pub model PageRequest:
 
     pub def store_mapping(mut self, key: str, backing: StoreBacking) -> None:
         """Keep the request's first mapping for its later pages."""
+        self.retain_owner()
         if self.shared:
             shared_backings.store(key, backing)
         else:
             self.local.store(key, backing)
+
+    def retain_owner(mut self) -> None:
+        """Detach a deferred cursor into a fresh local admission after its borrowed outer scope has ended."""
+        if self.shared and (depth == 0 or self.serial != shared_backings.serial):
+            self.shared = false
+            next_request += 1
+            self.serial = next_request
 
 
 static shared_backings: PageBackings = PageBackings()

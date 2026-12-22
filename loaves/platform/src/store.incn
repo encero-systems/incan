@@ -38,14 +38,12 @@ write requires the starting revision even when its bytes are equal.
 
 from rust::std::process import id
 from rust::std::rc import Rc
-from rust::std::sync import Arc
-from rust::std::str import from_utf8
 from rust::std::mem import drop, take
 from rust::std::vec import Vec
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.locking import LockGuard
-from std.primitives.views import MappedFile, MappedView
+from std.primitives.views import MappedView
 from loaf.trace.schema import Clock, Operation
 from loaf.ipc import session_id
 from loaf.store.files import file_digest
@@ -88,8 +86,8 @@ from loaf.store.payloads import PayloadInput, store_ordered_payloads
 from loaf.store.pending import PendingWrites, ViewComparison, pending_writes
 from loaf.store.record_journal import RecordObservation, RecordObservations
 from loaf.store.repair import readmit_ordered_payload
-from loaf.store.relocated_frames import open_frame
-from loaf.store.request_reads import frame_address, observed_frame, requested_frame, retain_frame
+from loaf.store.frame_proofs import frame_read_work
+pub from loaf.store.frame_proofs import read_frame
 from loaf.store.retained_registry import RetainedRegistry
 pub from loaf.store.page_request import begin_page_request, end_page_request
 from loaf.store.segment_reads import SegmentValue
@@ -353,9 +351,10 @@ pub def read_store_identity(root: Path) -> Result[str, StoreError]:
 
 pub def read_counts() -> ReadCounts:
     """What this process has read, copied out of the store's mappings, and decoded into owned values."""
+    frames = frame_read_work()
     return ReadCounts(
-        records=counted.get("records", 0),
-        bytes=counted.get("bytes", 0),
+        records=frames.records,
+        bytes=frames.bytes,
         pages=page_reads(),
         copied=copied_index_bytes(),
         decoded=counted.get("decoded", 0),
@@ -680,23 +679,6 @@ pub def owned(value: SegmentValue) -> bytes:
     return value.view.to_bytes()
 
 
-pub def read_frame(root: Path, key: str, location: Location) -> Result[Lookup, StoreError]:
-    """
-    The frame an index entry names, mapped and checked in place against the entry's digest and full key.
-
-    Compare the frame's key where it lies and keep a found value as a view inside the segment.
-    """
-    path = root.joinpath("segments").joinpath(f"{location.segment}.seg")
-    address = frame_address(path, key, location)
-    if let Some(selected) = requested_frame(address):
-        return Ok(selected)
-    mapped, offset = open_frame(root, path, location)?
-    frame = part(path, mapped.as_ref().view(offset, location.length), "frame runs past its segment")?
-    selected = read_placed_frame(path, frame, key, location, mapped)?
-    retain_frame(address, selected)
-    return Ok(selected)
-
-
 def semantic_value_digest(location: Location, value: SegmentValue) -> str:
     """Reuse the already authenticated digest when the complete stored frame is the value."""
     if location.is_shared():
@@ -704,48 +686,6 @@ def semantic_value_digest(location: Location, value: SegmentValue) -> str:
     if location.inline_value:
         return hexlify(location.digest)
     return hexlify(view_digest(value.view))
-
-
-def read_placed_frame(
-    path: Path, frame: MappedView, key: str, location: Location, mapped: Arc[MappedFile],
-) -> Result[Lookup, StoreError]:
-    """Verify an indexed frame from its established immutable backing and retain only the bounded value view."""
-    counted["records"] = counted.get("records", 0) + 1
-    counted["bytes"] = counted.get("bytes", 0) + location.length
-    if (location.is_shared() or not location.inline_value) and view_digest(frame) != location.digest:
-        return Err(failure(StoreFailure.Integrity, path.value, "frame does not match its digest"))
-    if location.is_shared():
-        if frame.len() != mapped.as_ref().len() or hexlify(location.digest) != location.segment:
-            return Err(failure(StoreFailure.Integrity, path.value, "shared value does not match its stored extent"))
-        observed_frame(key, location, frame.len())
-        return Ok(Lookup.Found(SegmentValue.anchored(frame, mapped)))
-    size = match frame.read_u64_le(0):
-        Some(width) => int(width)
-        None => return Err(failure(StoreFailure.Integrity, path.value, "malformed frame"))
-
-    stored = part(path, frame.slice(8, size), "frame key runs past the frame")?
-    match from_utf8(stored.0.as_bytes()):
-        Err(_) => return Err(failure(StoreFailure.Integrity, path.value, "frame key is not text"))
-        Ok(found) =>
-            if found != key:
-                return Err(failure(StoreFailure.Integrity, path.value, "frame holds another key"))
-    if location.tombstone:
-        if location.inline_value:
-            return Err(failure(StoreFailure.Integrity, path.value, "a tombstone has no value digest"))
-        observed_frame(key, location, 0)
-        return Ok(Lookup.Deleted)
-    value = part(path, frame.slice(8 + size, frame.len() - 8 - size), "frame key runs past the frame")?
-    if location.inline_value and view_digest(value) != location.digest:
-        return Err(failure(StoreFailure.Integrity, path.value, "value does not match its digest"))
-    observed_frame(key, location, value.len())
-    return Ok(Lookup.Found(SegmentValue.anchored(value, mapped)))
-
-
-def part(path: Path, found: Option[MappedView], detail: str) -> Result[MappedView, StoreError]:
-    """A bounded view inside a segment, or an integrity error naming the segment when the range does not fit."""
-    match found:
-        Some(view) => return Ok(view)
-        None => return Err(failure(StoreFailure.Integrity, path.value, detail))
 
 
 pub def keys(view: Snapshot) -> Result[list[str], StoreError]:
@@ -1020,7 +960,7 @@ pub class PublicationOrder:
         )
         remove_tree(staged)
         mut published = staged_result?
-        return Ok(published.maintain_selection(Some(latest)))
+        return Ok(published.maintain_selection())
 
 
 def stage_and_switch(

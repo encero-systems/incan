@@ -7,7 +7,7 @@ from std.primitives.hex import hexlify
 from loaf.error_text import record_replay_result, store_io_result, store_result
 from loaf.store import (
     BindingLookup, Snapshot, ViewRoot, begin_compared, commit, durable_commits, install_segment, locate_value,
-    lookup_binding_metadata, read_counts, snapshot, stage_delete, stage_put, switch,
+    lookup_binding_metadata, put, read_counts, read_frame, snapshot, stage_delete, stage_put, switch, Lookup,
 )
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.history_state import HistoryPolicy
@@ -25,7 +25,9 @@ from loaf.store.segment_data import StagedValue, payload_hash_work
 from loaf.store.staged_values import stage_value
 from loaf.store.compaction import compact
 from loaf.store.files import index_failure
-from loaf.store.index import Entry, write_index
+from loaf.store.index import Entry, view_hash_work, write_index
+from loaf.store.frame_proofs import FRAME_PROOF_BYTES, frame_proof_usage
+from rust::std::mem import drop
 from loaf.store.path import StorePath
 
 
@@ -82,6 +84,7 @@ pub def test_journal_replays_added_modified_and_retired_keys_after_a_saved_obser
     verify_shared_revision()?
     verify_pre_index_batch_is_refused()?
     verify_inline_value_digest()?
+    verify_immutable_frame_proof()?
     return verify_recreated_store()
 
 
@@ -299,3 +302,37 @@ def legacy_view(store: StorePath, latest: Snapshot, index: str) -> Result[Snapsh
     """Select the supplied legacy index using the normal locked publication boundary."""
     _ = store_io_result(store.joinpath("locks/publication").store_lock_exclusive())?
     return store_result(switch(store, latest, [ViewRoot(view=latest.view, root=index)], "legacy-fixture"))
+
+
+def verify_immutable_frame_proof() -> Result[None, str]:
+    """Authenticate once per live immutable owner; another key or a fresh mapping cannot borrow its receipt."""
+    store = root()
+    payload = b"owner proof"
+    selected = store_result(commit(put(begin_compared(store_result(snapshot(store))?), "owner", payload)))?
+    location = match store_result(locate_value(selected, "owner"))?:
+        Some(found) => found
+        None => return Err("the owner fixture has no frame")
+    before = view_hash_work()
+    held = match store_result(read_frame(store, "owner", location))?:
+        Lookup.Found(value) => value
+        _ => return Err("the owner fixture has no value")
+    first = view_hash_work()
+    assert first.calls - before.calls == 1 and first.bytes - before.bytes == len(payload)
+    _ = store_result(read_frame(store, "owner", location))?
+    warm = view_hash_work()
+    println(f"frame hash bytes: cold {first.bytes - before.bytes}, two reads {warm.bytes - before.bytes}")
+    assert warm.calls == first.calls and warm.bytes == first.bytes, "the same immutable owner was hashed twice"
+    assert read_frame(store, "another-key", location).is_err(), "a receipt ignored its full key"
+    assert frame_proof_usage().bytes <= FRAME_PROOF_BYTES
+    drop(held)
+    # With no surviving owner, replacing these bytes creates an independently authenticated mapping.
+    path = store.joinpath("segments").joinpath(location.segment + ".seg")
+    mut changed: list[u8] = [byte.saturating_resize[u8]() for byte in store_io_result(path.store_read_bytes())?]
+    changed[len(changed) - 1] = 0u8
+    store_io_result(path.store_write_bytes(changed))?
+    fresh = view_hash_work()
+    assert read_frame(store, "owner", location).is_err(), "a fresh mapping reused the prior owner's proof"
+    after = view_hash_work()
+    assert after.calls - fresh.calls == 1 and after.bytes - fresh.bytes == len(payload)
+    println(f"frame authentication: cold {len(payload)} bytes, retained owner 0, independent changed owner {len(payload)}")
+    return Ok(None)

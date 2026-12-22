@@ -1,0 +1,99 @@
+"""Registration replacement and migration retain exact use ranks without reading unrelated slots."""
+
+from std.tempfile import TemporaryDirectory
+from rust::std::env import current_exe
+from rust::std::process import Command
+from std.primitives.environ import read
+from loaf.error_text import io_result, store_result
+from loaf.store.disk import root as disk_root
+from loaf.store.memory import root as memory_root
+from loaf.store.path import StorePath
+from loaf.store.registrations import RegistrationIndex, RegistrationSlot, registration_work
+
+const MIGRATING: str = "INCAN_TEST_REGISTRATION_MIGRATION"
+
+
+pub def test_registration_memberships_migrate_and_replace_atomically() -> Result[None, str]:
+    """Use a complete legacy import, replace its newest contribution, and remove shared and last owners."""
+    child = read(MIGRATING).unwrap_or("")
+    if child != "":
+        mut index = store_result(RegistrationIndex.open(disk_root(child)))?
+        return store_result(index.migrate([
+            RegistrationSlot(project="owner", label="app", used=10, identities=["shared"]),
+        ]))
+    directory = io_result(TemporaryDirectory.try_new())?
+    verify_memberships(disk_root(directory.path().joinpath("registrations").0))?
+    verify_memberships(memory_root())?
+    verify_interrupted_import(directory.path().0)?
+    return Ok(None)
+
+
+def verify_interrupted_import(parent: str) -> Result[None, str]:
+    """A killed import exposes the old empty root or the complete new authority, never a partial membership."""
+    executable = current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned()
+    for boundary in ["objects-ordered", "current-replaced"]:
+        root = disk_root(parent).joinpath(boundary)
+        mut command = Command.new(executable)
+        command.args([
+            "--exact", "test_registration_memberships_migrate_and_replace_atomically", "--test-threads=1",
+        ]).env(MIGRATING, root.value).env("INCAN_STORE_CRASH_AFTER", boundary)
+        status = command.status().map_err((error) => str(error))?
+        assert status.code() == Some(86i32), "migration did not stop at the requested publication boundary"
+        mut index = store_result(RegistrationIndex.open(root))?
+        if store_result(index.ready())?:
+            assert store_result(index.uses(["shared"]))? == {"shared": 10}
+            assert len(store_result(index.slots())?) == 1
+        else:
+            assert len(store_result(index.slots())?) == 0
+            store_result(index.migrate([
+                RegistrationSlot(project="owner", label="app", used=10, identities=["shared"]),
+            ]))?
+            assert store_result(index.uses(["shared"]))? == {"shared": 10}
+    return Ok(None)
+
+
+def verify_memberships(root: StorePath) -> Result[None, str]:
+    """Exercise the same typed authority on disk and memory, including stale-operation refusal and reopening."""
+    mut index = store_result(RegistrationIndex.open(root))?
+    assert not store_result(index.ready())?
+    mut legacy = [
+        RegistrationSlot(project="older", label="app", allocated=2, committed=2, used=10, identities=["shared"]),
+        RegistrationSlot(project="newer", label="app", allocated=3, committed=3, used=20, identities=["shared"]),
+        RegistrationSlot(project="legacy-empty", label="app"),
+    ]
+    for position in range(1747):
+        legacy.append(RegistrationSlot(
+            project=f"unrelated-{position}", label="app", allocated=1, committed=1, used=1,
+            identities=[f"unit-{position}"],
+        ))
+    store_result(index.migrate(legacy))?
+    assert store_result(index.ready())?
+    imported = [slot for slot in store_result(index.slots())? if slot.project == "legacy-empty"]
+    assert len(imported) == 1 and imported[0].published
+    _ = store_result(index.allocate("pending", "app"))?
+    pending = [slot for slot in store_result(index.slots())? if slot.project == "pending"]
+    assert len(pending) == 1 and not pending[0].published
+    # An attempted repeat import cannot overwrite the complete selected root.
+    store_result(index.migrate([]))?
+    before = registration_work()
+    assert store_result(index.uses(["shared", "shared", "missing"]))? == {"shared": 20}
+    after = registration_work()
+    assert after.slots - before.slots == 0
+    assert after.memberships - before.memberships == 0
+    assert after.units - before.units == 1
+    println("registration lookup: 1750 legacy registrations, 0 slots, 0 memberships, 1 use row")
+    sequence = store_result(index.allocate("newer", "app"))?
+    store_result(index.replace("newer", "app", sequence, ["replacement"]))?
+    assert store_result(index.uses(["shared"]))? == {"shared": 10}
+    store_result(index.replace("newer", "app", 1, ["stale"]))?
+    assert len(store_result(index.uses(["stale"]))?) == 0
+    store_result(index.remove_projects(["newer"]))?
+    assert len(store_result(index.uses(["replacement"]))?) == 0
+    reopened = store_result(RegistrationIndex.open(root))?
+    assert store_result(reopened.uses(["shared"]))? == {"shared": 10}
+    store_result(index.remove_projects(["older"]))?
+    assert len(store_result(index.uses(["shared"]))?) == 0
+    store_result(index.collect())?
+    assert store_result(index.ready())?
+    assert store_result(index.uses(["unit-0"]))? == {"unit-0": 1}
+    return Ok(None)

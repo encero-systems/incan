@@ -12,7 +12,8 @@ from loaf.store.files import StoreError, ensure_directory, failure, io_failure, 
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.index import view_digest
 from loaf.store.path import StorePath as Path
-from loaf.store.reader_leases import acquire_reader
+from loaf.store.reader_leases import ReaderLease, acquire_reader
+from loaf.store.payload_groups import acquire_group, canonical_digest
 
 const REGISTRATION_BATCH: int = 64
 
@@ -105,7 +106,7 @@ pub def pin_payload(root: Path, digest: str) -> Result[PreparedPayload, StoreErr
         return Err(failure(StoreFailure.Format, digest, "payload digest requires 64 hexadecimal digits"))
     if not canonical_digest(digest):
         return Err(failure(StoreFailure.Format, digest, "payload digest is not canonical hexadecimal"))
-    prepared = register_payloads(root, [digest])?
+    prepared = register_payloads(root, [digest], singleton=true)?
     return Ok(prepared[0])
 
 
@@ -125,31 +126,40 @@ pub def lock_payload_registrations(directory: Path) -> Result[LockGuard, StoreEr
     return gate.store_lock_exclusive().map_err((error) => io_failure(gate, error))
 
 
-def register_payloads(root: Path, digests: list[str]) -> Result[list[PreparedPayload], StoreError]:
-    """Pin one batch in order while opening at most one lease per distinct digest."""
+def register_payloads(
+    root: Path, digests: list[str], singleton: bool = false,
+) -> Result[list[PreparedPayload], StoreError]:
+    """Pin a content batch with one shared lease, preserving direct leases for private capture names."""
     directory = payload_lease_directory(root)
     ensure_directory(directory)?
     mut prepared: list[PreparedPayload] = []
-    register_payload_batch(directory, digests, prepared)?
+    register_payload_batch(directory, digests, prepared, singleton)?
     return Ok(prepared)
 
 
 def register_payload_batch(
-    directory: Path, digests: list[str], mut prepared: list[PreparedPayload],
+    directory: Path, digests: list[str], mut prepared: list[PreparedPayload], singleton: bool,
 ) -> Result[None, StoreError]:
     """Keep earlier pins in caller-owned storage so an error releases the gate before dropping them."""
     gate = payload_registration_gate(directory)
     held = lock_payload_registrations(directory)?
     PAYLOAD_WORK.registrations += 1
-    mut pins: dict[str, PreparedPayload] = {}
+    if len(digests) == 0:
+        return Ok(None)
+    pin = batch_lease(directory, gate, digests, singleton)?
+    shared = Rc.new(pin)
+    PAYLOAD_WORK.leases += 1
     for digest in digests:
-        if digest not in pins:
-            path = directory.joinpath(digest)
-            pin = acquire_reader(path, gate).map_err((error) => io_failure(path, error))?
-            pins[digest] = PreparedPayload(digest=digest, pin=Rc.new(pin))
-            PAYLOAD_WORK.leases += 1
-        prepared.append(pins[digest])
+        prepared.append(PreparedPayload(digest=digest, pin=shared.clone()))
     return Ok(None)
+
+
+def batch_lease(directory: Path, gate: Path, digests: list[str], singleton: bool) -> Result[ReaderLease, StoreError]:
+    """Keep private names on their legacy lease and enroll captured content as one typed group."""
+    if singleton:
+        path = directory.joinpath(digests[0])
+        return acquire_reader(path, gate).map_err((error) => io_failure(path, error))
+    return acquire_group(directory, gate, digests)
 
 
 pub def put_payload(root: Path, source: Path) -> Result[PreparedPayload, StoreError]:
@@ -164,7 +174,7 @@ pub def put_payloads(root: Path, sources: list[Path]) -> Result[list[PreparedPay
 
     Each new file is synced before it is renamed into place, and each payload directory that received one is synced
     once after all of them, before the caller's commit names them. Returned descriptors retain independent live
-    preparation leases; attach them to the transaction until its committed records own every referenced digest.
+    preparation leases shared by content batch; attach them until committed records own every referenced digest.
     """
     _, prepared = store_payloads(root, [PayloadInput(path=source) for source in sources], true, true)?
     return Ok(prepared)
@@ -270,16 +280,6 @@ def verify_payload_name(source: PayloadInput, digest: str) -> Result[None, Store
         if digest != expected:
             return Err(failure(StoreFailure.Integrity, source.path.value, "payload differs from its declared digest"))
     return Ok(None)
-
-
-def canonical_digest(digest: str) -> bool:
-    """Check that the content name selects precisely one store path."""
-    if len(digest) != 64:
-        return false
-    for character in digest:
-        if character not in "0123456789abcdef":
-            return false
-    return true
 
 
 def capture_source(

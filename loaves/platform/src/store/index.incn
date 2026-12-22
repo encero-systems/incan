@@ -18,6 +18,7 @@ an inner entry's key is the smallest key below its child.
 
 A request observes each backing once. Exact placement, generation, extent and digest name a checked layout.
 Cached layouts own a copy of the checked page, so a warm page need not map or hash its extent again.
+Streaming cursors share bounded span proofs while their request already owns the original immutable mapping.
 """
 
 from rust::std::cell import RefCell
@@ -34,6 +35,7 @@ from loaf.store.bytes import append_bytes, append_u64
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.path import StoreIoError, StorePath as Path
 from loaf.store.page_request import PageRequest, page_request
+from loaf.store.page_proofs import PageProof, RequestPages, Span
 from loaf.store.segment_data import COORDINATE_BYTES, INLINE_VALUE_DIGEST_KIND
 
 const FANOUT: int = 32
@@ -115,14 +117,6 @@ pub model SearchResult:
 
     pub location: Option[Location]
     pub path_digest: str
-
-
-model Span:
-    """Where one entry of a mapped page lies: its key's offset and length, and the offset of the field after it."""
-
-    key: int
-    size: int
-    field: int
 
 
 model Layout:
@@ -243,6 +237,7 @@ static pages_read: dict[str, int] = {}
 # The pages this process has checked. A lookup reads them in place through the model's own methods: reading a key of a
 # static dictionary would copy the whole dictionary.
 static CHECKED: CheckedPages = CheckedPages()
+static SCOPED: RequestPages = RequestPages.open()
 
 
 pub def page_cache_usage() -> PageCacheUsage:
@@ -750,7 +745,10 @@ def mapped_page(
 def mapped_page_at(
     mut request: BorrowedMut[PageRequest], location: PageLocation, keep: bool, cursor_capacity: Option[int] = None,
 ) -> Result[Layout, IndexError]:
-    """Use cached evidence only after binding the location to an admitted backing and valid extent."""
+    """
+    Bind the extent to an admitted backing before reusing checked evidence. Scoped span proofs borrow only this
+    request's existing mapping; independent requests authenticate again unless an owned checked page remains.
+    """
     path = location.file
     physical = f"{len(path.placement)}:{path.placement}{len(path.value)}:{path.value}"
     mut backing = request.admit(path, physical).map_err((error) => unreadable(path, error))?
@@ -775,6 +773,12 @@ def mapped_page_at(
     match mapped.view(location.offset, length):
         None => return Err(malformed(path, "the page lies outside its file"))
         Some(view) =>
+            if request.shared:
+                if let Some(proof) = SCOPED.find(request.serial, binding):
+                    admit_cursor_page(path, length, len(proof.spans.as_ref()), cursor_capacity)?
+                    return Ok(Layout(
+                        view=view, level=proof.level, spans=proof.spans, version=proof.version, pack=proof.pack,
+                    ))
             pages_read["checked"] = pages_read.get("checked", 0) + 1
             pages_read["checked_bytes"] = pages_read.get("checked_bytes", 0) + view.len()
             if hexlify(view_digest(view)) != location.digest:
@@ -785,7 +789,12 @@ def mapped_page_at(
             admit_cursor_page(path, view.len(), count, cursor_capacity)?
             usage = PageCacheUsage(mapping_bytes=length, span_bytes=count * 48, metadata_bytes=256 + len(binding) * 2)
             if not keep or usage.bytes() > CHECKED_PAGE_BYTES:
-                return layout(view, location.pack, count).map_err((detail) => malformed(path, detail))
+                decoded = layout(view, location.pack, count).map_err((detail) => malformed(path, detail))?
+                if request.shared and cursor_capacity is None:
+                    SCOPED.keep(request.serial, binding, PageProof(
+                        level=decoded.level, spans=decoded.spans, version=decoded.version, pack=decoded.pack,
+                    ))
+                return Ok(decoded)
             decoded = layout(checked_copy(path, view)?, location.pack, count).map_err(
                 (detail) => malformed(path, detail),
             )?
@@ -813,9 +822,26 @@ def checked_copy(path: Path, view: MappedView) -> Result[MappedView, IndexError]
         Some(whole) => return Ok(whole)
 
 
+pub model ViewHashWork:
+    """The calls and physical bytes authenticated through mapped store views in this process."""
+
+    pub calls: int
+    pub bytes: int
+
+
+static VIEW_WORK: ViewHashWork = ViewHashWork(calls=0, bytes=0)
+
+
+pub def view_hash_work() -> ViewHashWork:
+    """Read the store's authentication census independently of logical lookup counts."""
+    return VIEW_WORK
+
+
 pub def view_digest(view: MappedView) -> bytes:
     """The SHA-256 of a mapped view, hashed where it lies; the store checks every object it reads with it."""
     mut hasher = sha256.new()
+    VIEW_WORK.calls += 1
+    VIEW_WORK.bytes += view.len()
     hasher.update_view(view)
     return hasher.finalize_bytes()
 

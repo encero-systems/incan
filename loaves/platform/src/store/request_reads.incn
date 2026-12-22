@@ -18,12 +18,16 @@ class RequestFrames:
 
     pub def find(self, address: Option[FrameAddress]) -> Option[Lookup]:
         """Return an authenticated view, if this request already read that address."""
+        if not self.active:
+            return None
         if let Some(key) = address:
             return self.frames.get(key)
         return None
 
     pub def keep(mut self, address: Option[FrameAddress], selected: Lookup) -> None:
         """Retain the original mapped bytes without making a payload copy."""
+        if not self.active:
+            return
         if let Some(key) = address:
             self.frames[key] = selected
 
@@ -131,9 +135,7 @@ pub def finish_frame_reads() -> list[FrameRead]:
 
 
 pub def frame_address(path: Path, key: str, location: Location) -> Option[FrameAddress]:
-    """Name an exact physical frame only while an owner has opened a request reader."""
-    if not request_frames.active:
-        return None
+    """Bind a frame's complete physical coordinate for request reads and owner-scoped authentication receipts."""
     digest = hexlify(location.digest)
     shared = location.is_shared()
     physical = f"{location.offset}:{location.length}:{digest}:{location.tombstone}:{shared}:{location.inline_value}"
