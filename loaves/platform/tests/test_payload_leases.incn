@@ -10,7 +10,8 @@ from rust::std::time import Duration, Instant
 from std.primitives.environ import read
 from std.tempfile import TemporaryDirectory
 from loaf.error_text import io_result, store_io_result, store_result
-from loaf.store.collection import collect_records
+from loaf.store import begin, commit, put, snapshot
+from loaf.store.collection import collect_records, inspect_payloads
 from loaf.store.disk import root as disk_root
 from loaf.store.memory import root as memory_root
 from loaf.store.path import StorePath
@@ -106,8 +107,33 @@ pub def test_payload_preparation_retires_after_concurrent_adoption() -> Result[N
     assert not payload_path(root, digest).exists()
     assert not entry.exists(), "collection recreated a retired registration"
     no_payload_registrations(root)?
+    preview_keeps_group_preparations()?
     verify_source_generation(root)?
     verify_source_generation(memory_root())?
+    return Ok(None)
+
+
+def preview_keeps_group_preparations() -> Result[None, str]:
+    """The collection preview counts a live batch's payloads as held, as the sweep that follows does."""
+    directory = io_result(TemporaryDirectory.try_new())?
+    root = disk_root(directory.path().joinpath("store").0)
+    source = root.joinpath("input")
+    store_io_result(root.store_mkdir(true, true))?
+    store_io_result(source.store_write_bytes(b"prepared, not yet named by a record"))?
+    prepared = store_result(prepare_payloads(root, [PayloadInput(path=source)]))?
+    preview_holds(root, prepared[0].digest)?
+    _ = store_result(commit(put(begin(store_result(snapshot(root))?), "unrelated", b"record")))?
+    preview_holds(root, prepared[0].digest)?
+    assert store_result(collect_records(root, (_key, _value) => Ok([])))?.payloads == 0
+    assert payload_path(root, prepared[0].digest).is_file(), "collection removed a live batch's payload"
+    return Ok(None)
+
+
+def preview_holds(root: StorePath, digest: str) -> Result[None, str]:
+    """Require the previewed payload to name the preparation that keeps it."""
+    payloads = store_result(inspect_payloads(root, [""], set(), (_key, _value) => Ok([])))?
+    held = [payload.reference for payload in payloads if payload.digest == digest]
+    assert len(held) == 1 and held[0] != "", f"the preview reports a live batch's payload as reclaimable: {held}"
     return Ok(None)
 
 

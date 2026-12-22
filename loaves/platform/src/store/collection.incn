@@ -42,6 +42,7 @@ from loaf.store.payload_groups import retain_payload_groups
 from loaf.store.repacking import Repacking
 from loaf.store.collection_manifests import CollectionManifests
 from loaf.store.collection_names import CollectionNames
+from loaf.store.memory import root as memory_root
 from loaf.store.path import StoreDirectory, StorePath as Path, directory_entry_bytes
 from loaf.store.reader_leases import ReaderStatus, lock_entry, probe_reader
 from loaf.store.releases import recover_releases
@@ -895,7 +896,9 @@ pub def inspect_payloads(
     """
     if not root.joinpath("CURRENT").exists():
         # No record names a payload yet, and a first publication need not wait on this observation.
-        return physical_payloads(root, {}, WorkBudget.open(working_bytes)?)
+        work = WorkBudget.open(working_bytes)?
+        held = CollectionNames.open(memory_root().joinpath("preparation"), work)
+        return physical_payloads(root, {}, held, work)
     writer = pause_publication(root)?
     manifests = CollectionManifests.open(root)
     return manifests.finish(inspect_payloads_scoped(
@@ -931,7 +934,7 @@ def inspect_payloads_scoped(
         read_payload_references(retained, selected, prefixes, expiring_home_keys, references, true, work)?
         read_historical_parent(retained, selected, prefixes, expiring_home_keys, references, work)?
     seen.leased.release(work)?
-    return physical_payloads(root, retained, work)
+    return physical_payloads(root, retained, seen.payloads, work)
 
 
 def read_historical_parent(
@@ -984,15 +987,18 @@ def read_payload_references(
     return Ok(None)
 
 
-def physical_payloads(root: Path, retained: dict[str, str], work: WorkBudget) -> Result[list[StoredPayload], StoreError]:
-    """Measure files in the same canonical payload namespace the sweep visits."""
+def physical_payloads(
+    root: Path, retained: dict[str, str], held: CollectionNames, work: WorkBudget,
+) -> Result[list[StoredPayload], StoreError]:
+    """Measure files in the same canonical payload namespace the sweep visits, holding what the sweep would hold."""
+    preparation_groups(root, held, work)?
     mut result: list[StoredPayload] = []
     mut files = PayloadDirectory.open(root, work)?
     while let Some(file) = files.next()?:
         mut reference = ""
         if not file.temporary:
             reference = retained.get(file.digest, "")
-        if reference == "" and preparation_held(root, file.path, file.digest)?:
+        if reference == "" and (held.contains(file.digest) or preparation_held(root, file.path, file.digest)?):
             reference = f"preparation {file.digest}"
         match payload_size(file.path):
             Ok(size) =>
@@ -1005,6 +1011,15 @@ def physical_payloads(root: Path, retained: dict[str, str], work: WorkBudget) ->
                 if not file.temporary or file.path.exists():
                     return Err(error)
     return Ok(result)
+
+
+def preparation_groups(root: Path, held: CollectionNames, work: WorkBudget) -> Result[None, StoreError]:
+    """Mark the members of every live payload group under the registration gate, retiring nothing."""
+    directory = payload_lease_directory(root)
+    if not directory.is_dir():
+        return Ok(None)
+    gate = lock_payload_registrations(directory)?
+    return retain_payload_groups(directory, held, work, retire=false)
 
 
 def preparation_held(root: Path, path: Path, digest: str) -> Result[bool, StoreError]:
