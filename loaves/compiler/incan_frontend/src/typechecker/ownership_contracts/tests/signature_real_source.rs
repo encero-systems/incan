@@ -463,6 +463,11 @@ const MODULE_BODIES_CASES: &[(&str, &str, &[&str])] = &[
         "from views import Family, Record\n\nenum Fault:\n    Bad\ndef family_name(family: Family) -> str:\n    match family:\n        Family.Declaration => return \"declaration\"\n        Family.Local => return \"local\"\n        Family.Final => return \"final\"\ndef validate(record: Borrowed[Record], proof: Owned[int] = 0) -> Result[None, Fault]:\n    return Ok(None)\ndef native_fields(record: Record) -> Result[list[list[str]], Fault]:\n    validate(record)?\n    rows = [[\"header\", record.owner, record.root, family_name(record.family), record.profile]]\n    return Ok(rows)\n",
         &["native_fields"],
     ),
+    (
+        "real_source_routes_materialize_borrowed_models",
+        "from views import Record\n\ndef collect(record: Borrowed[Record], proof: Owned[int] = 0) -> list[Record]:\n    return [record]\n",
+        &["collect"],
+    ),
 ];
 
 #[test]
@@ -503,12 +508,6 @@ const MODULE_REFUSAL_CASES: &[(&str, &str, &str, &str)] = &[
         "static LIMIT: int = 4096\ndef validate(value: Borrowed[int], proof: Owned[int] = 0) -> bool:\n    return value > LIMIT\n",
         "validate",
         "LIMIT",
-    ),
-    (
-        "real_source_routes_keep_capability_boundaries_closed: whole_model",
-        "from views import Record\n\ndef collect(record: Borrowed[Record], proof: Owned[int] = 0) -> list[Record]:\n    return [record]\n",
-        "collect",
-        "record",
     ),
     (
         "real_source_routes_keep_capability_boundaries_closed: model_argument",

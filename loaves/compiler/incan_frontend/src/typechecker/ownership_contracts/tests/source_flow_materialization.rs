@@ -453,7 +453,7 @@ fn omitted_fields_refuse_effectful_nested_defaults() -> Result<(), Box<dyn std::
 }
 
 /// Accepted materialization keeps the full ownership graph and has no unsupported route or ownership conflict.
-fn assert_materialized(
+pub(super) fn assert_materialized(
     checker: &TypeChecker,
     state: &InputFlow,
     label: &str,

@@ -764,8 +764,8 @@ fn an_interpolation_formats_its_value_in_place() -> Result<(), Box<dyn std::erro
             ("lists", 1, 1),
             ("tuples", 1, 1),
             ("options", 1, 1),
-            ("models", 1, 2),
-            ("payload", 1, 2),
+            ("models", 1, 1),
+            ("payload", 1, 1),
         ],
     )
 }

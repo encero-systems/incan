@@ -1,5 +1,6 @@
 //! Source flow over local modes, owned initializers, observers, branches, loops and loans.
 
+use super::source_flow_materialization::assert_materialized;
 use super::{InputFlow, ResolvedType, TypeChecker, checked, flow, source, source_graph};
 
 /// Authored equality retains its declared exclusive slot instead of receiving standard Eq's shared read.
@@ -259,10 +260,10 @@ fn explicit_input_slice_requires_builtin_borrow_free_facts() -> Result<(), Box<d
     Ok(())
 }
 
-/// An owned parameter can transfer a checked field into fresh aggregate storage. The same field under a borrowed
-/// parameter must remain refused; the list literal cannot hide a clone or partial ownership change.
+/// An owned parameter transfers its field, while borrowed fields and indexed elements materialize their values. An
+/// unprepared static root still cannot supply a checked list element.
 #[test]
-fn explicit_input_list_elements_require_transferable_field_roots() -> Result<(), Box<dyn std::error::Error>> {
+fn explicit_input_list_elements_materialize_checked_field_roots() -> Result<(), Box<dyn std::error::Error>> {
     let accepted_source =
         "model Record:\n    value: str\ndef collect(record: Owned[Record]) -> list[str]:\n    return [record.value]\n";
     let accepted = checked(accepted_source)?;
@@ -290,21 +291,21 @@ fn explicit_input_list_elements_require_transferable_field_roots() -> Result<(),
         value_use.kind == flow::ValueUseKind::Move && accepted_source.get(span.start..span.end) == Some("record.value")
     }));
 
-    let refused = [
+    let cases = [
         (
             "borrowed root",
             "model Record:\n    value: str\ndef collect(record: Borrowed[Record], proof: Owned[int] = 0) -> list[str]:\n    return [record.value]\n",
-            "list element needs checked retained-owner projection",
+            "",
         ),
         (
             "borrowed alias",
             "model Record:\n    value: str\ndef collect(record: Owned[Record]) -> list[str]:\n    let alias: Borrowed[Record] = record\n    return [alias.value]\n",
-            "list element needs checked retained-owner projection",
+            "",
         ),
         (
             "indexed element",
             "def collect(values: Owned[list[str]]) -> list[str]:\n    return [values[0]]\n",
-            "list element needs checked retained-owner projection",
+            "",
         ),
         (
             "static root",
@@ -312,7 +313,7 @@ fn explicit_input_list_elements_require_transferable_field_roots() -> Result<(),
             "place is not a prepared parameter or checked local",
         ),
     ];
-    for (label, source, expected) in refused {
+    for (label, source, expected) in cases {
         let checker = checked(source)?;
         let state = checker
             .type_info
@@ -322,6 +323,10 @@ fn explicit_input_list_elements_require_transferable_field_roots() -> Result<(),
             .find(|(owner, _)| owner.declaration_name == "collect")
             .map(|(_, state)| state)
             .ok_or_else(|| format!("missing {label} source flow"))?;
+        if expected.is_empty() {
+            assert_materialized(&checker, state, label)?;
+            continue;
+        }
         let InputFlow::Unavailable(unavailable) = state else {
             return Err(format!("{label} entered owned list storage: {state:?}").into());
         };
@@ -339,10 +344,9 @@ fn explicit_input_list_elements_require_transferable_field_roots() -> Result<(),
     Ok(())
 }
 
-/// A builtin method may receive `?` applied to a checked fresh call result. A stored borrowed value remains refused
-/// as a non-Copy append argument and cannot acquire transfer materialization from the surrounding method call.
+/// A builtin method materializes fresh call results, stored byte values and returned byte views into owned storage.
 #[test]
-fn explicit_input_builtin_method_accepts_only_fresh_try_call_arguments() -> Result<(), Box<dyn std::error::Error>> {
+fn explicit_input_builtin_method_materializes_fresh_and_borrowed_arguments() -> Result<(), Box<dyn std::error::Error>> {
     let accepted = checked(
         "enum Fault:\n    Bad\ndef make() -> Result[bytes, Fault]:\n    return Ok(b\"row\")\ndef collect(seed: Owned[int]) -> Result[list[bytes], Fault]:\n    mut rows: list[bytes] = []\n    rows.append(make()?)\n    return Ok(rows)\n",
     )?;
@@ -375,23 +379,7 @@ fn explicit_input_builtin_method_accepts_only_fresh_try_call_arguments() -> Resu
             .find(|(owner, _)| owner.declaration_name == "collect")
             .map(|(_, state)| state)
             .ok_or_else(|| format!("missing {label} append source flow"))?;
-        let InputFlow::Unavailable(unavailable) = state else {
-            return Err(format!("{label} admitted as fresh append storage: {state:?}").into());
-        };
-        assert_eq!(
-            unavailable.reason, "a non-Copy builtin method argument needs checked ownership transfer materialization",
-            "{label}: {:?}",
-            checker.errors
-        );
-        assert!(
-            !checker.errors.is_empty()
-                && checker
-                    .errors
-                    .iter()
-                    .all(|error| error.stable_code() == Some("INCAN-T0123")),
-            "{label} produced an unrelated diagnostic: {:?}",
-            checker.errors
-        );
+        assert_materialized(&checker, state, label)?;
     }
     Ok(())
 }
@@ -440,8 +428,8 @@ fn explicit_input_whole_parameter_requires_closed_enum_facts() -> Result<(), Box
     Ok(())
 }
 
-/// A builtin list concatenation creates fresh list storage after reading both exact list operands. A stored list or
-/// checker-selected user `__add__` result must not acquire transfer authority from the append boundary.
+/// Builtin concatenation and a stored list materialize owned list elements. A checker-selected user `__add__` result
+/// still needs the operator's checked access facts.
 #[test]
 fn explicit_input_builtin_list_concat_is_fresh_without_transfer_authority() -> Result<(), Box<dyn std::error::Error>> {
     let positive = checked(
@@ -466,11 +454,15 @@ fn explicit_input_builtin_list_concat_is_fresh_without_transfer_authority() -> R
             .find(|(owner, _)| owner.declaration_name == "collect")
             .map(|(_, state)| state)
             .ok_or_else(|| format!("missing {label} flow"))?;
+        if label == "stored list field" {
+            assert_materialized(&checker, state, label)?;
+            continue;
+        }
         let InputFlow::Unavailable(unavailable) = state else {
             return Err(format!("{label} acquired append transfer authority: {state:?}").into());
         };
         assert_eq!(
-            unavailable.reason, "a non-Copy builtin method argument needs checked ownership transfer materialization",
+            unavailable.reason, "operator needs selected callable access facts",
             "{label}: {:?}",
             checker.errors
         );
@@ -494,17 +486,17 @@ fn explicit_input_builtin_list_concat_is_fresh_without_transfer_authority() -> R
     Ok(())
 }
 
-/// `?` may unwrap a selected call only after the call result itself is proven to carry no retained dependency. A
-/// returned view in the success payload remains refused at the builtin append boundary.
+/// A fresh result and a returned byte view both materialize at append; the view retains its checked invocation and
+/// loans.
 #[test]
-fn explicit_input_try_call_requires_closed_carrier_dependency_facts() -> Result<(), Box<dyn std::error::Error>> {
+fn explicit_input_try_call_retains_carrier_dependency_facts() -> Result<(), Box<dyn std::error::Error>> {
     let positive = checked(
         "enum Fault:\n    Bad(str)\ndef encode(value: int) -> Result[bytes, Fault]:\n    if value < 0:\n        return Err(Fault.Bad(\"negative\"))\n    return Ok(b\"row\")\ndef collect(seed: Owned[int]) -> Result[list[bytes], Fault]:\n    value = 1\n    mut rows: list[bytes] = []\n    rows.append(encode(value)?)\n    return Ok(rows)\n",
     )?;
-    let refused = checked(
+    let viewed = checked(
         "enum Fault:\n    Bad\ndef view(value: Borrowed[bytes]) -> Result[Borrowed[bytes], Fault] from value:\n    return Ok(value)\ndef collect(value: Borrowed[bytes]) -> Result[list[bytes], Fault]:\n    mut rows: list[bytes] = []\n    rows.append(view(value)?)\n    return Ok(rows)\n",
     )?;
-    let state = refused
+    let state = viewed
         .type_info
         .protocols
         .explicit_input_flow
@@ -512,19 +504,16 @@ fn explicit_input_try_call_requires_closed_carrier_dependency_facts() -> Result<
         .find(|(owner, _)| owner.declaration_name == "collect")
         .map(|(_, state)| state)
         .ok_or("missing returned-view carrier flow")?;
-    let InputFlow::Unavailable(unavailable) = state else {
-        return Err(format!("returned view bypassed dependency facts: {state:?}").into());
+    assert_materialized(&viewed, state, "returned-view carrier")?;
+    let InputFlow::Checked { graph, .. } = state else {
+        return Err("returned-view carrier has no checked dependency graph".into());
     };
-    assert_eq!(
-        unavailable.reason,
-        "a non-Copy builtin method argument needs checked ownership transfer materialization"
-    );
-    assert!(!refused.errors.is_empty());
+    assert!(!graph.loans.is_empty());
     assert!(
-        refused
-            .errors
-            .iter()
-            .all(|error| error.stable_code() == Some("INCAN-T0123"))
+        graph
+            .invocations
+            .values()
+            .any(|call| call.callee.declaration_name == "view")
     );
     assert!(positive.errors.is_empty(), "{:?}", positive.errors);
     assert!(
@@ -673,18 +662,39 @@ fn collection_length_observes_transferred_storage() -> Result<(), Box<dyn std::e
         "{:?}",
         checker.errors
     );
-    for source in [
-        "def collect(value: Borrowed[str], proof: Owned[int] = 0) -> None:\n    values = [value]\n",
-        "def collect(values: Borrowed[list[int]], proof: Owned[int] = 0) -> None:\n    copied = [*values]\n",
+    for (source, materialized) in [
+        (
+            "def collect(value: Borrowed[str], proof: Owned[int] = 0) -> None:\n    values = [value]\n",
+            true,
+        ),
+        (
+            "def collect(values: Borrowed[list[int]], proof: Owned[int] = 0) -> None:\n    copied = [*values]\n",
+            false,
+        ),
     ] {
         let checker = checked(source)?;
-        assert!(
-            checker
-                .errors
-                .iter()
-                .any(|error| error.stable_code() == Some("INCAN-T0123")),
-            "unsupported collection admitted: {source}"
-        );
+        let state = checker
+            .type_info
+            .protocols
+            .explicit_input_flow
+            .iter()
+            .find(|(owner, _)| owner.declaration_name == "collect")
+            .map(|(_, state)| state)
+            .ok_or("missing materialized collection flow")?;
+        if materialized {
+            assert_materialized(&checker, state, source)?;
+        } else {
+            assert!(
+                matches!(state, InputFlow::Unavailable(stop) if stop.reason == "list expansion needs checked element access")
+            );
+            assert!(!checker.errors.is_empty());
+            assert!(
+                checker
+                    .errors
+                    .iter()
+                    .all(|error| error.stable_code() == Some("INCAN-T0123"))
+            );
+        }
     }
     Ok(())
 }

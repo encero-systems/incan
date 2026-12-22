@@ -372,7 +372,6 @@ fn verify_static_native_operations() -> Result<(), Box<dyn std::error::Error>> {
                 "read_static_bool_in_unit",
                 "read_static_float_in_unit",
                 "read_static_int_in_unit",
-                "read_static_text_in_unit",
             ][..],
         ),
         (
@@ -381,7 +380,6 @@ fn verify_static_native_operations() -> Result<(), Box<dyn std::error::Error>> {
                 "write_static_bool_in_unit",
                 "write_static_float_in_unit",
                 "write_static_int_in_unit",
-                "write_static_text_in_unit",
             ][..],
         ),
         ("own_baked_bytes", &["own_static_bytes"][..]),
@@ -394,9 +392,10 @@ fn verify_static_native_operations() -> Result<(), Box<dyn std::error::Error>> {
         }
         for cell in &tables.statics {
             let measure = match cell.ty {
-                PlanType::List(..) => "incan_native_runtime::length_list",
-                PlanType::Set(..) => "incan_native_runtime::length_set",
-                PlanType::Dict(..) => "incan_native_runtime::length_dict",
+                PlanType::String => None,
+                PlanType::List(..) => Some("incan_native_runtime::length_list"),
+                PlanType::Set(..) => Some("incan_native_runtime::length_set"),
+                PlanType::Dict(..) => Some("incan_native_runtime::length_dict"),
                 _ => continue,
             };
             if body == "update" {
@@ -405,19 +404,26 @@ fn verify_static_native_operations() -> Result<(), Box<dyn std::error::Error>> {
                 println!("checked-native-body\t{body}\t{operation:?}\t{:?}", cell.ty);
             }
             if body == "main" {
-                // The collection is measured in its storage, by an accessor that runs under the static's guard.
+                // Owned text and collections are observed in their storage under the static's guard.
                 let load = CalleeKind::StaticLoad(cell.slot);
                 assert!(!selected.contains(&load), "{body} copied {:?}", cell.ty);
                 let mut guarded = Vec::new();
+                let mut observed = false;
                 for callee in &selected {
                     if let CalleeKind::StaticMethod(slot, accessor) = callee
                         && *slot == cell.slot
                     {
+                        observed = true;
                         guarded.extend(calls(accessor)?);
                     }
                 }
-                assert!(selects(&guarded, measure), "{body} did not select {measure}");
-                println!("checked-native-body\t{body}\t{measure}\t{:?}", cell.ty);
+                assert!(observed, "{body} did not observe {:?} under its guard", cell.ty);
+                if let Some(measure) = measure {
+                    assert!(selects(&guarded, measure), "{body} did not select {measure}");
+                    println!("checked-native-body\t{body}\t{measure}\t{:?}", cell.ty);
+                } else {
+                    assert!(!selects(&selected, "incan_native_runtime::read_static_text_in_unit"));
+                }
             }
         }
     }

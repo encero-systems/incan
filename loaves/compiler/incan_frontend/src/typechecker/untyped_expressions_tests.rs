@@ -5,6 +5,7 @@ use crate::ast::{Program, Span};
 use crate::diagnostics::CompileError;
 use crate::symbols::ResolvedType;
 use crate::typechecker::TypeChecker;
+use incan_lang::lang::surface::constructors::{self, ConstructorId};
 
 /// Parse a fixture without losing lexer or parser errors.
 fn parse(source: &str) -> Result<Program, Box<dyn std::error::Error>> {
@@ -149,7 +150,8 @@ fn an_untyped_or_pattern_binding_is_refused_once() -> Result<(), Box<dyn std::er
 /// A match arm takes its nested Option carrier from the join in either source order.
 #[test]
 fn match_carrier_inference_reaches_the_arm_expression() -> Result<(), Box<dyn std::error::Error>> {
-    for (first, second) in [("None", "Some(2)"), ("Some(2)", "None")] {
+    let absent = constructors::as_str(ConstructorId::None);
+    for (first, second) in [(absent, "Some(2)"), ("Some(2)", absent)] {
         let source = format!(
             "def finish(flag: bool) -> Result[tuple[int, Option[int]], str]:\n    value = match flag:\n        True => Ok((1, {first}))\n        False => Ok((1, {second}))\n    return value\n"
         );
@@ -157,10 +159,10 @@ fn match_carrier_inference_reaches_the_arm_expression() -> Result<(), Box<dyn st
         checker
             .check_test_program(&parse(&source)?)
             .map_err(|errors| format!("{errors:?}"))?;
-        let start = source.rfind("None").ok_or("missing Option literal")?;
+        let start = source.rfind(absent).ok_or("missing Option literal")?;
         assert_eq!(
             checker
-                .body_ir_checked_value_type(Span::new(start, start + "None".len()))
+                .body_ir_checked_value_type(Span::new(start, start + absent.len()))
                 .and_then(ResolvedType::option_inner_type),
             Some(&ResolvedType::Int)
         );
