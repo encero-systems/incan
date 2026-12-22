@@ -206,3 +206,98 @@ fn type_level_output_aliases_do_not_multiply_applicability_questions() -> TestRe
     );
     Ok(())
 }
+
+/// Twelve wrappers around a leaf: deeper than the bounded applicability probe. `Good` holds of the wrapped `Fine` and
+/// fails at the bottom of the wrapped `Bad`, and the blanket `Shown` needs `Good`.
+const DEEP_BLANKET_CHAIN: &str = r#"
+pub struct W<T>(pub T);
+pub struct Fine;
+pub struct Bad;
+pub trait Good {}
+impl Good for Fine {}
+impl<T: Good> Good for W<T> {}
+pub trait Shown {}
+impl<T: Good> Shown for T {}
+pub type DeepFine = W<W<W<W<W<W<W<W<W<W<W<W<Fine>>>>>>>>>>>>;
+pub type DeepBad = W<W<W<W<W<W<W<W<W<W<W<W<Bad>>>>>>>>>>>>;
+"#;
+
+/// A blanket impl whose bound fails only past the bounded probe is not listed; one whose bound holds there still is.
+#[test]
+fn a_blanket_impl_whose_bound_fails_deep_in_a_chain_is_not_listed() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let sysroot = crate::identity::loaded_test_sysroot()?;
+    let provider = compile(&sysroot, root.path(), "deep_native", DEEP_BLANKET_CHAIN, &[])?;
+    let facts = extract(RustFactsRequest {
+        sysroot: &sysroot,
+        target: None,
+        externs: &[("deep_native".to_owned(), provider)],
+        search: &[],
+        scope: RustFactsScope::Crates(BTreeSet::from(["deep_native".to_owned()])),
+    })?;
+    let fine = implementations(&facts, "deep_native::DeepFine")?;
+    for name in ["Good", "Shown"] {
+        assert!(
+            fine.iter().any(|(path, _)| path.ends_with(name)),
+            "`{name}` holds for the deep chain over `Fine` but was dropped: {fine:#?}"
+        );
+    }
+    let bad = implementations(&facts, "deep_native::DeepBad")?;
+    for name in ["Good", "Shown"] {
+        assert!(
+            !bad.iter().any(|(path, _)| path.ends_with(name)),
+            "`{name}` fails for the deep chain over `Bad` but is listed: {bad:#?}"
+        );
+    }
+    Ok(())
+}
+
+/// A closed associated output whose normalized type implements a trait of its own crate.
+const CLOSED_PROJECTION: &str = r#"
+pub struct Token;
+pub trait Speak {
+    fn speak(&self) -> i64;
+}
+impl Speak for Token {
+    fn speak(&self) -> i64 {
+        8
+    }
+}
+pub struct Seed;
+pub trait Pick<'a> {
+    type Out;
+}
+impl<'a> Pick<'a> for Seed {
+    type Out = Token;
+}
+pub type Picked = <Seed as Pick<'static>>::Out;
+pub fn picked() -> Picked {
+    Token
+}
+"#;
+
+/// A value whose native type is a closed projection keeps the trait implementations of the type it normalizes to.
+#[test]
+fn a_closed_projection_keeps_the_trait_implementations_of_its_type() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let sysroot = crate::identity::loaded_test_sysroot()?;
+    let provider = compile(&sysroot, root.path(), "closed_native", CLOSED_PROJECTION, &[])?;
+    let facts = extract(RustFactsRequest {
+        sysroot: &sysroot,
+        target: None,
+        externs: &[("closed_native".to_owned(), provider)],
+        search: &[],
+        scope: RustFactsScope::Crates(BTreeSet::from(["closed_native".to_owned()])),
+    })?;
+    let source = "from rust::closed_native import Speak, picked\n\ndef main() -> None:\n    value = picked()\n    assert value.speak() == 8\n";
+    let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+    let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let mut loaves = LoafIndex::default();
+    loaves.add_rust_abi_cache(Arc::new(RustAbiCache::decode_owned(encode_native_facts(&facts)?)?));
+    let mut checker = TypeChecker::new();
+    checker.set_loaves(Arc::new(loaves));
+    checker
+        .check_program(&program)
+        .map_err(|errors| format!("{errors:?}"))?;
+    Ok(())
+}

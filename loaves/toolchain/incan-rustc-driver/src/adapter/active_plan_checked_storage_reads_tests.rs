@@ -338,15 +338,15 @@ fn a_dictionary_lookup_lends_the_value_it_finds() -> Result<(), Box<dyn std::err
     assert_owned_answers(
         DICTIONARY_LOOKUPS,
         &[
-            ("matched", 1, 0),
-            ("renamed", 1, 0),
-            ("asked", 1, 0),
-            ("opened", 1, 1),
-            ("looped", 1, 0),
-            ("paired", 1, 0),
-            ("missing", 1, 0),
-            ("changed", 1, 1),
-            ("cleared", 1, 1),
+            ("matched", &[0]),
+            ("renamed", &[0]),
+            ("asked", &[0]),
+            ("opened", &[1]),
+            ("looped", &[0]),
+            ("paired", &[0]),
+            ("missing", &[0]),
+            ("changed", &[1]),
+            ("cleared", &[1]),
         ],
     )
 }
@@ -432,17 +432,17 @@ fn a_list_that_is_handed_on_is_not_copied() -> Result<(), Box<dyn std::error::Er
     assert_owned_answers(
         HANDED_LISTS,
         &[
-            ("called", 1, 0),
-            ("twice", 1, 0),
-            ("walked", 1, 0),
-            ("picked", 1, 0),
-            ("captured", 1, 0),
-            ("generic", 1, 0),
-            ("shown", 1, 0),
-            ("found", 1, 0),
-            ("keyed", 1, 0),
-            ("callers", 1, 0),
-            ("part", 1, 1),
+            ("called", &[0]),
+            ("twice", &[0]),
+            ("walked", &[0]),
+            ("picked", &[0]),
+            ("captured", &[0]),
+            ("generic", &[0]),
+            ("shown", &[0]),
+            ("found", &[0]),
+            ("keyed", &[0]),
+            ("callers", &[0]),
+            ("part", &[1]),
         ],
     )
 }
@@ -494,13 +494,13 @@ fn a_text_of_a_tuple_is_read_in_place() -> Result<(), Box<dyn std::error::Error>
     assert_owned_answers(
         TUPLE_TEXTS,
         &[
-            ("measured", 1, 0),
-            ("compared", 1, 0),
-            ("nested", 1, 0),
-            ("looped", 1, 0),
-            ("labeled", 1, 0),
-            ("shown", 1, 1),
-            ("kept", 1, 1),
+            ("measured", &[0]),
+            ("compared", &[0]),
+            ("nested", &[0]),
+            ("looped", &[0]),
+            ("labeled", &[0]),
+            ("shown", &[1]),
+            ("kept", &[1]),
         ],
     )
 }
@@ -567,12 +567,12 @@ def main() -> int:
     assert_owned_answers(
         SOURCE,
         &[
-            ("shown", 1, 1),
-            ("many", 1, 1),
-            ("explicit", 1, 1),
-            ("kept", 1, 1),
-            ("generic", 1, 1),
-            ("number", 1, 2),
+            ("shown", &[1]),
+            ("many", &[1]),
+            ("explicit", &[1]),
+            ("kept", &[1]),
+            ("generic", &[1]),
+            ("number", &[2]),
         ],
     )?;
     verify_checked_program(SOURCE, "borrowed-interpolated-texts")
@@ -624,11 +624,11 @@ fn a_dictionary_answers_for_its_keys_and_values() -> Result<(), Box<dyn std::err
     assert_owned_answers(
         TABLE_VIEWS,
         &[
-            ("measured", 1, 0),
-            ("searched", 1, 0),
-            ("named", 1, 0),
-            ("generic", 2, 0),
-            ("sized", 1, 1),
+            ("measured", &[0]),
+            ("searched", &[0]),
+            ("named", &[0]),
+            ("generic", &[0, 0]),
+            ("sized", &[1]),
         ],
     )
 }

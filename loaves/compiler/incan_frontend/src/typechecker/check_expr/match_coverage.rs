@@ -231,7 +231,7 @@ impl TypeChecker {
             || matches!(
                 subject_ty,
                 ResolvedType::Named(name) | ResolvedType::Generic(name, _)
-                    if matches!(self.lookup_type_info(name), Some(TypeInfo::Enum(_)))
+                    if matches!(self.lookup_semantic_type_info(name), Some(TypeInfo::Enum(_)))
             );
         if !enforced {
             return None;
@@ -393,7 +393,7 @@ impl TypeChecker {
             }
             (CoverageKey::Record(type_name), Pattern::Constructor(name, args)) => {
                 let (_, written) = Self::split_pattern_constructor_name(name.node.as_str());
-                if written != type_name.as_str() {
+                if !self.source_type_names_same_declaration(written, type_name) {
                     return None;
                 }
                 let mut payload: CoverageRow<'p> = vec![None; width];
@@ -488,7 +488,7 @@ impl TypeChecker {
             ResolvedType::Generic(name, args) => (name.as_str(), args.as_slice()),
             _ => return None,
         };
-        match self.lookup_type_info(type_name)? {
+        match self.lookup_semantic_type_info(type_name)? {
             TypeInfo::Enum(info) => {
                 let substitution = type_param_subst_map(&info.type_params, type_args);
                 let variants: Vec<CoverageConstructor> = info

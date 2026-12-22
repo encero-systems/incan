@@ -19,6 +19,7 @@ tokio = { loaf = "crates-io/tokio", version = "1", features = ["net", "rt-multi-
 incan_std_primitives = { loaf = "std/primitives", path = "../primitives", version = "0.5.0" }
 incan_web_macros = { loaf = "std/web-macros", path = "../derive/incan_web_macros" }
 
-# The bind-error fixture holds a real local listener while the server tries the same port.
+# The bind-error fixture holds a real local listener while the server tries the same port. Governed runs have no
+# socket capability to grant, so the sandbox refuses the bind; observe runs it and records every decision.
 [tool.incan.authority.environments.test]
-mode = "permissive"
+mode = "observe"

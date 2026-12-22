@@ -327,18 +327,9 @@ impl TypeChecker {
         }
         let path = Self::rust_generic_base_and_args(path).map_or(path, |(base, _)| base);
         let owner = self.rust_public_type_path(path);
-        let kind = if self
-            .type_info
-            .rust
-            .checked_layouts
-            .get(&owner)
-            .is_some_and(|layout| !layout.fields.is_empty())
-        {
-            NativeLayoutKind::Struct
-        } else {
-            NativeLayoutKind::OpaqueCopy
-        };
-        self.record_native_layout_demand(&owner, kind);
+        // This body needs only the opaque carrier, whatever layout a sibling body already left in the module table:
+        // its record must not depend on which bodies were checked before it.
+        self.record_native_layout_demand(&owner, NativeLayoutKind::OpaqueCopy);
         self.type_info
             .rust
             .checked_layouts
@@ -491,5 +482,63 @@ impl TypeChecker {
             ),
         );
         Some(ResolvedType::RustPath(render_resolved_type_as_rust_arg(&result)))
+    }
+}
+
+#[cfg(test)]
+mod copy_owner_tests {
+    use incan_lang::interop::{RustFieldInfo, RustTypeMetadataCompleteness, RustTypeShape};
+
+    use super::*;
+
+    /// A Copy owner whose only field is private, as metadata describes it.
+    fn private_copy_owner() -> RustTypeInfo {
+        RustTypeInfo {
+            fields: vec![RustFieldInfo {
+                name: "secret".into(),
+                type_display: "i64".into(),
+                type_shape: RustTypeShape::Int,
+            }],
+            metadata_completeness: RustTypeMetadataCompleteness::CompleteWithPrivateFields(vec!["secret".into()]),
+            ..RustTypeInfo::default()
+        }
+    }
+
+    /// A body's copy of a private Copy owner demands the opaque layout, whether or not a sibling body already left
+    /// the owner's complete layout in the module, so its record never depends on what other bodies checked first.
+    #[test]
+    fn a_private_copy_owner_demands_its_opaque_layout_whatever_the_module_holds() {
+        let info = private_copy_owner();
+        let mut alone = TypeChecker::new();
+        alone.retain_rust_copy_owner("demo::Token", &info);
+        let mut beside = TypeChecker::new();
+        let complete = RustCheckedLayout {
+            field_public: vec![false],
+            is_copy: true,
+            type_parameters: Vec::new(),
+            fields: vec![CallableParam::named("secret", ResolvedType::Int, ParamKind::Normal)],
+            field_identities: Vec::new(),
+        };
+        beside
+            .type_info
+            .rust
+            .checked_layouts
+            .insert("demo::Token".into(), complete);
+        beside.retain_rust_copy_owner("demo::Token", &info);
+        for checker in [&alone, &beside] {
+            assert_eq!(
+                checker.type_info.rust.layout_demands.get("demo::Token"),
+                Some(&NativeLayoutKind::OpaqueCopy)
+            );
+        }
+        assert!(
+            beside
+                .type_info
+                .rust
+                .checked_layouts
+                .get("demo::Token")
+                .is_some_and(|layout| layout.fields.len() == 1),
+            "the module keeps the complete layout another body admitted"
+        );
     }
 }

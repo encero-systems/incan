@@ -995,10 +995,11 @@ pub(super) fn concrete_impl_may_apply<'tcx>(tcx: TyCtxt<'tcx>, implementation: D
     }
 
     // ---- Conditional native applicability ----
-    // Applicability is a bounded may-hold query, not a proof of every existential input. Rustc's overlap check uses
-    // eight levels for its shallow probe too. Start near the native limit so its own recursion guard returns
-    // an inconclusive overflow without emitting a diagnostic; the selected closed consumer still proves the retained
-    // predicates.
+    // Applicability is a may-hold query, not a proof of every existential input. Rustc's overlap check uses eight
+    // levels for its shallow probe too, so each predicate is first probed that deep: starting near the native limit
+    // lets the recursion guard return an overflow without emitting a diagnostic. An overflow there settles nothing,
+    // so that predicate alone is asked again at rustc's own limit, where an overflow is one rustc reports as well: the
+    // impl does not apply. The selected closed consumer still proves the retained predicates.
     const APPLICABILITY_DEPTH: usize = 8;
     let mut selection = SelectionContext::with_query_mode(&infcx, TraitQueryMode::Canonical);
     tcx.predicates_of(implementation)
@@ -1008,10 +1009,11 @@ pub(super) fn concrete_impl_may_apply<'tcx>(tcx: TyCtxt<'tcx>, implementation: D
             let mut obligation =
                 rustc_infer::traits::Obligation::new(tcx, cause.clone(), param_env, clause.skip_normalization());
             obligation.recursion_depth = tcx.recursion_limit().0.saturating_sub(APPLICABILITY_DEPTH);
-            selection
-                .evaluate_root_obligation(&obligation)
-                .ok()
-                .is_none_or(|result| result.may_apply())
+            let probed = selection.evaluate_root_obligation(&obligation).or_else(|_| {
+                obligation.recursion_depth = 0;
+                selection.evaluate_root_obligation(&obligation)
+            });
+            probed.is_ok_and(|result| result.may_apply())
         })
 }
 

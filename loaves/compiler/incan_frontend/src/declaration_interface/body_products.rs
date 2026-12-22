@@ -131,6 +131,18 @@ pub struct ValidatedCallableBodies {
     producer_package: String,
 }
 
+#[cfg(test)]
+impl CallableBodyProducts {
+    /// This product set with its first body fingerprint replaced, as a damaged or forged record holds it.
+    pub(crate) fn with_forged_body_fingerprint(&self) -> Self {
+        let mut forged = self.clone();
+        if let Some(entry) = forged.entries.first_mut() {
+            entry.fingerprints.body = "forged".into();
+        }
+        forged
+    }
+}
+
 impl CallableBodyProducts {
     /// Bind native frames to their accepted own fingerprints and complete consumed-signature witnesses. The native
     /// owner additionally keys the full checked Body, profile and physical provenance before restoring a function.

@@ -377,15 +377,15 @@ fn independent_rebuild(state: &Path, source: &str, kind: &str) -> TestResult<Bui
     Ok(build)
 }
 
-/// Editing a default supplier's ordinary body leaves its callers' headers and products reusable. The supplier's
-/// unrelated locals are not inputs of the omitted argument, so the caller still declares exactly what a fresh build
-/// does.
+/// Editing a default supplier's ordinary body leaves its callers' headers and products reusable. The default computes
+/// its value in local slots of its own; the supplier's later, unrelated locals are not inputs of the omitted argument,
+/// so the caller still declares exactly what a fresh build does.
 #[test]
 fn edited_callee_keeps_unchanged_frame_declarations() -> TestResult<()> {
     let source = concat!(
         "pub def caller() -> int:\n    return select()\n\n",
         "pub def other(value: int) -> int:\n    return value + 1\n\n",
-        "pub def select(value: int = 4) -> int:\n    return value\n",
+        "pub def select(value: int = len([1, 2])) -> int:\n    return value\n",
     );
     let directory = tempfile::tempdir()?;
     let state = directory.path();
