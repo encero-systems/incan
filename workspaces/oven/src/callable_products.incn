@@ -251,7 +251,10 @@ def interface_inputs(
             if loaf.name in inputs.selected.packages and inputs.selected.packages[loaf.name] != interface:
                 return Err(f"selected interfaces disagree about package {loaf.name}")
             inputs.selected.packages[loaf.name] = interface
-            inputs.selected.bindings.append(f"{loaf.key}={loaf.name} {interface}")
+            # The unit's own generation, which every checked record and plan reads, binds only the alias. The
+            # interface identity is the package's shared slot, which only whole checked namespaces read, so a changed
+            # interface reaches the readers of what changed through their own witnesses.
+            inputs.selected.bindings.append(f"{loaf.key}={loaf.name}")
             fields = library_publication_reading(manifest)?.fields
             revision = text(fields, NATIVE_REVISION)
             if revision != "":
