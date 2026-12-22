@@ -269,6 +269,7 @@ pub def test_collection_decodes_a_generation_once_for_all_views_that_retain_it()
         ]
         _ = store_result(commit_group(group))?
 
+    before = manifest_paths(root)?
     reads = {}
     observe_work(WorkObserver(start=Some(start_observation), finish=Some(count_manifest)))
     collected = collect_layouts(root)
@@ -278,12 +279,13 @@ pub def test_collection_decodes_a_generation_once_for_all_views_that_retain_it()
     retained = [path for path in reads.keys() if root.at(path).is_file()]
     repeated = [path for path in retained if reads[path] != 1]
     assert repeated == [], f"collection decoded a retained generation again: {repeated}"
-    # A compaction may publish CURRENT here; its already-admitted inventory needs no authentication read.
-    manifests = [
-        path.value for path in store_io_result(root.joinpath("snapshots").store_children())?
-        if path.name().endswith(".manifest")
-    ]
+    manifests = manifest_paths(root)?
     assert len(manifests) == 5, f"the store keeps its current and four earlier generations, not {manifests}"
+    # A compaction may publish CURRENT here; its already-admitted inventory needs no authentication read. Every
+    # other generation collection keeps must be one it traced.
+    untraced = [path for path in manifests if path not in reads]
+    assert len(untraced) <= 1, f"collection kept generations it never traced: {untraced}"
+    assert [path for path in untraced if path in before] == [], f"collection kept an untraced generation: {untraced}"
     for name in names:
         latest = current_revision(store_result(snapshot(root, name))?)
         prior = store_result(acquire_revision(root, name, latest - 1, policy))?
@@ -318,6 +320,14 @@ pub def test_a_historical_view_is_admitted_and_leased_in_one_step() -> Result[No
     _ = store_result(collect_layouts(root))?
     assert store_result(historical_view(root, generation, digest, "rows"))? is None, "a collected generation was found"
     return Ok(None)
+
+
+def manifest_paths(root: StorePath) -> Result[list[str], str]:
+    """The generation manifests the store holds, listed without an authenticated manifest read."""
+    return Ok([
+        path.value for path in store_io_result(root.joinpath("snapshots").store_children())?
+        if path.name().endswith(".manifest")
+    ])
 
 
 def start_observation() -> Option[Clock]:

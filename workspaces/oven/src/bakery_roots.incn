@@ -242,7 +242,7 @@ def expire_unregistered(store: Path, installed: list[Path]) -> Result[tuple[Expi
     producing = running_producer(store, facts, registrations.leased)?
     link_inputs = collect_link_inputs(store, facts, expired, producing)?
     mut index = registration_index(store)?
-    if len(registrations.orphaned) > 0:
+    if len(registrations.orphaned_slots) > 0:
         store_result(index.remove_slots(registrations.orphaned_slots))?
     store_result(index.collect())?
     # Older stores logged superseded identities. Collection now derives eligibility from reachability.
@@ -468,6 +468,11 @@ def read_registration_rows(store: Path, reap: bool) -> Result[Registrations, str
     mut exists: dict[str, bool] = {}
     index = registration_index(store)?
     for slot in store_result(index.slots())?:
+        # A slot imported without an owner names no project that could prove it live; its project adopts it at its
+        # next registration, and collection retires it otherwise.
+        if slot.legacy:
+            registrations.orphaned_slots.append(slot)
+            continue
         if slot.project not in exists:
             exists[slot.project] = io_result(Path(slot.project).try_exists())?
             if not exists[slot.project]:

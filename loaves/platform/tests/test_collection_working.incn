@@ -1,16 +1,20 @@
 """Collection bounds manifest, physical-name and backing ownership during mark traversal."""
 
+from rust::std::time import Instant
+from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from loaf.error_text import io_result, store_io_result, store_result
 from loaf.store import (
     admit_manifest, begin, commit, commit_group, get, lease, manifest_path, put, snapshot, view_snapshot,
 )
-from loaf.store.collection import collect_records, registered_readers
+from loaf.store.collection import collect_layouts, collect_records, inspect_payloads, registered_readers
 from loaf.store.collection_manifests import CollectionManifests
-from loaf.store.collection_names import CollectionNames
+from loaf.store.collection_names import CollectionNames, collection_marks_written
 from loaf.store.disk import root as disk_root
+from loaf.store.repacking import Repacking
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, failure, observe_work
+from loaf.store.index import page_mappings, page_reads
 from loaf.store.path import StorePath
 from loaf.store.payloads import PayloadInput, payload_path, prepare_payloads
 from loaf.store.retention_roots import retention_marker
@@ -62,6 +66,9 @@ pub def test_collection_bounds_retained_manifests_in_one_mark_page() -> Result[N
     missing_manifest_stays_an_integrity_failure(store)?
     physical_marks_stay_bounded(store)?
     repacking_releases_the_collectors_starting_pin(store.joinpath("repacking"))?
+    collection_opens_each_pack_once(store.joinpath("pack-build"), store.joinpath("pack-admission"))?
+    observation_scratch_has_one_name(store.joinpath("scratch-name"))?
+    small_allowance_collects_a_small_store(store.joinpath("small-allowance"))?
     return resource_failures_name_the_phase()
 
 def retained_payload_fixture(store: StorePath) -> Result[tuple[int, str, list[str], list[str], str], str]:
@@ -177,6 +184,70 @@ def repacking_fixture(store: StorePath) -> Result[tuple[int, str], str]:
     selected = store_result(commit(edits))?
     return Ok((selected.generation, selected.digest))
 
+def collection_opens_each_pack_once(build: StorePath, store: StorePath) -> Result[None, str]:
+    """
+    One collection maps each index pack once for all the pages it marks in it, within its reserved bytes. The store
+    moves after it is written, so this process has checked none of its pages, as for a collector in its own process.
+    """
+    store_io_result(build.store_mkdir(true, true))?
+    for batch in range(3):
+        mut writes = begin(store_result(snapshot(build))?)
+        for number in range(800):
+            writes = put(writes, f"key-{batch}-{10000 + number}", f"value {batch} {number}".encode("utf-8"))
+        _ = store_result(commit(writes))?
+    _ = io_result(Path(build.value).rename(store.value))?
+    before = pack_names(store)?
+    opened = page_mappings()
+    read = page_reads()
+    written = collection_marks_written()
+    clock = Instant.now()
+    collected = store_result(collect_layouts(store))?
+    elapsed = int(clock.elapsed().as_micros())
+    opens = page_mappings() - opened
+    packs = len(set(before + pack_names(store)?))
+    marks = collection_marks_written() - written
+    println(f"collection pack mappings={opens}; packs={packs}; pages read={page_reads() - read}; mark files={marks}; microseconds={elapsed}")
+    assert marks == 0, f"a small collection wrote {marks} mark files"
+    census_keeps_no_file_per_page(store)?
+    assert opens <= packs, f"collection mapped its {packs} packs {opens} times"
+    assert collected.mark_peak_bytes <= COLLECTION_WORK_BYTES
+    return Ok(None)
+
+
+def small_allowance_collects_a_small_store(store: StorePath) -> Result[None, str]:
+    """A one-mebibyte allowance collects a small store; the pack backings it keeps take only a share of it."""
+    store_io_result(store.store_mkdir(true, true))?
+    _ = store_result(commit(put(begin(store_result(snapshot(store))?), "key", b"value")))?
+    collected = store_result(collect_records(store, (_key, _value) => Ok([]), working_bytes=1048576))?
+    assert collected.mark_peak_bytes <= 1048576
+    match collect_records(store, (_key, _value) => Ok([]), working_bytes=4096):
+        Ok(_) => return Err("collection crossed a 4,096-byte working limit")
+        Err(error) => assert error.kind == StoreFailure.Resource, error.message()
+    return Ok(None)
+
+
+def observation_scratch_has_one_name(store: StorePath) -> Result[None, str]:
+    """
+    Observation names its scratch the same way in every process, so a replayed process makes the same paths and
+    clears what a stopped one left there.
+    """
+    store_io_result(store.store_mkdir(true, true))?
+    _ = store_result(commit(put(begin(store_result(snapshot(store))?), "key", b"value")))?
+    stale = store.joinpath("publication-staging").joinpath("mark").joinpath("stopped")
+    store_io_result(stale.store_mkdir(true, true))?
+    _ = store_result(inspect_payloads(store, [""], set(), (_key, _value) => Ok([])))?
+    assert not stale.parent().exists(), "observation left a stopped process's scratch under its own name"
+    return Ok(None)
+
+
+def pack_names(store: StorePath) -> Result[list[str], str]:
+    """The index pack files the store holds."""
+    return Ok([
+        path.name() for path in store_io_result(store.joinpath("indexes").store_children())?
+        if path.name().endswith(".pack")
+    ])
+
+
 def resource_failures_name_the_phase() -> Result[None, str]:
     """A refused reservation preserves its accounting and gives a phase, byte counts and next action."""
     work = store_result(WorkBudget.open(1024))?
@@ -218,3 +289,29 @@ def count_manifest(operation: Operation, key: str, clock: Option[Clock], _bytes:
     """Count authenticated manifests by their exact physical filename."""
     if operation == Operation.StoreManifestRead and clock is not None:
         manifests[key] = manifests.get(key, 0) + 1
+
+
+
+def census_keeps_no_file_per_page(store: StorePath) -> Result[None, str]:
+    """A repack census within its allowance keeps each page's level and each pack's live bytes in memory."""
+    scratch = store.joinpath("census")
+    mut census = store_result(Repacking.open(store, scratch, 64 * 1024 * 1024))?
+    for entry in store_result(snapshot(store))?.views.as_ref():
+        store_result(census.count(entry.root))?
+    files = scratch_files(Path(scratch.value))?
+    println(f"repack census scratch files={files}")
+    assert files == 0, f"the repack census wrote {files} scratch files"
+    return Ok(None)
+
+
+def scratch_files(directory: Path) -> Result[int, str]:
+    """Count the files below a scratch directory."""
+    if not directory.is_dir():
+        return Ok(0)
+    mut total = 0
+    for child in io_result(directory.iterdir())?:
+        if child.is_dir():
+            total += scratch_files(child)?
+        else:
+            total += 1
+    return Ok(total)

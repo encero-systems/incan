@@ -14,6 +14,10 @@ const READY: str = "registration-format/1"
 const SLOT: str = "slot/"
 const UNIT: str = "unit/"
 const MEMBERS: str = "members/"
+# Marks a slot imported from a legacy directory that named no owner, until its project adopts it or it retires.
+const LEGACY: str = "legacy/"
+# A commit selecting a multiple of this generation also collects the table's superseded layouts.
+pub const CLEANING_INTERVAL: int = 32
 
 
 pub model RegistrationSlot:
@@ -26,6 +30,8 @@ pub model RegistrationSlot:
     pub used: int = 0
     pub published: bool = false
     pub identities: list[str] = []
+    # Imported from a legacy directory with no owner file: its project is the directory, not a real project path.
+    pub legacy: bool = false
 
 
 pub model RegistrationWork:
@@ -45,7 +51,13 @@ pub def registration_work() -> RegistrationWork:
 
 
 pub class RegistrationIndex:
-    """The sole registration authority after one atomic import, serialized by the caller's registration lock."""
+    """
+    The sole registration authority after one atomic import, serialized by the caller's registration lock.
+
+    Every `CLEANING_INTERVAL`th generation, the commit that selects it also reclaims the superseded layouts no
+    reader holds, through the store's own collection, so the table stays near its current size between Bakery
+    collections.
+    """
 
     selected: Snapshot
 
@@ -65,9 +77,13 @@ pub class RegistrationIndex:
         mut writing = begin(self.selected)
         mut units: dict[str, list[tuple[str, int]]] = {}
         mut latest = 0
+        mut legacy = 0
         for slot in slots:
             key = slot_key(slot.project, slot.label)
             stage_put(writing, key, encode_slot(key, slot, true)?)
+            if slot.legacy:
+                stage_put(writing, LEGACY + key, order_shape().encode(LEGACY + key, [integer(1)])?)
+                legacy += 1
             latest = max([latest, slot.used])
             for identity in set(slot.identities):
                 mut members = units.get(identity, [])
@@ -75,7 +91,7 @@ pub class RegistrationIndex:
                 units[identity] = members
         for identity in units.keys():
             stage_members(writing, identity, units[identity])?
-        stage_put(writing, READY, encode_order(latest)?)
+        stage_put(writing, READY, encode_order(latest, legacy)?)
         self.selected = commit(writing)?
         return Ok(None)
 
@@ -89,8 +105,18 @@ pub class RegistrationIndex:
         self.selected = commit(writing)?
         return Ok(slot.allocated)
 
+    pub def register(
+        mut self, project: str, label: str, identities: list[str], legacy: str = "",
+    ) -> Result[None, StoreError]:
+        """
+        Allocate and publish an already committed result in one transaction: its sequence is the next one. `legacy`
+        names the legacy directory this project's slots had before the import, which this result adopts.
+        """
+        old = self.slot(project, label)?
+        return self.publish(old, project, label, old.allocated + 1, identities, legacy)
+
     pub def replace(
-        mut self, project: str, label: str, sequence: int, identities: list[str],
+        mut self, project: str, label: str, sequence: int, identities: list[str], legacy: str = "",
     ) -> Result[None, StoreError]:
         """
         1. Reject a result superseded by a later committed operation.
@@ -100,7 +126,19 @@ pub class RegistrationIndex:
         old = self.slot(project, label)?
         if old.committed > sequence:
             return Ok(None)
-        used = self.order()? + 1
+        return self.publish(old, project, label, sequence, identities, legacy)
+
+    def publish(
+        mut self, old: RegistrationSlot, project: str, label: str, sequence: int, identities: list[str],
+        legacy: str,
+    ) -> Result[None, StoreError]:
+        """Replace this slot's memberships, adopt its legacy slot, and advance the order in one transaction."""
+        order, remaining = self.ready_counts()?
+        used = order + 1
+        # The legacy slot is read only while the index still holds unadopted ones.
+        mut adopted: Option[RegistrationSlot] = None
+        if remaining > 0 and legacy != "":
+            adopted = self.legacy_slot(legacy, label)?
         next = RegistrationSlot(
             project=project, label=label, allocated=max([old.allocated, sequence]), committed=sequence,
             used=used, identities=sorted([identity for identity in set(identities)]),
@@ -108,11 +146,18 @@ pub class RegistrationIndex:
         )
         # 2. Memberships and the slot are one atomic replacement, including a decreasing old unit rank.
         mut writing = begin(self.selected)
-        self.change_members(writing, old, next)?
+        mut left = remaining.clone()
+        mut retired: list[str] = []
+        if let Some(prior) = adopted:
+            retired.append(self.retire_legacy(writing, prior))
+            left -= 1
+        self.change_members(writing, old, next, retired)?
         key = slot_key(project, label)
         stage_put(writing, key, encode_slot(key, next, true)?)
-        stage_put(writing, READY, encode_order(used)?)
+        stage_put(writing, READY, encode_order(used, left)?)
         self.selected = commit(writing)?
+        if self.selected.generation % CLEANING_INTERVAL == 0:
+            return self.collect()
         return Ok(None)
 
     pub def uses(self, identities: list[str]) -> Result[dict[str, int], StoreError]:
@@ -128,10 +173,15 @@ pub class RegistrationIndex:
     pub def slots(self) -> Result[list[RegistrationSlot], StoreError]:
         """Visit the current slot index once for collection or inspection, reading each slot once."""
         mut slots: list[RegistrationSlot] = []
+        mut remaining = 0
+        if self.ready()?:
+            _, remaining = self.ready_counts()?
         for key in keys_with_prefix(self.selected, SLOT)?:
             if let Some(data) = get(self.selected, key)?:
                 WORK.slots += 1
-                slots.append(decode_slot(key, data)?)
+                mut slot = decode_slot(key, data)?
+                slot.legacy = remaining > 0 and get(self.selected, LEGACY + key)? is not None
+                slots.append(slot)
         return Ok(slots)
 
     pub def remove_projects(mut self, projects: list[str]) -> Result[None, StoreError]:
@@ -142,11 +192,16 @@ pub class RegistrationIndex:
     pub def remove_slots(mut self, slots: list[RegistrationSlot]) -> Result[None, StoreError]:
         """Retire slots from this index's inventory under the caller's lock, without rereading the inventory."""
         mut writing = begin(self.selected)
+        order, remaining = self.ready_counts()?
+        mut left = remaining.clone()
         # Collect affected membership rows once, even when several removed slots used the same unit.
         mut affected: dict[str, list[tuple[str, int]]] = {}
         for slot in slots:
             key = slot_key(slot.project, slot.label)
             stage_delete(writing, key)
+            if slot.legacy:
+                stage_delete(writing, LEGACY + key)
+                left -= 1
             for identity in set(slot.identities):
                 members = match affected.get(identity):
                     Some(prior) => prior
@@ -154,6 +209,8 @@ pub class RegistrationIndex:
                 affected[identity] = [(member, used) for member, used in members if member != key]
         for identity in affected.keys():
             stage_members(writing, identity, affected[identity])?
+        if left != remaining:
+            stage_put(writing, READY, encode_order(order, left)?)
         self.selected = commit(writing)?
         return Ok(None)
 
@@ -185,19 +242,48 @@ pub class RegistrationIndex:
             return Ok([(names[index], stamps[index]) for index in range(len(names))])
         return Ok([])
 
-    def order(self) -> Result[int, StoreError]:
-        """Read the committed order, which starts above every imported legacy file timestamp."""
+    def ready_counts(self) -> Result[tuple[int, int], StoreError]:
+        """
+        Read the committed order, which starts above every imported legacy file timestamp, and how many imported
+        legacy slots remain unadopted. A ready row written before the count existed has none.
+        """
         if let Some(data) = get(self.selected, READY)?:
-            return number(READY, order_shape().decode(READY, data)?[0])
+            match ready_shape().decode(READY, data.clone()):
+                Ok(cells) => return Ok((number(READY, cells[0])?, number(READY, cells[1])?))
+                Err(_) => return Ok((number(READY, order_shape().decode(READY, data)?[0])?, 0))
         return Err(invalid(READY))
 
+    def legacy_slot(self, legacy: str, label: str) -> Result[Option[RegistrationSlot], StoreError]:
+        """The imported slot of this legacy directory and label, while it is still marked as legacy."""
+        key = slot_key(legacy, label)
+        if get(self.selected, LEGACY + key)? is None:
+            return Ok(None)
+        mut found = self.slot(legacy, label)?
+        found.legacy = true
+        return Ok(Some(found))
+
+    def retire_legacy(self, mut writing: Transaction, slot: RegistrationSlot) -> str:
+        """Remove an adopted legacy slot and its marker; the caller drops its memberships with the new slot's."""
+        key = slot_key(slot.project, slot.label)
+        stage_delete(writing, key)
+        stage_delete(writing, LEGACY + key)
+        return key
+
     def change_members(
-        self, mut writing: Transaction, old: RegistrationSlot, next: RegistrationSlot,
+        self, mut writing: Transaction, old: RegistrationSlot, next: RegistrationSlot, retired: list[str],
     ) -> Result[None, StoreError]:
-        """Update each affected unit once, removing the old contribution before adding the new one."""
+        """
+        Update each affected unit once, removing the old contribution, and any adopted legacy slot's, before adding
+        the new one.
+        """
         key = slot_key(old.project, old.label)
-        for identity in set(old.identities + next.identities):
-            mut members = [(name, used) for name, used in self.members(identity)? if name != key]
+        mut affected = old.identities + next.identities
+        for name in retired:
+            if let Some(data) = get(self.selected, name)?:
+                affected.extend(decode_slot(name, data)?.identities)
+        leaving = set([key] + retired)
+        for identity in set(affected):
+            mut members = [(name, used) for name, used in self.members(identity)? if name not in leaving]
             if identity in next.identities:
                 members.append((key, next.used))
             stage_members(writing, identity, members)?
@@ -229,9 +315,14 @@ def order_shape() -> StoreRow:
     return StoreRow.define(b"regor1\x00", "incan.store.registration-order/1", [("order", "i64")])
 
 
-def encode_order(order: int) -> Result[bytes, StoreError]:
-    """Encode the next committed order in its typed ready record."""
-    return order_shape().encode(READY, [integer(order)])
+def ready_shape() -> StoreRow:
+    """The ready root: the last committed use order and the count of unadopted legacy slots."""
+    return StoreRow.define(b"regrd1\x00", "incan.store.registration-ready/1", [("order", "i64"), ("legacy", "i64")])
+
+
+def encode_order(order: int, legacy: int) -> Result[bytes, StoreError]:
+    """Encode the next committed order and the remaining legacy slots in the typed ready record."""
+    return ready_shape().encode(READY, [integer(order), integer(legacy)])
 
 
 def encode_slot(key: str, slot: RegistrationSlot, published: bool) -> Result[bytes, StoreError]:

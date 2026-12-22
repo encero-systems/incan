@@ -34,7 +34,7 @@ from std.primitives.views import MappedFile, MappedView
 from loaf.store.bytes import append_bytes, append_u64
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.path import StoreIoError, StorePath as Path
-from loaf.store.page_request import PageRequest, isolated_page_request, page_request
+from loaf.store.page_request import PageRequest, page_request
 from loaf.store.page_proofs import PageProof, RequestPages, Span
 from loaf.store.segment_data import COORDINATE_BYTES, INLINE_VALUE_DIGEST_KIND
 
@@ -248,6 +248,11 @@ pub def page_cache_usage() -> PageCacheUsage:
 pub def page_checked_bytes() -> int:
     """Physical bytes hashed on first access to immutable index pages in this process."""
     return pages_read.get("checked_bytes", 0)
+
+
+pub def page_mappings() -> int:
+    """How many index page files or packs this process has mapped to read their pages."""
+    return pages_read.get("mappings", 0)
 
 
 pub def page_reads() -> int:
@@ -725,8 +730,8 @@ pub def page_working_bytes(root: Path, reference: str) -> Result[int, IndexError
 
 
 pub def read_transient_page(root: Path, reference: str) -> Result[Page, IndexError]:
-    """Decode one collection page without retaining its backing in an outer request or the persistent page cache."""
-    mut request = isolated_page_request()
+    """Decode one collection page within the caller's bounded request, outside the persistent page cache."""
+    mut request = page_request()
     return decoded_page(mapped_page(request, root, reference, keep=false)?, reference)
 
 
@@ -769,6 +774,7 @@ def mapped_page_at(
     needs_mapping = not backing.is_mapped()
     mapped = backing.map().map_err((detail) => unreadable(path, StoreIoError(path=path.value, detail=detail)))?
     if needs_mapping:
+        pages_read["mappings"] = pages_read.get("mappings", 0) + 1
         request.store_mapping(physical, backing)
         if request.generation(backing) != generation:
             # The file was replaced after it was observed; the request now holds the replacement mapped.

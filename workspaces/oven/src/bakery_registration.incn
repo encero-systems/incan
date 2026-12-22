@@ -11,6 +11,7 @@ from pub::incan_platform.ipc import session_id
 from pub::incan_platform.process_lease import ProcessLease, held, hold, hold_for_owner
 from files import make_directory, read
 from observation import query_status
+from unit_freshness import fingerprint
 
 const SEQUENCE: str = "sequence="
 
@@ -45,11 +46,23 @@ pub model Registration:
         guard = registration_lock(self.store)?
         mut index = registration_index(self.store)?
         names = [identity for identity in identities if unit_identity_line(identity)]
-        return store_result(index.replace(self.project, self.label, self.sequence, names))
+        legacy = legacy_directory(self.store, self.project)?
+        return store_result(index.replace(self.project, self.label, self.sequence, names, legacy))
 
 pub def register_root(store: Path, project: str, registration: str, identities: list[str]) -> Result[None, str]:
-    """Record an already committed result whose producer serializes publication for its slot."""
-    return Registration.start(store, project, registration)?.commit(identities)
+    """Record an already committed result whose producer serializes publication for its slot, in one commit."""
+    guard = registration_lock(store)?
+    mut index = registration_index(store)?
+    names = [identity for identity in identities if unit_identity_line(identity)]
+    return store_result(index.register(project, registration, names, legacy_directory(store, project)?))
+
+
+def legacy_directory(store: Path, project: str) -> Result[str, str]:
+    """
+    The directory that held this project's slots before the registration index, which the import names as the
+    project of a slot whose directory had no owner file.
+    """
+    return Ok(store.joinpath("roots").joinpath(fingerprint([project])?[:32]).0)
 
 
 pub def registration_lock(store: Path) -> Result[FileLock, str]:
@@ -114,6 +127,7 @@ def legacy_slots(store: Path) -> Result[list[RegistrationSlot], str]:
             slots.append(RegistrationSlot(
                 project=project, label=lines[0], allocated=max([committed, recorded_sequence(counter)?]),
                 committed=committed, used=used, identities=[line for line in lines[1:] if unit_identity_line(line)],
+                legacy=not owner.is_file(),
             ))
     return Ok(slots)
 

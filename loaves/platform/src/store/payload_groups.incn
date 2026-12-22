@@ -56,12 +56,13 @@ pub def acquire_group(directory: Path, gate: Path, digests: list[str]) -> Result
 
 
 pub def retain_payload_groups(
-    directory: Path, marked: CollectionNames, work: WorkBudget,
+    directory: Path, marked: CollectionNames, work: WorkBudget, retire: bool = true,
 ) -> Result[None, StoreError]:
     """
     1. Visit each group lease once while the caller excludes enrollment and retirement.
-    2. Admit each live group's bounded typed record once and mark all of its members.
-    3. Remove ended groups and records abandoned before enrollment.
+    2. Admit each live group's bounded typed record once per marking and mark all of its members; a group the same
+       marking already holds is not read again, so a caller can repeat this after releasing its gate.
+    3. With `retire`, remove ended groups and records abandoned before enrollment; an observation leaves them.
     """
     if not directory.is_dir():
         return Ok(None)
@@ -72,8 +73,8 @@ pub def retain_payload_groups(
             logical = name[1:len(name) - 11]
             if not group_name(logical):
                 return Err(invalid(entry, "invalid payload group lease name"))
-            retain_group(directory, logical, marked, work)?
-        elif name.startswith(GROUP_PREFIX) and name.endswith(GROUP_SUFFIX):
+            retain_group(directory, logical, marked, work, retire)?
+        elif retire and name.startswith(GROUP_PREFIX) and name.endswith(GROUP_SUFFIX):
             logical = name[:len(name) - len(GROUP_SUFFIX)]
             if not group_name(logical):
                 return Err(invalid(entry, "invalid payload group record name"))
@@ -82,12 +83,17 @@ pub def retain_payload_groups(
     return Ok(None)
 
 
-def retain_group(directory: Path, name: str, marked: CollectionNames, work: WorkBudget) -> Result[None, StoreError]:
+def retain_group(
+    directory: Path, name: str, marked: CollectionNames, work: WorkBudget, retire: bool,
+) -> Result[None, StoreError]:
     """Probe one group without waiting on a producer, retaining only its member names within the work budget."""
     logical = directory.joinpath(name)
     record = group_record(directory, name)
     match probe_reader(logical).map_err((error) => io_failure(logical, error))?:
         ReaderStatus.Live =>
+            # The group's own content name records that this marking already holds all of its members.
+            if marked.contains(name):
+                return Ok(None)
             image = open_group(record)?
             charge = 512 + image.len() * 16
             work.reserve(charge, "payload group decoding")?
@@ -95,14 +101,16 @@ def retain_group(directory: Path, name: str, marked: CollectionNames, work: Work
             groups_read += 1
             for digest in names:
                 marked.add(digest)?
+            marked.add(name)?
             work.release(charge)?
         ReaderStatus.Ended(held) =>
-            if record.exists():
-                record.store_unlink().map_err((error) => io_failure(record, error))?
-            entry = lock_entry(logical)
-            entry.store_unlink().map_err((error) => io_failure(entry, error))?
+            if retire:
+                if record.exists():
+                    record.store_unlink().map_err((error) => io_failure(record, error))?
+                entry = lock_entry(logical)
+                entry.store_unlink().map_err((error) => io_failure(entry, error))?
         ReaderStatus.Absent =>
-            if record.exists():
+            if retire and record.exists():
                 record.store_unlink().map_err((error) => io_failure(record, error))?
     return Ok(None)
 

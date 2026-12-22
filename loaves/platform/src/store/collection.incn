@@ -6,6 +6,7 @@ pages of mostly-dead index packs are rewritten in bounded packs.
 from rust::std::mem import drop
 from rust::std::process import id
 from rust::std::sync import Arc
+from std.primitives.locking import LockGuard
 from loaf.store import (
     HOME_VIEW,
     Lookup,
@@ -41,6 +42,8 @@ from loaf.store.payload_groups import retain_payload_groups
 from loaf.store.repacking import Repacking
 from loaf.store.collection_manifests import CollectionManifests
 from loaf.store.collection_names import CollectionNames
+from loaf.store.memory import root as memory_root
+from loaf.store.page_request import begin_bounded_page_request, end_page_request
 from loaf.store.path import StoreDirectory, StorePath as Path, directory_entry_bytes
 from loaf.store.reader_leases import ReaderStatus, lock_entry, probe_reader
 from loaf.store.releases import recover_releases
@@ -49,7 +52,9 @@ from loaf.store.relocated_frames import fragment_path, frame_key
 from loaf.store.retention_roots import RetainedRoot, selected_root
 from loaf.store.segment_data import DIRECTORY_ROW_BYTES
 from loaf.store.view_layers import layer_parent
-from loaf.store.work_budget import COLLECTION_WORK_BYTES, WorkBudget, inventory_bytes, reserve_decode
+from loaf.store.work_budget import (
+    COLLECTION_WORK_BYTES, WorkBudget, inventory_bytes, page_backing_bytes, reserve_decode,
+)
 
 # Where each part sits in a lease token `GENERATION-MANIFEST-VIEW`, as `lease_token` names a live snapshot.
 const LEASE_GENERATION_PART: int = 0
@@ -112,18 +117,20 @@ pub def inspect_history(
     Observation pauses publication and uses private mark scratch in the store's placement, removed before returning.
     The placement must permit those transient writes.
     """
+    writer = pause_publication(root)?
     manifests = CollectionManifests.open(root)
-    return manifests.finish(inspect_history_scoped(root, name, default, working_bytes, manifests))
+    begin_bounded_page_request(page_backing_bytes(working_bytes))
+    result = manifests.finish(inspect_history_scoped(root, name, default, working_bytes, manifests))
+    end_page_request()
+    return result
 
 
 def inspect_history_scoped(
     root: Path, name: str, default: HistoryPolicy, working_bytes: int, manifests: CollectionManifests,
 ) -> Result[tuple[HistorySelection, HistoryFootprint], StoreError]:
     """Keep the observation's projection owner through every marked selection and release it at the boundary."""
-    locks = root.joinpath("locks")
-    ensure_directory(locks)?
-    held = locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))?
     work = WorkBudget.open(working_bytes)?
+    work.reserve(page_backing_bytes(working_bytes), "index page backings")?
     reserve_current_manifest(root, work)?
     latest, history = settle_history(snapshot(root, name)?, default)?
     mut current_roots = Marked.open(work, manifests, "current")?
@@ -286,18 +293,33 @@ pub def collect_selected_records(
     """
     work = WorkBudget.open(working_bytes)?
     work.reserve(marking.known.bytes, "checked payload ownership")?
+    work.reserve(page_backing_bytes(working_bytes), "index page backings")?
+    writer = pause_publication(root)?
     manifests = CollectionManifests.open(root)
-    collected = collect_scoped(root, marking, work, manifests)
-    return manifests.finish(collected)
+    # One request shares each pack's admission across every page the collection marks, within the reserved bytes.
+    begin_bounded_page_request(page_backing_bytes(working_bytes))
+    result = manifests.finish(collect_scoped(root, marking, work, manifests))
+    end_page_request()
+    return result
+
+
+def pause_publication(root: Path) -> Result[LockGuard, StoreError]:
+    """
+    Pause publication, and every other collection or inspection of this store, for one maintenance operation.
+
+    The caller holds the guard until its private scratch is removed: a concurrent collection removes all abandoned
+    publication staging under this lock, so cleanup outside it could fail an operation that succeeded.
+    """
+    locks = root.joinpath("locks")
+    ensure_directory(locks)?
+    return locks.joinpath("publication").store_lock_exclusive().map_err((error) => io_failure(locks, error))
 
 
 def collect_scoped(
     root: Path, marking: PayloadMarking, work: WorkBudget, manifests: CollectionManifests,
 ) -> Result[Reclaimed, StoreError]:
     """Trace and sweep within one scope shared by all marking passes."""
-    # 1. Writers keep computing; canonical publication waits for this explicit maintenance operation.
-    ensure_directory(root.joinpath("locks"))?
-    writer = root.joinpath("locks/publication").store_lock_exclusive().map_err((error) => io_failure(root, error))?
+    # 1. Writers keep computing; canonical publication waits until the caller ends this maintenance operation.
     reserve_current_manifest(root, work)?
     mut initial = snapshot(root)?
     recover_releases(initial)?
@@ -884,10 +906,19 @@ pub def inspect_payloads(
     and preparation locks before unlinking. Observation uses private projection and mark scratch, removed before
     returning; the placement must permit those transient writes.
     """
+    if not root.joinpath("CURRENT").exists():
+        # No record names a payload yet, and a first publication need not wait on this observation.
+        work = WorkBudget.open(working_bytes)?
+        held = CollectionNames.open(memory_root().joinpath("preparation"), work)
+        return physical_payloads(root, {}, held, work)
+    writer = pause_publication(root)?
     manifests = CollectionManifests.open(root)
-    return manifests.finish(inspect_payloads_scoped(
+    begin_bounded_page_request(page_backing_bytes(working_bytes))
+    result = manifests.finish(inspect_payloads_scoped(
         root, prefixes, expiring_home_keys, references, working_bytes, manifests,
     ))
+    end_page_request()
+    return result
 
 
 def inspect_payloads_scoped(
@@ -897,9 +928,7 @@ def inspect_payloads_scoped(
 ) -> Result[list[StoredPayload], StoreError]:
     """Release all private projections when observation ends, including a failed decoder or physical scan."""
     work = WorkBudget.open(working_bytes)?
-    if not root.joinpath("CURRENT").exists():
-        return physical_payloads(root, {}, work)
-    writer = root.joinpath("locks/publication").store_lock_exclusive().map_err((error) => io_failure(root, error))?
+    work.reserve(page_backing_bytes(working_bytes), "index page backings")?
     reserve_current_manifest(root, work)?
     latest = snapshot(root)?
     mut seen = Marked.open(work, manifests, "inspection")?
@@ -921,7 +950,7 @@ def inspect_payloads_scoped(
         read_payload_references(retained, selected, prefixes, expiring_home_keys, references, true, work)?
         read_historical_parent(retained, selected, prefixes, expiring_home_keys, references, work)?
     seen.leased.release(work)?
-    return physical_payloads(root, retained, work)
+    return physical_payloads(root, retained, seen.payloads, work)
 
 
 def read_historical_parent(
@@ -974,15 +1003,18 @@ def read_payload_references(
     return Ok(None)
 
 
-def physical_payloads(root: Path, retained: dict[str, str], work: WorkBudget) -> Result[list[StoredPayload], StoreError]:
-    """Measure files in the same canonical payload namespace the sweep visits."""
+def physical_payloads(
+    root: Path, retained: dict[str, str], held: CollectionNames, work: WorkBudget,
+) -> Result[list[StoredPayload], StoreError]:
+    """Measure files in the same canonical payload namespace the sweep visits, holding what the sweep would hold."""
+    preparation_groups(root, held, work)?
     mut result: list[StoredPayload] = []
     mut files = PayloadDirectory.open(root, work)?
     while let Some(file) = files.next()?:
         mut reference = ""
         if not file.temporary:
             reference = retained.get(file.digest, "")
-        if reference == "" and preparation_held(root, file.path, file.digest)?:
+        if reference == "" and (held.contains(file.digest) or preparation_held(root, file.path, file.digest)?):
             reference = f"preparation {file.digest}"
         match payload_size(file.path):
             Ok(size) =>
@@ -995,6 +1027,15 @@ def physical_payloads(root: Path, retained: dict[str, str], work: WorkBudget) ->
                 if not file.temporary or file.path.exists():
                     return Err(error)
     return Ok(result)
+
+
+def preparation_groups(root: Path, held: CollectionNames, work: WorkBudget) -> Result[None, StoreError]:
+    """Mark the members of every live payload group under the registration gate, retiring nothing."""
+    directory = payload_lease_directory(root)
+    if not directory.is_dir():
+        return Ok(None)
+    gate = lock_payload_registrations(directory)?
+    return retain_payload_groups(directory, held, work, retire=false)
 
 
 def preparation_held(root: Path, path: Path, digest: str) -> Result[bool, StoreError]:
@@ -1031,20 +1072,30 @@ class PayloadDirectory:
     pub def next(mut self) -> Result[Option[PayloadPlacement], StoreError]:
         """Yield the next recognized committed file or interrupted preparation."""
         loop:
-            if let Some(files) = self.files.as_mut():
-                while let Some(path) = files.next()?:
-                    if not path.is_symlink() and path.is_file():
-                        if let Some(file) = payload_placement(path, self.prefix):
-                            return Ok(Some(file))
-            self.files = None
-            if let Some(prefixes) = self.prefixes.as_mut():
-                while let Some(prefix) = prefixes.next()?:
-                    if prefix.is_dir() and not prefix.is_symlink():
-                        self.prefix = prefix.name()
-                        self.files = Some(CollectionDirectory.open(prefix, self.work)?)
-                        break
-            if self.files is None:
+            if let Some(file) = self.next_in_prefix()?:
+                return Ok(Some(file))
+            if self.next_prefix()? is None:
                 return Ok(None)
+
+    pub def next_prefix(mut self) -> Result[Option[Path], StoreError]:
+        """Move to the next prefix directory, ending the current one's file stream."""
+        self.files = None
+        if let Some(prefixes) = self.prefixes.as_mut():
+            while let Some(prefix) = prefixes.next()?:
+                if prefix.is_dir() and not prefix.is_symlink():
+                    self.prefix = prefix.name()
+                    self.files = Some(CollectionDirectory.open(prefix, self.work)?)
+                    return Ok(Some(prefix))
+        return Ok(None)
+
+    pub def next_in_prefix(mut self) -> Result[Option[PayloadPlacement], StoreError]:
+        """Yield the current prefix's next recognized file, or nothing once that prefix is exhausted."""
+        if let Some(files) = self.files.as_mut():
+            while let Some(path) = files.next()?:
+                if not path.is_symlink() and path.is_file():
+                    if let Some(file) = payload_placement(path, self.prefix):
+                        return Ok(Some(file))
+        return Ok(None)
 
 
 def payload_placement(path: Path, prefix: str) -> Option[PayloadPlacement]:
@@ -1063,24 +1114,32 @@ def payload_placement(path: Path, prefix: str) -> Option[PayloadPlacement]:
 
 
 def sweep_payloads(root: Path, marked: CollectionNames, work: WorkBudget) -> Result[Reclaimed, StoreError]:
-    """Mark live groups once and sweep while the gate excludes new enrollment; producer leases are never waited on."""
+    """
+    Sweep one payload prefix at a time under the registration gate; producer leases are never waited on.
+
+    Each hold first marks the groups enrolled since the previous hold, so a batch that adopts an existing payload
+    keeps it, while preparation waits for one prefix's unlinks at most, never for the walk or a directory sync.
+    """
     mut result = Reclaimed()
-    mut touched: set[str] = set()
     directory = payload_lease_directory(root)
     ensure_directory(directory)?
-    gate = lock_payload_registrations(directory)?
-    retain_payload_groups(directory, marked, work)?
     mut files = PayloadDirectory.open(root, work)?
-    while let Some(file) = files.next()?:
-        if not file.temporary and marked.contains(file.digest):
-            continue
-        if let Some(size) = reclaim_payload(directory, file)?:
-            result.files += 1
-            result.bytes += size
-            retain_name(work, touched, file.path.parent().value)?
+    while let Some(prefix) = files.next_prefix()?:
+        mut touched = false
+        gate = lock_payload_registrations(directory)?
+        retain_payload_groups(directory, marked, work)?
+        while let Some(file) = files.next_in_prefix()?:
+            if not file.temporary and marked.contains(file.digest):
+                continue
+            if let Some(size) = reclaim_payload(directory, file)?:
+                result.files += 1
+                result.bytes += size
+                touched = true
+        drop(gate)
+        if touched:
+            sync_directory(prefix)?
+    gate = lock_payload_registrations(directory)?
     retire_payload_registrations(directory, work)?
-    for prefix in touched:
-        sync_directory(root.at(prefix))?
     return Ok(result)
 
 
