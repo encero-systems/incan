@@ -3,6 +3,7 @@
 from rust::std::env import current_exe
 from rust::std::fs import hard_link
 from rust::std::mem import drop
+from rust::std::rc import Rc
 from rust::std::process import Command, exit
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
@@ -18,6 +19,7 @@ from loaf.store.payloads import (
     payload_registration_gate, payload_work, pin_payload, prepare_payloads,
 )
 from loaf.store.reader_leases import ReaderStatus, lock_entry, probe_reader
+from loaf.store.payload_groups import payload_group_reads
 
 const CHILD_ROOT: str = "INCAN_TEST_PAYLOAD_PREPARATION_ROOT"
 const RETIRE_ROOT: str = "INCAN_TEST_PAYLOAD_RETIREMENT_ROOT"
@@ -96,28 +98,29 @@ pub def test_payload_preparation_retires_after_concurrent_adoption() -> Result[N
         return interrupted_writer(disk_root(child))
     directory = io_result(TemporaryDirectory.try_new())?
     root = disk_root(directory.path().joinpath("store").0)
-    digest = stage_with_peer(root)?
-    leases = root.joinpath("payload-leases")
-    entry = lock_entry(leases.joinpath(digest))
+    digest, entry = stage_with_peer(root)?
+    leases = payload_lease_directory(root)
     assert not entry.exists(), "the last live reader left its registration behind"
     assert not lock_entry(leases.joinpath(UNINSTALLED)).exists(), "an interrupted registration survived collection"
     assert store_result(collect_records(root, (_key, _value) => Ok([])))?.payloads == 1
     assert not payload_path(root, digest).exists()
     assert not entry.exists(), "collection recreated a retired registration"
+    no_payload_registrations(root)?
     verify_source_generation(root)?
     verify_source_generation(memory_root())?
     return Ok(None)
 
 
-def stage_with_peer(root: StorePath) -> Result[str, str]:
+def stage_with_peer(root: StorePath) -> Result[tuple[str, StorePath], str]:
     """Retain the same payload from two owners, then collect only the worker's abandoned content."""
     source = root.joinpath("input")
     store_io_result(root.store_mkdir(true, true))?
     store_io_result(source.store_write_bytes(b"shared staged artifact"))?
     prepared = store_result(prepare_payloads(root, [PayloadInput(path=source), PayloadInput(path=source)]))?
     digest = prepared[0].digest
-    entry = lock_entry(root.joinpath("payload-leases").joinpath(digest))
+    entry = group_entry(root)?
     assert prepared[1].digest == digest and entry.is_file()
+    assert Rc.ptr_eq(prepared[0].pin, prepared[1].pin), "duplicate inputs took separate group owners"
 
     executable = current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned()
     mut command = Command.new(executable)
@@ -135,7 +138,7 @@ def stage_with_peer(root: StorePath) -> Result[str, str]:
     assert store_result(collect_records(root, (_key, _value) => Ok([])))?.payloads == 1
     assert entry.is_file(), "the parent still holds its preparation"
     assert prepared[0].digest == digest
-    return Ok(digest)
+    return Ok((digest, entry))
 
 
 def interrupted_writer(root: StorePath) -> Result[None, str]:
@@ -187,8 +190,8 @@ pub def test_a_handed_over_batch_moves_into_the_store_under_one_lease() -> Resul
 
     work, digests = hand_over(root, staged, contents)?
     assert (work.read_bytes, work.written_bytes) == (size, 0)
-    # One lock and lease for the private names, then one lock for the content names that the transaction keeps.
-    assert (work.registrations, work.leases) == (2, 1 + len(contents))
+    # One private-capture lease, then one typed content-group lease shared by all members.
+    assert (work.registrations, work.leases) == (2, 2)
 
     repeated, again = hand_over(root, staged, contents)?
     assert again == digests
@@ -202,6 +205,23 @@ pub def test_a_handed_over_batch_moves_into_the_store_under_one_lease() -> Resul
     held = store_result(prepare_payloads(root, [PayloadInput(path=source, consumed=true)]))?
     store_io_result(other.store_write_bytes(b"later contents!"))?
     assert store_io_result(payload_path(root, held[0].digest).store_read_bytes())? == b"shared artifact"
+    verify_aborted_group(root.joinpath("aborted"))?
+    verify_aborted_group(memory_root())?
+    return Ok(None)
+
+
+def verify_aborted_group(root: StorePath) -> Result[None, str]:
+    """An integrity failure after group enrollment releases both the content lease and its typed record."""
+    source = root.joinpath("source")
+    store_io_result(root.store_mkdir(true, true))?
+    store_io_result(source.store_write_bytes(b"valid artifact"))?
+    first = store_result(prepare_payloads(root, [PayloadInput(path=source)]))?
+    target = payload_path(root, first[0].digest)
+    drop(first)
+    store_io_result(target.store_chmod(false))?
+    store_io_result(target.store_write_bytes(b"bad artifact!!"))?
+    assert prepare_payloads(root, [PayloadInput(path=source)]).is_err()
+    no_payload_registrations(root)?
     return Ok(None)
 
 
@@ -216,6 +236,11 @@ def hand_over(root: StorePath, staged: StorePath, contents: list[bytes]) -> Resu
     for position in range(len(contents)):
         assert not sources[position].exists(), "the store left a second copy with the producer"
         assert store_io_result(payload_path(root, prepared[position].digest).store_read_bytes())? == contents[position]
+    for position in range(1, len(prepared)):
+        assert Rc.ptr_eq(prepared[0].pin, prepared[position].pin), "a content batch took independent leases"
+    before_groups = payload_group_reads()
+    assert store_result(collect_records(root, (_key, _value) => Ok([])))?.payloads == 0
+    assert payload_group_reads() - before_groups == 1, "collection did not admit exactly one group"
     work = PayloadWork(
         read_bytes=after.read_bytes - before.read_bytes,
         written_bytes=after.written_bytes - before.written_bytes,
@@ -233,3 +258,14 @@ def await_file(path: StorePath) -> Result[None, str]:
             return Err(f"writer rendezvous timed out at {path.name()}")
         sleep(Duration.from_millis(10))
     return Ok(None)
+
+
+def group_entry(root: StorePath) -> Result[StorePath, str]:
+    """Find the only typed group currently retained by the fixture's parent preparation."""
+    directory = payload_lease_directory(root)
+    entries = [
+        entry for entry in store_io_result(directory.store_children())?
+        if entry.name().startswith(".group-") and entry.name().endswith(".incan.lock")
+    ]
+    assert len(entries) == 1, "preparation did not enroll exactly one group lease"
+    return Ok(entries[0])

@@ -38,6 +38,7 @@ from loaf.store.history_policy import HistoryPolicy, ViewHistory
 from loaf.store.history_index import RetainedGenerations, historical_revision
 from loaf.store.index import IndexCursor, Location, page_directory, page_file, page_working_bytes, read_transient_page
 from loaf.store.payloads import lock_payload_registrations, payload_lease_directory
+from loaf.store.payload_groups import retain_payload_groups
 from loaf.store.repacking import Repacking
 from loaf.store.page_request import begin_page_request, end_page_request
 from loaf.store.path import StoreDirectory, StorePath as Path, directory_entry_bytes
@@ -1042,11 +1043,14 @@ def payload_placement(path: Path, prefix: str) -> Option[PayloadPlacement]:
     return Some(PayloadPlacement(path=path, digest=digest, temporary=temporary))
 
 
-def sweep_payloads(root: Path, marked: set[str], work: WorkBudget) -> Result[Reclaimed, StoreError]:
-    """Unlink unreferenced content only while holding its exclusive preparation lock; live producers win the race."""
+def sweep_payloads(root: Path, mut marked: set[str], work: WorkBudget) -> Result[Reclaimed, StoreError]:
+    """Mark live groups once and sweep while the gate excludes new enrollment; producer leases are never waited on."""
     mut result = Reclaimed()
     mut touched: set[str] = set()
     directory = payload_lease_directory(root)
+    ensure_directory(directory)?
+    gate = lock_payload_registrations(directory)?
+    retain_payload_groups(directory, marked, work)?
     mut files = PayloadDirectory.open(root, work)?
     while let Some(file) = files.next()?:
         if not file.temporary and file.digest in marked:
@@ -1062,9 +1066,7 @@ def sweep_payloads(root: Path, marked: set[str], work: WorkBudget) -> Result[Rec
 
 
 def reclaim_payload(directory: Path, file: PayloadPlacement) -> Result[Option[int], StoreError]:
-    """Hold the gate through unlink so a new preparation cannot race an absent or ended lease."""
-    ensure_directory(directory)?
-    gate = lock_payload_registrations(directory)?
+    """Unlink under the caller's registration gate, preserving both legacy leases and private capture leases."""
     path = file.path
     lease = directory.joinpath(file.digest)
     status = probe_reader(lease).map_err((error) => io_failure(path, error))?
@@ -1090,7 +1092,6 @@ def retire_payload_registrations(directory: Path, work: WorkBudget) -> Result[No
         if len(name) != 76 or not name.startswith(".") or not name.endswith(".incan.lock"):
             continue
         lease = directory.joinpath(name[1:65])
-        gate = lock_payload_registrations(directory)?
         if let ReaderStatus.Ended(held) = probe_reader(lease).map_err((error) => io_failure(entry, error))?:
             entry.store_unlink().map_err((error) => io_failure(entry, error))?
     return Ok(None)
