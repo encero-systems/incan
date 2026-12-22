@@ -210,7 +210,9 @@ pub fn validate_range(start: i64, end: i64, step: i64) {
     let _ = incan_std_primitives::iter::range(start, end, step);
 }
 
-/// Raise an assertion panic: the empty message keeps the bare `AssertionError` payload.
+/// Raise an assertion panic: the empty message keeps the bare `AssertionError` payload. The panic location is the
+/// authored `assert` that failed, not this function.
+#[track_caller]
 pub fn assert_failure(message: String) {
     if message.is_empty() {
         std::panic::panic_any("AssertionError".to_owned());
