@@ -432,6 +432,9 @@ impl Callbacks {
     pub(super) fn verify_after_expansion(&mut self, tcx: TyCtxt<'_>) {
         self.timing.mark("rustc_expansion");
         crate::native_crates::bind_extern_crates(tcx);
+        if let Err(error) = super::native_support::verify(tcx) {
+            refuse(tcx, error);
+        }
         self.external_verification.begin_session();
         let mut plan = active_plan().unwrap_or_else(|error| tcx.dcx().fatal(error.to_string()));
         if let Err(error) = verify_library_argument_profiles(tcx, &plan, &mut self.external_verification) {

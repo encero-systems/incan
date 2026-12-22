@@ -42,6 +42,7 @@ mod native_caller_locations;
 #[cfg(test)]
 mod native_frames;
 mod native_object_products;
+mod native_support;
 mod query_inputs;
 mod query_report;
 mod rustc_queries;
