@@ -484,7 +484,7 @@ def main() -> int:
 "#;
 
 /// A frame reads a text of a tuple in place. The controls answer with a text of their own: one they return, and one
-/// they format, which also takes a text of its own for each text that it formats.
+/// they format from the lent tuple field.
 #[test]
 fn a_text_of_a_tuple_is_read_in_place() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(TUPLE_TEXTS, "lent-tuple-texts")?;
@@ -496,7 +496,7 @@ fn a_text_of_a_tuple_is_read_in_place() -> Result<(), Box<dyn std::error::Error>
             ("nested", 1, 0),
             ("looped", 1, 0),
             ("labeled", 1, 0),
-            ("shown", 1, 2),
+            ("shown", 1, 1),
             ("kept", 1, 1),
         ],
     )
