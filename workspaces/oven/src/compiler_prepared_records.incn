@@ -85,15 +85,18 @@ pub class PreparedBodyRecordSource with RecordSource:
     # The unit's compiler generation record: every receipt this source authenticates also reads it, so a checked
     # record is reused only under the compiler that wrote it.
     compiler: Option[RecordKey] = None
+    # Shared package slots, so a different consumer changing an interface retires this namespace too.
+    interfaces: list[RecordKey] = []
 
     @staticmethod
     pub def open(scope: ReadScope) -> PreparedBodyRecordSource:
         """Create an empty source bound to one compiler profile and publication preparation."""
         return PreparedBodyRecordSource(scope=scope)
 
-    pub def bind_compiler(mut self, key: RecordKey) -> None:
+    pub def bind_compiler(mut self, key: RecordKey, interfaces: list[RecordKey] = []) -> None:
         """Make every later receipt read this staged compiler generation record."""
         self.compiler = Some(key)
+        self.interfaces = interfaces
 
     pub def add(mut self, key: str, value: bytes) -> None:
         """Make one exact pending value available to later producers in the same transaction."""
@@ -208,6 +211,7 @@ pub class PreparedBodyRecordSource with RecordSource:
         """Bind the same staged values to the next producer profile without weakening its read-scope check."""
         scope = ReadScope(snapshot=self.scope.snapshot, profile=profile)
         return PreparedBodyRecordSource(scope=scope, values=self.values, absent=self.absent, compiler=self.compiler,
+            interfaces=self.interfaces,
             rust_records=self.rust_records, rust_snapshot=self.rust_snapshot, rust_origin=self.rust_origin,
             rust_replay=self.rust_replay, rust_observed=self.rust_observed, rust_bound=self.rust_bound,
             rust_owner_reads=self.rust_owner_reads,
@@ -269,6 +273,10 @@ pub class PreparedBodyRecordSource with RecordSource:
         if let Some(generation) = self.compiler:
             if reads_compiler_generation(output.family):
                 with_generation.append(prepared_product_request(generation))
+        # A namespace restores nominal tables selected under the shared provider environment. Its semantic
+        # companions read the namespace-inputs basis; independent callable records keep their own exact context.
+        if output.family in ["namespace", "namespace-inputs"]:
+            with_generation.extend([prepared_product_request(key) for key in self.interfaces])
         for request in with_generation:
             encoded_key = encode_record_key(request.key)?
             mut item = request.clone()
