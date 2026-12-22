@@ -49,3 +49,4 @@ pre-commit:
 	@$(INCAN) run scripts/check_doc_paths.incn
 	@$(INCAN) run scripts/check_reference_contract.incn -- --all
 	@$(INCAN) run scripts/check_std_reexports.incn
+	@$(INCAN) run scripts/check_launcher_copies.incn
