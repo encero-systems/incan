@@ -1,0 +1,11 @@
+[project]
+description = "Portable key fingerprints and bucket tables for baked frozen collections"
+license = "Apache-2.0"
+name = "incan_frozen_index"
+private = true
+version = "0.6.0-dev.15"
+
+[rust]
+edition = "2024"
+name = "incan_frozen_index"
+type = "lib"

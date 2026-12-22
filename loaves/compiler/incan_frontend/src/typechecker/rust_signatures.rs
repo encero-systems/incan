@@ -11,19 +11,24 @@ impl TypeChecker {
     /// Derive one checked call's loan identities from its retained Rust signature. Explicit lifetime names and type
     /// parameters keep their declaration identity; ordinary elision selects the receiver or sole reference input.
     pub(super) fn native_signature_loan_identities(signature: &RustFunctionSig) -> Vec<Vec<String>> {
-        Self::native_signature_loan_identities_with_owner(signature, &signature.type_params, None)
+        Self::native_signature_loan_identities_with_owner(
+            signature,
+            |name| signature.type_params.iter().any(|parameter| parameter == name),
+            None,
+        )
     }
 
     /// Include the selected impl's binders in a method's source and result relationships. A `Self` position keeps the
-    /// type and lifetime identities of the checked impl carrier.
+    /// type and lifetime identities of the checked impl carrier. The caller selects which type binders can hold
+    /// loans after substitution. Explicit lifetime identities remain independent of those type binders.
     pub(super) fn native_signature_loan_identities_with_owner(
         signature: &RustFunctionSig,
-        type_parameters: &[String],
+        tracks_type_parameter: impl Fn(&str) -> bool,
         impl_self_type: Option<&str>,
     ) -> Vec<Vec<String>> {
-        let owner = impl_self_type.map(|display| native_signature_tokens(display, type_parameters));
+        let owner = impl_self_type.map(|display| native_signature_tokens(display, &tracks_type_parameter));
         let identities = |display| {
-            let mut tokens = native_signature_tokens(display, type_parameters);
+            let mut tokens = native_signature_tokens(display, &tracks_type_parameter);
             if let Some(owner) = &owner
                 && tokens.iter().any(|token| token == "type:Self")
             {
@@ -931,7 +936,7 @@ pub(super) fn compiled_layout_carrier_key(normalized: &str) -> Option<&str> {
 
 /// Collect named lifetime and type-parameter identities from one portable Rust display. Static lifetimes deliberately
 /// contribute no identity; an anonymous lifetime is retained as the elision marker.
-fn native_signature_tokens(display: &str, type_parameters: &[String]) -> Vec<String> {
+fn native_signature_tokens(display: &str, tracks_type_parameter: &impl Fn(&str) -> bool) -> Vec<String> {
     let characters = display.chars().collect::<Vec<_>>();
     let mut tokens = Vec::new();
     let mut index = 0;
@@ -957,7 +962,7 @@ fn native_signature_tokens(display: &str, type_parameters: &[String]) -> Vec<Str
                 index += 1;
             }
             let name = characters[start..index].iter().collect::<String>();
-            if name == "Self" || type_parameters.contains(&name) {
+            if name == "Self" || tracks_type_parameter(&name) {
                 push_identity(&mut tokens, &format!("type:{name}"));
             }
             continue;
