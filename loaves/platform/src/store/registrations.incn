@@ -236,9 +236,7 @@ pub class RegistrationIndex:
     def order(self) -> Result[int, StoreError]:
         """Read the committed order, which starts above every imported legacy file timestamp."""
         if let Some(data) = get(self.selected, READY)?:
-            match order_shape().decode(READY, data.clone()):
-                Ok(cells) => return number(READY, cells[0])
-                Err(_) => return development_build_row(READY, data)
+            return number(READY, order_shape().decode(READY, data)?[0])
         return Err(invalid(READY))
 
     def imported_as(self, key: str, row: bytes) -> Result[bool, StoreError]:
@@ -247,9 +245,7 @@ pub class RegistrationIndex:
         records the imported row's digest, so a slot another Oven removed and wrote again is never taken for legacy.
         """
         if let Some(data) = get(self.selected, LEGACY + key)?:
-            match legacy_shape().decode(LEGACY + key, data.clone()):
-                Ok(cells) => return Ok(text(LEGACY + key, cells[0])? == row_digest(row))
-                Err(_) => return Ok(development_build_row(LEGACY + key, data)? == 1)
+            return Ok(text(LEGACY + key, legacy_shape().decode(LEGACY + key, data)?[0])? == row_digest(row))
         return Ok(false)
 
     def legacy_slot(self, legacy: str, label: str) -> Result[Option[RegistrationSlot], StoreError]:
@@ -327,21 +323,6 @@ def legacy_shape() -> StoreRow:
 def row_digest(row: bytes) -> str:
     """Name one encoded slot row by its content."""
     return hexlify(sha256.digest(row))
-
-
-def development_build_row(key: str, data: bytes) -> Result[int, StoreError]:
-    """
-    Transitional, for removal before the release: read the two rows one development build of this line wrote, which
-    no release ever wrote. Its ready root held the order beside a count of legacy slots, and its legacy markers held
-    the number 1 instead of the imported row's digest. Returns the order, or the marker's 1. The table's next commit
-    writes the ready root in its one form again; such a marker stays until its slot is adopted or retired.
-    """
-    if key == READY:
-        counted = StoreRow.define(
-            b"regrd1\x00", "incan.store.registration-ready/1", [("order", "i64"), ("legacy", "i64")],
-        )
-        return number(READY, counted.decode(READY, data)?[0])
-    return number(key, order_shape().decode(key, data)?[0])
 
 
 def encode_order(order: int) -> Result[bytes, StoreError]:
