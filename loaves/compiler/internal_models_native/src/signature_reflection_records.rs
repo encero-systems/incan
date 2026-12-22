@@ -178,7 +178,8 @@ mod tests {
         NamespaceField { identity, value }
     }
 
-    /// Read the published edge from the typed record, keep the record beside the rows, and refuse it as a row.
+    /// Preserve typed reflections beside indexed fields, storing repeated nominal names once, with or without a
+    /// reflection.
     #[test]
     fn typed_signature_reflection_retains_its_published_read() -> Result<(), String> {
         let member = field(b"disply", Atom::Missing).identity;
@@ -220,13 +221,41 @@ mod tests {
                 record: reflection,
             }],
         };
+        let nominal = "__incan_carrier_model_52_7075623a3a6f76656e5f70726f6a6563745f6c6962726172793a3a656e67696e655f77697265_12_5265636f72645368617065";
+        record.fields = (0..16)
+            .map(|index| CanonicalField {
+                family: "type".into(),
+                node: format!("node/{index:02}"),
+                selector: "expr".into(),
+                values: vec!["named".into(), nominal.into()],
+            })
+            .collect();
         let current = encode_record(&record).map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            current
+                .windows(nominal.len())
+                .filter(|bytes| *bytes == nominal.as_bytes())
+                .count(),
+            1
+        );
         assert_eq!(
             decode_owned_record(&current, CHECKER_PROFILE, "probe").map_err(|error| format!("{error:?}"))?,
             record
         );
         // A positional row can no longer carry a reflection, in the typed or the older JSON spelling.
         let reflections = std::mem::take(&mut record.reflections);
+        let plain = encode_record(&record).map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            plain
+                .windows(nominal.len())
+                .filter(|bytes| *bytes == nominal.as_bytes())
+                .count(),
+            1
+        );
+        assert_eq!(
+            decode_owned_record(&plain, CHECKER_PROFILE, "probe").map_err(|error| format!("{error:?}"))?,
+            record
+        );
         record.fields = vec![CanonicalField {
             family: "signature-reflection".into(),
             node: "node".into(),
