@@ -60,6 +60,7 @@ fn frame(key: RecordKey, segment: &str) -> Option<String> {
         offset: 0,
         length: 4,
         frame_digest: Vec::new(),
+        inline_value: false,
         value_digest: D1.into(),
     };
     let mut reader = namespace_frame_reader(HOME);

@@ -100,6 +100,29 @@ pub fn function(
         decl: Box::new(declaration),
         span,
     };
+    let body = declaration_body(declarations, function, injected, span);
+    Ok(item(
+        ast::ItemKind::Fn(Box::new(ast::Fn {
+            defaultness: ast::Defaultness::Implicit,
+            ident: ident(function.name, span),
+            generics,
+            sig: signature,
+            contract: None,
+            define_opaque: None,
+            body: Some(body),
+            eii_impls: ThinVec::new(),
+        })),
+        span,
+    ))
+}
+
+/// Supply only the placeholder AST needed to type the native constructor and keep its generic callees reachable.
+fn declaration_body(
+    declarations: &DeclarationInputs<'_>,
+    function: &CallableDeclaration<'_>,
+    injected: Option<&crate::native_requirements::InjectedBody>,
+    span: Span,
+) -> Box<ast::Block> {
     let mut body = injected
         .and_then(|injected| {
             injected
@@ -125,19 +148,7 @@ pub fn function(
     if let Some(calls) = injected.map(|injected| injected.open_callees.as_slice()) {
         retain_open_callees(declarations, calls, &mut body, span);
     }
-    Ok(item(
-        ast::ItemKind::Fn(Box::new(ast::Fn {
-            defaultness: ast::Defaultness::Implicit,
-            ident: ident(function.name, span),
-            generics,
-            sig: signature,
-            contract: None,
-            define_opaque: None,
-            body: Some(body),
-            eii_impls: ThinVec::new(),
-        })),
-        span,
-    ))
+    body
 }
 
 /// Give rustc's source reachability query the private generic callees whose MIR downstream codegen needs.

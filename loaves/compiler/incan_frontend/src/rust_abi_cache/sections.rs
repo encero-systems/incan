@@ -7,8 +7,8 @@ use internal_models_native::library_declaration_index::{
 };
 
 use super::{
-    Block, HEADER_LENGTH, Location, RUST_ABI_CACHE_PRE_DIGEST, RUST_ABI_CACHE_VERSION, RustAbiCacheError, declaration,
-    indexed, indexed::SchemaHashes, malformed_cache, position, unpack, widen,
+    Block, HEADER_LENGTH, Location, RUST_ABI_CACHE_VERSION, RustAbiCacheError, declaration, indexed,
+    indexed::SchemaHashes, malformed_cache, position, unpack, widen,
 };
 
 /// The decoded sections of one cache, and where its first block starts.
@@ -125,7 +125,7 @@ impl Sections {
 /// Validate the shared header and read the stored and raw length of each section without interpreting any record.
 pub(super) fn section_lengths(header: &[u8]) -> Result<[(usize, usize); 3], RustAbiCacheError> {
     let version = cache_version(header)?;
-    if !matches!(version, RUST_ABI_CACHE_VERSION | RUST_ABI_CACHE_PRE_DIGEST) {
+    if version != RUST_ABI_CACHE_VERSION {
         return Err(RustAbiCacheError::Version(version));
     }
     encoded_section_lengths(header)

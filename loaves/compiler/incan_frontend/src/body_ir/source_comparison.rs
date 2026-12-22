@@ -47,6 +47,15 @@ pub(super) fn authored_equality(implementation: &TraitImplementation) -> bool {
         && implementation.implementation != implementation.method
 }
 
+/// Whether the checker selected an authored body for any standard comparison slot. Its operand follows the same
+/// inferred access as an ordinary input, so an ordering body that only reads it borrows it, as equality does.
+pub(super) fn authored_comparison(implementation: &TraitImplementation) -> bool {
+    let name = &implementation.method.declaration_name;
+    magic_methods::comparison_from_str(name).is_some()
+        && is_standard_slot(&implementation.method, name)
+        && implementation.implementation != implementation.method
+}
+
 /// Record each checked equality witness on its declaring layout without altering the source callable.
 /// A checked adoption in the original prefix owns its slot. An implicit operator does not replace a declared derive.
 pub(super) fn retain_equality_witnesses(module: &mut BodyIrModule, declared_slots: usize) {

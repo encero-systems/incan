@@ -10,7 +10,8 @@ from loaf.store.index import Location, view_digest
 from loaf.store.path import StorePath as Path
 from loaf.store.segment_data import (
     COORDINATE_BYTES, DIGEST_BYTES, DIRECTORY_HEADER_BYTES, DIRECTORY_ROW_BYTES, FRAME_DIGEST, FRAME_LENGTH,
-    FRAME_OFFSET, SegmentData, SegmentFrame, Write, segment_magic,
+    FRAME_KIND, FRAME_OFFSET, INLINE_VALUE_DIGEST_KIND, SegmentData, SegmentFrame, Write,
+    legacy_segment_magic, segment_magic,
 )
 from loaf.store.segment_reads import open_segment
 
@@ -54,11 +55,19 @@ pub model EvacuationFrame:
     pub key: str
     pub digest: str
     pub view: MappedView
+    pub inline_value: bool = false
 
     pub def install(self, root: Path) -> Result[None, StoreError]:
         """Order a checked independent frame before allowing the segment reference to expire."""
         path = fragment_path(root, self.key)
-        if hexlify(view_digest(self.view)) != self.digest:
+        mut authenticated = self.view.clone()
+        if self.inline_value:
+            key_bytes = number(path, self.view, 0)?
+            if key_bytes > self.view.len() - COORDINATE_BYTES:
+                return Err(bad_directory(path))
+            offset = COORDINATE_BYTES + key_bytes
+            authenticated = require_view(path, self.view.slice(offset, self.view.len() - offset))?
+        if hexlify(view_digest(authenticated)) != self.digest:
             return Err(failure(StoreFailure.Integrity, path.value, "frame digest differs during evacuation"))
         data = SegmentData(
             directory=b"", length=self.view.len(),
@@ -77,6 +86,7 @@ pub model EvacuationCursor:
     segment: str
     mapped: Arc[MappedFile]
     count: int
+    value_digests: bool
 
     @staticmethod
     pub def open(root: Path, segment: str) -> Result[EvacuationCursor, StoreError]:
@@ -86,12 +96,14 @@ pub model EvacuationCursor:
         let area: Borrowed[MappedFile] = mapped.as_ref()
         header = require_view(path, area.view(0, DIRECTORY_HEADER_BYTES))?
         magic = require_view(path, header.slice(0, COORDINATE_BYTES))?
-        if magic.to_bytes() != segment_magic():
+        signature = magic.to_bytes()
+        value_digests = signature == segment_magic()
+        if not value_digests and signature != legacy_segment_magic():
             return Err(bad_directory(path))
         count = number(path, header, COORDINATE_BYTES)?
         if count > (area.len() - DIRECTORY_HEADER_BYTES) // DIRECTORY_ROW_BYTES:
             return Err(bad_directory(path))
-        return Ok(EvacuationCursor(path=path, segment=segment, mapped=mapped, count=count))
+        return Ok(EvacuationCursor(path=path, segment=segment, mapped=mapped, count=count, value_digests=value_digests))
 
     pub def at(self, position: int) -> Result[Option[EvacuationFrame], StoreError]:
         """Visit one bounded directory row and present only its frame extent."""
@@ -106,8 +118,14 @@ pub model EvacuationCursor:
         if offset < DIRECTORY_HEADER_BYTES + self.count * DIRECTORY_ROW_BYTES:
             return Err(bad_directory(self.path))
         frame = require_view(self.path, area.view(offset, length))?
+        kind = match row.read_u8(FRAME_KIND):
+            Some(found) => found
+            None => return Err(bad_directory(self.path))
+        inline_value = kind == INLINE_VALUE_DIGEST_KIND and self.value_digests
+        if kind > 1u8 and not inline_value:
+            return Err(bad_directory(self.path))
         key = extent_key(self.segment, offset, length, digest)
-        return Ok(Some(EvacuationFrame(key=key, digest=digest, view=frame)))
+        return Ok(Some(EvacuationFrame(key=key, digest=digest, view=frame, inline_value=inline_value)))
 
 
 pub def segment_for_extent(key: str) -> str:

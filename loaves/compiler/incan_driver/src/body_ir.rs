@@ -505,6 +505,42 @@ fn lower_component_wave(
     })
 }
 
+/// Borrow retained cycle peers and prepare declarations only for peers this pass has yet to lower.
+fn cycle_peer_declarations<'a>(
+    members: &[usize],
+    retained: &'a [Option<RetainedNamespace>],
+    pending: &'a mut [Option<BodyIrModule>],
+    modules: &[ParsedModule],
+    analysis: &CompilationAnalysis,
+    library_package: Option<&str>,
+) -> Result<Vec<&'a BodyIrModule>, BodyIrError> {
+    members
+        .iter()
+        .zip(retained)
+        .zip(pending)
+        .map(
+            |((&peer, retained), declarations)| -> Result<&BodyIrModule, BodyIrError> {
+                if let Some(retained) = retained {
+                    return Ok(retained.body.as_ref());
+                }
+                if let Some(declarations) = declarations {
+                    return Ok(declarations);
+                }
+                let module = &modules[peer];
+                let checked = analysis
+                    .type_info_for_path(&module.file_path)
+                    .ok_or(BodyIrError::MissingAnalysis)?;
+                Ok(declarations.insert(incan_frontend::body_ir::build_cycle_declarations(
+                    &module.ast,
+                    &module.path_segments,
+                    checked,
+                    library_package,
+                )))
+            },
+        )
+        .collect()
+}
+
 /// Lower one source component serially against immutable external dependencies, preserving cycle peer declarations.
 #[allow(
     clippy::too_many_arguments,
@@ -546,31 +582,14 @@ fn lower_component(
         let facts = analysis
             .type_info_for_path(&module.file_path)
             .ok_or(BodyIrError::MissingAnalysis)?;
-        let peers = component.members[position + 1..]
-            .iter()
-            .zip(&retained[position + 1..])
-            .zip(&mut pending[position + 1..])
-            .map(
-                |((&peer, retained), declarations)| -> Result<&BodyIrModule, BodyIrError> {
-                    if let Some(retained) = retained {
-                        return Ok(retained.body.as_ref());
-                    }
-                    if let Some(declarations) = declarations {
-                        return Ok(declarations);
-                    }
-                    let module = &modules[peer];
-                    let checked = analysis
-                        .type_info_for_path(&module.file_path)
-                        .ok_or(BodyIrError::MissingAnalysis)?;
-                    Ok(declarations.insert(incan_frontend::body_ir::build_cycle_declarations(
-                        &module.ast,
-                        &module.path_segments,
-                        checked,
-                        library_package,
-                    )))
-                },
-            )
-            .collect::<Result<Vec<_>, _>>()?;
+        let peers = cycle_peer_declarations(
+            &component.members[position + 1..],
+            &retained[position + 1..],
+            &mut pending[position + 1..],
+            modules,
+            analysis,
+            library_package,
+        )?;
         let lowered = {
             let borrowed = imported
                 .iter()

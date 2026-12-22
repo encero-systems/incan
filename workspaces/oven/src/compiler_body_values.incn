@@ -130,6 +130,7 @@ pub def select_namespace_inventory_except(
                 references.append(NamespaceReference(
                     key=record.key, segment=location.segment, offset=location.offset, length=location.length,
                     frame_digest=location.digest, value_digest=record.value_digest,
+                    inline_value=location.inline_value,
                 ))
             None =>
                 key = "namespace-" + hexlify(sha256.digest(module.encode("utf-8")))
@@ -191,6 +192,7 @@ def namespace_companion_references(
                     references.append(NamespaceReference(
                         key=record.key, segment=location.segment, offset=location.offset, length=location.length,
                         frame_digest=location.digest, value_digest=record.value_digest,
+                        inline_value=location.inline_value,
                     ))
             None => pass
     return references

@@ -316,6 +316,25 @@ fn check_report_observed(
                 }
             }
         });
+    Ok(finish_observed_report(
+        typecheck,
+        retained,
+        captured.zip(observed),
+        &session,
+        &modules,
+        bodies,
+    ))
+}
+
+/// Settle editor reuse and attach observations only after callable and receiver validation end.
+fn finish_observed_report(
+    typecheck: Result<Vec<CliDiagnostic>, CliDiagnosticFailure>,
+    retained: Option<&mut RetainedModuleChecks>,
+    captured: Option<(EditorDocument, usize)>,
+    session: &CompilationSession,
+    modules: &[ParsedModule],
+    bodies: CheckedBodies,
+) -> DiagnosticReport {
     let warnings = match &typecheck {
         Ok(warnings) => warnings,
         Err(failure) => &failure.warnings,
@@ -333,7 +352,7 @@ fn check_report_observed(
     if let Some(cache) = retained {
         cache.settle(typecheck.is_ok());
     }
-    let editor_document = captured.zip(observed).map(|(captured, index)| {
+    let editor_document = captured.map(|(captured, index)| {
         let root = modules[index].file_path.as_path();
         let failed = typecheck.as_ref().err().is_some_and(|failure| {
             failure
@@ -341,7 +360,7 @@ fn check_report_observed(
                 .iter()
                 .any(|diagnostic| Path::new(&diagnostic.file_path) == root)
         });
-        editor_document::complete(captured, &session, &modules, failed)
+        editor_document::complete(captured, session, modules, failed)
     });
     let mut report = match typecheck {
         Ok(warnings) => DiagnosticReport {
@@ -357,7 +376,7 @@ fn check_report_observed(
     };
     report.bodies = bodies;
     report.editor_document = editor_document;
-    Ok(report)
+    report
 }
 
 /// Evaluate one ranked callable with the unit's live declarations and the settled summaries in its read envelope.

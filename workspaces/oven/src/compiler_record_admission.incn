@@ -13,7 +13,9 @@ from files import read_bytes, read_json
 from json_fields import required_items, required_text, string_value
 from observation import file_digest
 from sealed_set import AdmissionLimits, Profile, Record, SetSpec, export_set, verify_content_revisions
-from pub::incan_worker_host.record_directory import directory_member_key, read_directory
+from pub::incan_worker_host.record_directory import (
+    classed_directory, classed_directory_name, classed_directory_pin, directory_member_key, read_directory,
+)
 from store_path_conversion import snapshot
 from pub::incan_platform.error_text import store_result
 
@@ -125,19 +127,19 @@ def read_export(directory: Path) -> Result[list[CompilerExportMember], str]:
 
 def publish_directory(transport: Path, digest: str, records: list[Record], portable: bool) -> Result[str, str]:
     """Root one immutable logical-key index in the toolchain's pin; payloads stay in the sealed transport."""
-    view = store_result(snapshot(transport.joinpath("selection")))?
+    view = store_result(snapshot(transport.joinpath(classed_directory_name())))?
     mut staged = begin(view)
     if portable:
         staged.id = "selection-" + digest
     stage_put(staged, "@" + digest, b"")
     for item in records:
         stage_put(staged, directory_member_key(digest, item.key, item.revision)?, b"")
-    return Ok(store_result(commit(staged))?.index)
+    return Ok(classed_directory_pin(store_result(commit(staged))?.index))
 
 
 def validate_directory(transport: Path, pin: CompilerRecordPin, spec: SetSpec) -> Result[None, str]:
     """At installation verify the complete relation, including absence of extras, against the admitted set."""
-    selected = read_directory(transport.joinpath("selection").0, pin.directory, pin.digest, "", 0)?
+    selected = read_directory(transport.joinpath("selection").0, pin.directory, pin.digest, [""], None, false, 0)?
     mut expected: Dict[str, str] = {}
     for row in spec.records:
         expected[row.key] = row.revision
@@ -179,7 +181,13 @@ pub def installed_records(
             )?
             if pin.directory != "":
                 validate_directory(transport, pin, spec)?
-            return Ok(pin)
+            if classed_directory(pin.directory):
+                return Ok(pin)
+            top = publish_directory(transport, pin.digest, spec.records, false)?
+            previous = transport.joinpath("selection")
+            if previous.is_dir():
+                remove_dir_all(previous.0).map_err((error) => f"cannot remove predecessor selector: {error}")?
+            return Ok(CompilerRecordPin(root=pin.root, digest=pin.digest, directory=top))
         if pin.directory != "":
             return Err(f"missing sealed manifest for the shipped compiler directory {pin.directory}")
     return convert(driver, installation, installation, typed)

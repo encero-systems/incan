@@ -13,6 +13,10 @@ use super::{
     validate_module_declarations,
 };
 
+#[path = "lowering_inputs.rs"]
+mod input_witnesses;
+use input_witnesses::lowering_inputs;
+
 pub(super) enum CheckedAttempt {
     Complete(CheckedProgram),
     ReopenNamespaces(BTreeSet<String>, usize),
@@ -47,18 +51,9 @@ pub(super) fn checked_attempt(
     let unit = request.unit;
     let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::checked_modules", input = %unit.source.display()).entered();
     let library = unit.kind == UnitKind::Library;
-    let package_identity = unit.package.as_str();
-    let observes_graph = request.graph_body_output.is_some();
     let collects_codegraph = request.collect_codegraph && (library || request.rust.local_headers.is_some());
     let mut analyzed = analyzed_attempt(request, graph_body_records, collects_codegraph, collected)?;
-    let CheckedBodyInputs {
-        mut manifest,
-        mut requested,
-        checked_local,
-        runtime_callable_bindings,
-        runtime_binding_scopes,
-        resolved,
-    } = match analyzed.prepare_body_inputs(request)? {
+    let inputs = match analyzed.prepare_body_inputs(request)? {
         BodyPreparation::Ready(inputs) => inputs,
         BodyPreparation::ReopenNamespaces(sources) => {
             return Ok(CheckedAttempt::ReopenNamespaces(
@@ -67,6 +62,28 @@ pub(super) fn checked_attempt(
             ));
         }
     };
+    finish_checked_attempt(request, graph_body_records, analyzed, inputs, collects_codegraph)
+}
+
+/// Settle checked call reads before assembling the selected unit and releasing its pass-owned state.
+fn finish_checked_attempt(
+    request: &AttemptRequest<'_>,
+    graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
+    analyzed: AnalyzedAttempt,
+    inputs: CheckedBodyInputs,
+    collects_codegraph: bool,
+) -> Result<CheckedAttempt, String> {
+    let unit = request.unit;
+    let package_identity = unit.package.as_str();
+    let observes_graph = request.graph_body_output.is_some();
+    let CheckedBodyInputs {
+        mut manifest,
+        mut requested,
+        checked_local,
+        runtime_callable_bindings,
+        runtime_binding_scopes,
+        resolved,
+    } = inputs;
     let AnalyzedAttempt {
         session,
         modules,
@@ -83,17 +100,9 @@ pub(super) fn checked_attempt(
         &mut analysis,
         &session,
         request,
+        (&mut requested, &checked_local),
         graph_body_records.publishes_namespace_planning(),
         collects_codegraph,
-    )?;
-    program.reach_retained_calls(
-        &modules,
-        &analysis,
-        &session,
-        package_identity,
-        &mut requested,
-        &checked_local,
-        &namespace_plan.rebindings,
     )?;
     let string_conversion_contract = incan_frontend::body_ir::compilation_string_conversion_contract(
         modules.iter().map(|module| &module.ast),
@@ -121,32 +130,25 @@ pub(super) fn checked_attempt(
         }
         SettledReads::Settled(reads, inputs) => (reads, inputs),
     };
-    let capabilities = if library {
-        Vec::new()
-    } else {
-        executable_capabilities(&modules, &analysis, &session)
-    };
+    let capabilities = executable_capabilities(unit.kind, &modules, &analysis, &session);
     let body_evaluations = observers.body_evaluations;
-    let mut observers = observers;
-    let signature_documentation = super::super::signature_documentation::encode(
-        std::mem::take(&mut observers.signature_documentation),
-        &restored,
-        graph_body_records,
-    )?;
-    let CheckedPublication {
-        cacheable_bodies,
-        member_owners,
-        codegraph_analysis,
-    } = observers.publish_checked(
+    let (signature_documentation, checked) = observers.publish_with_documentation(
         &modules,
         &mut program.bodies[own..],
         analysis,
         (reads_by_module, settled_inputs),
         graph_body_records,
+        &restored,
         observes_graph,
         collects_codegraph,
-        signature_documentation.as_deref(),
     )?;
+    let CheckedPublication {
+        pending_graph_output,
+        native_meanings,
+        cacheable_bodies,
+        member_owners,
+        codegraph_analysis,
+    } = checked;
     let (graph, retained_namespaces) = program.checked_retention(
         unit,
         &session,
@@ -157,22 +159,17 @@ pub(super) fn checked_attempt(
         graph_body_records,
         request.resident && unit.kind.is_executable() && !request.inspection,
     )?;
-    if let Some(manifest) = &mut manifest {
-        crate::rust_caller_defaults::publish(manifest, &modules, &program.bodies[own..]);
-    }
-    let authored_declaration_sources = if manifest.is_some() {
-        super::library_sources::authored_declaration_sources(unit, &modules)?
-    } else {
-        Default::default()
-    };
-    program.sources.extend(modules.into_iter().map(|module| module.source));
-    program.complete_entry(
+    let authored_declaration_sources = program.complete_entry(
         unit,
+        modules,
+        manifest.as_mut(),
         string_conversion_contract,
         runtime_callable_bindings,
         runtime_binding_scopes,
     )?;
     let checked = AttemptProducts {
+        pending_graph_output,
+        native_meanings,
         signature_documentation,
         native_documentation,
         authored_declaration_sources,
@@ -191,12 +188,16 @@ pub(super) fn checked_attempt(
     Ok(CheckedAttempt::Complete(program))
 }
 
-/// Retain the checked declarations of the selected unit and its admitted providers for policy resolution.
+/// Retain the checked capability declarations needed for policy resolution on executable units.
 fn executable_capabilities(
+    kind: UnitKind,
     modules: &[incan_frontend::parsed_module::ParsedModule],
     analysis: &CompilationAnalysis,
     session: &CompilationSession,
 ) -> Vec<incan_semantics_core::authority::CapabilityGrantDeclaration> {
+    if kind == UnitKind::Library {
+        return Vec::new();
+    }
     let loaves = session.loaves();
     let runtime_package = incan_lang::lang::stdlib::STDLIB_NAMESPACES
         .iter()
@@ -399,14 +400,18 @@ fn analyzed_attempt(
     }
     let mut observers = AttemptObservers {
         callable_products: callable_products::CallableProducts::prepare(unit, &mut session),
+        // A library compiled with records publishes the full output a program does; without them, its owner census.
         graph_body_output: graph_body_output::GraphBodyOutput::prepare(
             request.graph_body_output.clone(),
             unit.project_root.clone(),
-            library,
+            library && graph_body_records.is_empty(),
         )?,
         publication,
         signature_documentation: SignatureDocumentation::new(),
         body_evaluations: 0,
+        retained_meanings: Vec::new(),
+        native_meanings: Default::default(),
+        defer_native_output: unit.kind == UnitKind::Library && !request.inspection && !request.checked_metadata,
     };
     let imports = {
         let _invocation =
@@ -632,157 +637,12 @@ impl AttemptSources<'_> {
     }
 }
 
-/// What observes each module as the session checks it: callable products, graph output and library publication.
-struct AttemptObservers {
-    signature_documentation: SignatureDocumentation,
-    callable_products: callable_products::CallableProducts,
-    graph_body_output: graph_body_output::GraphBodyOutput,
-    publication: Option<PublicationFacts>,
-    /// The concrete callable bodies checked in this attempt.
-    body_evaluations: usize,
-}
-
-impl AttemptObservers {
-    /// Analyze the unit, letting every observer see each checked module and its dependency interface.
-    fn analyze(
-        &mut self,
-        sources: AttemptSources<'_>,
-        session: &CompilationSession,
-        graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
-        collect_codegraph: bool,
-        receipt: &RefusalReceipt,
-    ) -> Result<CompilationAnalysis, String> {
-        let library = sources.unit.kind == UnitKind::Library;
-        let package_identity = sources.unit.package.as_str();
-        let namespace_indexes = self.graph_body_output.enabled().then(|| {
-            sources
-                .modules
-                .iter()
-                .enumerate()
-                .map(|(index, module)| (module.file_path.clone(), index))
-                .collect::<BTreeMap<_, _>>()
-        });
-        let contextual_rank = graph_body_records.has_contextual_rank();
-        let analysis = {
-            let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::analyze_modules", modules = sources.modules.len()).entered();
-            session
-                .analyze_unit_with_imports(
-                    sources.modules,
-                    library.then_some(package_identity),
-                    std::sync::Arc::clone(sources.imports),
-                    collect_codegraph,
-                    &mut |module, checker, provider| {
-                        let checked_bodies = checker.check_work().body_local_checks;
-                        self.body_evaluations = self.body_evaluations.saturating_add(checked_bodies);
-                        if contextual_rank {
-                            graph_body_records.count_contextual_statements(checked_bodies);
-                        }
-                        self.callable_products.observe(module, checker);
-                        super::super::signature_documentation::observe(
-                            &mut self.signature_documentation,
-                            &sources.unit.project_root,
-                            &module.file_path,
-                            checker.type_info(),
-                        );
-                        if let Some(indexes) = &namespace_indexes
-                            && let Some(&index) = indexes.get(module.file_path.as_path())
-                        {
-                            let dependencies = sources.project_dependencies(index);
-                            // Package-owned library declarations cannot enter the module namespace interface.
-                            let namespace_provider = provider.filter(|_| !library);
-                            self.graph_body_output.observe(
-                                module,
-                                checker,
-                                namespace_provider,
-                                &dependencies,
-                                package_identity,
-                            );
-                        }
-                        if let Some(publication) = self.publication.as_mut() {
-                            publication.visit(module, checker, module.file_path == *sources.path);
-                        }
-                    },
-                )
-                .map_err(|failure| receipt.diagnostic(failure))?
-        };
-        if let Some(indexes) = &namespace_indexes {
-            self.graph_body_output
-                .include_restored_imports(sources.path, indexes, |index| sources.project_dependencies(index))?;
-        }
-        Ok(analysis)
-    }
-
-    /// Gather a library's checked manifest while its source facts are still available.
-    fn checked_manifest(
-        &mut self,
-        modules: &[incan_frontend::ParsedModule],
-        entry: usize,
-        unit: &UnitDescription,
-        analysis: &CompilationAnalysis,
-        session: &CompilationSession,
-    ) -> Result<Option<LibraryManifest>, String> {
-        self.publication
-            .take()
-            .map(|publication| {
-                publication
-                    .library_manifest(
-                        modules,
-                        &modules[entry],
-                        unit,
-                        analysis,
-                        &session.contract_model_bundles,
-                    )
-                    .map_err(|error| error.to_string())
-            })
-            .transpose()
-    }
-
-    /// Attach the settled Body IR and release checker-owned data before the sidecar writer allocates its rows.
-    fn publish_checked(
-        self,
-        modules: &[incan_frontend::ParsedModule],
-        own_bodies: &mut [BodyIrModule],
-        mut analysis: CompilationAnalysis,
-        (reads_by_module, settled_inputs): SettledCallInputs,
-        graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
-        observes_graph: bool,
-        collects_codegraph: bool,
-        signature_documentation: Option<&[u8]>,
-    ) -> Result<CheckedPublication, String> {
-        if !collects_codegraph {
-            analysis.release_source_check_facts();
-            if observes_graph {
-                incan_platform_clock::release_free_heap();
-            }
-        }
-        let cacheable_bodies =
-            lowering_inputs(self.callable_products, modules, own_bodies, &analysis, &reads_by_module)?;
-        let mut graph_body_output = self.graph_body_output;
-        graph_body_output.attach_body_ir(
-            modules,
-            own_bodies,
-            &cacheable_bodies,
-            &reads_by_module,
-            settled_inputs.as_ref(),
-            graph_body_records.publishes_namespace_planning(),
-        )?;
-        let member_owners =
-            graph_body_output.selected_generic_members(modules, own_bodies, &analysis, &cacheable_bodies)?;
-        drop(reads_by_module);
-        drop(settled_inputs);
-        // Ordinary graph rows own their inputs. Only the optional codegraph still reads the analysis.
-        let codegraph_analysis = collects_codegraph.then_some(analysis);
-        graph_body_output.publish(graph_body_records, signature_documentation)?;
-        Ok(CheckedPublication {
-            cacheable_bodies,
-            member_owners,
-            codegraph_analysis,
-        })
-    }
-}
+include!("attempt_observers.rs");
 
 /// Checked witnesses needed after graph publication, including analysis only for the optional codegraph.
 struct CheckedPublication {
+    pending_graph_output: Option<graph_body_output::GraphBodyOutput>,
+    native_meanings: incan_lowering::AdmittedNativeMeanings,
     cacheable_bodies: Vec<(incan_semantics_core::CompilerNodeId, String)>,
     member_owners: BTreeMap<CanonicalSymbolId, String>,
     codegraph_analysis: Option<CompilationAnalysis>,
@@ -812,6 +672,7 @@ impl ProgramBodies {
         analysis: &mut CompilationAnalysis,
         session: &CompilationSession,
         request: &AttemptRequest<'_>,
+        (requested, checked_local): (&mut BTreeSet<CanonicalSymbolId>, &BTreeSet<CanonicalSymbolId>),
         publishes_planning: bool,
         collects_codegraph: bool,
     ) -> Result<incan_driver::body_ir::CompilationNamespacePlan, String> {
@@ -827,7 +688,7 @@ impl ProgramBodies {
             && request.graph_body_output.is_some()
             && publishes_planning
             && std::env::var_os(crate::frontend::REFUSAL_REPORT).is_none();
-        lower_authored_modules(
+        let plan = lower_authored_modules(
             modules,
             analysis,
             session,
@@ -836,7 +697,17 @@ impl ProgramBodies {
             request.receipt,
             defer_executables,
             collects_codegraph,
-        )
+        )?;
+        self.reach_retained_calls(
+            modules,
+            analysis,
+            session,
+            request.unit.package.as_str(),
+            requested,
+            checked_local,
+            &plan.rebindings,
+        )?;
+        Ok(plan)
     }
 
     /// The declarations the program reaches in its Loaves, ahead of its own modules; `entry` indexes those modules.
@@ -978,14 +849,23 @@ impl ProgramBodies {
     }
 
     /// Complete the entry module with the program's entry points and its program-wide conversion and runtime
-    /// declarations.
+    /// declarations, carrying the authored declarations and texts into publication.
     fn complete_entry(
         &mut self,
         unit: &UnitDescription,
+        modules: Vec<incan_frontend::ParsedModule>,
+        manifest: Option<&mut LibraryManifest>,
         string_conversion_contract: incan_semantics_core::body_ir::StringConversionContract,
         runtime_callable_bindings: Vec<incan_semantics_core::body_ir::RuntimeCallableBinding>,
         runtime_binding_scopes: Vec<(String, Vec<String>)>,
-    ) -> Result<(), String> {
+    ) -> Result<incan_frontend::library_manifest::compiler_records::AuthoredDeclarationSources, String> {
+        let authored_sources = if let Some(manifest) = manifest {
+            crate::rust_caller_defaults::publish(manifest, &modules, &self.bodies[self.loaf_modules..]);
+            super::library_sources::authored_declaration_sources(unit, &modules)?
+        } else {
+            Default::default()
+        };
+        self.sources.extend(modules.into_iter().map(|module| module.source));
         let program_entrypoints = program_entrypoints(unit, &self.bodies, &self.files)?;
         let entry_module = self
             .bodies
@@ -995,7 +875,7 @@ impl ProgramBodies {
         entry_module.string_conversion_contract = string_conversion_contract;
         entry_module.runtime_callable_bindings = runtime_callable_bindings;
         entry_module.runtime_binding_scopes = runtime_binding_scopes;
-        Ok(())
+        Ok(authored_sources)
     }
 }
 
@@ -1094,43 +974,6 @@ fn settle_call_reads(
     Ok(SettledReads::Settled(reads_by_module, settled_inputs))
 }
 
-/// The lowering input witnesses: published callable products, namespace inputs, and every remaining own body, storage
-/// computation and decorated original.
-fn lowering_inputs(
-    callable_products: callable_products::CallableProducts,
-    modules: &[incan_frontend::ParsedModule],
-    own_bodies: &[BodyIrModule],
-    analysis: &CompilationAnalysis,
-    reads_by_module: &BTreeMap<String, Vec<incan_frontend::body_ir::SettledCallRead>>,
-) -> Result<Vec<(incan_semantics_core::CompilerNodeId, String)>, String> {
-    let _lowering_witnesses =
-        tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::prepare_lowering_input_witnesses")
-            .entered();
-    let mut cacheable_bodies = callable_products.publish(modules, own_bodies);
-    let mut witnessed = cacheable_bodies
-        .iter()
-        .chain(analysis.namespace_lowering_inputs())
-        .map(|(identity, _)| std::borrow::Cow::Borrowed(identity))
-        .collect::<std::collections::HashSet<_>>();
-    let mut additional = Vec::new();
-    for (body, role) in own_bodies.iter().flat_map(BodyIrModule::executable_roles) {
-        let owner = role.record_node(&body.direct_call_id);
-        if witnessed.insert(owner.clone()) {
-            let mut unwitnessed = body.clone();
-            let witness = incan_semantics_core::semantic_digest::body_semantic_digest(&mut unwitnessed)
-                .map_err(|error| format!("cannot witness namespace Body IR for lowering: {error}"))?;
-            additional.push((owner.into_owned(), format!("namespace-body:{witness}")));
-        }
-    }
-    cacheable_bodies.extend(additional);
-    let settled = settle_lowering_witnesses(&mut cacheable_bodies, reads_by_module.values().flatten())?;
-    let carried = cacheable_bodies.len();
-    cacheable_bodies.extend(analysis.namespace_lowering_inputs().cloned());
-    tracing::trace!(target: "incan::invocation", fresh_settled = settled, namespace_witnesses = cacheable_bodies.len() - carried,
-        "prepared lowering inputs");
-    canonical_lowering_inputs(cacheable_bodies)
-}
-
 /// Encode the admitted Incan declarations and bodies for a caller requesting a complete unit graph.
 fn checked_codegraph(
     unit: &UnitDescription,
@@ -1152,6 +995,8 @@ fn checked_codegraph(
 
 /// What a complete attempt produced besides its Body IR modules.
 struct AttemptProducts {
+    pending_graph_output: Option<graph_body_output::GraphBodyOutput>,
+    native_meanings: incan_lowering::AdmittedNativeMeanings,
     authored_declaration_sources: incan_frontend::library_manifest::compiler_records::AuthoredDeclarationSources,
     signature_documentation: Option<Vec<u8>>,
     native_documentation: crate::spans::NativeDocumentation,
@@ -1181,6 +1026,8 @@ impl AttemptProducts {
                 .entered();
         complete_dependency_context(
             CheckedProgram {
+                pending_graph_output: self.pending_graph_output,
+                native_meanings: self.native_meanings,
                 signature_documentation: self.signature_documentation,
                 authored_declaration_sources: self.authored_declaration_sources,
                 native_documentation: self.native_documentation.into(),

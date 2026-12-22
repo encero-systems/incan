@@ -128,6 +128,7 @@ pub use transitive_layouts::TransitiveLayout;
 mod type_info;
 pub(crate) use type_info::CheckedCallTarget;
 pub(crate) use type_info::MethodReadDecorator;
+pub(crate) use type_info::SelectedCallableBody;
 pub(crate) use type_info::{ClassLayoutInfo, RustCheckedCall, rust_field_default_function};
 mod undetermined_type_params;
 mod union_member_identity;
@@ -606,7 +607,14 @@ pub struct TypeChecker {
     /// publication without pretending the settlement producer ran in this invocation.
     selected_final_records: std::collections::BTreeMap<Span, Arc<body_check::records::Fields>>,
     /// Frames whose physical inputs can be checked only after the complete module has settled.
-    pending_graph_frames: Vec<(Span, [u8; 32], incan_semantics_core::body_ir::Body, Vec<(u32, u32)>)>,
+    pending_graph_frames: Vec<(
+        Span,
+        [u8; 32],
+        incan_semantics_core::body_ir::Body,
+        Vec<(u32, u32)>,
+        Option<String>,
+        Option<Arc<incan_semantics_core::executable_representation::PreparedNativeMeaning>>,
+    )>,
     /// Completed current owner inputs, shared between frame admission and graph publication for this check.
     completed_graph_body_digests: std::collections::BTreeMap<Span, [u8; 32]>,
     /// Final-family records emitted by direct settlement, before any module observer.

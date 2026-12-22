@@ -29,6 +29,7 @@ mod compilation_session;
 mod completed_codegen;
 mod development_allocator;
 mod external_verification;
+mod incremental_sessions;
 mod late_adoptions;
 mod late_clone_groups;
 mod late_closure;
@@ -41,6 +42,7 @@ mod native_caller_locations;
 #[cfg(test)]
 mod native_frames;
 mod native_object_products;
+mod native_support;
 mod query_inputs;
 mod query_report;
 mod rustc_queries;
@@ -304,26 +306,31 @@ fn append_native_linkage(
     Ok(())
 }
 
-/// Use a stable crate identity for a program whose every function has a record input. Only the holder of its
-/// private output uses the associated incremental session. A contender still compiles to its requested output.
-/// The session is named by the crates the program links (`linked`) as well, see [`incremental_session`].
+/// The linker option by which Oven names the directory that Darwin's linker leaves out of a debug map.
+const OBJECT_PREFIX_ARGUMENT: &str = "-Clink-arg=-Wl,-oso_prefix,";
+
+/// Use a stable crate identity for a program or library whose every function has a record input: the content
+/// metadata a unit otherwise carries (`incan-unit-`, or a library's whole-plan `incan-library-plan-` digest that the
+/// archive-reuse receipt keeps) would make rustc start a new incremental crate directory on every edit. Only the
+/// holder of its private output uses the associated incremental session. A contender still compiles to its requested
+/// output. The session is named by the crates the unit links (`linked`) as well, see [`incremental_session`].
+/// `state` is the directory that keeps the unit's native state between builds. A compile that was given none, such as
+/// a contained one without a session of its own, takes the stable identity and keeps nothing.
 fn native_incremental(
     args: &mut Vec<String>,
     crate_name: &str,
     toolchain: &str,
     target: &str,
-    report: &Path,
+    state: Option<&Path>,
     linked: &[(String, PathBuf)],
 ) -> Result<Option<PrivateOutput>, DriverError> {
-    args.retain(|argument| !argument.starts_with("-Cmetadata=incan-unit-"));
-    let parent = report
-        .parent()
-        .ok_or_else(|| DriverError::Invocation("native plan report has no private unit directory".into()))?;
-    // Older writers must not populate or retire the receipt-compatible session or its private link output.
-    let compiler = incan_semantics_core::semantic_digest::semantic_digest(&("incan.native-objects/1", toolchain))
-        .map_err(|error| DriverError::Invocation(format!("cannot fingerprint compiler identity: {error}")))?;
+    args.retain(|argument| !argument.starts_with("-Cmetadata=incan-"));
+    let compiler = native_objects_generation(toolchain)?;
     let compiler = compiler.trim_start_matches("sha256:");
-    let mut private = PrivateOutput::acquire(parent, crate_name, compiler)?;
+    let mut private = match state {
+        Some(state) => PrivateOutput::acquire(state, crate_name, compiler)?,
+        None => None,
+    };
     let metadata = incan_semantics_core::semantic_digest::semantic_digest(&vec![
         crate_name.to_owned(),
         toolchain.to_owned(),
@@ -332,8 +339,8 @@ fn native_incremental(
     .map_err(|error| DriverError::Invocation(format!("cannot fingerprint crate identity: {error}")))?;
     args.push("-C".into());
     args.push(format!("metadata={}", metadata.trim_start_matches("sha256:")));
-    if let Some(held) = &mut private {
-        let incremental = incremental_session(parent, crate_name, compiler, linked)?;
+    if let Some((held, state)) = private.as_mut().zip(state) {
+        let incremental = held.incremental_session(state, crate_name, compiler, linked)?;
         args.push("-C".into());
         args.push(format!("incremental={}", incremental.display()));
         held.session = Some(incremental);
@@ -342,63 +349,30 @@ fn native_incremental(
     Ok(private)
 }
 
-/// The incremental session directory of a program: named by its crate, its compiler and the crates it links, each by
-/// its name, physical path and file generation.
-///
-/// rustc cannot load a session that names a crate whose identity changed since: a Rust facet built under another
-/// `-C metadata` (as when `INCAN_RUST_INCREMENTAL` changes) or an edited Incan library has another `StableCrateId`, and
-/// marking the earlier session's nodes green stops rustc ("uninterned StableCrateId"). A changed linked crate
-/// therefore starts a new session. A compilation that holds the program's private output removes the sessions named
-/// for other crates, except one a compilation is still working in.
-fn incremental_session(
-    parent: &Path,
-    crate_name: &str,
-    compiler: &str,
-    linked: &[(String, PathBuf)],
-) -> Result<PathBuf, DriverError> {
-    let mut crates = linked
-        .iter()
-        .map(|(name, path)| {
-            let physical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-            let generation = crate::native_search::file_identity(&physical).unwrap_or_default();
-            format!("{name}\t{}\t{generation}", physical.display())
-        })
-        .collect::<Vec<_>>();
-    crates.sort();
-    let digest = incan_semantics_core::semantic_digest::semantic_digest(&crates)
-        .map_err(|error| DriverError::Invocation(format!("cannot fingerprint linked crates: {error}")))?;
-    let prefix = format!(".{crate_name}.{compiler}.");
-    let name = format!(
-        "{prefix}{}.rustc-incremental",
-        &digest.trim_start_matches("sha256:")[..16]
-    );
-    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
-        let other = entry.file_name().to_string_lossy().into_owned();
-        let earlier = other != name && other.starts_with(&prefix) && other.ends_with(".rustc-incremental");
-        if earlier && !working(&entry.path()) {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
-    let session = parent.join(name);
-    std::fs::create_dir_all(&session)
-        .map_err(|error| DriverError::Invocation(format!("cannot create private incremental directory: {error}")))?;
-    Ok(session)
+/// Name the native objects one compiler writes. Older writers must not populate or retire the receipt-compatible
+/// session, its private link output or its frame headers.
+fn native_objects_generation(toolchain: &str) -> Result<String, DriverError> {
+    incan_semantics_core::semantic_digest::semantic_digest(&("incan.native-objects/1", toolchain))
+        .map_err(|error| DriverError::Invocation(format!("cannot fingerprint compiler identity: {error}")))
 }
 
-/// Whether a compilation is working in an incremental session directory: rustc keeps each crate's sessions in a
-/// directory of their own and names the one it works in `s-...-working` until it finishes.
-fn working(session: &Path) -> bool {
-    std::fs::read_dir(session)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|crate_sessions| {
-            std::fs::read_dir(crate_sessions.path())
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|entry| entry.file_name().to_string_lossy().ends_with("-working"))
-        })
+/// The directory beside a unit's plan report that keeps the native state of one crate and compiler between builds.
+pub(crate) fn native_state_directory(
+    report: &Path,
+    crate_name: &str,
+    toolchain: &str,
+) -> Result<Option<PathBuf>, DriverError> {
+    let Some(parent) = report.parent() else {
+        return Ok(None);
+    };
+    let compiler = native_objects_generation(toolchain)?;
+    let compiler = compiler.trim_start_matches("sha256:");
+    Ok(Some(private_output_directory(parent, crate_name, compiler)))
+}
+
+/// Name a crate's private output directory beside its unit's incremental session.
+fn private_output_directory(parent: &Path, crate_name: &str, compiler: &str) -> PathBuf {
+    parent.join(format!(".{crate_name}.{compiler}.rustc-output"))
 }
 
 /// The private output of a program compiled with native incremental reuse, named by its crate and compiler alone.
@@ -416,7 +390,7 @@ impl PrivateOutput {
     fn acquire(parent: &Path, crate_name: &str, compiler: &str) -> Result<Option<Self>, DriverError> {
         let failed =
             |error: std::io::Error| DriverError::Invocation(format!("cannot hold private native output: {error}"));
-        let directory = parent.join(format!(".{crate_name}.{compiler}.rustc-output"));
+        let directory = private_output_directory(parent, crate_name, compiler);
         std::fs::create_dir_all(&directory).map_err(failed)?;
         let lock = std::fs::OpenOptions::new()
             .create(true)
@@ -435,12 +409,21 @@ impl PrivateOutput {
         }
     }
 
-    /// Point rustc's output argument at the private output.
+    /// Point rustc's output argument at the private output. A debug map leaves out the directory its objects were
+    /// written in, so the prefix that Darwin's linker removes from their names follows the output.
     fn redirect(&self, args: &mut [String]) {
         if let Some(position) = args.iter().position(|argument| argument == "-o")
             && let Some(slot) = args.get_mut(position + 1)
         {
             *slot = self.path.to_string_lossy().into_owned();
+        }
+        if let Some(state) = self.path.parent().and_then(Path::parent) {
+            for prefix in args
+                .iter_mut()
+                .filter(|argument| argument.starts_with(OBJECT_PREFIX_ARGUMENT))
+            {
+                *prefix = format!("{OBJECT_PREFIX_ARGUMENT}{}/", state.display());
+            }
         }
     }
 
@@ -651,7 +634,7 @@ pub(crate) fn absolute_rpaths(linked: &[(String, PathBuf)], identity: &DriverIde
 
 #[cfg(test)]
 #[path = "adapter/fixture_prelude.rs"]
-mod fixture_prelude;
+pub(crate) mod fixture_prelude;
 
 #[cfg(test)]
 pub(crate) mod tests;

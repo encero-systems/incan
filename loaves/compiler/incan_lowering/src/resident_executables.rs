@@ -202,6 +202,46 @@ pub struct AuthoredModule<'a> {
     pub keep_resident: bool,
     /// Meanings held by this exact authenticated resident namespace, never another source revision.
     pub retained_meanings: Option<Arc<AuthoredFrameMeanings>>,
+    /// Native proofs from individual source owners whose current physical inputs the checker admitted.
+    pub native_meanings: Option<&'a AdmittedNativeMeanings>,
+}
+
+/// Request-owned handles captured from physically admitted source records before checker facts retire.
+pub type AdmittedNativeMeanings =
+    BTreeMap<CompilerNodeId, Arc<incan_semantics_core::executable_representation::PreparedNativeMeaning>>;
+
+#[cfg(test)]
+thread_local! {
+    static SCOPE_DIGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count scope-only proof computations, separately from complete frame hashing.
+#[cfg(test)]
+pub(crate) fn computed_scope_digests() -> usize {
+    SCOPE_DIGESTS.with(std::cell::Cell::get)
+}
+
+/// One exact immutable scope owns its digest. Every body sharing it shares the computation and payload allocation.
+#[derive(Debug)]
+struct PreparedScopeMeaning {
+    scope: incan_semantics_core::body_ir::SharedIdentities,
+    digest: std::sync::OnceLock<Result<String, String>>,
+}
+
+impl PreparedScopeMeaning {
+    /// Compute once for this immutable owner; publication and selection share the same result.
+    fn digest(&self) -> Result<&str, String> {
+        self.digest
+            .get_or_init(|| {
+                #[cfg(test)]
+                SCOPE_DIGESTS.with(|count| count.set(count.get() + 1));
+                incan_semantics_core::semantic_digest::semantic_digest(self.scope.as_ref())
+                    .map_err(|error| error.to_string())
+            })
+            .as_ref()
+            .map(String::as_str)
+            .map_err(Clone::clone)
+    }
 }
 
 /// The meanings produced at native preparation, held with their unchanged resident namespace and exact prepared
@@ -210,7 +250,8 @@ pub struct AuthoredModule<'a> {
 #[derive(Debug)]
 pub struct AuthoredFrameMeanings {
     pub(crate) frames: Vec<PlanFrameWitness>,
-    scopes: Vec<incan_semantics_core::body_ir::SharedIdentities>,
+    scopes: Vec<Arc<PreparedScopeMeaning>>,
+    documentation: Vec<Option<String>>,
 }
 
 impl AuthoredFrameMeanings {
@@ -228,7 +269,7 @@ impl AuthoredFrameMeanings {
             else {
                 return false;
             };
-            let Some(previous) = self.scopes.get(index) else {
+            let Some(previous) = self.scopes.get(index).map(|meaning| &meaning.scope) else {
                 return false;
             };
             let current = &frame.named_type_identities;
@@ -258,8 +299,9 @@ impl RecordedLayouts {
         }
         let mut resident = ResidentExecutables::new(custody);
         let mut plan_frames =
-            BTreeMap::<String, Vec<(PlanFrameWitness, incan_semantics_core::body_ir::SharedIdentities)>>::new();
+            BTreeMap::<String, Vec<(PlanFrameWitness, Arc<PreparedScopeMeaning>, Option<String>)>>::new();
         let mut retained_frames = BTreeMap::new();
+        let mut scopes = HashMap::<usize, Arc<PreparedScopeMeaning>>::new();
         for authored in modules {
             let mut lines = None;
             let retained = authored
@@ -295,8 +337,42 @@ impl RecordedLayouts {
                 if !known {
                     if retained.is_none() {
                         let lines = lines.get_or_insert_with(|| line_starts(authored.source));
-                        if let Some(witness) = plan_frame(frame, owner.path(), lines) {
-                            plan_frames.push((witness, Arc::clone(&frame.named_type_identities)));
+                        let scope = Arc::clone(
+                            scopes
+                                .entry(Arc::as_ptr(&frame.named_type_identities).addr())
+                                .or_insert_with(|| {
+                                    Arc::new(PreparedScopeMeaning {
+                                        scope: Arc::clone(&frame.named_type_identities),
+                                        digest: Default::default(),
+                                    })
+                                }),
+                        );
+                        let native = authored
+                            .native_meanings
+                            .and_then(|meanings| meanings.get(&frame.direct_call_id));
+                        let witness = if let Some(native) = native.filter(|_| role == CheckedBodyRole::Callable) {
+                            if scope.digest()? == native.scope
+                                && incan_semantics_core::semantic_digest::body_docstring(frame)
+                                    == native.documentation.as_deref()
+                            {
+                                crate::plan_product_inputs::plan_frame_with_meaning(
+                                    frame,
+                                    owner.path(),
+                                    lines,
+                                    native.body.clone(),
+                                )
+                            } else {
+                                plan_frame(frame, owner.path(), lines)
+                            }
+                        } else {
+                            plan_frame(frame, owner.path(), lines)
+                        };
+                        if let Some(witness) = witness {
+                            plan_frames.push((
+                                witness,
+                                scope,
+                                incan_semantics_core::semantic_digest::body_docstring(frame).map(str::to_owned),
+                            ));
                         }
                     }
                 }
@@ -314,14 +390,54 @@ impl RecordedLayouts {
         for (module, mut frames) in plan_frames {
             let meanings = retained_frames.remove(&module).unwrap_or_else(|| {
                 frames.sort_unstable_by(|left, right| left.0.owner.cmp(&right.0.owner));
-                let (frames, scopes) = frames.into_iter().unzip();
-                Arc::new(AuthoredFrameMeanings { frames, scopes })
+                let mut witnesses = Vec::with_capacity(frames.len());
+                let mut scopes = Vec::with_capacity(frames.len());
+                let mut documentation = Vec::with_capacity(frames.len());
+                for (frame, scope, doc) in frames {
+                    witnesses.push(frame);
+                    scopes.push(scope);
+                    documentation.push(doc);
+                }
+                Arc::new(AuthoredFrameMeanings {
+                    frames: witnesses,
+                    scopes,
+                    documentation,
+                })
             });
             Arc::make_mut(&mut self.authored_plan_frames).insert(module, meanings);
         }
         let resident = Arc::new(resident);
         self.supply_authored(resident.clone());
         Ok(Some(resident))
+    }
+
+    /// Lend the complete native frame and scope proofs requested by physical source owners. Scope owners share one
+    /// digest across admission and this publication, without cloning any nominal map or executable payload.
+    pub fn prepared_native_meanings(
+        &self,
+        owners: &std::collections::BTreeSet<&str>,
+    ) -> Result<BTreeMap<String, incan_semantics_core::executable_representation::PreparedNativeMeaning>, String> {
+        let mut result = BTreeMap::new();
+        for meanings in self.authored_plan_frames.values() {
+            for ((frame, scope), documentation) in meanings
+                .frames
+                .iter()
+                .zip(&meanings.scopes)
+                .zip(&meanings.documentation)
+            {
+                if owners.contains(frame.owner.as_str()) {
+                    result.insert(
+                        frame.owner.clone(),
+                        incan_semantics_core::executable_representation::PreparedNativeMeaning {
+                            body: frame.meaning.clone(),
+                            scope: scope.digest()?.to_owned(),
+                            documentation: documentation.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        Ok(result)
     }
 
     /// Share the completed preparation facts with the exact namespace owner that will keep its source bodies.

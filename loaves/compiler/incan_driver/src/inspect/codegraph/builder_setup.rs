@@ -39,6 +39,7 @@ impl<'analysis> CodegraphBuilder<'analysis> {
             canonical_target_ids: BTreeMap::new(),
             reference_sites: BTreeSet::new(),
             call_ids: BTreeMap::new(),
+            export_ids: BTreeMap::new(),
         }
     }
 

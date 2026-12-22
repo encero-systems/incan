@@ -144,7 +144,7 @@ pub(super) fn definition_location_for_identity(
     let uri = Url::from_file_path(path).ok()?;
     let source = match documents.get(&uri) {
         Some(document) => document.source.clone(),
-        None => fs::read_to_string(path).ok()?,
+        None => std::sync::Arc::from(fs::read_to_string(path).ok()?),
     };
     let span = identity.declaration_span;
     if span.start >= span.end || source.get(span.start..span.end).is_none() {

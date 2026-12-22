@@ -607,10 +607,14 @@ impl ValidatedCallableBodies {
             };
             checker.retain_callable_final_record(declaration.span, entry.final_value.clone());
             checker.type_info.reused_callable_scopes.insert(declaration.span, scope);
-            checker
-                .type_info
-                .reused_callable_bodies
-                .insert(declaration.span, entry.body.clone());
+            checker.type_info.reused_callable_bodies.insert(
+                declaration.span,
+                crate::typechecker::SelectedCallableBody {
+                    body: entry.body.clone(),
+                    meaning: Some(entry.fingerprints.body.clone()),
+                    native_meaning: None,
+                },
+            );
             checker
                 .type_info
                 .reused_callable_contexts
