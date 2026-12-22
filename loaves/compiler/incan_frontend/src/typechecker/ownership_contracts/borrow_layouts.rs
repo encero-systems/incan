@@ -25,6 +25,7 @@ struct BorrowLayoutInputs {
     dependency_paths: InventoryRevision,
     installed_loaves: InventoryRevision,
     compiled_layouts: InventoryRevision,
+    compiled_traits: InventoryRevision,
     private_answers: InventoryRevision,
     private_layouts: InventoryRevision,
 }
@@ -40,6 +41,7 @@ impl BorrowLayoutInputs {
             dependency_paths: checker.dependency_module_path_segments.revision(),
             installed_loaves: checker.cached_pub_libraries.revision(),
             compiled_layouts: checker.transitive_pub_types.revision(),
+            compiled_traits: checker.transitive_pub_traits.revision(),
             private_answers: checker.private_storage.dependencies.revision(),
             private_layouts: checker.private_storage.collected.revision(),
         }
@@ -344,6 +346,15 @@ impl TypeChecker {
             Some(TypeInfo::Builtin | TypeInfo::TypeAlias) => return StoredMembers::Types(Vec::new()),
             None => match collected {
                 Some(layout) => (&layout.type_params, layout.stored.iter().collect()),
+                // Installed trait declarations stand for a hidden adopter and have no storage layout of their own.
+                // Their inventory proves the kind without hydrating a layout or selecting one repeated export route.
+                None if self
+                    .transitive_pub_traits
+                    .get(name)
+                    .is_some_and(|traits| !traits.is_empty()) =>
+                {
+                    return StoredMembers::Types(Vec::new());
+                }
                 // A spelling that names a declaration without giving its layout proves nothing about what it stores.
                 None if names_declaration(name) => return StoredMembers::Borrow,
                 None => return StoredMembers::Types(Vec::new()),

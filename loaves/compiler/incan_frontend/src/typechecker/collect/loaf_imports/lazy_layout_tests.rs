@@ -361,6 +361,44 @@ fn a_loaf_registers_the_declarations_its_install_record_lists() -> TestResult {
         !consumer.transitive_pub_traits.contains_key(&key),
         "a declaration the record omits is registered under {key}"
     );
+    // Module-qualified trait results hide an adopter; they have no stored nominal layout of their own.
+    let protocols = super::rust_reexport_chain_tests::published_module(
+        "protocols",
+        "json",
+        "pub trait Serialize:\n    pass\n",
+        LoafIndex::default(),
+        Vec::new(),
+    )?;
+    let loaves = Arc::new(LoafIndex::new([installed(root.path(), &protocols)?])?);
+    let mut failures = Vec::new();
+    for (imports, result) in [
+        ("from pub::protocols.json import Serialize", "Serialize"),
+        ("from pub::protocols import json", "json.Serialize"),
+        ("import pub::protocols", "protocols.json.Serialize"),
+    ] {
+        let source = format!("{imports}\ndef make(value: {result}) -> {result}:\n    return value\n");
+        let mut consumer = checker("consumer", &loaves, &DependencyInterfacePreparationCache::default());
+        if let Err(errors) = consumer.check_test_program(&parse(&source)?) {
+            failures.push(format!("{source}: {errors:?}"));
+        }
+        // Only the trait inventory changes here: cached answers must follow its mutation and repeated routes.
+        let key = TypeChecker::declaration_type_key("protocols", &["json".into()], "Serialize");
+        let ty = ResolvedType::Named(key.clone());
+        assert!(!consumer.type_holds_borrow(&ty), "{source}");
+        let mut layouts = consumer
+            .transitive_pub_traits
+            .remove(&key)
+            .ok_or("missing trait layouts")?;
+        assert!(
+            consumer.type_holds_borrow(&ty),
+            "an absent declaration layout remains conservative"
+        );
+        let repeated = layouts.first().ok_or("empty trait layouts")?.clone();
+        layouts.push(repeated);
+        consumer.transitive_pub_traits.insert(key, layouts);
+        assert!(!consumer.type_holds_borrow(&ty), "repeated trait routes hold no borrow");
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }
 
