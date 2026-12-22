@@ -1,0 +1,46 @@
+"""A stored row in another form than its reader's is refused with both forms named and what to do."""
+
+from std.primitives.crumb.values import IntegerValue, Value
+from loaf.store.record_rows import StoreRow
+
+
+pub def test_a_row_written_by_a_newer_toolchain_names_both_forms() -> Result[None, str]:
+    """A reader meeting a form it does not know says a newer toolchain wrote it and how to go on."""
+    data = encoded(counted(), 2)?
+    match ordered().decode("ready", data):
+        Ok(_) => return Err("a row in another form was read")
+        Err(error) =>
+            message = error.message()
+            assert "newer toolchain" in message and "incan.test.order/1" in message, message
+            assert "upgrade Oven" in message, message
+    return Ok(None)
+
+
+pub def test_a_row_written_by_an_older_toolchain_names_both_forms() -> Result[None, str]:
+    """A reader meeting a form it replaced names that form, its own, and what to do."""
+    data = encoded(ordered(), 1)?
+    match counted().replacing([ordered()]).decode("ready", data):
+        Ok(_) => return Err("a row in a replaced form was read")
+        Err(error) =>
+            message = error.message()
+            assert "older toolchain" in message, message
+            assert "incan.test.order/1" in message and "incan.test.order/2" in message, message
+            assert "remove the store to rebuild it" in message, message
+    return Ok(None)
+
+
+def ordered() -> StoreRow:
+    """The first form of a row: the order alone."""
+    return StoreRow.define(b"tstor1\x00", "incan.test.order/1", [("order", "i64")])
+
+
+def counted() -> StoreRow:
+    """The second form of the same row: the order beside a count."""
+    return StoreRow.define(b"tstor2\x00", "incan.test.order/2", [("order", "i64"), ("count", "i64")])
+
+
+def encoded(shape: StoreRow, fields: int) -> Result[bytes, str]:
+    """One row of `shape`, every one of its `fields` cells holding the same small number."""
+    number = 7
+    cells = [Value.Integer(IntegerValue.Signed(number.saturating_resize[i128]())) for _ in range(fields)]
+    return shape.encode("ready", cells).map_err((error) => error.message())
