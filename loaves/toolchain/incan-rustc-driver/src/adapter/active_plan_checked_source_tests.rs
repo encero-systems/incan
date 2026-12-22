@@ -336,17 +336,23 @@ fn fixture_static_exports(
 fn fixture_layouts(
     directory: &Path,
     source: &str,
-) -> Result<(BodyIrModule, Arc<RecordedLayouts>, Arc<ObservedBodies>), Box<dyn std::error::Error>> {
+) -> Result<(Vec<BodyIrModule>, Arc<RecordedLayouts>, Arc<ObservedBodies>), Box<dyn std::error::Error>> {
     let receipt: CheckedModuleArchive = postcard::from_bytes(&std::fs::read(directory.join("receipt"))?)?;
     let (mut module, nominal) = receipt.open(directory)?;
     let mut layouts = RecordedLayouts::default();
+    let mut modules = super::super::fixture_prelude::native_modules(&module);
+    for native in &modules {
+        let nominal = namespace_nominal_frames(native);
+        layouts.record_plan_frames(native.module_id.path(), Vec::new(), nominal, "test".into())?;
+    }
     layouts.record_plan_frames(module.module_id.path(), Vec::new(), nominal, "test".into())?;
     let observed = Arc::new(ObservedBodies {
         source: admit_fixture(&mut layouts, &mut module, source, BodyCustody::Lowering)?,
         opened: Mutex::default(),
     });
     layouts.supply_authored(observed.clone());
-    Ok((module, Arc::new(layouts), observed))
+    modules.push(module);
+    Ok((modules, Arc::new(layouts), observed))
 }
 
 /// Prepare the selected native roster before the fixture requests an executable, and count its source enums.
@@ -357,17 +363,28 @@ fn fixture_native_inputs(
 ) -> Result<(CheckedNativeInputs, Arc<ObservedBodies>, i64), Box<dyn std::error::Error>> {
     let file = directory.join("lease.incn");
     let source = std::fs::read_to_string(&file)?;
-    let (module, layouts, executables) = fixture_layouts(directory, &source)?;
+    let (modules, layouts, executables) = fixture_layouts(directory, &source)?;
+    let entry = modules
+        .len()
+        .checked_sub(1)
+        .ok_or("checked fixture has no source module")?;
     let file = file.to_str().ok_or("invalid checked fixture path")?;
+    let mut files = modules
+        .iter()
+        .map(|module| module.module_id.path().to_owned())
+        .collect::<Vec<_>>();
+    files[entry] = file.to_owned();
+    let mut sources = vec![String::new(); modules.len()];
+    sources[entry] = source;
     let state = Some(directory.join(NATIVE_STATE)).filter(|state| state.is_dir());
     let inputs = SourceInputs {
-        files: vec![file.to_owned()],
+        files,
         scalar_products: state.as_ref().map(|state| state.to_string_lossy().into_owned()),
         record_report: state
             .as_ref()
             .map(|state| state.join("reports").to_string_lossy().into_owned()),
         recorded_layouts: layouts,
-        linked_static_exports: fixture_static_exports(kind, &module),
+        linked_static_exports: fixture_static_exports(kind, &modules[entry]),
         tests: tests.iter().map(|name| (*name).to_owned()).collect(),
         ..Default::default()
     };
@@ -375,7 +392,8 @@ fn fixture_native_inputs(
         incremental: state,
         ..Default::default()
     };
-    let attempt = PreparedOrdinaryFrames::start_borrowed(&[module], inputs, &[source], stores, 0, kind)?;
+    let attempt =
+        PreparedOrdinaryFrames::start_borrowed(&modules, inputs, &sources, stores, i64::try_from(entry)?, kind)?;
     let CheckedDeclarationAttempt::Ready(ready) = attempt else {
         return Err("checked fixture asked for a runtime module".into());
     };
