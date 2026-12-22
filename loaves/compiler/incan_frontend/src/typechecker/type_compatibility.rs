@@ -894,6 +894,13 @@ impl TypeChecker {
                 let concrete = self.rust_inference_type(actual, &[]);
                 concrete != *actual && self.types_compatible(&concrete, expected)
             }
+            (
+                ResolvedType::Named(actual_name) | ResolvedType::Generic(actual_name, _),
+                ResolvedType::RustPath(path),
+            ) if self.known_native_owner_and_source_nominal(path, actual_name) => {
+                let concrete = self.rust_inference_type(expected, &[]);
+                concrete != *expected && self.types_compatible(actual, &concrete)
+            }
             // Without full Rust type knowledge, treat any `RustPath` as compatible with non-Rust surfaces so mixed
             // Incan/Rust-typed expressions stay checkable (RFC 005/041 permissive model).
             (ResolvedType::RustPath(_), _) | (_, ResolvedType::RustPath(_)) => true,
@@ -901,12 +908,10 @@ impl TypeChecker {
         }
     }
 
-    /// Select a known applied Rust owner whose storage must be compared to an ordinary source nominal. Unknown
+    /// Select a known Rust owner whose storage must be compared to an ordinary source nominal. Unknown
     /// native paths retain their existing permissive checking, and rusttypes have already compared their ABI owners.
     fn known_native_owner_and_source_nominal(&self, native: &str, source: &str) -> bool {
-        let Some((base, _)) = Self::rust_generic_base_and_args(native) else {
-            return false;
-        };
+        let base = Self::rust_generic_base_and_args(native).map_or(native, |(base, _)| base);
         let ordinary_nominal = match self.lookup_semantic_type_info(source) {
             Some(TypeInfo::Model(_) | TypeInfo::Class(_) | TypeInfo::Enum(_)) => true,
             Some(TypeInfo::Newtype(info)) => !info.is_rusttype,
@@ -1013,6 +1018,51 @@ pub(super) fn numeric_lossless_compatible(actual: &ResolvedType, expected: &Reso
 
 #[cfg(test)]
 mod tests {
+    /// A known Rust nominal cannot satisfy a different source nominal, including inside a generic call's Result.
+    /// Reexport aliases of one native declaration and source values of the requested type remain compatible.
+    #[test]
+    fn known_native_and_source_nominals_remain_distinct() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::loaf_index::LoafIndex;
+        use crate::rust_abi_cache::{RustAbiCache, encode_rust_abi_cache};
+        use incan_lang::interop::{RustItemKind, RustItemMetadata, RustTypeInfo, RustVisibility};
+        use std::{collections::BTreeMap, sync::Arc};
+        let paths = ["std::io::Error", "std::io::error::Error"];
+        let items = paths
+            .into_iter()
+            .map(|path| {
+                (
+                    path.to_owned(),
+                    RustItemMetadata {
+                        canonical_path: path.into(),
+                        definition_path: Some("std::io::error::Error".into()),
+                        visibility: RustVisibility::Public,
+                        kind: RustItemKind::Type(RustTypeInfo::default()),
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut loaves = LoafIndex::default();
+        loaves.add_rust_abi_cache(Arc::new(RustAbiCache::decode_owned(encode_rust_abi_cache(&items)?)?));
+        let loaves = Arc::new(loaves);
+        for (error, accepted) in [("IoError", true), ("NativeError", false)] {
+            let source = format!(
+                "from rust::std::io import Error as NativeError\n\nmodel IoError:\n    detail: str\n\ndef io_result[T](result: Result[T, IoError]) -> Result[T, IoError]:\n    return result\n\ndef result(value: Result[int, {error}]) -> Result[int, IoError]:\n    return io_result(value)\n"
+            );
+            let tokens = crate::lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
+            let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+            let mut checker = TypeChecker::new();
+            checker.set_loaves(Arc::clone(&loaves));
+            let checked = checker.check_test_program(&program);
+            assert_eq!(checked.is_ok(), accepted, "{source}: {checked:?}");
+            let native = ResolvedType::RustPath(paths[0].into());
+            let alias = ResolvedType::RustPath(paths[1].into());
+            assert!(checker.types_compatible(&native, &alias));
+            let source = ResolvedType::Named("IoError".into());
+            assert!(!checker.types_compatible(&native, &source));
+            assert!(!checker.types_compatible(&source, &native));
+        }
+        Ok(())
+    }
     use super::{MAX_TYPE_COMPATIBILITY_DEPTH, ResolvedType, TypeChecker, TypeCompatibility};
 
     /// Concrete type storage remains borrowed even when the shape contains nested nominal arguments.
