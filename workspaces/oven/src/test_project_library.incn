@@ -9,7 +9,8 @@ from error_text import intake_result
 from files import make_directory, parse_json, read, write
 from incan_units import program_binary
 from intake import intake
-from lowering_record_fixtures import stop_example_engine
+from json_fields import required_int
+from lowering_record_fixtures import command_proof, stop_example_engine
 from observation import children
 from project_library import (
     LIBRARY_SUFFIX,
@@ -181,6 +182,43 @@ def described_executable(root: Path, entry: str) -> Result[str, str]:
 def engine_binary() -> str:
     """The Oven these tests run: the engine under test, or the installed one."""
     return get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+
+
+pub def test_two_programs_of_the_same_text_each_run_from_their_own_executable() -> Result[None, str]:
+    """
+    Two declared programs with the same text, in a project with a shared library, compile the same code under
+    different executable names. Each runs, without an edit in between, and keeps its executable in the same Bakery.
+    `main` keeps the package's executable and its unit: its second run compiles nothing.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    make_directory(root.joinpath("src"))?
+    write(
+        root.joinpath("loaf.toml"),
+        "[project]\nname = \"twin\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n"
+        + "second = \"src/second.incn\"\n",
+    )?
+    write(root.joinpath("src/values.incn"), "pub def answer() -> int:\n    return 7\n")?
+    program = "from values import answer\n\ndef main() -> None:\n    println(answer())\n"
+    for entry in ["main.incn", "second.incn"]:
+        write(root.joinpath("src").joinpath(entry), program)?
+    mut compiled: list[int] = []
+    for entry in ["main.incn", "second.incn", "main.incn"]:
+        result = Command.new(engine_binary())
+            .args(["run", f"src/{entry}", "--engine-report"])
+            .current_dir(root.0)
+            .env("INCAN_BAKERY", root.joinpath("bakery").0)
+            .env_remove("INCAN_ENGINE_TRACE")
+            .output()
+            .map_err((error) => str(error))?
+        stderr = result.stderr.decode().map_err((error) => str(error))?
+        assert result.status.success(), f"{entry}: {stderr}"
+        assert result.stdout.decode().map_err((error) => str(error))?.endswith("7\n"), entry
+        compiled.append(required_int(command_proof(result.stdout)?, "unit_evaluations")?)
+    assert compiled[2] == 0, f"`main` compiled again after `second`: {compiled}"
+    executables = root.joinpath("target/incan/debug/bin")
+    assert executables.joinpath("twin").is_file() and executables.joinpath("second").is_file()
+    return stop_example_engine(engine_binary(), root.joinpath("bakery"))
 
 
 pub def test_a_nested_project_keeps_its_modules_out_of_the_enclosing_shared_library() -> Result[None, str]:

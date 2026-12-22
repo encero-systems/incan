@@ -46,6 +46,7 @@ from unit_sources import SourceGraph, recorded_imports, source_graph
 from compiler_facts import admit_fact, fact_identity, rust_fact_identity
 from compiler_observations import CompilerObservations
 from rust_library_item_paths import declaration_set, mixed_rust_graph
+from project_library import program_executable_name
 from rust_target import compiler_version, deployment_target, inherited_deployment_selection
 from apple_sdk import selected_sdk
 from request_environment import get_or
@@ -567,6 +568,10 @@ pub def description_digest(unit: UnitDescription, producers: bool = true) -> Res
         record_identity.append(f"project-library={library}")
     if unit.program_checks:
         record_identity.append("program-checks")
+    # A program declared beside `main` writes its executable under its declaration's name. Two such programs can
+    # compile the same code, so the name belongs to what the unit produces; `main` keeps the identity it had.
+    if let Some(executable) = program_executable_name(unit)?:
+        record_identity.append(f"executable={executable}")
     if unit.mixed_rust_digest != "":
         record_identity.append(f"mixed-rust={unit.mixed_rust_digest}")
     if unit.vocabulary:

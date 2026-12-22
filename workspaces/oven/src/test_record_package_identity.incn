@@ -1,6 +1,7 @@
 """Compiler-generated stored selectors from canonical producer identities."""
 
 from rust::std::process import Command
+from rust::std::os::unix::process import CommandExt
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
@@ -120,7 +121,8 @@ pub def test_incomplete_package_identities_have_no_stored_selector() -> Result[N
 pub def test_a_registry_declared_after_a_build_reaches_every_selector() -> Result[None, str]:
     """
     A package without a registry has no stored selector. Declaring one in its manifest alone gives its types their
-    selectors on the next run, in the package itself and in a consumer that was built before.
+    selectors on the next run of the package itself. A consumer that was built before reads the producer's admitted
+    copy, so it keeps the old answer until `oven update` admits the edited producer, and then reaches the selector.
     """
     temporary = scratch_directory()?
     root = temporary.path()
@@ -140,6 +142,8 @@ pub def test_a_registry_declared_after_a_build_reaches_every_selector() -> Resul
     write_consumer(consumer, "catalog", "producer")?
     assert run_probe(consumer, "src/main.incn")? == cause
     write_producer(consumer, "example/crm", Some(REGISTRY))?
+    assert run_probe(consumer, "src/main.incn")? == cause, "an edit reached a consumer of the admitted copy"
+    update_producer(consumer, "example/crm")?
     reached = run_probe(consumer, "src/main.incn")?
     assert reached == "record@c336563362db", reached
     return Ok(None)
@@ -306,6 +310,21 @@ def project(package: str, registry: Option[str]) -> str:
     match registry:
         Some(id) => return manifest + f"registry-id = \"{id}\"\n"
         None => return manifest
+
+
+def update_producer(directory: Path, name: str) -> Result[None, str]:
+    """Admit the edited local Loaf `name` again for the consumer at `directory`, as `oven update NAME` does."""
+    home = get_or("INCAN_HOME", "")
+    output = Command
+        .new(get_or("OVEN_ENGINE_BINARY", f"{home}/bin/incan"))
+        .arg0("oven")
+        .args(["update", name])
+        .current_dir(directory.0)
+        .output()
+        .map_err((error) => str(error))?
+    if not output.status.success():
+        return Err(str(from_utf8(output.stderr).map_err((error) => str(error))?))
+    return Ok(None)
 
 
 def run_probe(directory: Path, entry: str, arguments: list[str] = []) -> Result[str, str]:
