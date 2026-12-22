@@ -12,22 +12,14 @@ from std.json import JsonValue
 from release_support import TREE_SAMPLES, BaselineReport, append_bytes, reclaim_paths, record_tree_sample
 from check_support import io_result, json_result, write
 
-# Sources of the native crates the seed installs and its built tools reach by path. The seed links an installed crate
-# only into builds of the sources it was built from, so its tools take these from the seed's own commit.
+# Sources of the native crates the seed installs. Seed selection compares them with the installed generation's proof
+# to name the commit the seed was built from; the seed's tools then build from that commit whole.
 pub const SEED_GENERATION_SOURCES: FrozenList[str] = [
     "loaves/kernel/incan_lang",
     "loaves/kernel/incan_authority",
     "loaves/platform",
     "loaves/kernel/incan_crumb_codec",
 ]
-
-
-pub def seed_generation_paths(repo: Path, seed: str) -> Result[list[str], str]:
-    """Select only the native source roots actually present in the authenticated seed commit."""
-    # The candidate launcher and Platform share a source interface in the release build.
-    roots = [path for path in SEED_GENERATION_SOURCES if path != "loaves/platform"]
-    listed = command_text("git", ["-C", repo.0, "ls-tree", "--name-only", seed, "--"] + roots)?
-    return Ok([path for path in listed.split("\n") if path in roots])
 
 
 pub model ReleaseTreeBytes:

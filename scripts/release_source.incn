@@ -8,33 +8,22 @@ from check_support import io_result, json_result, make_directory, required_items
 from native_build import (
     NativeContext,
     StandardGeneration,
-    beside_project,
-    build_tool,
-    finish_tool_build,
-    overlapping_project_capacity,
-    refused_after,
-    build_source_tools,
     build_support_tool,
     build_standard_packages,
     publish_support,
     readmit_build_home,
     require_unique_runtime_root,
-    start_conductor,
     standard_profiles,
 )
 from oven_test_program import host_memory, shared_memory
-from release_archive_writer import (
-    admit_archive_writer, archive_writer_plan, project_writerless_launcher, restore_publisher_launcher,
-    verify_source_defaults,
-)
+from release_archive_writer import require_archive_writer, verify_source_defaults
 from release_support import append_timing, digest, seed_toolchain_directory
 from registry_checksums import PreparedRegistrySupply, read_registry_supply, seed_registry_pins
 from registry_pin_transition import RegistryPinTransition, prepare_registry_transition
 from release_registry_index import RegistryIndex
-from release_reference import SEED_BRIDGE_SOURCE, SEED_TOOL_SOURCE, seed_conductor_bakery
+from release_reference import SEED_BRIDGE_SOURCE, SEED_TOOL_SOURCE
 from release_registry_supply import refresh_registry_pins
 from release_helpers import (
-    seed_generation_paths,
     command_text,
     manifest_string,
     optional_string,
@@ -116,33 +105,40 @@ def apply_release_trust(source: Path, toolchain: Path) -> Result[None, str]:
 
 
 pub model SourceTools:
-    """The completed conductor and any source provider work that follows seed-home retirement."""
+    """The seed's installed conductor, its source checkout, and the support helper built whole from that checkout."""
 
     pub context: NativeContext
     pub seed_repo: Path
-    pub helper: Option[Path]
+    pub helper: Path
+
+
+# The projects whose manifests the seed's installed Oven reads at the release commit. Each read covers the
+# project's whole dependency closure; the standard Loaves are added from the release commit's own members.
+const SEED_READ_PROJECTS: FrozenList[str] = [
+    "loaves/toolchain/incan-rustc-driver",
+    "loaves/toolchain/incan-lsp",
+    "workspaces/oven",
+    "workspaces/contracts",
+    "scripts/archive_unpack",
+]
 
 
 pub def prepare_source_closure(run: ReleaseRun, transition: RegistryPinTransition) -> Result[SourceTools, str]:
-    """Build the seed-home tools, overlapping the candidate providers with the conductor when capacity permits."""
+    """
+    Select the seed's installed Oven as the conductor and build the support helper whole from the seed's commit.
+
+    A seed's tools are its own: the installed Oven reads the qualified manifests, and the helper, which no bundle ships,
+    compiles from the seed's commit against the seed's installed compiler and standard Loaves. Nothing the seed builds
+    composes its sources with the qualified tree's.
+    """
     phase(run, "source-closure")?
+    conductor = run.seed_home.joinpath("bin/oven")
+    seed_toolchain = run.seed_home.joinpath(seed_toolchain_directory(run.seed_home)?)
+    require_archive_writer(run.paths.source, seed_toolchain)?
+    require_seed_manifest_forms(run, conductor)?
     seed = seed_tool_context(run)?
-    # A projected tool checkout composes the seed and qualified sources. Give it its own checked products while
-    # continuing to link the seed home's admitted native crates.
-    mut bakery: Option[Path] = None
-    if run.options.seed_source != "":
-        bakery = Some(seed_conductor_bakery(run))
-    if transition.needed() or overlapping_project_capacity(seed.jobs, seed.memory) is None:
-        conductor, helper = build_source_tools(seed, run.seed_home, bakery)?
-        return Ok(SourceTools(context=stage_driver_context(run, conductor), seed_repo=seed.repo, helper=Some(helper)))
-    pending = start_conductor(seed, bakery)?
-    match source_providers_beside(run, beside_project(seed), pending.plan.destination):
-        Ok(stdlib) =>
-            conductor = finish_tool_build(seed, pending)?
-            mut context = stage_driver_context(run, conductor)
-            context.stdlib = stdlib
-            return Ok(SourceTools(context=context, seed_repo=seed.repo, helper=None))
-        Err(message) => return Err(refused_after(Some(pending.worker), message))
+    helper = build_support_tool(seed, run.seed_home)?
+    return Ok(SourceTools(context=stage_driver_context(run, conductor), seed_repo=seed.repo, helper=helper))
 
 
 pub def finish_source_closure(
@@ -150,40 +146,47 @@ pub def finish_source_closure(
 ) -> Result[tuple[Candidate, Option[RegistryIndex]], str]:
     """Finish the candidate's source providers after the seed home's last resident has exited."""
     mut index: Option[RegistryIndex] = None
-    mut stdlib = tools.context.stdlib.clone()
-    if let Some(helper) = tools.helper:
-        if transition.needed():
-            index = Some(refresh_source_closure(run, tools, helper, supply, transition)?)
-        phase(run, "source-providers")?
-        stdlib = source_providers(run, tools.context, helper)?
+    if transition.needed():
+        index = Some(refresh_source_closure(run, tools, supply, transition)?)
+    phase(run, "source-providers")?
+    stdlib = source_providers(run, tools.context, tools.helper)?
     # The candidate owns its path configuration after the seed tools retire.
     mut context = tools.context.clone()
     context.stdlib = stdlib
     return Ok((Candidate(context=context, oven=Path(context.builder), lsp=Path("")), index))
 
 
+pub def require_seed_manifest_forms(run: ReleaseRun, conductor: Path) -> Result[None, str]:
+    """
+    Refuse, before any build, a release commit whose manifests use a form the seed's installed Oven cannot read.
+
+    The seed's Oven conducts every build of the release commit, so it reads each manifest the route reaches: those of
+    the driver, the language server, Oven, the contract runner and the archive unpacker with their dependency
+    closures, and each standard Loaf. A refusal names the project and the manifest form, as Oven reports them.
+    """
+    members = command_text("git", ["-C", run.paths.source.0, "ls-files", "--", "loaves/stdlib/*/loaf.toml"])?
+    mut projects = [project for project in SEED_READ_PROJECTS]
+    for manifest in members.split("\n"):
+        parts = manifest.split("/")
+        if len(parts) == 4:
+            projects.append("/".join(parts[:3]))
+    for project in projects:
+        name = "seed-manifest-read-" + project.replace("/", "-")
+        arguments = ["inspect", "features", run.paths.source.joinpath(project).0]
+        read = release_step(run, name, conductor.0, arguments, run.paths.source, {"INCAN_HOME": run.seed_home.0})
+        require_release_step(run, read).map_err(
+            (error) => f"the seed's Oven cannot read the manifests of {project} at the release commit: {error}\n"
+                + "  = note: a manifest form ships one release before Oven uses it",
+        )?
+    return Ok(None)
+
+
 def refresh_source_closure(
-    run: ReleaseRun, tools: SourceTools, helper: Path, supply: PreparedRegistrySupply,
-    transition: RegistryPinTransition,
+    run: ReleaseRun, tools: SourceTools, supply: PreparedRegistrySupply, transition: RegistryPinTransition,
 ) -> Result[RegistryIndex, str]:
     """Finish the registry generation before any candidate provider can link a retired seed entry."""
-    context = tools.context
-    if let Some(plan) = archive_writer_plan(run.paths.source, run.paths.toolchain, run.target)?:
-        phase(run, "archive-writer")?
-        admit_archive_writer(context, helper, plan)?
-        restore_publisher_launcher(tools.seed_repo, run.paths.source)?
-        mut publisher = context.with_repo(tools.seed_repo)
-        publisher.stdlib = seed_stdlib(run)?
-        _ = build_tool(publisher, "oven", false, "conductor-publisher-build")?
     phase(run, "registry-pin-refresh")?
-    return refresh_registry_pins(context, run.target, supply, transition)
-
-
-def source_providers_beside(run: ReleaseRun, seed_context: NativeContext, conductor: Path) -> Result[str, str]:
-    """Build the support helper, then the source providers, in the capacity a running conductor build leaves."""
-    helper = build_support_tool(seed_context, run.seed_home)?
-    context = beside_project(stage_driver_context(run, conductor))
-    return source_providers(run, context, helper)
+    return refresh_registry_pins(tools.context, run.target, supply, transition)
 
 
 def source_providers(run: ReleaseRun, context: NativeContext, helper: Path) -> Result[str, str]:
@@ -199,82 +202,70 @@ def source_providers(run: ReleaseRun, context: NativeContext, helper: Path) -> R
 
 
 def seed_tool_context(run: ReleaseRun) -> Result[NativeContext, str]:
-    """
-    Select the source tree from which the released seed builds the conductor and the support helper.
-
-    A seed whose registry closure lacks the archive writer's Loaves builds both from the writer-less projection, and
-    that conductor later compiles those Loaves for the candidate.
-    """
+    """The seed home's installed compiler and standard Loaves, reading the seed's own commit."""
     mut context = native_context(run, run.seed_oven, run.seed_home)
     seed_toolchain = run.seed_home.joinpath(seed_toolchain_directory(run.seed_home)?)
     context.stdlib = seed_toolchain.joinpath("stdlib").0
-    writer = archive_writer_plan(run.paths.source, seed_toolchain, run.target)?
-    source = seed_tool_source(run)?
-    if writer is not None:
-        project_writerless_launcher(source)?
-    return Ok(context.with_repo(source))
+    return Ok(context.with_repo(seed_tool_source(run)?))
 
 
-def seed_tool_source(run: ReleaseRun) -> Result[Path, str]:
+pub def seed_tool_source(run: ReleaseRun) -> Result[Path, str]:
     """
-    Check out the qualified source with the seed generation's own sources for the native crates the seed installs.
+    Check out the seed's commit whole for the tools the seed builds.
 
-    A seed-built tool links the seed's installed native crates, and the seed refuses a build whose selected sources for
-    such a crate differ from those it was built from. The conductor and support helper therefore take exactly those
-    crates' sources from the seed's commit and every other source from the qualified commit. Every later producer,
-    and so every shipped artifact, builds the qualified sources alone.
+    A seed-built tool links the seed's installed native crates, which were built from that commit's sources. Its Rust
+    and Incan therefore come from that commit alone, never from the qualified tree. Every later producer, and so every
+    shipped artifact, builds the qualified sources alone.
     """
     _ = require_commit(run.root, run.options.seed_source, "--seed-source")?
-    mut selected_source = run.options.source_sha.clone()
-    if run.options.seed_bridge != "":
-        verify_bridge = ["-C", run.root.0, "rev-parse", "--verify", f"{run.options.seed_bridge}^{{commit}}"]
-        if command_text("git", verify_bridge)?.strip() != run.options.seed_bridge:
-            return Err(f"--seed-bridge does not identify a commit in this repository: {run.options.seed_bridge}")
-        parent_text = command_text("git", ["-C", run.root.0, "show", "-s", "--format=%P", run.options.seed_bridge])?.strip()
-        parents = [parent for parent in parent_text.split(" ") if parent != ""]
-        changed = command_text(
-            "git",
-            [
-                "-C",
-                run.root.0,
-                "diff-tree",
-                "--no-commit-id",
-                "--name-only",
-                "-r",
-                run.options.source_sha,
-                run.options.seed_bridge,
-            ],
-        )?
-        paths = [line for line in changed.split("\n") if line != ""]
-        mut row_blobs: list[str] = []
-        if len(paths) == len(SEED_BRIDGE_SOURCES) + len(SEED_ROW_READERS):
-            mut refs = ["-C", run.root.0, "rev-parse"]
-            for path in SEED_ROW_READERS:
-                refs.append(run.options.source_sha + ":" + path)
-                refs.append(run.options.seed_bridge + ":" + path)
-            row_blobs = command_text("git", refs)?.strip().split("\n")
-        validate_seed_bridge(run.options.source_sha, run.options.seed_bridge, parents, paths, row_blobs)?
-        selected_source = run.options.seed_bridge
     root = run.paths.output.joinpath(SEED_TOOL_SOURCE)
     clone = ["clone", "--shared", "--no-checkout", run.root.0, root.0]
     require_release_step(run, release_step(run, "seed-tool-clone", "git", clone, run.root, {}))?
-    checkout = ["-C", root.0, "checkout", "--detach", selected_source]
+    checkout = ["-C", root.0, "checkout", "--detach", run.options.seed_source]
     require_release_step(run, release_step(run, "seed-tool-checkout", "git", checkout, run.root, {}))?
-    restore = ["-C", root.0, "restore", f"--source={run.options.seed_source}", "--staged", "--worktree", "--"]
-    paths = seed_generation_paths(run.root, run.options.seed_source)?
-    if len(paths) > 0:
-        require_release_step(run, release_step(run, "seed-tool-generation", "git", restore + paths, run.root, {}))?
     return Ok(root)
 
 
 pub def exact_seed_bridge_source(run: ReleaseRun) -> Result[Path, str]:
-    """Materialize the authenticated bridge without seed-generation source restoration for its intermediate compiler."""
+    """Authenticate the bridge, then materialize it for the intermediate compiler it builds."""
+    verify_seed_bridge(run)?
     root = run.paths.output.joinpath(SEED_BRIDGE_SOURCE)
     clone = ["clone", "--shared", "--no-checkout", run.root.0, root.0]
     require_release_step(run, release_step(run, "bridge-source-clone", "git", clone, run.root, {}))?
     checkout = ["-C", root.0, "checkout", "--detach", run.options.seed_bridge]
     require_release_step(run, release_step(run, "bridge-source-checkout", "git", checkout, run.root, {}))?
     return Ok(root)
+
+
+def verify_seed_bridge(run: ReleaseRun) -> Result[None, str]:
+    """Require the bridge to be one direct child of the qualified source that changes only the authenticated files."""
+    verify_bridge = ["-C", run.root.0, "rev-parse", "--verify", f"{run.options.seed_bridge}^{{commit}}"]
+    if command_text("git", verify_bridge)?.strip() != run.options.seed_bridge:
+        return Err(f"--seed-bridge does not identify a commit in this repository: {run.options.seed_bridge}")
+    parent_text = command_text("git", ["-C", run.root.0, "show", "-s", "--format=%P", run.options.seed_bridge])?.strip()
+    parents = [parent for parent in parent_text.split(" ") if parent != ""]
+    changed = command_text(
+        "git",
+        [
+            "-C",
+            run.root.0,
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            run.options.source_sha,
+            run.options.seed_bridge,
+        ],
+    )?
+    paths = [line for line in changed.split("\n") if line != ""]
+    mut row_blobs: list[str] = []
+    if len(paths) == len(SEED_BRIDGE_SOURCES) + len(SEED_ROW_READERS):
+        mut refs = ["-C", run.root.0, "rev-parse"]
+        for path in SEED_ROW_READERS:
+            refs.append(run.options.source_sha + ":" + path)
+            refs.append(run.options.seed_bridge + ":" + path)
+        row_blobs = command_text("git", refs)?.strip().split("\n")
+    return validate_seed_bridge(run.options.source_sha, run.options.seed_bridge, parents, paths, row_blobs)
 
 
 pub def validate_seed_bridge(source: str, bridge: str, parents: list[str], paths: list[str], row_blobs: list[str] = []) -> Result[None, str]:

@@ -22,7 +22,6 @@ from native_build import (
     readmit_build_home,
     require_unique_runtime_root,
 )
-from release_archive_writer import admit_archive_writer, archive_writer_plan
 from portable_driver_pair import DriverReceipts, PortableDriverPair, driver_receipts, read_driver_pair
 from release_source import (
     SourceTools,
@@ -72,7 +71,7 @@ from registry_checksums import PreparedRegistrySupply
 from registry_pin_transition import RegistryPinTransition
 from release_registry_index import RegistryIndex
 from release_reference import (
-    finish_seed, reference_cache, seed_conductor_bakery,
+    finish_seed, reference_cache,
     ReferenceWorker, seed_projection_scratch, start_reference_census,
 )
 from release_residents import ReleaseResidents
@@ -365,7 +364,6 @@ def produce_candidate(
                 Ok(ready) => ready
                 Err(message) => return finish_build_home[tuple[Candidate, Option[BaselineReport]]](run, launcher, Err(message))
             built = finish_build_home(run, launcher, build_candidate(run, tools, supply, transition))?
-            reclaim(run, "seed-conductor-bakery", [seed_conductor_bakery(run)])?
             return Ok((built, reference_log))
 
 
@@ -398,9 +396,6 @@ def build_candidate(
     source, index = finish_source_closure(run, tools, supply, transition)?
     phase(run, "candidate-compiler")?
     candidate = build_candidate_compiler(run, source)?
-    if let Some(plan) = archive_writer_plan(run.paths.source, run.paths.toolchain, run.target)?:
-        phase(run, "archive-writer")?
-        admit_archive_writer(candidate.context, run.paths.lane.joinpath("out/native-builds/toolchain-native"), plan)?
     # Publisher and bridge builds have joined. The bundle reads the qualified source and the tools already in the lane.
     projections = seed_projection_scratch(run.paths, run.options.keep_trees)
     if len(projections) > 0:

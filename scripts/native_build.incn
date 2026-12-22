@@ -158,19 +158,6 @@ pub def build_support_tool(context: NativeContext, builder_home: Path, package: 
     return complete_build_plan(plan)
 
 
-pub def build_source_tools(
-    context: NativeContext, builder_home: Path, conductor_bakery: Option[Path],
-) -> Result[tuple[Path, Path], str]:
-    """
-    Build the projected conductor and the support helper through the released seed, in one Bakery: the Oven project's
-    shared library is compiled once and both programs link it (see `build_tools_beside`).
-    """
-    conductor = conductor_build_plan(context, conductor_bakery)?
-    helper = shared_support_plan(context, builder_home, conductor_bakery)?
-    built = build_tools_beside(context, [conductor, helper])?
-    return Ok((built[0], built[1]))
-
-
 pub def build_tools_beside(context: NativeContext, plans: list[NativeBuildPlan]) -> Result[list[Path], str]:
     """
     Build planned programs under the release's budgets and install each one built, in plan order, from where the
@@ -245,20 +232,6 @@ def with_output(plan: NativeBuildPlan, output: Path) -> NativeBuildPlan:
         child=plan.child,
         reservation=plan.reservation,
     )
-
-
-pub def start_conductor(context: NativeContext, bakery: Option[Path]) -> Result[PendingToolBuild, str]:
-    """Start the seed's build of the conductor in the background, to be joined with `finish_tool_build`."""
-    plan = conductor_build_plan(context, bakery)?
-    return Ok(PendingToolBuild(plan=plan, worker=start_background_step(plan.child)?))
-
-
-def conductor_build_plan(context: NativeContext, bakery: Option[Path]) -> Result[NativeBuildPlan, str]:
-    """Bind both seed build schedules to the same Bakery when compiling projected sources."""
-    mut plan = tool_build_plan(context, "oven", false, "conductor-build")?
-    if let Some(selected) = bakery:
-        plan.child.environment["INCAN_BAKERY"] = selected.0
-    return Ok(plan)
 
 
 pub def publish_support(context: NativeContext, helper: Path) -> Result[None, str]:
@@ -508,16 +481,6 @@ def lsp_alone(context: NativeContext, lsp: NativeBuildPlan) -> Result[Path, str]
 def publish_debug_providers(context: NativeContext, helper: Path, phase_prefix: str) -> Result[None, str]:
     """Publish the debug standard providers required in the installed toolchain."""
     return build_standard_packages(context, helper, phase_prefix, [StandardProfile.Debug])
-
-
-pub def refused_after(started: Option[BackgroundStep], message: str) -> str:
-    """A refusal, after stopping a started step that is still running; a failure to stop it is named too."""
-    match started:
-        None => return message
-        Some(running) =>
-            match cancel_background_step(running):
-                Ok(_) => return message
-                Err(reason) => return f"{message}; stopping the running step failed: {reason}"
 
 
 pub def beside_project(context: NativeContext) -> NativeContext:

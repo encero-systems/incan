@@ -1,11 +1,10 @@
 """
-Compile the Rust Loaves of Oven's in-process archive writer into the candidate's registry closure.
+Stage the pinned Loaves of Oven's in-process archive writer, and require a seed whose closure carries them.
 
 A release ships the compiled registry closure its seed ships. Oven's archive writer imports `ar_archive_writer` and
-`object`, so a candidate whose seed's closure lacks them cannot build its launcher. That candidate builds a first
-launcher without the writer, compiles the pinned Loaves from the registry's source archives with it, and admits them
-into the candidate's registry before the shipped tools build. Once a released closure carries them, this step selects
-nothing and the launcher builds directly.
+`object`, so a release's launcher builds only over a seed whose registry closure holds them. The seed's installed Oven
+conducts the release and no seed-built launcher exists to compile them first, so a seed without them is refused
+before any build.
 
 The authority is offline and committed: `scripts/registry-checksums.json` pins the registry, the index commit and
 tree, and each source archive's digest. Every fetched byte is checked against those pins before Oven reads it.
@@ -13,23 +12,18 @@ tree, and each source archive's digest. Every fetched byte is checked against th
 
 from std.fs import Path
 from std.json import JsonValue
-from archive_registry_generation import (
-    ARCHIVE_REGISTRY_GENERATION, RegistryProducerSelection, prepare_registry_generation, select_registry_generation,
-)
-from native_build import NativeContext, common_environment, readmit_build_home, require_native_step, step
+from native_build import NativeContext, require_native_step, step
 from registry_checksums import REGISTRY_CHECKSUMS
 from registry_feature_manifest import source_defines_default
 from registry_supply import package_default
 from release_helpers import command_text, manifest_string, read_json
-from release_support import TOOLCHAIN_DIRECTORY, digest, write_json
-from check_support import io_result, json_result, make_directory, read, write
+from release_support import digest, write_json
+from check_support import io_result, json_result, make_directory
 
 const INDEX_REPOSITORY: str = "https://github.com/encero-systems/loaves.pub.git"
 # Source archives are OCI blobs of `<SOURCE_REGISTRY>/<scope>/<name>`, addressed by the digest the index pins.
 const SOURCE_REGISTRY: str = "ghcr.io/encero-systems/loaves.pub"
 pub const PROJECT: str = "scripts/archive-writer-bootstrap.toml"
-# Oven's staged binding requires this transaction directory name and these member names inside it.
-const TRANSACTION: str = "archive-writer-bootstrap"
 
 
 pub model ArchiveUnit:
@@ -63,13 +57,12 @@ pub model ArchiveWriterPlan:
         return members
 
 
-pub def archive_writer_plan(source: Path, toolchain: Path, target: str) -> Result[Option[ArchiveWriterPlan], str]:
+pub def archive_writer_plan(source: Path, toolchain: Path) -> Result[Option[ArchiveWriterPlan], str]:
     """
-    The bootstrap the candidate needs: none when its registry closure already holds every pinned unit.
+    The writer's pinned Loaves a seed's closure lacks: none when it already holds every pinned unit.
 
-    1. Read the committed policy; a policy without the bootstrap selects nothing.
-    2. Compare its units with the candidate's selected closure; a closure that holds them all needs no bootstrap.
-    3. Only a bootstrap that must run requires the policy's target, the only one it is pinned for.
+    1. Read the committed policy; a policy without the writer's pins selects nothing.
+    2. Compare its units with the seed's selected closure; a closure that holds them all lacks nothing.
     """
     policy = source.joinpath(REGISTRY_CHECKSUMS)
     document = read_json(policy)?
@@ -79,9 +72,21 @@ pub def archive_writer_plan(source: Path, toolchain: Path, target: str) -> Resul
             plan = decode_plan(policy, section, document)?
             if installed_units(toolchain, plan)?:
                 return Ok(None)
-            if plan.target != target:
-                return Err(f"the archive writer bootstrap is pinned for {plan.target}, not {target}")
             return Ok(Some(plan))
+
+pub def require_archive_writer(source: Path, toolchain: Path) -> Result[None, str]:
+    """Refuse, before any build, a seed whose registry closure lacks the archive writer's pinned Loaves."""
+    match archive_writer_plan(source, toolchain)?:
+        None => return Ok(None)
+        Some(plan) =>
+            units = ", ".join([f"{unit.loaf} {unit.version}" for unit in plan.units])
+            return Err(
+                f"the seed's registry closure lacks the archive writer's Loaves ({units} in the {plan.profile} profile)"
+                    + "\n  = note: seeds of 0.6.0-dev.15 and older ship without them, and the release's launcher "
+                    + "links them"
+                    + "\n  = help: release with a 0.6.0-dev.16 or later seed; from 0.6.0-dev.15, release through a "
+                    + "0.6.0-dev.16 stage built by the stage's own scripts (`--build-stage`, then `--stage-seed-release`)",
+            )
 
 
 def decode_plan(policy: Path, section: JsonValue, document: JsonValue) -> Result[ArchiveWriterPlan, str]:
@@ -136,49 +141,6 @@ def installed_units(toolchain: Path, plan: ArchiveWriterPlan) -> Result[bool, st
         if f"{unit.loaf}@{unit.version}" not in present:
             return Ok(false)
     return Ok(true)
-
-
-pub def admit_archive_writer(context: NativeContext, helper: Path, plan: ArchiveWriterPlan) -> Result[None, str]:
-    """
-    Compile and admit the pinned writer Loaves before the shipped tools build.
-
-    1. Stage the pinned index projection, the source archives and the carrier project in one transaction root.
-    2. Lock and compile the carrier with the conductor, which the seed built from the writer-less projection.
-    3. Stage the combined registry generation, select it, and readmit the candidate home.
-    """
-    # 1. Inputs, each checked against the committed pins.
-    root = context.lane.joinpath(TRANSACTION)
-    io_result(root.mkdir(true, false))?
-    _ = io_result(plan.policy.copy(root.joinpath("registry-checksums.json"), true, false))?
-    stage_registry_index(context, root, plan.registry, plan.index_commit, plan.index_tree, plan.index_members())?
-    stage_sources(context, plan.units, root)?
-    project = root.joinpath("project")
-    io_result(project.mkdir(false, false))?
-    _ = io_result(context.repo.joinpath(PROJECT).copy(project.joinpath("loaf.toml"), true, false))?
-
-    # 2. The writer-less conductor compiles the closure the shipped launcher needs.
-    launcher = Path(context.builder)
-    producer = compile_writer_closure(context, plan, root, launcher)?
-
-    # 3. Admission, then the candidate home sees the combined registry.
-    toolchain = context.home.joinpath(TOOLCHAIN_DIRECTORY)
-    prepared = prepare_registry_generation(toolchain, ARCHIVE_REGISTRY_GENERATION, [producer], read_json(plan.policy)?)?
-    select_registry_generation(toolchain, ARCHIVE_REGISTRY_GENERATION, prepared)?
-    readmit_build_home(context, helper, "archive-writer-readmit")?
-    return write_json(
-        context.evidence.joinpath("archive-writer-bootstrap.json"),
-        JsonValue.object({
-            "schema": JsonValue.string("incan.release.archive-writer-bootstrap/1"),
-            "index_commit": JsonValue.string(plan.index_commit),
-            "index_tree": JsonValue.string(plan.index_tree),
-            "policy_sha256": JsonValue.string(digest(plan.policy)?),
-            "seed_launcher_sha256": JsonValue.string(digest(launcher)?),
-            "lock_sha256": JsonValue.string(producer.lock_sha256[0]),
-            "closure_sha256": JsonValue.string(prepared.closure_sha256),
-            "selected_sha256": JsonValue.string(prepared.selected_sha256),
-            "issued_entries": JsonValue.array(prepared.issued_entries),
-        }),
-    )
 
 
 pub def stage_registry_index(
@@ -296,64 +258,6 @@ pub def stage_sources(
         if f"sha256:{digest(archive)?}" != unit.checksum:
             return Err(f"{unit.loaf} {unit.version}: the fetched source archive is not its pinned digest")
     return Ok(blobs)
-
-
-pub def project_writerless_launcher(source: Path) -> Result[None, str]:
-    """
-    Make a source tree's Oven the launcher without the writer: its seed manifest and its bootstrap command binding.
-
-    A seed whose closure lacks the writer's Loaves builds the conductor and the support helper from this projection.
-    """
-    oven = source.joinpath("workspaces/oven")
-    manifest = read(oven.joinpath("loaf.seed.toml"))?
-    write(oven.joinpath("loaf.toml"), manifest)?
-    binding = read(oven.joinpath("src/closure_launcher_seed.incn"))?
-    write(oven.joinpath("src/closure_launcher_binding.incn"), binding)
-
-
-pub def restore_publisher_launcher(source: Path, qualified: Path) -> Result[None, str]:
-    """Restore the normal launcher sources in the private projection after the writer is admitted."""
-    for path in ["workspaces/oven/loaf.toml", "workspaces/oven/src/closure_launcher_binding.incn"]:
-        write(source.joinpath(path), read(qualified.joinpath(path))?)?
-    return Ok(None)
-
-
-def compile_writer_closure(
-    context: NativeContext, plan: ArchiveWriterPlan, root: Path, launcher: Path,
-) -> Result[RegistryProducerSelection, str]:
-    """Lock the carrier project from the pinned index, then compile that lock's issued Loaves."""
-    scratch = root.joinpath("scratch")
-    io_result(scratch.mkdir(false, false))?
-    mut environment = common_environment(context)
-    environment["TMPDIR"] = scratch.0
-    environment["INCAN_RELEASE_ARCHIVE_PLAN"] = root.joinpath("registry-checksums.json").0
-    environment["INCAN_RELEASE_ARCHIVE_INDEX"] = root.joinpath("index").0
-    project = root.joinpath("project")
-    oven = oven_surface(root, launcher)?
-    lock_step = step(
-        context, "archive-writer-lock", oven.0, ["lock", "--versions", "newest", project.0], environment, project,
-        context.evidence.joinpath("archive-writer-lock.log"),
-    )
-    require_native_step(context, lock_step)?
-    lock = project.joinpath("oven.lock")
-    lock_sha256 = digest(lock)?
-    arguments = [
-        "compile-closure", lock.0, "--profile", plan.profile, "--sources", root.joinpath("sources").0, "--index",
-        root.joinpath("index").0, "--out", root.joinpath("result").0,
-    ]
-    compile = step(
-        context, "archive-writer-closure", oven.0, arguments, environment, root,
-        context.evidence.joinpath("archive-writer-closure.log"),
-    )
-    require_native_step(context, compile)?
-    if digest(lock)? != lock_sha256:
-        return Err("the archive writer lock changed while its closure compiled")
-    toolchain = json_result(read_json(root.joinpath("result/closure.json"))?.require("toolchain"))?
-    return Ok(RegistryProducerSelection(
-        closure=root.joinpath("result/closure.json"),
-        lock_sha256=[lock_sha256], compiler=manifest_string(toolchain, "compiler")?,
-        rustc=manifest_string(toolchain, "rustc")?, target=plan.target, profile=plan.profile,
-    ))
 
 
 pub def oven_surface(root: Path, launcher: Path) -> Result[Path, str]:
