@@ -173,7 +173,7 @@ impl LibraryIdentityGraph {
     }
 
     /// Return the declaring compiler's signature for this exact selected function, including overload provenance.
-    pub(crate) fn function_source_signature(
+    pub fn function_source_signature(
         &self,
         canonical: &CanonicalSymbolId,
     ) -> Result<Option<&DeclarationSignature>, ()> {

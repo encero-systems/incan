@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use incan_frontend::ParsedModule;
 use incan_frontend::library_manifest::{CanonicalIdentityExport, LibraryManifest};
 use incan_semantics_core::body_ir::BodyIrModule;
-use incan_semantics_core::encode_incan_symbol_identity;
+use incan_semantics_core::encode_checked_declaration_property;
 
 /// Attach default expressions to their public declaration identity while the checked body and original text coexist.
 pub(super) fn publish(manifest: &mut LibraryManifest, modules: &[ParsedModule], bodies: &[BodyIrModule]) {
@@ -34,7 +34,7 @@ pub(super) fn publish(manifest: &mut LibraryManifest, modules: &[ParsedModule], 
     manifest.contract_metadata.caller_default_docs = documented
         .into_iter()
         .filter(|(identity, _)| exported.contains(*identity))
-        .map(|(identity, docs)| (encode_incan_symbol_identity(identity), docs))
+        .map(|(identity, docs)| (encode_checked_declaration_property(identity), docs))
         .collect();
 }
 
@@ -45,7 +45,7 @@ pub(super) fn get<'a>(docs: &'a BTreeMap<String, Vec<String>>, anchor: &Canonica
     }
     anchor
         .hydrate()
-        .and_then(|identity| docs.get(&encode_incan_symbol_identity(&identity)))
+        .and_then(|identity| docs.get(&encode_checked_declaration_property(&identity)))
         .map_or(&[], Vec::as_slice)
 }
 

@@ -418,13 +418,13 @@ impl<'a> Parser<'a> {
 
     /// After consuming `Indent` into a `model` / `class` / `enum` body, optionally parse a leading `"""..."""`.
     ///
-    /// Matches the newtype-body pattern: skip leading newlines, consume one string literal if present, then optional
-    /// newline and further skipped newlines before fields, variants, or methods.
+    /// Keep the literal's source range alongside the documentation value for native source projection.
     fn optional_leading_block_docstring(&mut self) -> Option<String> {
         let mut docstring = None;
         self.skip_newlines();
         if let TokenKind::String(s) = &self.peek().kind {
             docstring = Some(s.clone());
+            self.declaration_documentation.push(self.current_span());
             self.advance();
             self.match_token(&TokenKind::Newline);
             self.skip_newlines();

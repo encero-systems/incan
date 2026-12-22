@@ -11,7 +11,9 @@ use incan_lang::lang::derives::{self, DeriveId};
 use incan_lang::lang::operators::{self, OperatorId};
 use incan_lang::lang::traits::{self, TraitId};
 use incan_lowering::{OpenBinder, OpenDeclaration, OpenMethod, OpenSourceBound};
-use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin, encode_incan_symbol_identity};
+use incan_semantics_core::{
+    CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin, encode_checked_declaration_property,
+};
 
 /// One selected library's open publication request and each declaration's exact outcome.
 #[derive(Default)]
@@ -91,7 +93,7 @@ impl OpenCallables {
         binders: impl Iterator<Item = &'a TypeParamExport>,
         method: Option<OpenMethod>,
     ) {
-        let key = encode_incan_symbol_identity(&identity);
+        let key = encode_checked_declaration_property(&identity);
         if self.outcomes.contains_key(&key) || self.declarations.contains_key(&identity) {
             return;
         }
@@ -211,7 +213,7 @@ impl OpenCallables {
             let Some(identity) = method.identity else { continue };
             if counts.get(method.name) != Some(&1) {
                 self.outcomes.insert(
-                    encode_incan_symbol_identity(&identity),
+                    encode_checked_declaration_property(&identity),
                     format!("overloaded inherent method `{}` has no unique Rust name", method.name),
                 );
                 continue;
@@ -270,11 +272,12 @@ impl OpenCallables {
         let refused = declare(&self.declarations, &traits)?;
         for identity in traits.keys() {
             self.outcomes
-                .insert(encode_incan_symbol_identity(identity), String::new());
+                .insert(encode_checked_declaration_property(identity), String::new());
         }
         for (identity, reason) in refused {
             tracing::debug!(target: "incan::invocation", name = %identity.declaration_name, %reason, "open native callable refused");
-            self.outcomes.insert(encode_incan_symbol_identity(&identity), reason);
+            self.outcomes
+                .insert(encode_checked_declaration_property(&identity), reason);
         }
         Ok(())
     }

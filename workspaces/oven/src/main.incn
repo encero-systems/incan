@@ -59,7 +59,7 @@ from testing import (
     tests_binary,
 )
 from runner_options import RUNNER_VALUE_OPTIONS, RunnerOptions, split_runner_options
-from test_batches import batch_groups, batch_of, module_of
+from testing_batches import batch_groups, batch_of, module_of
 from project_library import planned_program, with_testing_features
 from inline_source import inline, inline_arguments
 from resident_stop import stop_residents
@@ -957,7 +957,7 @@ def module_cases(options: Options, runner: RunnerOptions, sources: list[Path], r
     Compile each test module the selection may select and collect its tests: listings name a module below `root`, and
     reports below the working directory. A module the selection cannot select is never compiled. A failed module keeps
     its compilation status. Under one job, the modules that share a plain session conftest fixture run from one batch
-    unit instead, its cases in place of theirs (`test_batches`).
+    unit instead, its cases in place of theirs (`testing_batches`).
     """
     mut here = root.clone()
     match Path.cwd():

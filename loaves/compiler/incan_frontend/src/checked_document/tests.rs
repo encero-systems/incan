@@ -24,6 +24,7 @@ fn document_of(source: &str) -> Result<(EditorDocument, Result<(), Vec<CompileEr
         path_segments: vec!["main".into()],
         file_path: PathBuf::from("main.incn"),
         physical_import_path: None,
+        native_trivia: Vec::new(),
         source_positions: SourcePositionIndex::new(source),
         source: source.to_string(),
         ast,

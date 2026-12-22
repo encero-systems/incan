@@ -12,9 +12,10 @@ use crate::ast_build::ident;
 use crate::error::PlanError;
 use crate::native_declarations::{CallableDeclarations, NativeUnitDeclarations};
 use incan_frontend::library_manifest::{LibraryManifest, TypeRef};
+use incan_frontend::loaf_index::LoafIndex;
 use incan_mir_plan_native::{EnumDeclaration, ModelDeclaration, PlanExport};
-use incan_semantics_core::body_ir::loaf_item_path;
-use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin, encode_incan_symbol_identity};
+use incan_semantics_core::body_ir::{loaf_crate_name, loaf_item_path};
+use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin, encode_checked_declaration_property};
 
 /// One checked public facade reduced to the native alias the adapter declares at the crate root. It crosses the rustc
 /// handoff, so it serializes.
@@ -74,27 +75,58 @@ impl<'a> FacadeDeclarations<'a> {
 pub(crate) fn resolve_facades(
     declarations: &FacadeDeclarations<'_>,
     manifest: Option<&LibraryManifest>,
+    loaves: &LoafIndex,
 ) -> Result<Vec<LibraryFacade>, PlanError> {
     let Some(manifest) = manifest else {
         return Ok(Vec::new());
     };
+    let candidates: Vec<_> = public_names(manifest)
+        .into_iter()
+        .filter_map(|name| {
+            manifest
+                .contract_metadata
+                .identity_graph
+                .canonical_for_public_name(name)
+                .map(|identity| (name, identity))
+        })
+        .collect();
+    let imported = candidates
+        .iter()
+        .filter(|(_, identity)| {
+            matches!(&identity.origin, SymbolOrigin::Package { library, .. } if library != &manifest.name)
+                && matches!(
+                    identity.kind,
+                    SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Partial
+                )
+        })
+        .map(|(_, identity)| identity.clone())
+        .collect();
+    let symbols =
+        incan_frontend::executable_resolution::resolve_loaf_native_symbols(loaves, &imported).map_err(|error| {
+            PlanError::Invalid {
+                function: manifest.name.clone(),
+                reason: error.to_string(),
+            }
+        })?;
     let mut facades = Vec::new();
-    for name in public_names(manifest) {
-        let Some(canonical) = manifest
-            .contract_metadata
-            .identity_graph
-            .canonical_for_public_name(name)
-        else {
-            continue;
-        };
+    for (name, canonical) in candidates {
         let path = match &canonical.origin {
             SymbolOrigin::RustCrate(path) => format!("::{}", path.join("::")),
             SymbolOrigin::Package { library, .. } if library == &manifest.name => {
-                let encoded = encode_incan_symbol_identity(&canonical);
-                let Some(export) = declarations.exports.iter().find(|export| export.name == encoded) else {
+                let Some(export) = declarations
+                    .exports
+                    .iter()
+                    .find(|export| export.declaration.as_ref() == Some(&canonical))
+                else {
                     continue;
                 };
                 export.path.clone()
+            }
+            SymbolOrigin::Package { library, .. } if imported.contains(&canonical) => {
+                let Some(symbol) = symbols.get(&canonical) else {
+                    continue;
+                };
+                format!("::{}::{symbol}", loaf_crate_name(library))
             }
             _ => {
                 let Some(native) = loaf_item_path(&canonical) else {
@@ -244,7 +276,7 @@ pub(crate) fn native_open<'a>(manifest: &'a LibraryManifest, name: &str) -> Opti
         .contract_metadata
         .provider
         .open_native_callables
-        .get(&encode_incan_symbol_identity(&identity))
+        .get(&encode_checked_declaration_property(&identity))
         .map(String::as_str)
 }
 
@@ -397,7 +429,7 @@ mod tests {
             zip_carriers: &[],
         };
         let declarations = FacadeDeclarations::new(unit(), CallableDeclarations::Headers(&[]), &[]);
-        let facades = resolve_facades(&declarations, Some(&manifest))?;
+        let facades = resolve_facades(&declarations, Some(&manifest), &Default::default())?;
         assert_eq!(
             facades.iter().map(|facade| facade.name.as_str()).collect::<Vec<_>>(),
             ["NativeDebug", "Record"]
@@ -424,7 +456,7 @@ mod tests {
         }];
         let declarations = FacadeDeclarations::new(unit(), CallableDeclarations::Headers(&collision), &[]);
         assert!(matches!(
-            resolve_facades(&declarations, Some(&manifest)),
+            resolve_facades(&declarations, Some(&manifest), &Default::default()),
             Err(crate::error::PlanError::Invalid { function, reason })
                 if function == "NativeDebug"
                     && reason == "checked public facade collides with another native root item"

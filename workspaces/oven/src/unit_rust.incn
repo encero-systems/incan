@@ -7,7 +7,7 @@ from rust::std::mem import drop
 from view_lock import project_view_paths, read_view_locks
 from view_directory import replace_view_directory, view_test_dependencies
 from verification_execution_layout import verification_dependency_views, verification_library_view
-from files import make_directory
+from files import json_text, make_directory
 from pub::incan_platform.error_text import io_result
 from std.json import JsonValue
 from std.toml import TomlValue
@@ -17,17 +17,22 @@ from pub::internal_models.executable_body_wire import executable_graph_output_ma
 from bakery import (
     bakery,
     claim,
+    fact_bytes,
+    fact_member,
     find,
+    library_fact,
     view_directory,
     lookup,
     reached,
     seal,
     prior_size,
+    selected_view,
     staging,
     unit_identity,
     unit_name,
 )
 from bakery_records import Fact
+from loaf.store_path_conversion import payload_path
 from bakery_registration import Registration
 from unit_registration import registration_label
 from compiler_signature_documentation import (
@@ -53,11 +58,12 @@ from sysroot_access import declared_libraries, runtime_sysroot
 from toolchain import NativeCrate, Toolchain, load_toolchain, rust_compiler
 from standalone_rust import bind_published, standalone_crates
 from unit import CheckedProductRefusal, UnitDescription, UnitLoaf, describe
-from observation import trace
+from observation import reasoning_traced, trace
 from intake import ManifestReader
 from native_closure_input import NativeClosureInput
 from native_references import closure_reference, native_anchors
-from unit_compiler import PreparedUnitCompletion, compile_prepared_unit_completion
+from authored_source_receipt import publish_authored_inputs
+from loaf.unit_compiler import NativeLibraryReuse, PreparedUnitCompletion, compile_prepared_unit_completion
 from provider_body_work import ProviderBodyWork
 from callable_products import retain_callable_products
 from preparation_evidence import PreparationEvidence
@@ -69,13 +75,18 @@ from provider_call_shapes import (
     stage_provider_call_shapes,
 )
 from scratch import scratch_directory
-from unit_freshness import Key, open_caller_key, published_artifact_files, unit_key
+from loaf.unit_freshness import Key, fingerprint, open_caller_key, published_artifact_files, unit_key
 from unit_publication import record_payload
 from compiler_facts import admit_fact, rust_fact_files
 from compiler_refusals import ordinary_compilation, replay_checked_warnings, retain_checked_warnings, warning_identity
 from frozen_inputs import observation as frozen_observation
 from vocabulary import prepare_vocabulary, published_workers, selected_vocabulary_entry, stage_vocabulary
 from compile_time_trust import MissingTrust, combine as combine_trust, decide, decide_registry
+
+
+const NATIVE_LIBRARY_INPUTS: str = ".native-library-inputs"
+pub const NATIVE_LIBRARY_CODE_GENERATED: str = "native library code generation: "
+pub const NATIVE_LIBRARY_WORK_UNAVAILABLE: str = "native library work unavailable for "
 
 
 pub def describe_native(
@@ -291,6 +302,7 @@ def select_cold_caller_library(
     provider_counts: Option[bool], activation: CallerActivation,
 ) -> Result[PreparedUnitCompletion, str]:
     """Serialize cold selection with both existing native publishers, then stage exactly one library."""
+    prior = previous_native_library(store, output.parent(), library, toolchain)?
     held_ordinary = claim(store, unit_identity(key))?
     held_open = claim(store, unit_identity(activation.opened))?
     if let Some(opened) = caller_open_mode(store, library, toolchain, key, activation.names)?:
@@ -310,13 +322,13 @@ def select_cold_caller_library(
         if opened:
             mut projected = library.clone()
             projected.open_native_callables = true
-            return bake_library(store, identity, projected, toolchain, output, selected, provider_counts, warnings)
-        return bake_library(store, identity, library, toolchain, output, selected, provider_counts, warnings)
+            return bake_library(store, identity, projected, toolchain, output, selected, provider_counts, warnings, prior)
+        return bake_library(store, identity, library, toolchain, output, selected, provider_counts, warnings, prior)
     warnings = match ordinary_compilation():
         true => warning_identity(key)?
         false => ""
     return bake_library(
-        store, unit_identity(key), library, toolchain, output, key, provider_counts, warnings, Some(activation),
+        store, unit_identity(key), library, toolchain, output, key, provider_counts, warnings, prior, Some(activation),
     )
 
 
@@ -365,22 +377,26 @@ def select_library(
         if documents.matches_fact(library, store, fact)?:
             trace(f"{label}: reused")
             return retained_library(library, toolchain, store, fact, warnings)
+    directory = output.parent()
+    prior = previous_native_library(store, directory, library, toolchain)?
     held = claim(store, identity)?
     if let Some(fact) = find(store, identity)?:
         if documents.matches_fact(library, store, fact)?:
             trace(f"{label}: reused (built meanwhile by another command)")
             return retained_library(library, toolchain, store, fact, warnings)
-    return bake_library(store, identity, library, toolchain, output, key, provider_counts, warnings)
+    return bake_library(store, identity, library, toolchain, output, key, provider_counts, warnings, prior)
 
 
 def bake_library(
     store: Path, identity: str, library: UnitDescription, toolchain: Toolchain, output: Path,
-    base: Key, provider_counts: Option[bool], warning: str, activation: Option[CallerActivation] = None,
+    base: Key, provider_counts: Option[bool], warning: str, prior: tuple[Option[Fact], int],
+    activation: Option[CallerActivation] = None,
 ) -> Result[PreparedUnitCompletion, str]:
     """Compile under the caller's claim and seal only the full artifact set for the selected mode."""
     directory = output.parent()
     # 3. A failed compilation publishes nothing.
-    staged = staging(store, identity, prior_size(store, unit_name(library)))?
+    previous, estimate = prior
+    staged = staging(store, identity, estimate)?
     stage_vocabulary(library, staged)?
     # Graph rows and the checker report are private to this invocation; only the admitted member reaches the Fact.
     capture = match library.publication_profile():
@@ -401,6 +417,10 @@ def bake_library(
     mut checked = bind_provider_rust_records(store, library, toolchain)?
     if checked.own_rust_signature != "":
         checked = retain_callable_products(checked, toolchain)?
+    native_reuse = native_library_request(store, library, toolchain, base, output.name(), previous)?
+    prior_native_key = match native_reuse:
+        Some(reuse) => Some(reuse.prior_key_digest)
+        None => None
     compiled = compile_prepared_unit_completion(
         checked,
         toolchain,
@@ -411,6 +431,7 @@ def bake_library(
         library_checked_output=rows,
         provider_counts=provider_counts,
         caller_activation=activation.clone(),
+        native_library_reuse=native_reuse,
     )?
     if compiled.code != 0:
         _ = staged.remove_tree()
@@ -424,15 +445,17 @@ def bake_library(
         warnings = match warning:
             "" => ""
             _ => warning_identity(selected)?
-        completed = seal_library(store, library, staged, directory, selected, warnings, rows, compiled)?
+        completed = seal_library(
+            store, library, staged, directory, selected, warnings, rows, compiled, prior_native_key,
+        )?
         retain_caller_items(library, base, inventory)
         return Ok(completed)
-    return seal_library(store, library, staged, directory, base, warning, rows, compiled)
+    return seal_library(store, library, staged, directory, base, warning, rows, compiled, prior_native_key)
 
 
 def seal_library(
     store: Path, library: UnitDescription, staged: Path, directory: Path, key: Key,
-    warnings: str, rows: Option[Path], compiled: PreparedUnitCompletion,
+    warnings: str, rows: Option[Path], compiled: PreparedUnitCompletion, prior_native_key: Option[str],
 ) -> Result[PreparedUnitCompletion, str]:
     """Admit all required artifacts and retain their exact producer and dependency reach."""
     # 4. Publication can add an indexed Rust ABI cache, and the new manifest decides whether a vocabulary worker
@@ -455,12 +478,72 @@ def seal_library(
     _ = retain_checked_warnings(store, warnings, library, staged.joinpath(".checked-warnings"), false)?
     reaches = reached(store, [loaf.dir for loaf in library.loaves])?
     fact = seal(store, unit_identity(key), staged, "library", unit_name(library), reaches, f"incan library {library.profile}")?
+    if reasoning_traced():
+        if let Some(prior_digest) = prior_native_key:
+            trace_native_library_completion(fact, library.package, prior_digest)
     return Ok(PreparedUnitCompletion(
         code=compiled.code,
         plan_module_selection_digest=compiled.plan_module_selection_digest,
         provider_body_count=compiled.provider_body_count,
         library_fact=Some(fact),
     ))
+
+
+def trace_native_library_completion(fact: Fact, package: str, prior_digest: str) -> None:
+    """Use the sealed native receipt to observe the compiler's archive selection for either source placement."""
+    if let Some(current) = fact_member(fact, NATIVE_LIBRARY_INPUTS):
+        if current.digest == prior_digest:
+            trace(f"native library archive reuse: {package}")
+        else:
+            trace(NATIVE_LIBRARY_CODE_GENERATED + package)
+    else:
+        trace(NATIVE_LIBRARY_WORK_UNAVAILABLE + f"{package}: the resulting archive has no native input receipt")
+
+
+def previous_native_library(
+    store: Path, directory: Path, library: UnitDescription, toolchain: Toolchain,
+) -> Result[tuple[Option[Fact], int], str]:
+    """Reuse this project's prior library selection. Another project may have published the same package name."""
+    if toolchain.supports_native_library_reuse:
+        if let Some(selection) = selected_view(directory)?:
+            if let Some(previous) = library_fact(store, selection)?:
+                return Ok((Some(previous), fact_bytes(previous)))
+    return Ok((None, prior_size(store, unit_name(library))))
+
+
+def native_library_request(
+    store: Path, library: UnitDescription, toolchain: Toolchain, key: Key, archive: str,
+    previous: Option[Fact],
+) -> Result[Option[NativeLibraryReuse], str]:
+    """Bind the normalized compiler request to the same admitted native inputs and profile as the raw unit."""
+    if not toolchain.supports_native_library_reuse:
+        return Ok(None)
+    scope = fingerprint([
+        part for part in key.parts if not part.startswith("sources ") and not part.startswith("symbols ")
+    ])?
+    mut fields = {"scope": JsonValue.string(scope)}
+    private_inputs = scratch_directory()?
+    authored = private_inputs.path().joinpath("authored-source-inputs")
+    fields["authored"] = publish_authored_inputs(authored, Path(library.project_root), key.authored_sources)?
+    mut files: list[str] = [authored.0]
+    mut prior_key_digest = ""
+    if let Some(prior) = previous:
+        if let Some(receipt) = fact_member(prior, NATIVE_LIBRARY_INPUTS):
+            if let Some(native) = fact_member(prior, archive):
+                key_path = payload_path(store, receipt.digest).0
+                archive_path = payload_path(store, native.digest).0
+                files += [key_path, archive_path]
+                prior_key_digest = receipt.digest
+                fields["receipt"] = JsonValue.object({
+                    "key": JsonValue.string(key_path),
+                    "key_digest": JsonValue.string(receipt.digest),
+                    "archive": JsonValue.string(archive_path),
+                    "archive_digest": JsonValue.string(native.digest),
+                })
+    return Ok(Some(NativeLibraryReuse(
+        argument=json_text(JsonValue.object(fields))?, files=files, prior_key_digest=prior_key_digest,
+        private_inputs=Some(private_inputs),
+    )))
 
 
 def retained_library(
@@ -490,6 +573,7 @@ def compile_unbaked(
     scratch = io_result(TemporaryDirectory.try_new_with(".library-", "", Some(directory.parent())))?
     staged = scratch.path()
     stage_vocabulary(library, staged)?
+    native_reuse = native_library_request(staged, library, toolchain, key, output.name(), None)?
     compiled = compile_prepared_unit_completion(
         library,
         toolchain,
@@ -498,6 +582,7 @@ def compile_unbaked(
         key.refusal,
         provider_counts=provider_counts,
         caller_activation=activation,
+        native_library_reuse=native_reuse,
     )?
     if compiled.code != 0:
         return Ok(compiled)

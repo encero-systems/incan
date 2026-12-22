@@ -70,6 +70,7 @@ pub(super) fn checked_attempt(
     let AnalyzedAttempt {
         session,
         modules,
+        native_documentation,
         tests,
         observers,
         mut analysis,
@@ -156,24 +157,14 @@ pub(super) fn checked_attempt(
         graph_body_records,
         request.resident && unit.kind == UnitKind::Program && !request.inspection,
     )?;
-    let native_documentation = if library && request.rust.local_headers.is_none() {
-        modules
-            .iter()
-            .filter_map(|module| {
-                let docs = incan_frontend::api_metadata::native_documentation_spans(&module.ast);
-                (!docs.is_empty()).then(|| {
-                    let mut spans: Vec<_> = docs.into_iter().map(|span| span.start..span.end).collect();
-                    spans.sort_unstable_by_key(|span| (span.start, span.end));
-                    (module.file_path.to_string_lossy().into_owned(), spans)
-                })
-            })
-            .collect()
-    } else {
-        BTreeMap::new()
-    };
     if let Some(manifest) = &mut manifest {
         crate::rust_caller_defaults::publish(manifest, &modules, &program.bodies[own..]);
     }
+    let authored_declaration_sources = if manifest.is_some() {
+        super::library_sources::authored_declaration_sources(unit, &modules)?
+    } else {
+        Default::default()
+    };
     program.sources.extend(modules.into_iter().map(|module| module.source));
     program.complete_entry(
         unit,
@@ -184,6 +175,7 @@ pub(super) fn checked_attempt(
     let checked = AttemptProducts {
         signature_documentation,
         native_documentation,
+        authored_declaration_sources,
         body_evaluations,
         cacheable_bodies,
         member_owners,
@@ -263,6 +255,7 @@ pub(super) fn source_metadata_attempt(request: &AttemptRequest<'_>) -> Result<Ch
 struct AnalyzedAttempt {
     session: CompilationSession,
     modules: Vec<incan_frontend::ParsedModule>,
+    native_documentation: crate::spans::NativeDocumentation,
     tests: Vec<crate::test_unit::CollectedTest>,
     observers: AttemptObservers,
     analysis: CompilationAnalysis,
@@ -383,6 +376,7 @@ fn analyzed_attempt(
         path,
         mut session,
         modules,
+        native_documentation,
         tests,
         publication,
     } = match collected {
@@ -443,6 +437,7 @@ fn analyzed_attempt(
     Ok(AnalyzedAttempt {
         session,
         modules,
+        native_documentation,
         tests,
         observers,
         analysis,
@@ -479,6 +474,7 @@ pub(in crate::frontend) struct CollectedAttempt {
     path: PathBuf,
     session: CompilationSession,
     modules: Vec<incan_frontend::ParsedModule>,
+    native_documentation: crate::spans::NativeDocumentation,
     tests: Vec<crate::test_unit::CollectedTest>,
     publication: Option<PublicationFacts>,
 }
@@ -487,6 +483,11 @@ impl CollectedAttempt {
     /// Lend the same source modules to the declaration projector and subsequent body checking.
     pub(in crate::frontend) fn modules(&self) -> &[incan_frontend::ParsedModule] {
         &self.modules
+    }
+
+    /// Lend the checked projection to the mixed compiler before rustc chooses its crate disambiguator.
+    pub(in crate::frontend) fn native_documentation(&self) -> &crate::spans::NativeDocumentation {
+        &self.native_documentation
     }
 
     /// Lend the admitted Loaves that own the written signatures' imported types.
@@ -568,13 +569,38 @@ fn collect_attempt_modules(
             .resolve_rust_facts(&modules)
             .map_err(|error| error.to_string())?;
     }
+    let native_documentation = if unit.kind == UnitKind::Library {
+        native_source_positions(&modules)?
+    } else {
+        BTreeMap::new()
+    };
     Ok(CollectedAttempt {
         path,
         session,
         modules,
+        native_documentation,
         tests: collected.tests,
         publication,
     })
+}
+
+/// Relate retained native positions to the exact parsed source. Mixed and standalone sessions borrow the same map.
+fn native_source_positions(
+    modules: &[incan_frontend::ParsedModule],
+) -> Result<crate::spans::NativeDocumentation, String> {
+    modules
+        .iter()
+        .map(|module| {
+            let docs = incan_frontend::api_metadata::native_documentation_spans(&module.ast);
+            let positions = incan_semantics_core::native_positions::NativePositionMap::from_checked_source(
+                &module.source,
+                docs.into_iter().map(|span| span.start..span.end),
+                module.native_trivia.iter().map(|span| span.start..span.end),
+            )
+            .map_err(|error| format!("{}: {error}", module.file_path.display()))?;
+            Ok((module.file_path.to_string_lossy().into_owned(), positions))
+        })
+        .collect()
 }
 
 /// The attempt's source graph: its unit, entry, modules and their imports.
@@ -1126,6 +1152,7 @@ fn checked_codegraph(
 
 /// What a complete attempt produced besides its Body IR modules.
 struct AttemptProducts {
+    authored_declaration_sources: incan_frontend::library_manifest::compiler_records::AuthoredDeclarationSources,
     signature_documentation: Option<Vec<u8>>,
     native_documentation: crate::spans::NativeDocumentation,
     capabilities: Vec<incan_semantics_core::authority::CapabilityGrantDeclaration>,
@@ -1155,7 +1182,8 @@ impl AttemptProducts {
         complete_dependency_context(
             CheckedProgram {
                 signature_documentation: self.signature_documentation,
-                native_documentation: self.native_documentation,
+                authored_declaration_sources: self.authored_declaration_sources,
+                native_documentation: self.native_documentation.into(),
                 body_evaluations: self.body_evaluations,
                 cacheable_bodies: self.cacheable_bodies,
                 member_owners: self.member_owners,

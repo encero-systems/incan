@@ -8,6 +8,7 @@ use super::interface_tables::{
 };
 use super::open_headers::{read_open_headers, wire_open_headers};
 use super::open_traits::{read_open_trait, wire_open_trait};
+use super::unit_interface::UnitTable;
 use super::wire_schema::{NATIVE_INTERFACE_SCHEMA, OPEN_INTERFACE_SCHEMA};
 use crate::nominal::{NominalKind, NominalReference, ProductNominal};
 use crate::plan::{Plan, PlanExport};
@@ -64,11 +65,11 @@ macro_rules! native_interface {
 native_interface!(NATIVE_PLAN, "incan.native-plan/6");
 native_interface!(
     OPEN_PLAN,
-    "incan.native-plan/7",
+    "incan.native-plan/8",
     field(
         b"opcall",
         "open_callables",
-        "list<tuple<i64,list<tuple<string,list<tuple<string,list<enum@67656e747970>>>>>,option<tuple<string,string,i64,boolean,boolean>>>>"
+        "list<tuple<i64,list<tuple<string,list<tuple<string,list<enum@67656e747970>>>>>,option<tuple<string,string,i64,boolean,boolean,list<string>,option<tuple<string,list<i64>>>>>>>"
     ),
     field(
         b"optrai",
@@ -113,7 +114,9 @@ pub fn encode_record_plan(plan: &Plan) -> Result<Vec<u8>, String> {
         references.push(list(&named, wire_reference)?);
     }
     let encoded = write_plan(plan, functions, references)?;
-    if decode_record_plan(&encoded)? != *plan {
+    let restored = decode_record_plan(&encoded)?;
+    let tables_agree = UnitTable::ALL.iter().all(|table| table.agrees(plan, &restored));
+    if !tables_agree || restored.functions != plan.functions || restored.open_traits != plan.open_traits {
         return Err("native-interface codec changed complete native plan facts".to_owned());
     }
     Ok(encoded)
@@ -324,16 +327,23 @@ pub(super) fn read_reference(value: &Wire) -> Result<NominalReference, String> {
 
 /// Preserve the emitted re-export's public name and exact target path.
 pub(super) fn wire_export(export: &PlanExport) -> Result<Wire, String> {
+    let (name, path) = export_record_fields(export);
     Ok(Wire::Tuple(vec![
-        Wire::Text(export.name.clone()),
-        Wire::Text(export.path.clone()),
+        Wire::Text(name.to_owned()),
+        Wire::Text(path.to_owned()),
     ]))
+}
+
+/// Lend the export fields shared by the wire record and its equality check. The checked declaration is a local binding.
+pub(super) fn export_record_fields(export: &PlanExport) -> (&str, &str) {
+    (&export.name, &export.path)
 }
 
 /// Restore the checked re-export without resolving its target in a consumer.
 pub(super) fn read_export(value: &Wire) -> Result<PlanExport, String> {
     let fields = tuple_items(value, 2)?;
     Ok(PlanExport {
+        declaration: None,
         name: text(&fields[0])?,
         path: text(&fields[1])?,
     })

@@ -107,9 +107,11 @@ pub(crate) fn library_metadata(
     target: &str,
     args: &mut [String],
     compiled_inputs: impl FnOnce() -> Result<[u8; 32], String>,
-) -> Result<(), String> {
-    let Some(metadata) = args.iter().position(|arg| arg.starts_with("-Cmetadata=incan-unit-")) else {
-        return Ok(());
+) -> Result<Option<usize>, String> {
+    let Some(metadata) = args.iter().position(|arg| {
+        arg.starts_with("-Cmetadata=incan-unit-") || arg.starts_with("-Cmetadata=incan-mixed-library-")
+    }) else {
+        return Ok(None);
     };
     let compiled_inputs = compiled_inputs()?;
     let options = args.iter().enumerate().filter_map(|(index, arg)| {
@@ -137,7 +139,7 @@ pub(crate) fn library_metadata(
         digest.update(input);
     }
     args[metadata] = format!("-Cmetadata=incan-library-plan-{}", hex::encode(digest.finalize()));
-    Ok(())
+    Ok(Some(metadata))
 }
 
 #[cfg(test)]

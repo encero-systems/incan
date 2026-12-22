@@ -164,6 +164,7 @@ pub struct Parser<'a> {
     errors: Vec<CompileError>,
     /// Non-fatal warnings accumulated during parsing (e.g. style nudges that don't block compilation).
     warnings: Vec<CompileError>,
+    declaration_documentation: Vec<Span>,
     /// Byte spans of every embedded fragment (RFC 081, `#1023`) successfully claimed during this parse.
     ///
     /// Populated by `Parser::try_embedded_fragment_body` on each successful claim. `parse()` uses this to decide
@@ -197,12 +198,32 @@ pub struct Parser<'a> {
     pending_dedent_blank_lines: u8,
 }
 
-/// Whether `inner` lies entirely within `outer` (RFC 081, `#1023` tolerant-lex-error reconciliation).
-///
-/// Used to decide whether a tolerant-lexer error falls inside a successfully-claimed embedded fragment. Byte
-/// ranges are compared, not source positions, so this is exact regardless of line/column rendering.
-fn span_contains(outer: Span, inner: Span) -> bool {
-    inner.start >= outer.start && inner.end <= outer.end
+/// Claimed fragment starts with the maximum end seen at or before each start.
+struct ClaimedFragments(Vec<Span>);
+
+impl ClaimedFragments {
+    /// Reuse the parser's span storage after tentative claims have been resolved.
+    fn new(mut spans: Vec<Span>) -> Self {
+        spans.sort_unstable_by_key(|span| span.start);
+        let mut end = 0;
+        for span in &mut spans {
+            end = end.max(span.end);
+            span.end = end;
+        }
+        Self(spans)
+    }
+
+    /// A single original fragment must cover the entire diagnostic.
+    fn contains(&self, span: Span) -> bool {
+        let count = self.0.partition_point(|claim| claim.start <= span.start);
+        count > 0 && self.0[count - 1].end >= span.end
+    }
+
+    /// Trivia is owned by a fragment if their half-open ranges intersect.
+    fn overlaps(&self, span: Span) -> bool {
+        let count = self.0.partition_point(|claim| claim.start < span.end);
+        count > 0 && self.0[count - 1].end > span.start
+    }
 }
 
 /// Compares a path segment to an expected spelling for parser path-context checks.
@@ -247,6 +268,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             errors: Vec::new(),
             warnings: Vec::new(),
+            declaration_documentation: Vec::new(),
             claimed_embedded_fragment_spans: Vec::new(),
             pending_lex_errors: Vec::new(),
             active_soft_keywords: std::collections::HashSet::new(),
@@ -308,7 +330,12 @@ impl<'a> Parser<'a> {
     /// ## Errors
     /// Returns a list of [`CompileError`]s if parsing fails. The parser attempts to recover and continue after an error
     /// to report multiple issues in one pass.
-    pub fn parse(mut self) -> Result<Program, Vec<CompileError>> {
+    pub fn parse(self) -> Result<Program, Vec<CompileError>> {
+        self.parse_filtering_trivia(None)
+    }
+
+    /// Keep native trivia only where the ordinary lexer owned the source.
+    fn parse_filtering_trivia(mut self, trivia: Option<&mut Vec<Span>>) -> Result<Program, Vec<CompileError>> {
         let mut declarations = Vec::new();
         let mut seen_test_module = false;
 
@@ -375,13 +402,20 @@ impl<'a> Parser<'a> {
             self.skip_dedents();
         }
 
-        self.retain_unclaimed_lex_errors();
+        let claims = ClaimedFragments::new(std::mem::take(&mut self.claimed_embedded_fragment_spans));
+        self.retain_unclaimed_lex_errors(&claims);
 
         if self.errors.is_empty() {
+            if let Some(trivia) = trivia
+                && !claims.0.is_empty()
+            {
+                trivia.retain(|span| !claims.overlaps(*span));
+            }
             Ok(Program {
                 declarations,
                 source_path: self.module_path.clone(),
                 warnings: self.warnings,
+                declaration_documentation: self.declaration_documentation,
             })
         } else {
             // Fold non-fatal warnings into the error list so callers don't silently lose them when parsing fails.
@@ -410,7 +444,7 @@ impl<'a> Parser<'a> {
     ///
     /// A claimed fragment was re-tokenized by its own submode grammar, so ordinary lexer errors within its span are
     /// expected noise. Errors elsewhere must reach the user exactly as if the strict lexer had emitted them.
-    fn retain_unclaimed_lex_errors(&mut self) {
+    fn retain_unclaimed_lex_errors(&mut self, claims: &ClaimedFragments) {
         for lex_error in self.pending_lex_errors.drain(..) {
             let is_expected_fragment_noise = lex_error.stable_code() != Some("INCAN-P0101")
                 && self

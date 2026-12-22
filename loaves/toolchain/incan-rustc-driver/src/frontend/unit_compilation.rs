@@ -81,7 +81,15 @@ mod checked_fixture {
         kind: UnitKind,
         verify: impl FnOnce(&super::CheckedProgram) -> Result<(), String>,
     ) -> Result<PreparedCheckedNative, Box<dyn std::error::Error>> {
-        let unit = UnitDescription::parse(description, source).map_err(|why| why.message)?;
+        let mut unit = UnitDescription::parse(description, source).map_err(|why| why.message)?;
+        let inputs = authored
+            .iter()
+            .map(|&path| {
+                let bytes = std::fs::read(unit.project_root.join(path))?;
+                Ok::<_, std::io::Error>((path.to_owned(), Sha256::digest(bytes).into()))
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        unit.authored_source_inputs = Some(Arc::new(inputs));
         let identity = crate::identity::verify_loaded_test_sysroot()
             .map_err(|why| format!("verify stored fixture sysroot: {why:?}"))?;
         // The sysroot can live in the host cache. The unit names the generation that owns its standard Loaves.
@@ -246,7 +254,13 @@ impl<'a> UnitIntake<'a> {
         let (captured_sources, options) = incan_driver::sources::captured_source_options(options)?;
         unit.captured_sources = captured_sources.map(Path::to_path_buf);
         let receipt = RefusalReceipt(certificate.map(Path::to_path_buf));
-        let dependencies = parse_dependencies(&unit, options, false, true)?;
+        let mut dependencies = parse_dependencies(&unit, options, false, true)?;
+        if let Some(reuse) = &dependencies.native_library_reuse {
+            unit.authored_source_inputs = reuse.authored_inputs()?.map(Arc::new);
+            if reuse.authored_only() {
+                dependencies.native_library_reuse = None;
+            }
+        }
         let selection = match &dependencies.plan_record_products {
             Some(products) => products.read_selection()?,
             None => None,
@@ -279,7 +293,7 @@ impl<'a> UnitIntake<'a> {
         resident: bool,
         source: crate::adapter::MixedRustSource,
     ) -> Result<UnitCompiled, Box<dyn std::error::Error>> {
-        use crate::adapter::{MixedBodies, MixedCompiler, MixedDeclarations, MixedInputs};
+        use crate::adapter::{MixedArchive, MixedBodies, MixedCompiler, MixedDeclarations, MixedInputs};
 
         let native_name = source.name.clone();
         let output = self.output;
@@ -294,14 +308,17 @@ impl<'a> UnitIntake<'a> {
             &self.receipt,
             &self.dependencies.graph_body_records,
         )?;
+        let written = crate::rust_imports::mixed_declarations(
+            sources.modules(),
+            sources.loaves(),
+            &native_name,
+            (self.unit.kind == UnitKind::Library).then_some(self.unit.package.as_str()),
+        )?;
+        let debug_sources = self.prepare_mixed_debug_sources(analysis_only, &sources, &written.plan)?;
         let declarations = MixedDeclarations {
-            written: crate::rust_imports::mixed_declarations(
-                sources.modules(),
-                sources.loaves(),
-                &native_name,
-                (self.unit.kind == UnitKind::Library).then_some(self.unit.package.as_str()),
-            )?,
+            written,
             requests: incan_driver::session::imported_rust_paths(sources.modules()),
+            debug_sources,
         };
         let compiler = MixedCompiler::prepare(MixedInputs {
             source,
@@ -317,7 +334,8 @@ impl<'a> UnitIntake<'a> {
         })?;
         let mut publication = None;
         let mut incan_graph = None;
-        compiler.compile(declarations, |headers| {
+        let mut body_count = None;
+        let archive_receipt = compiler.compile(declarations, |headers| {
             let mut checked = self
                 .check(resident, Some(sources), Some(headers), Some(native_name))
                 .map_err(|error| error.to_string())?;
@@ -329,6 +347,22 @@ impl<'a> UnitIntake<'a> {
                 .checked_warnings(|| checked.prepare_checked_native(arguments))
                 .map_err(|error| error.to_string())?;
             publication = prepared.publication;
+            body_count = prepared.count_report.map(|report| (report, prepared.body_evaluations));
+            let archive = if analysis_only {
+                None
+            } else {
+                checked
+                    .dependencies
+                    .native_library_reuse
+                    .take()
+                    .map(|request| MixedArchive {
+                        request,
+                        arguments: prepared.rustc_args,
+                        target: checked.identity.target,
+                        output: checked.output.to_path_buf(),
+                        facades: prepared.library_facades,
+                    })
+            };
             Ok(MixedBodies {
                 checked: prepared.native,
                 report: prepared.report,
@@ -336,14 +370,60 @@ impl<'a> UnitIntake<'a> {
                 staging: Some(prepared.staging),
                 source_texts: prepared.captured_texts,
                 native_documentation: prepared.native_documentation,
+                archive,
             })
         })?;
         publish_mixed_graph(incan_graph_path, incan_graph)?;
+        if let Some(receipt) = archive_receipt {
+            receipt.write(output)?;
+        }
+        if !analysis_only
+            && let Some((report, body_evaluations)) = body_count
+            && let Err(reason) = crate::checked_body_counts::publish_provider(&report, &arguments[0], body_evaluations)
+        {
+            tracing::warn!(target: "incan::invocation", %reason, "provider body tally unavailable");
+        }
         if !analysis_only && let Some(products) = publication {
             let directory = output.parent().ok_or("mixed library output has no directory")?;
             products.publish(directory)?;
         }
         Ok(UnitCompiled::InProcess)
+    }
+
+    /// Disambiguate the selected mixed archive and retain debug source only for a native debug library.
+    fn prepare_mixed_debug_sources(
+        &mut self,
+        analysis_only: bool,
+        sources: &checked_program::CollectedAttempt,
+        plan: &crate::plan::Plan,
+    ) -> Result<Option<crate::spans::MixedDebugSources>, Box<dyn std::error::Error>> {
+        let debug = !analysis_only && self.unit.kind == UnitKind::Library && self.unit.profile == "debug";
+        let mut debug_texts = BTreeMap::new();
+        if let Some(reuse) = &mut self.dependencies.native_library_reuse
+            && let Some(metadata) = self
+                .dependencies
+                .rustc_args
+                .iter_mut()
+                .find(|argument| argument.starts_with("-Cmetadata=incan-unit-"))
+        {
+            *metadata = reuse.mixed_disambiguator(
+                &self.unit.project_root,
+                sources.modules(),
+                sources.native_documentation(),
+                debug.then_some(&mut debug_texts),
+            )?;
+        }
+        let debug_sources = debug
+            .then(|| {
+                crate::spans::MixedDebugSources::new(
+                    debug_texts,
+                    sources.modules(),
+                    sources.native_documentation(),
+                    plan,
+                )
+            })
+            .transpose()?;
+        Ok(debug_sources)
     }
 
     /// Check the authored source once the selected local Rust headers, if any, are available.
@@ -473,6 +553,7 @@ fn library_publication(
     output: &Path,
     surface: Option<(PreparedSurface, LoafPublicationStage)>,
     anchors: &NativeAnchors,
+    root: &Path,
     closure: impl FnOnce(&LibraryManifest) -> LoafNativeClosure,
 ) -> Result<Option<StagedLoafPublication>, String> {
     let Some(mut manifest) = program.manifest.take() else {
@@ -483,13 +564,40 @@ fn library_publication(
     let closure = closure(&manifest);
     let loaves = &program.dependencies.loaves;
     let graph = program.graph.take();
+    let authored_sources = std::mem::take(&mut program.authored_declaration_sources);
+    if authored_sources.is_empty() && !program.native_documentation.is_empty() {
+        return Err("compiled Loaf declaration positions require Oven's authored source inputs".into());
+    }
     let mut checker = incan_frontend::typechecker::TypeChecker::new();
     checker.set_loaves(Arc::clone(loaves));
     let install = checker.loaf_install_record(&manifest.name, &manifest);
     drop(checker);
     loaves.validate_demands().map_err(|error| error.to_string())?;
+    let position_records = program
+        .native_documentation
+        .iter()
+        .enumerate()
+        .map(|(index, (path, positions))| {
+            let file = Path::new(path)
+                .strip_prefix(root)
+                .map_err(|_| format!("source position record is outside the declaring Loaf: {path}"))?;
+            let file = file.to_str().ok_or("source position record file is not UTF-8")?;
+            incan_frontend::library_manifest::compiler_records::source_position_record(index, file, positions)
+                .map_err(|error| error.to_string())
+        })
+        .collect::<Result<_, String>>()?;
     let (surface, stage) = surface.ok_or("library declarations have no prepared executable surface")?;
-    let prepared = prepare_loaf_publication(directory, manifest, surface, &closure, anchors, graph, Some(&install))
-        .map_err(|error| error.to_string())?;
+    let prepared = prepare_loaf_publication(
+        directory,
+        manifest,
+        surface,
+        &closure,
+        anchors,
+        graph,
+        Some(&install),
+        position_records,
+        Some(&authored_sources),
+    )
+    .map_err(|error| error.to_string())?;
     stage.finish(prepared).map(Some).map_err(|why| why.to_string())
 }

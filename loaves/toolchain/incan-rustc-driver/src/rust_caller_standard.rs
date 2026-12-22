@@ -9,7 +9,9 @@ use incan_frontend::library_manifest::{
 use incan_lang::interop::{RustFunctionSig, RustItemKind, RustVisibility};
 use incan_lang::lang::stdlib;
 use incan_semantics_core::authority::CapabilityGrantDeclaration;
-use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin, body_ir::loaf_item_path};
+use incan_semantics_core::{
+    CanonicalSymbolId, SymbolOrigin, body_ir::loaf_symbol_path, stable_identity::StableDeclarationId,
+};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -168,9 +170,15 @@ impl StandardManifests {
         let mut operations = BTreeMap::new();
         let mut functions = BTreeMap::new();
         let mut defaults = BTreeMap::new();
+        let mut manifests = BTreeMap::new();
         for path in &inputs.manifests {
             let manifest = LibraryManifest::read_from_path(path)?;
-            collect_exports(&manifest, &mut candidates)?;
+            manifests.insert(manifest.name.clone(), manifest);
+        }
+        for manifest in manifests.values() {
+            collect_exports(manifest, &manifests, &mut candidates)?;
+        }
+        for manifest in manifests.into_values() {
             collect_functions(&manifest, &mut functions);
             compilers.insert(manifest.incan_version);
             defaults.extend(manifest.contract_metadata.caller_default_docs);
@@ -330,9 +338,30 @@ fn standard_authority(
     Ok(ProviderAuthority::new(operation, scope)?)
 }
 
+/// Name the native item behind a checked declaration. The package that declares a function emits it under a name that
+/// carries its source signature, which that package's own manifest records.
+fn native_item(canonical: &CanonicalSymbolId, manifests: &BTreeMap<String, LibraryManifest>) -> Option<String> {
+    let library = match &canonical.origin {
+        SymbolOrigin::Package { library, .. } => library,
+        SymbolOrigin::RustCrate(path) => return Some(path.join("::")),
+        _ => return None,
+    };
+    let signature = match manifests.get(library) {
+        Some(declaring) => declaring
+            .contract_metadata
+            .identity_graph
+            .function_source_signature(canonical)
+            .ok()?
+            .cloned(),
+        None => None,
+    };
+    loaf_symbol_path(&StableDeclarationId::from_canonical(canonical, signature, None)?)
+}
+
 /// Use only package-owned, public namespace bindings admitted by the standard library registry.
 fn collect_exports(
     manifest: &LibraryManifest,
+    manifests: &BTreeMap<String, LibraryManifest>,
     candidates: &mut BTreeMap<Vec<String>, Export>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let graph = &manifest.contract_metadata.identity_graph;
@@ -368,12 +397,7 @@ fn collect_exports(
         let Some(canonical) = anchor.hydrate() else {
             continue;
         };
-        let native = match &canonical.origin {
-            SymbolOrigin::Package { .. } => loaf_item_path(&canonical),
-            SymbolOrigin::RustCrate(path) => Some(path.join("::")),
-            _ => None,
-        };
-        let Some(native) = native else {
+        let Some(native) = native_item(&canonical, manifests) else {
             continue;
         };
         let spelling = [stdlib::STDLIB_ROOT.to_owned(), namespace.clone()]

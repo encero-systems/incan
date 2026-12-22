@@ -16,6 +16,7 @@ mod appended_bindings;
 mod baselines;
 mod borrowed_plans;
 mod borrowed_values;
+mod callable_identities;
 mod callable_values;
 mod carriers;
 mod class_inheritance;
