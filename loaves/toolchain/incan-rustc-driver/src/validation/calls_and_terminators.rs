@@ -226,21 +226,19 @@ pub(super) fn clone_enum_signature(
     Ok((vec![Scalar::EnumRef(index)], Scalar::Enum(index)))
 }
 
-/// Select the retained external by exact path and native argument carriers; a plain external admits only the
-/// non-generic declaration. Parameter/result projection follows the existing first matching declaration rule.
+/// Select the canonical ABI for this argument tuple. Only independently checked const-result equations with
+/// distinct ABIs require source-site disambiguation; synthesized calls may reference a unique generic declaration.
 pub(super) fn external_callee_signature(
     plan: &DeclarationInputs<'_>,
     callee: &Callee,
     path: &str,
 ) -> Result<(Vec<Scalar>, Scalar), PlanError> {
+    let arguments = match &callee.kind {
+        CalleeKind::Instantiated(_, types) => types.as_slice(),
+        _ => &[],
+    };
     let external = plan
-        .externals_for(path)
-        .find(|external| match &callee.kind {
-            CalleeKind::Instantiated(_, types) => {
-                external.type_arguments.iter().map(scalar).eq(types.iter().map(scalar))
-            }
-            _ => external.type_arguments.is_empty(),
-        })
+        .external_signature(path, arguments, &callee.span)?
         .ok_or_else(|| PlanError::UnknownCallee(path.to_string()))?;
     Ok((
         external.parameters.iter().map(scalar).collect(),

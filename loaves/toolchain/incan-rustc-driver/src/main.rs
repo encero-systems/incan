@@ -74,6 +74,7 @@ mod native_plan_report;
 mod native_requirements;
 mod native_search;
 mod native_shared;
+mod native_signatures;
 mod native_timing;
 mod native_trait_bridges;
 mod open_methods;

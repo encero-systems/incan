@@ -5,7 +5,7 @@ use incan_lang::lang::surface::constructors::{self, ConstructorId};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::SharedPlanValue;
 use incan_mir_plan_native::record_types::{CanonicalSymbolId, DeclarationKind, SymbolNamespace, SymbolOrigin};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::PlanError;
 use crate::native_declarations::DeclarationInputs;
@@ -42,7 +42,7 @@ use type_declarations::{
 };
 
 /// Copyable comparison mirror of the Incan-owned sized carrier enum.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 enum Numeric {
     I8,
     I16,
@@ -79,7 +79,7 @@ fn numeric(kind: &SizedNumeric) -> Numeric {
 }
 
 /// A local comparison vocabulary; the public types remain the Incan Loaf's own types.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 enum Scalar {
     Parameter(u32, String),
     Applied(String, Vec<Scalar>),
@@ -188,7 +188,7 @@ enum Scalar {
 }
 
 /// Comparison mirror of scalar and tuple leaves; the public plan remains Incan-authored.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 enum Leaf {
     Parameter(u32, String),
     Applied(String, Vec<Scalar>),
@@ -400,6 +400,14 @@ fn tuple_scalars(elements: &[crate::plan::TupleElement]) -> Vec<Scalar> {
         .collect()
 }
 
+/// Encode only the existing normalized ABI comparison vocabulary as an ephemeral lookup key. These bytes are
+/// never persisted; nominal display aliases and tuple names must compare exactly as ordinary preflight does.
+pub(crate) fn native_signature_key<'a>(types: impl IntoIterator<Item = &'a PlanType>) -> Result<Vec<u8>, PlanError> {
+    let carriers = types.into_iter().map(scalar).collect::<Vec<_>>();
+    postcard::to_allocvec(&carriers)
+        .map_err(|error| invalid_declaration("native signature", format!("cannot index native ABI: {error}")))
+}
+
 /// Describe a refusal in the containing source function.
 fn invalid(function: &Function, reason: impl Into<String>) -> PlanError {
     invalid_declaration(&function.name, reason)
@@ -416,6 +424,7 @@ fn invalid_declaration(name: &str, reason: impl Into<String>) -> PlanError {
 /// Shared validation context for individual native body products at a fixed declaration generation.
 pub(crate) struct BodyValidation {
     borrowed_aliases: BorrowedAliasInventory,
+    native_signatures: crate::native_signatures::NativeSignatures,
 }
 
 impl BodyValidation {
@@ -423,14 +432,18 @@ impl BodyValidation {
     pub(crate) fn prepare(plan: &DeclarationInputs<'_>, library: bool) -> Result<Self, PlanError> {
         let borrowed_aliases = BorrowedAliasInventory::collect(plan);
         validate_declarations(plan, library, &borrowed_aliases)?;
-        Ok(Self { borrowed_aliases })
+        Ok(Self {
+            borrowed_aliases,
+            native_signatures: Default::default(),
+        })
     }
 
     /// Validate the selected executable against this exact declaration generation.
     pub(crate) fn verify(&self, plan: &DeclarationInputs<'_>, function: &Function) -> Result<(), PlanError> {
         validate_closure_constructor(function)?;
         crate::shared_callables::validate(function)?;
-        validate_function(plan, function, &self.borrowed_aliases)
+        let declarations = plan.with_native_signatures(&self.native_signatures);
+        validate_function(&declarations, function, &self.borrowed_aliases)
     }
 }
 
@@ -492,7 +505,7 @@ fn validate_declarations(
     crate::checked_json::validate_source_roots(plan)?;
     validate_value_layouts(plan)?;
     validate_statics(plan)?;
-    let mut paths = Vec::new();
+    let mut paths = BTreeMap::new();
     for external in plan.externals {
         span(&external.span)?;
         for ty in external
@@ -505,9 +518,13 @@ fn validate_declarations(
         }
         let segments: Vec<_> = external.path.split("::").collect();
         let path_key = (
-            external.path.clone(),
-            external.type_arguments.iter().map(scalar).collect::<Vec<_>>(),
+            external.path.as_str(),
+            external.span.file.clone(),
+            external.span.line,
+            external.span.column,
         );
+        let arguments = external.type_arguments.iter().map(scalar).collect::<Vec<_>>();
+        let site = paths.entry(path_key).or_insert_with(Vec::new);
         let open_local = external.path.strip_prefix("crate::").is_some_and(|name| {
             if let Some((owner, slot)) = name.split_once("::") {
                 return plan.open_traits.iter().any(|definition| {
@@ -529,14 +546,14 @@ fn validate_declarations(
                 .skip(usize::from(open_local))
                 .filter(|segment| **segment != "[]")
                 .all(|segment| identifier(segment))
-            || paths.contains(&path_key)
+            || site.contains(&arguments)
         {
             return Err(PlanError::Invalid {
                 function: external.path.clone(),
                 reason: "invalid or duplicate canonical external path".into(),
             });
         }
-        paths.push(path_key);
+        site.push(arguments);
         if external
             .parameters
             .iter()
