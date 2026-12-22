@@ -154,11 +154,11 @@ class CompactionWriter:
         """Copy the exact checked input payload into this bounded batch."""
         match read_frame(self.root, key, location)?:
             Lookup.Found(value) =>
-                return Ok(Write(
+                return Ok(Write.create(
                     key=key, kind=KIND_VALUE, value=owned(value), expect=EXPECT_ANY,
                     legacy_digest=not location.inline_value,
                 ))
-            Lookup.Deleted => return Ok(Write(key=key, kind=KIND_TOMBSTONE, value=b"", expect=EXPECT_ANY))
+            Lookup.Deleted => return Ok(Write.create(key=key, kind=KIND_TOMBSTONE, value=b"", expect=EXPECT_ANY))
             Lookup.Absent => return Err(failure(StoreFailure.Integrity, key, "an index frame disappeared"))
 
 

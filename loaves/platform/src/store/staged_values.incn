@@ -1,0 +1,11 @@
+"""Transfer an immutable payload and its derived digest into the existing publication transaction."""
+
+from rust::std::rc import Rc
+from loaf.store import Transaction
+from loaf.store.codec import EXPECT_ANY, KIND_VALUE
+from loaf.store.segment_data import StagedValue, Write
+
+
+pub def stage_value(mut transaction: Transaction, key: str, value: StagedValue) -> None:
+    """Retain the same byte owner so comparison and encoding reuse the digest it already derived."""
+    transaction.writes.append(Rc.new(Write.from_value(key, KIND_VALUE, value, EXPECT_ANY)))

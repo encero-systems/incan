@@ -173,11 +173,13 @@ pub class RecordJournal:
             ])?
             name = hexlify(sha256.digest(encoded))
             batch = self.batch_key(name)
-            writes.append(Rc.new(Write(key=batch, kind=KIND_VALUE, value=encoded, expect=EXPECT_ANY)))
+            writes.append(Rc.new(Write.create(key=batch, kind=KIND_VALUE, value=encoded, expect=EXPECT_ANY)))
             expiry: Write = journal_expiry(batch, self.selected.generation + 1)?
             writes.append(Rc.new[Write](expiry))
             start = end
-        writes.append(Rc.new(Write(key=head_key, kind=KIND_VALUE, value=name.encode("utf-8"), expect=EXPECT_ANY)))
+        writes.append(Rc.new(Write.create(
+            key=head_key, kind=KIND_VALUE, value=name.encode("utf-8"), expect=EXPECT_ANY,
+        )))
         return Ok(None)
 
     def head(self) -> Result[str, StoreError]:

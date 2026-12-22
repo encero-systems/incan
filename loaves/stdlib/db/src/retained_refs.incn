@@ -22,7 +22,7 @@ from std.primitives.text import copy_frozen_bytes as copy_profile
 from std.primitives.views import MappedFile, MappedView
 from loaf.errors import DbError, DbFailure, codec_error, failure, store_error
 from loaf.row_keys import binding_key, schema_key
-from loaf.row_reads import view_bytes
+from loaf.row_reads import staged_view, view_bytes
 from loaf.schema import check_selector
 
 const REVISION_PROFILE: FrozenBytes = b"DBRR\x01"
@@ -324,9 +324,7 @@ def payload_value(
     key = payload_stage_key(digest)
     if key in writes:
         let input: Borrowed[Write] = writes[key].as_ref()
-        backing = match input.mapped:
-            Some(mapped) => mapped
-            None => view_bytes(input.value, "payload reference", key)?
+        backing = staged_view(input, "payload reference", key)?
         return check_payload(backing, digest)
     mut cursor = IndexCursor.open(selected.root, selected.index, payload_edges(digest))
     found = cursor.next().map_err((error) => failure(DbFailure.Corruption, "payload reference", error.object))?
@@ -385,17 +383,17 @@ pub def require_value(selected: StoreSnapshot, key: str, op: str) -> Result[Mapp
 
 def edge_write(key: str, bytes: MappedView) -> Rc[Write]:
     """Publish an authenticated index binding to an immutable whole-value payload."""
-    return Rc.new(Write(key=key, kind=KIND_VALUE, value=b"", expect=EXPECT_ANY, mapped=Some(bytes), shared=true))
+    return Rc.new(Write.create(key=key, kind=KIND_VALUE, value=b"", expect=EXPECT_ANY, mapped=Some(bytes), shared=true))
 
 
 def mark_edge(key: str) -> Rc[Write]:
     """Publish a root coordinate or its reverse lookup without copying the target value."""
-    return Rc.new(Write(key=key, kind=KIND_VALUE, value=b"", expect=EXPECT_ANY, shared=true))
+    return Rc.new(Write.create(key=key, kind=KIND_VALUE, value=b"", expect=EXPECT_ANY, shared=true))
 
 
 def remove_edge(key: str) -> Rc[Write]:
     """Release the selected binding at publication without creating a retained tombstone."""
-    return Rc.new(Write(key=key, kind=KIND_REMOVE, value=b"", expect=EXPECT_ANY))
+    return Rc.new(Write.create(key=key, kind=KIND_REMOVE, value=b"", expect=EXPECT_ANY))
 
 
 def owner_edges(binding: str) -> str:

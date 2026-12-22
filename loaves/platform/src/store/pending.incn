@@ -68,7 +68,7 @@ pub def stage_remove_binding(mut transaction: Transaction, key: str) -> Result[N
     """Withdraw a standalone binding without writing a tombstone or exposing an inherited value."""
     if layer_name(transaction.view) != transaction.view:
         return Err(failure(StoreFailure.Format, key, "a layered view must mask a removed binding"))
-    transaction.writes.append(Rc.new[Write](Write(key=key, kind=KIND_REMOVE, value=b"", expect=EXPECT_ANY)))
+    transaction.writes.append(Rc.new[Write](Write.create(key=key, kind=KIND_REMOVE, value=b"", expect=EXPECT_ANY)))
     return Ok(None)
 
 
@@ -210,6 +210,4 @@ def needed(write: Borrowed[Write], found: Borrowed[Lookup]) -> Result[bool, Stor
 
 pub def matches_payload(write: Borrowed[Write], selected: MappedView) -> bool:
     """Compare equally sized staged and selected payloads in place."""
-    match write.mapped:
-        Some(view) => return selected.0.as_bytes().starts_with(view.0.as_bytes())
-        None => return selected.0.as_bytes().starts_with(write.value.as_slice())
+    return write.matches_payload(selected)

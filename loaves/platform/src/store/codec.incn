@@ -170,13 +170,9 @@ def frame_prefix(key: bytes) -> Result[bytes, StoreError]:
 
 pub def frame_digest(prefix: bytes, write: Borrowed[Write]) -> bytes:
     """Return the SHA-256 digest of the frame prefix and, for a value frame, its payload."""
-    mut hasher = sha256.new()
-    hasher.update(prefix)
-    if write.kind == KIND_VALUE:
-        match write.mapped:
-            Some(view) => hasher.update_view(view)
-            None => hasher.update(write.value)
-    return hasher.finalize_bytes()
+    if prefix == b"" and write.kind == KIND_VALUE:
+        return write.payload_digest()
+    return write.prefixed_digest(prefix, write.kind == KIND_VALUE)
 
 
 def entry_tail(kind: int, inline_value: bool) -> bytes:

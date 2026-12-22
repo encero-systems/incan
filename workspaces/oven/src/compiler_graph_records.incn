@@ -31,6 +31,8 @@ from pub::incan_platform.store import (
     stage_delete,
     stage_put,
 )
+from pub::incan_platform.store.segment_data import StagedValue, payload_hash_work
+from pub::incan_platform.store.staged_values import stage_value
 from pub::incan_platform.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, matches_value_frame
 from pub::incan_platform.store.index import Location
 from pub::incan_platform.store.view_layers import visible_entries_for_prefixes, visible_prefix_entries
@@ -184,6 +186,21 @@ pub def prepare_evaluation(
     receipt: ReadReceipt,
     expected_value_digest: str = "",
 ) -> Result[PreparedEvaluation, str]:
+    """Capture one immutable value and stage its evaluation, receipt and reverse read edges."""
+    return prepare_staged_evaluation(
+        transaction, claim_key, rank,
+        StagedValue.create(value), receipt, expected_value_digest,
+    )
+
+
+pub def prepare_staged_evaluation(
+    mut transaction: Transaction,
+    claim_key: str,
+    rank: ProducerRank,
+    value: StagedValue,
+    receipt: ReadReceipt,
+    expected_value_digest: str = "",
+) -> Result[PreparedEvaluation, str]:
     """
     Stage a value, evaluation, completed receipt and the reverse edges of its reads in a caller-owned transaction.
 
@@ -195,18 +212,18 @@ pub def prepare_evaluation(
     if rank.namespace < 0 or rank.dependency < 0:
         return Err("a completed evaluation requires a nonnegative certified rank")
     value_key = encode_record_key(receipt.preparation.output)?
-    value_digest = content_digest(value)
+    value_digest = hexlify(value.payload_digest())
     if expected_value_digest != "" and value_digest != expected_value_digest:
         return Err("retained compiler value differs from its selected witness")
     edges = normalized_edges(receipt.witnesses)?
-    receipt_bytes = encode_read_receipt(receipt)?
-    receipt_root = content_digest(receipt_bytes)
+    receipt_value = StagedValue.create(encode_read_receipt(receipt)?)
+    receipt_root = hexlify(receipt_value.payload_digest())
     receipt_key = "incan.engine.receipt\t" + receipt_root
     evaluation_key = evaluation_record_key(receipt.scope.profile, value_key)
     evaluation = encode_evaluation(receipt.scope.profile, value_key, claim_key, value_digest, receipt_root, rank)?
 
-    stage_put(transaction, value_key, value)
-    stage_put(transaction, receipt_key, receipt_bytes)
+    stage_value(transaction, value_key, value)
+    stage_value(transaction, receipt_key, receipt_value)
     stage_put(transaction, evaluation_key, evaluation)
     stage_put(transaction, output_index_key(receipt.scope.profile, value_key)?, encode_pointer(value_key)?)
     forward = forward_reads(value_key, receipt.scope.profile, edges)
@@ -746,7 +763,7 @@ def uncarried_output(
 ) -> Result[Option[str], str]:
     """Use the authenticated index revision to skip a pointer to an exact output already supplied by its module."""
     for output in carried:
-        pointer = Write(key=key, kind=KIND_VALUE, value=encode_pointer(output)?, expect=EXPECT_ANY)
+        pointer = Write.create(key=key, kind=KIND_VALUE, value=encode_pointer(output)?, expect=EXPECT_ANY)
         if store_result(matches_value_frame(pointer, location))?:
             return Ok(None)
     mut pointer: bytes = b""
@@ -1183,19 +1200,9 @@ def digest(value: bytes) -> str:
     return hexlify(sha256.digest(value))
 
 
-def content_digest(value: bytes) -> str:
-    """The digest an evaluation binds a value or receipt by, counting the bytes hashed."""
-    hashed["bytes"] = hashed.get("bytes", 0) + len(value)
-    return digest(value)
-
-
-# Bytes this process hashed to bind values and receipts to their evaluations, for measuring; nothing is cached by them.
-static hashed: dict[str, int] = {}
-
-
 pub def authenticated_bytes() -> int:
-    """The bytes this process has hashed to bind evaluations to their values and receipts, or to check that binding."""
-    return hashed.get("bytes", 0)
+    """The value bytes actually hashed by this process, shared by evaluations and their staged store owners."""
+    return payload_hash_work()[1]
 
 
 pub def retire_output(mut transaction: Transaction, profile: str, output: RecordKey) -> Result[None, str]:

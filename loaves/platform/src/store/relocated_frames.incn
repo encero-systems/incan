@@ -71,7 +71,7 @@ pub model EvacuationFrame:
             return Err(failure(StoreFailure.Integrity, path.value, "frame digest differs during evacuation"))
         data = SegmentData(
             directory=b"", length=self.view.len(),
-            frames=[SegmentFrame(prefix=b"", payload=Some(Rc.new(Write(
+            frames=[SegmentFrame(prefix=b"", payload=Some(Rc.new(Write.create(
                 key="", kind=0, value=b"", expect=0, mapped=Some(self.view),
             ))))],
         )

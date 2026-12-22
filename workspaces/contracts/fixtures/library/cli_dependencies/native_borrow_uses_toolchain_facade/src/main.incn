@@ -9,5 +9,5 @@ from reader import key
 
 
 def main() -> None:
-    write = Rc.new(Write(key="value", kind=KIND_VALUE, value=b"", expect=EXPECT_ANY))
+    write = Rc.new(Write.create(key="value", kind=KIND_VALUE, value=b"", expect=EXPECT_ANY))
     println(key(write.as_ref()))
