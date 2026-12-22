@@ -1,10 +1,8 @@
 """Scan and repack live index pages with a bounded path and bounded output packs."""
 
-from std.primitives.hash import sha256
-from std.primitives.hex import hexlify
 from loaf.store.collection_names import CollectionNames
 from loaf.store.failure_kind import StoreFailure
-from loaf.store.files import StoreError, ensure_directory, failure, index_failure, io_failure, read_text
+from loaf.store.files import StoreError, failure, index_failure, io_failure
 from loaf.store.index import (
     Entry, Page, encode_page, installed_reference, pack_path, packed_page, page_working_bytes, read_transient_page,
 )
@@ -17,7 +15,8 @@ pub class Repacking:
     """
     One collection's page census and replacements, with a pack buffer shared across view roots. The census keeps
     each page's level and each pack's live bytes in collection names, in memory while they fit the walk's
-    allowance and on scratch storage beyond it; the rewrite memoizes replacements on scratch storage.
+    allowance and on scratch storage beyond it. The rewrite binds each visited page to its replacement and each
+    closed batch to its installed pack the same way; only the pack being installed is written as a file.
     """
 
     root: Path
@@ -27,14 +26,14 @@ pub class Repacking:
     seen: CollectionNames
     usage: CollectionNames
     moving: CollectionNames
+    moved: CollectionNames
+    batches: CollectionNames
     writer: PageWriter = PageWriter()
     batch: int = 0
 
     @staticmethod
     pub def open(root: Path, scratch: Path, working_bytes: int) -> Result[Self, StoreError]:
         """Reserve separate capacity for the active page path and the pack being installed."""
-        for child in ["moved", "batches", "pages"]:
-            ensure_directory(scratch.joinpath(child))?
         limit = working_bytes // 8
         walk = WorkBudget.open(working_bytes // 2)?
         return Ok(Repacking(
@@ -42,6 +41,8 @@ pub class Repacking:
             seen=CollectionNames.open(scratch.joinpath("seen"), walk),
             usage=CollectionNames.open(scratch.joinpath("usage"), walk),
             moving=CollectionNames.open(scratch.joinpath("moving"), walk),
+            moved=CollectionNames.open(scratch.joinpath("moved"), walk),
+            batches=CollectionNames.open(scratch.joinpath("batches"), walk),
         ))
 
     pub def count(mut self, reference: str, parent_level: int = 64) -> Result[None, StoreError]:
@@ -75,12 +76,11 @@ pub class Repacking:
         return Ok(changed)
 
     pub def replace(mut self, reference: str, parent_level: int = 64) -> Result[str, StoreError]:
-        """Place changed descendants before their parent and memoize each old page's replacement on disk."""
+        """Place changed descendants before their parent and bind each old page to its replacement once."""
         if reference == "":
             return Ok("")
-        selected = self.memo("moved", reference)
-        if selected.is_file():
-            return read_text(selected)
+        if let Some(selected) = self.moved.bound(reference)?:
+            return Ok(selected)
         charge, page = self.open_page(reference, parent_level)?
         pack, _length = packed_page(self.root, reference).map_err(index_failure)?
         mut changed = pack != "" and self.moving.contains(pack)
@@ -95,7 +95,7 @@ pub class Repacking:
         if changed:
             replacement = self.place(page, children)?
         self.walk.release(charge)?
-        write_text(selected, replacement)?
+        self.moved.bind(reference, replacement)?
         return Ok(replacement)
 
     pub def finish(mut self) -> Result[None, StoreError]:
@@ -121,10 +121,6 @@ pub class Repacking:
         page = read_transient_page(self.root, reference).map_err(index_failure)?
         require_level(reference, page.level, parent_level)?
         return Ok((charge, page))
-
-    def memo(self, folder: str, reference: str) -> Path:
-        """Key private scratch entries by the exact physical page locator."""
-        return self.scratch.joinpath(folder).joinpath(hexlify(sha256.digest(reference.encode("utf-8"))))
 
     def place(mut self, page: Page, children: list[str]) -> Result[str, StoreError]:
         """Write one replacement, rotating the pack before it grows beyond the buffer."""
@@ -161,13 +157,15 @@ pub class Repacking:
         suffix = reference[len(batch) + 1:]
         if local and batch == str(self.batch):
             return Ok(suffix)
-        pack = read_text(self.scratch.joinpath("batches").joinpath(batch))?
+        pack = match self.batches.bound(batch)?:
+            Some(installed) => installed
+            None => return Err(failure(StoreFailure.Integrity, reference, "collection names an uninstalled batch"))
         return Ok(installed_reference(suffix, pack))
 
     def flush(mut self) -> Result[None, StoreError]:
         """Install one complete immutable pack and release its buffer before making another."""
         pack = install_pack(self.root, self.writer, self.scratch.joinpath("pages")).map_err(index_failure)?
-        write_text(self.scratch.joinpath("batches").joinpath(str(self.batch)), pack)?
+        self.batches.bind(str(self.batch), pack)?
         self.writer = PageWriter(byte_limit=Some(self.limit))
         self.batch += 1
         return Ok(None)
@@ -184,7 +182,3 @@ def pack_page(page: Page) -> Result[bytes, StoreError]:
     """Qualify encoding errors as store format failures."""
     return encode_page(page).map_err((detail) => failure(StoreFailure.Format, "index page", detail))
 
-
-def write_text(path: Path, value: str) -> Result[None, StoreError]:
-    """Write one collector-owned scalar before reusing its answer."""
-    return path.store_write_bytes(value.encode("utf-8")).map_err((error) => io_failure(path, error))
