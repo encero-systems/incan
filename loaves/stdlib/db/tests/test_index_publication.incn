@@ -2,11 +2,13 @@
 
 from pub::incan_platform.store import begin_compared, commit, snapshot, stage_put
 from pub::incan_platform.store.memory import root
+from pub::incan_platform.store.failure_kind import StoreFailure
+from pub::incan_platform.store.files import failure
 from loaf.db import DbError, DbFailure, IndexKey, memory
-from loaf.errors import store_error
+from loaf.errors import binary_index_error, store_error
 from loaf.field_index import IndexDefinition, family_definitions
 from loaf.projections import BinarySelector
-from std.data import BatchLimits
+from std.data import BatchLimits, DataCause, DataError
 
 
 model IndexedRow:
@@ -67,4 +69,13 @@ def assert_legacy_definition(declaration: IndexDefinition) -> Result[None, DbErr
     assert definitions[0].name == declaration.name
     assert definitions[0].selector.field == declaration.selector.field
     assert definitions[0].selector.selector == declaration.selector.selector
+    return Ok(None)
+
+
+def test_store_working_limits_stay_resource_failures() -> Result[None, DbError]:
+    """A store or index working-limit refusal reaches the caller as a resource failure, not as damage."""
+    refused = failure(StoreFailure.Resource, "index page", "working limit exceeded")
+    assert store_error("read", refused).kind == DbFailure.Resource
+    cause = DataCause(code=StoreFailure.Resource.value(), operation="index", object="page", detail="working limit")
+    assert binary_index_error("tag", DataError.Source(cause)).kind == DbFailure.Resource
     return Ok(None)
