@@ -1,6 +1,9 @@
 //! Retained call targets for checked function values.
 
-use incan_lang::interop::{RustItemKind, RustItemMetadata, RustTypeInfo, RustVisibility};
+use incan_lang::interop::{
+    RustAssociatedTypeBinding, RustFunctionSig, RustItemKind, RustItemMetadata, RustParam, RustTraitBound,
+    RustTypeInfo, RustVisibility,
+};
 use std::collections::BTreeMap;
 
 /// Selected final callable frames constrain fresh field signatures without changing their checked statements.
@@ -289,6 +292,32 @@ fn thread_bound_facts() -> BTreeMap<String, RustItemMetadata> {
     let evidence = incan_lang::interop::rust_thread_safety_key("demo::Shared");
     BTreeMap::from([
         (
+            "demo::apply".into(),
+            item(
+                "demo::apply".into(),
+                RustItemKind::Function(RustFunctionSig {
+                    receiver_contract: None,
+                    type_params: vec!["F".into()],
+                    bounds: vec![RustTraitBound {
+                        self_type: "F".into(),
+                        path: "core::ops::Fn".into(),
+                        type_arguments: vec!["(i64,)".into()],
+                        associated_type_bindings: vec![RustAssociatedTypeBinding {
+                            name: "Output".into(),
+                            value_path: "i64".into(),
+                        }],
+                    }],
+                    params: vec![RustParam {
+                        name: Some("callback".into()),
+                        type_display: "F".into(),
+                    }],
+                    return_type: "i64".into(),
+                    is_async: false,
+                    is_unsafe: false,
+                }),
+            ),
+        ),
+        (
             "demo::Shared".to_owned(),
             item(
                 "demo::Shared".into(),
@@ -319,7 +348,7 @@ fn thread_bound_facts() -> BTreeMap<String, RustItemMetadata> {
 #[test]
 fn a_closure_owning_a_thread_bound_value_promises_no_auto_trait() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"
-from rust::demo import Shared
+from rust::demo import Shared, apply
 
 def read(shared: Shared, offset: int) -> int:
     return offset
@@ -343,6 +372,12 @@ def lent(shared: Shared, step: Result[int, str]) -> Result[int, str]:
 def plain(base: int) -> int:
     apply: Callable[(int) -> int] = (offset) => base + offset
     return apply(1)
+
+def native(shared: Shared) -> int:
+    return apply((offset) => read(shared, offset))
+
+def nested(shared: Shared) -> int:
+    return read(shared, apply((offset) => read(shared, offset)))
 "#;
     let (_, _, mut module) = super::seed::checked_callable_seed_with_rust(source, thread_bound_facts())?;
     super::shared_reads::retain_modules(
@@ -353,6 +388,20 @@ def plain(base: int) -> int:
     for (name, expected) in [
         ("replaced", promised.clone()),
         ("suspended", promised),
+        (
+            "native",
+            Some(incan_semantics_core::body_ir::NativeClosureStorage {
+                move_capture: true,
+                ..Default::default()
+            }),
+        ),
+        (
+            "nested",
+            Some(incan_semantics_core::body_ir::NativeClosureStorage {
+                move_capture: true,
+                ..Default::default()
+            }),
+        ),
         ("kept", None),
         ("lent", None),
         ("plain", None),
