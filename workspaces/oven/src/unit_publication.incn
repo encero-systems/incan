@@ -48,12 +48,17 @@ pub def verified_payload(path: Path) -> Result[PayloadAdmission, str]:
     Capture an admitted payload's proof before publishing its containing installation by rename.
 
     An entry of the selected closure's registry is frozen with its installation, whose admission validated it: its
-    proof is read from that admission and the artifact is not observed. Any other payload must still be the file
-    generation its record names.
+    proof is read from that admission and the artifact is not observed. An artifact of another admitted registry
+    store that has no producer record is admitted under its entry's identity the first time it is named. Any other
+    payload must still be the file generation its record names.
     """
     if let Some(proof) = frozen_payload(path)?:
         return Ok(proof)
-    location = available_record(path)?
+    mut location = available_record(path)?
+    if not location.is_file():
+        if let Some(entry) = admitted_registry_identity(path)?:
+            import_payload_at(path, entry, "")?
+            location = available_record(path)?
     mut record = match read_evidence(location, path):
         Ok(value) => value
         Err(reason) =>
