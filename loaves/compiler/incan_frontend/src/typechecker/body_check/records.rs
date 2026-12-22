@@ -701,6 +701,7 @@ impl<'a> Positions<'a> {
     }
 
     /// Resolve a checked local, dependency member, lexical declaration, or published source signature by exact key.
+    /// A newtype's wrapped-slot read names the admitted type declaration itself, even without a lexical import.
     fn bound_identity(&self, key: &str) -> Option<&CanonicalSymbolId> {
         self.identities
             .by_key
@@ -714,6 +715,10 @@ impl<'a> Positions<'a> {
                     .module_members
                     .get(key)
                     .map(|member| &member.identity)
+            })
+            .or_else(|| {
+                self.bound_type(key)
+                    .filter(|identity| identity.kind == SemanticSourceTargetKind::Newtype)
             })
     }
 
