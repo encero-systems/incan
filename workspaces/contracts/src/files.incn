@@ -1,5 +1,6 @@
 """Reading, writing and removing the files of a case, reporting every failure as the system's message."""
 
+from std.hash import HashError
 from std.fs import IoError, Path
 from std.json import JsonError, JsonValue, parse
 from timing import work_clock, work
@@ -97,3 +98,10 @@ pub def items(value: JsonValue) -> Result[list[JsonValue], str]:
 pub def string_of(value: JsonValue) -> Result[str, str]:
     """A JSON string."""
     return json_result(value.expect_str())
+
+
+pub def hash_result[T](result: Result[T, HashError]) -> Result[T, str]:
+    """Retain the digest operation's original diagnostic for a contract refusal."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
