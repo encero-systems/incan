@@ -27,8 +27,7 @@ pub(crate) fn lower_format(
     retained: &[FormatPart],
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let result = owned_literal(builder, "", span)?;
-    builder.owned.push(result.local);
+    let (result, retained) = continued_result(builder, retained, span)?;
     for part in retained {
         match part {
             FormatPart::Literal(text) => {
@@ -61,6 +60,36 @@ pub(crate) fn lower_format(
         span,
     ));
     Ok(())
+}
+
+/// Consume the checker's preceding Format result when its value is moved into this continuation. An ordinary
+/// borrowed interpolation retains its owner; only a whole owned String with a checked move can become the result.
+fn continued_result<'a>(
+    builder: &mut Builder,
+    parts: &'a [FormatPart],
+    span: &SourceSpan,
+) -> Result<(Place, &'a [FormatPart]), String> {
+    if let Some((
+        FormatPart::Expr {
+            operand,
+            style: FormatStyle::Display,
+        },
+        rest,
+    )) = parts.split_first()
+        && let SourceOperand::Place(read) = operand.as_ref()
+        && read.fact == OwnershipFact::Move
+        && read.place.global().is_none()
+        && read.place.projection.is_empty()
+        && source_operand_type(builder, operand, span)? == PlanType::String
+    {
+        let owner = scalar_place(builder, &read.place, span)?;
+        if builder.owned.contains(&owner.local) {
+            return Ok((owner, rest));
+        }
+    }
+    let result = owned_literal(builder, "", span)?;
+    builder.owned.push(result.local);
+    Ok((result, parts))
 }
 
 /// Append text without materializing another owner, including a guarded static's selected text field or element.

@@ -24,6 +24,9 @@ mod generators;
 mod generic_decorators;
 mod initialization_claims;
 mod integer_helpers;
+mod list_views;
+#[cfg(test)]
+mod list_views_tests;
 mod lists;
 mod model_values;
 mod newtype_hooks;
@@ -97,6 +100,7 @@ pub use integer_helpers::{
     checked_add_u8, checked_mul_u8, checked_pow_u8, checked_sub_u8, saturating_add_u8, saturating_mul_u8,
     saturating_pow_u8, saturating_sub_u8, wrapping_add_u8, wrapping_mul_u8, wrapping_pow_u8, wrapping_sub_u8,
 };
+pub use list_views::{ListSlice, borrow_list_slice, length_list_slice};
 pub use lists::{
     append_list, borrow_list_mut, clear_list, clone_list, concat_list, empty_list, equal_list, extend_list, get_list,
     length_list, move_into_list, pop_list, reborrow_list_mut, remove_list, repeat_list, set_list, slice_list,

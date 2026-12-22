@@ -210,6 +210,7 @@ mod sequence_builtins;
 mod shared_callables;
 mod signature_lifetimes;
 mod slice_inputs;
+mod slice_observations;
 mod statements;
 mod static_field_writer;
 mod static_guards;

@@ -134,9 +134,13 @@ pub enum StaticInitializer {
 }
 
 impl StaticInitializer {
-    /// A literal collection has native guarded storage and an effect-free initializer.
-    pub fn is_literal_collection(&self) -> bool {
-        matches!(self, Self::List(_) | Self::Dict(_) | Self::Set(_))
+    /// Owned literal text and collections have native guarded storage and an effect-free initializer. Copy scalar
+    /// literals retain their scalar-cell ABI; observing an owned literal must be able to lend its stored payload.
+    pub fn has_literal_guarded_storage(&self) -> bool {
+        matches!(
+            self,
+            Self::Literal(Constant::Str(_)) | Self::List(_) | Self::Dict(_) | Self::Set(_)
+        )
     }
 }
 
@@ -219,11 +223,12 @@ impl LinkedStaticAccessors {
             let module = crate::encode_emitted_symbol(&module);
             format!("{LINKED_STATIC_ACCESSOR_PREFIX}initialize_{module}")
         });
-        let guarded = (computed || declaration.initial.is_literal_collection()).then(|| LinkedStaticGuardAccessors {
-            force: path("force"),
-            with_ref: path("with_ref"),
-            with_mut: writable.then(|| path("with_mut")),
-        });
+        let guarded =
+            (computed || declaration.initial.has_literal_guarded_storage()).then(|| LinkedStaticGuardAccessors {
+                force: path("force"),
+                with_ref: path("with_ref"),
+                with_mut: writable.then(|| path("with_mut")),
+            });
         Some(Self {
             load: path("load"),
             store: writable.then(|| path("store")),

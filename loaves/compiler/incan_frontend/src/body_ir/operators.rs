@@ -197,8 +197,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             && is_string_like(&rhs_ty)
             && matches!(string_helper_for_binop(op), Some(helper) if !matches!(helper, bir::HelperOp::StrConcat))
         {
+            let keep_static_place = self.text_comparison_has_local_rhs(rhs);
             (
-                self.lower_text_comparison_operand(lhs, matches!(rhs.node, ast::Expr::Literal(_)), scope, out),
+                self.lower_text_comparison_operand(lhs, keep_static_place, scope, out),
                 self.lower_text_comparison_operand(rhs, true, scope, out),
             )
         } else {
@@ -283,6 +284,20 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             );
         }
         value
+    }
+
+    /// Prove a later text operand cannot execute source code or acquire a static guard. Resolve identifiers through
+    /// the same checked place boundary as their read, so a live static alias is never mistaken for a local value.
+    fn text_comparison_has_local_rhs(&mut self, expression: &ast::Spanned<ast::Expr>) -> bool {
+        match &expression.node {
+            ast::Expr::Literal(_) => true,
+            ast::Expr::Ident(name) if !self.type_info.rust.checked_constants.contains_key(&expression.span) => {
+                let ty = self.resolve_ty(expression.span);
+                self.place_for_name(name, expression.span, &ty)
+                    .is_some_and(|place| place.global().is_none())
+            }
+            _ => false,
+        }
     }
 
     /// Borrow local text for comparison or a baked membership probe. A static read can be lent when no later effect
