@@ -28,3 +28,7 @@ serde = { features = ["derive"], loaf = "crates-io/serde", version = "1.0" }
 serde_json = { loaf = "crates-io/serde_json", version = "1.0" }
 sha2 = { loaf = "crates-io/sha2", version = "0.10.9" }
 thiserror = { loaf = "crates-io/thiserror", version = "2.0" }
+
+# Lowering tests write plan and record fixtures under a temporary root.
+[tool.incan.authority.environments.test]
+allow = ["host.fs.read", "host.fs.write", "host.env.read"]

@@ -330,8 +330,8 @@ pub struct CapabilityDeclarationInfo {
     pub capability: CanonicalSymbolId,
     /// Prose from the `description` clause.
     pub description: Option<String>,
-    /// Typed scope dimensions from the `scope:` block, in declaration order, as `(name, rendered type)`.
-    pub scope: Vec<(String, String)>,
+    /// Typed scope dimensions from the `scope:` block, in declaration order.
+    pub scope: Vec<(String, ResolvedType)>,
     /// Canonical identities of the capabilities this one declares it requires, in declaration order.
     ///
     /// A requirement that failed to resolve is absent: the reference already reported its own error, and recording a
@@ -339,6 +339,35 @@ pub struct CapabilityDeclarationInfo {
     pub requires: Vec<CanonicalSymbolId>,
     /// Whether the declaration is public to package consumers.
     pub is_public: bool,
+}
+
+impl CapabilityDeclarationInfo {
+    /// Project the checked scope into the runtime policy's concrete value matchers.
+    pub fn grant_declaration(
+        &self,
+        identity: CanonicalSymbolId,
+    ) -> incan_semantics_core::authority::CapabilityGrantDeclaration {
+        use incan_semantics_core::authority::{CapabilityGrantDeclaration, ScopeValueKind, host_capability};
+
+        let host = host_capability(&identity);
+        let scope = self
+            .scope
+            .iter()
+            .filter_map(|(name, ty)| {
+                let kind = match ty {
+                    ResolvedType::Str if host.is_some_and(|host| host.is_physical_scope(name)) => {
+                        ScopeValueKind::PhysicalPath
+                    }
+                    ResolvedType::Str => ScopeValueKind::Text,
+                    ResolvedType::Int => ScopeValueKind::Integer,
+                    ResolvedType::Bool => ScopeValueKind::Boolean,
+                    _ => return None,
+                };
+                Some((name.clone(), kind))
+            })
+            .collect();
+        CapabilityGrantDeclaration { identity, scope }
+    }
 }
 
 impl DeclarationArtifacts {

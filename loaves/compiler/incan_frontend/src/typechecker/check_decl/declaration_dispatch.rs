@@ -183,11 +183,7 @@ impl TypeChecker {
         let declaration = CapabilityDeclarationInfo {
             capability: identity.clone(),
             description: info.description.clone(),
-            scope: info
-                .scope
-                .iter()
-                .map(|(name, ty)| (name.clone(), ty.to_string()))
-                .collect(),
+            scope: info.scope.clone(),
             requires,
             is_public: info.is_public,
         };
@@ -200,7 +196,11 @@ impl TypeChecker {
     /// module its leading segments name, the same way an import resolves against a definition. RFC 104 asks for
     /// exactly that equivalence, so that a misspelled capability is an unresolved-symbol error at the reference
     /// rather than a runtime denial reported somewhere else entirely.
-    pub(super) fn check_capability_requirement(&mut self, path: &[String], span: Span) -> Option<CanonicalSymbolId> {
+    pub(in crate::typechecker) fn check_capability_requirement(
+        &mut self,
+        path: &[String],
+        span: Span,
+    ) -> Option<CanonicalSymbolId> {
         let rendered = path.join(".");
         let (item_name, module_segments) = path.split_last()?;
 

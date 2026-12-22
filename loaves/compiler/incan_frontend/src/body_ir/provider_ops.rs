@@ -17,12 +17,14 @@
 //! executing consumer's job through [`bir::ProviderOperationPlan::authority_request`] (#1156). This module produces
 //! the plan that makes that question answerable without re-reading source.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::args::{DirectCallDeclaration, fixed_elements, plan_declared_args};
+use super::args::{DeclaredSlot, DirectCallDeclaration, fixed_elements, plan_declared_args};
 use super::refusals::unsupported_provider_operation;
 use super::{AbiV0RuntimeRequirement, BodyBuilder, CanonicalSymbolId, ast, bir, hir_span};
 use crate::loaf_index::LoafIndex;
+use crate::typechecker::TypeCheckInfo;
+use incan_semantics_core::SymbolOrigin;
 
 /// One checked provider operation the compiler will admit for execution, keyed elsewhere by canonical identity.
 ///
@@ -78,6 +80,7 @@ impl From<ProviderCatalogError> for String {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProviderOperationCatalog {
     operations: BTreeMap<CanonicalSymbolId, ProviderOperationRecord>,
+    scope_dimensions: BTreeMap<CanonicalSymbolId, BTreeSet<String>>,
 }
 
 impl ProviderOperationCatalog {
@@ -95,12 +98,17 @@ impl ProviderOperationCatalog {
         for entry in loaves.provider_operation_entries() {
             let provider_key = entry.artifact.identity.stable_key();
             for descriptor in &entry.artifact.manifest.contract_metadata.provider.operation_descriptors {
-                let Some(module_path) = descriptor.operation.module_path() else {
-                    return Err(ProviderCatalogError::MissingModule { provider: provider_key });
+                let module_path = match &descriptor.operation.origin {
+                    SymbolOrigin::Package { library, module_path } if library == &entry.artifact.manifest.name => {
+                        module_path
+                    }
+                    SymbolOrigin::Module(module_path) => module_path,
+                    _ => return Err(ProviderCatalogError::MissingModule { provider: provider_key }),
                 };
                 if !descriptor.has_expected_kinds() {
                     return Err(ProviderCatalogError::UnsupportedKinds { provider: provider_key });
                 }
+                catalog.retain_imported_scope(loaves, &descriptor.required_capability);
                 catalog.try_insert(
                     descriptor.operation.clone(),
                     ProviderOperationRecord {
@@ -116,6 +124,53 @@ impl ProviderOperationCatalog {
             }
         }
         Ok(catalog)
+    }
+
+    /// Include checked source declarations in the same catalog used for imported operations.
+    pub fn add_source_operations(
+        &mut self,
+        checked: &TypeCheckInfo,
+        loaves: &LoafIndex,
+    ) -> Result<(), ProviderCatalogError> {
+        for checked in checked.declarations.capabilities.values() {
+            self.scope_dimensions
+                .entry(checked.capability.clone())
+                .or_insert_with(|| checked.scope.iter().map(|(name, _)| name.clone()).collect());
+        }
+        for descriptor in checked.declarations.provider_operations.values() {
+            self.retain_imported_scope(loaves, &descriptor.required_capability);
+            let module_path = match &descriptor.operation.origin {
+                SymbolOrigin::Module(path) | SymbolOrigin::Package { module_path: path, .. } => path,
+                _ => {
+                    return Err(ProviderCatalogError::MissingModule {
+                        provider: descriptor.operation.declaration_path(),
+                    });
+                }
+            };
+            self.try_insert(
+                descriptor.operation.clone(),
+                ProviderOperationRecord {
+                    provider: bir::ProviderActivation {
+                        provider_key: module_path.join("."),
+                        module_path: module_path.to_vec(),
+                        state: bir::ProviderActivationState::Active,
+                    },
+                    required_capability: descriptor.required_capability.clone(),
+                    runtime_requirements: descriptor.runtime_requirements.clone(),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Retain the checked scope of a required capability once, following its declaring package.
+    fn retain_imported_scope(&mut self, loaves: &LoafIndex, capability: &CanonicalSymbolId) {
+        if !self.scope_dimensions.contains_key(capability)
+            && let Some(declaration) = loaves.capability_declaration(capability)
+        {
+            self.scope_dimensions
+                .insert(capability.clone(), declaration.scope.keys().cloned().collect());
+        }
     }
 
     /// Insert one checked descriptor, refusing duplicate canonical operation identities.
@@ -214,38 +269,94 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             );
         }
 
-        let inputs = self.provider_operation_inputs(&planned);
-        let (operands, _binding) = match self.lower_planned_args(&planned, slots.len(), &[], &[], scope, out) {
-            Ok(bound) => bound,
-            Err(description) => {
-                return self.unsupported_operand(format!("{callee_label}: {description}"), scope, hir_span_value, out);
-            }
-        };
+        let inputs = self.provider_operation_inputs(&planned, &slots, &record.required_capability);
+        let mut_slots = slots.iter().map(|slot| slot.is_mut).collect::<Vec<_>>();
+        let slot_types = slots.into_iter().map(|slot| slot.ty).collect::<Vec<_>>();
+        let (operands, _binding) =
+            match self.lower_planned_args(&planned, slot_types.len(), &mut_slots, &slot_types, scope, out) {
+                Ok(bound) => bound,
+                Err(description) => {
+                    return self.unsupported_operand(
+                        format!("{callee_label}: {description}"),
+                        scope,
+                        hir_span_value,
+                        out,
+                    );
+                }
+            };
 
-        // The operation's requirements are the enclosing body's requirements too: a body that invokes it cannot run
-        // on a profile that does not provide them.
+        let callee = self.provider_callee(operation, record, inputs, hir_span_value);
+        let ty = self.resolve_ty(span);
+        self.push_call_temp(callee, fixed_elements(operands), ty, scope, hir_span_value, false, out)
+    }
+
+    /// Keep a detached or partially applied provider behind the same guard as a direct call.
+    pub(super) fn guard_provider_forwarding(
+        &mut self,
+        callee: bir::Callee,
+        parameters: &[bir::CallableParam],
+        span: incan_semantics_core::HirSourceSpan,
+    ) -> Result<bir::Callee, String> {
+        let bir::Callee::Function(bir::CallableTarget::Named(target)) = &callee else {
+            return Ok(callee);
+        };
+        let Some(operation) = &target.canonical else {
+            return Ok(callee);
+        };
+        let Some(record) = self.provider_operation_record(operation) else {
+            return Ok(callee);
+        };
+        if let Some(reason) = unsupported_provider_operation(operation, record) {
+            return Err(reason);
+        }
+        if !target.type_args.is_empty() {
+            return Err(format!(
+                "provider operation `{}` requires a concrete function",
+                target.name
+            ));
+        }
+        let inputs = parameters
+            .iter()
+            .enumerate()
+            .map(|(slot, param)| bir::ProviderOperationInput {
+                slot,
+                written_position: slot,
+                ty: param.ty.clone(),
+                span: param.span,
+                scope_dimension: self.scope_dimension(&record.required_capability, &param.name),
+            })
+            .collect();
+        Ok(self.provider_callee(operation, record, inputs, span))
+    }
+
+    /// Share checked scope lookup between argument evaluation and declaration-owned forwarding frames.
+    fn scope_dimension(&self, capability: &CanonicalSymbolId, name: &str) -> Option<String> {
+        self.provider_operations
+            .scope_dimensions
+            .get(capability)
+            .and_then(|dimensions| dimensions.get(name))
+            .cloned()
+    }
+
+    /// Make the same checked native call plan for every resolved form of provider invocation.
+    fn provider_callee(
+        &mut self,
+        operation: &CanonicalSymbolId,
+        record: &ProviderOperationRecord,
+        inputs: Vec<bir::ProviderOperationInput>,
+        call_span: incan_semantics_core::HirSourceSpan,
+    ) -> bir::Callee {
         for requirement in &record.runtime_requirements {
             self.record_runtime_requirement(requirement.clone());
         }
-
-        let plan = bir::ProviderOperationPlan {
+        bir::Callee::ProviderOperation(Box::new(bir::ProviderOperationPlan {
             operation: operation.clone(),
             provider: record.provider.clone(),
             required_capability: record.required_capability.clone(),
             runtime_requirements: record.runtime_requirements.clone(),
             inputs,
-            call_span: hir_span_value,
-        };
-        let ty = self.resolve_ty(span);
-        self.push_call_temp(
-            bir::Callee::ProviderOperation(Box::new(plan)),
-            fixed_elements(operands),
-            ty,
-            scope,
-            hir_span_value,
-            false,
-            out,
-        )
+            call_span,
+        }))
     }
 
     /// Describe each planned argument as an evaluated input fact, in written source order.
@@ -257,6 +368,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     fn provider_operation_inputs(
         &self,
         planned: &[(usize, &ast::Spanned<ast::Expr>)],
+        slots: &[DeclaredSlot],
+        capability: &CanonicalSymbolId,
     ) -> Vec<bir::ProviderOperationInput> {
         planned
             .iter()
@@ -266,6 +379,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 written_position,
                 ty: self.resolve_ty(expr.span),
                 span: hir_span(expr.span),
+                scope_dimension: slots[*slot]
+                    .name
+                    .as_deref()
+                    .and_then(|name| self.scope_dimension(capability, name)),
             })
             .collect()
     }

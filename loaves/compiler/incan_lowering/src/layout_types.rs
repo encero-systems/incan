@@ -127,6 +127,9 @@ pub fn native_source_type(
             if path == "str" {
                 return Ok(PlanType::NativeStr);
             }
+            if path == incan_lang::lang::stdlib::RESTRICTION_GUARD_TYPE {
+                return Ok(PlanType::NativeClosure(vec![PlanType::Unit], true, true));
+            }
         }
         IncanType::Ref(inner) => {
             if is_native_str(inner) {

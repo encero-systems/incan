@@ -623,6 +623,7 @@ fn statements(values: Vec<SurfaceStatement>, anchor: ast::Span) -> Result<Vec<as
                     assignment(name, binding, expr, span, anchor)?
                 }
                 StatementKind::If(condition, then_body, else_body) => ast::Statement::If(ast::IfStmt {
+                    with_context: false,
                     condition: ast::Condition::Expr(condition.into_ast(anchor)?),
                     then_body: statements(then_body, anchor)?,
                     elif_branches: Vec::new(),

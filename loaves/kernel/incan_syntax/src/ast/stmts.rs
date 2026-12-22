@@ -216,6 +216,9 @@ impl Condition {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct IfStmt {
+    /// A `with` suite evaluates its context expression and unconditionally enters the suite.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub with_context: bool,
     pub condition: Condition,
     pub then_body: Vec<Spanned<Statement>>,
     pub elif_branches: Vec<(Spanned<Expr>, Vec<Spanned<Statement>>)>,

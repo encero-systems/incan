@@ -340,6 +340,9 @@ pub struct ProviderOperationInput {
     pub ty: IncanType,
     /// Span of the argument expression itself.
     pub span: HirSourceSpan,
+    /// Checked capability dimension supplied by this declared slot, if the slot carries a scope attribute.
+    #[serde(default)]
+    pub scope_dimension: Option<String>,
 }
 
 impl ProviderOperationInput {
@@ -401,7 +404,7 @@ impl ProviderOperationPlan {
             operation: self.operation.clone(),
             request_span: self.call_span,
             requested_scope: Vec::new(),
-            suggested_grant: render_symbol_path(&self.required_capability),
+            suggested_grant: crate::authority::capability_policy_path(&self.required_capability),
         }
     }
 
@@ -435,19 +438,7 @@ impl ProviderOperationPlan {
 /// dispatch on the result. The origin is included because a capability's grant spelling is its declaration location —
 /// `host.http.request` is the `request` capability declared in the `host.http` module, not a string an author chose.
 pub(super) fn render_symbol_path(symbol: &CanonicalSymbolId) -> String {
-    let prefix: Vec<String> = match &symbol.origin {
-        crate::SymbolOrigin::Module(path) | crate::SymbolOrigin::RustCrate(path) => path.clone(),
-        crate::SymbolOrigin::Package { library, module_path } => std::iter::once(library.clone())
-            .chain(module_path.iter().cloned())
-            .collect(),
-        crate::SymbolOrigin::Builtin => Vec::new(),
-    };
-    prefix
-        .iter()
-        .map(String::as_str)
-        .chain(std::iter::once(symbol.declaration_name.as_str()))
-        .collect::<Vec<_>>()
-        .join(".")
+    symbol.declaration_path()
 }
 
 /// A method call target and its resolved call-site identity.

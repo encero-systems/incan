@@ -5,6 +5,8 @@ use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use crate::authority::{Restriction, active_restrictions, inherit, inherit_blocking};
+
 /// The Rust realization of the RFC 039 `Awaitable[T]` protocol: a value that `await` turns into `T`.
 ///
 /// A generic bound `F with Awaitable[T]` lowers to `F: Awaitable<T>`, and the `IntoFuture<Output = T>` supertrait is
@@ -123,7 +125,11 @@ where
     TaskFuture: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    JoinHandle(tokio::spawn(task))
+    let task = match active_restrictions() {
+        Some(restrictions) => tokio::spawn(inherit(restrictions, task)),
+        None => tokio::spawn(task),
+    };
+    JoinHandle(task)
 }
 
 /// Schedule blocking work on Tokio's blocking pool.
@@ -132,7 +138,31 @@ where
     TaskFn: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    JoinHandle(tokio::task::spawn_blocking(task))
+    let task = match active_restrictions() {
+        Some(restrictions) => tokio::task::spawn_blocking(move || inherit_blocking(restrictions, task)),
+        None => tokio::task::spawn_blocking(task),
+    };
+    JoinHandle(task)
+}
+
+/// Intersect the checked source restriction with inherited authority throughout the spawned future.
+pub fn spawn_restricted<T, TaskFuture>(task: TaskFuture, specification: String) -> JoinHandle<T>
+where
+    TaskFuture: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let restriction = Restriction::from_specification(&specification);
+    spawn(async move { restriction.during(task).await })
+}
+
+/// Intersect the checked source restriction with inherited authority throughout the blocking work.
+pub fn spawn_blocking_restricted<T, TaskFn>(task: TaskFn, specification: String) -> JoinHandle<T>
+where
+    TaskFn: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let restriction = Restriction::from_specification(&specification);
+    spawn_blocking(move || restriction.during_blocking(task))
 }
 
 /// Yield execution back to the scheduler.

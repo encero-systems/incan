@@ -18,6 +18,15 @@ impl TypeChecker {
 
     /// Validate an `if` statement and apply branch-local narrowing where supported.
     pub(super) fn check_if_stmt(&mut self, if_stmt: &IfStmt) {
+        if if_stmt.with_context {
+            if let Condition::Expr(manager) = &if_stmt.condition {
+                self.check_restriction_context(manager);
+            }
+            self.symbols.enter_scope(ScopeKind::Block);
+            self.check_statement_block(&if_stmt.then_body);
+            self.symbols.exit_scope();
+            return;
+        }
         let mut false_refinements = Vec::new();
 
         if let Some(refinement) = self.check_condition_body(&if_stmt.condition, &if_stmt.then_body, &false_refinements)

@@ -205,8 +205,10 @@ nav:
               - std.fs: language/reference/stdlib/fs.md
               - std.graph: language/reference/stdlib/graph.md
               - std.hash: language/reference/stdlib/hash.md
+              - std.http: language/reference/stdlib/http.md
               - std.io: language/reference/stdlib/io.md
               - std.primitives.crumb: language/reference/stdlib/crumb.md
+              - std.process: language/reference/stdlib/process.md
               - std.interop: language/reference/stdlib/interop.md
               - std.json: language/reference/stdlib/json.md
               - std.toml: language/reference/stdlib/toml.md
@@ -219,6 +221,7 @@ nav:
               - std.tempfile: language/reference/stdlib/tempfile.md
               - std.reflection: language/reference/stdlib/reflection.md
               - std.result: language/reference/stdlib/result.md
+              - std.runtime: language/reference/stdlib/runtime.md
               - std.traits.*: language/reference/stdlib/traits.md
               - std.testing: language/reference/stdlib/testing.md
               - std.math: language/reference/stdlib/math.md
