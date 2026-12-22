@@ -193,7 +193,9 @@ impl<'a> Reader<'a> {
         self.strict = strict;
         self.handle()?;
         self.node()?;
+        // Exclusive, writable, transferable and caller-visible.
         self.map(Self::root, |r| {
+            r.flag()?;
             r.flag()?;
             r.flag()?;
             r.flag()

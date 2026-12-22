@@ -179,6 +179,7 @@ impl Builder<'_> {
                 exclusive: true,
                 writable: true,
                 transferable: true,
+                caller_visible: false,
             },
         );
         Path {

@@ -221,8 +221,8 @@ mod tests {
         // Two borrowed inputs and the defaulted `Owned[int]` proof entry.
         assert_eq!(row[7], "3");
         assert_eq!(row[8], "binding");
-        assert_eq!(row[13], "binding");
-        row[8..18].rotate_left(5);
+        assert_eq!(row[14], "binding");
+        row[8..20].rotate_left(6);
         assert!(
             matches!(verify_fixture(source, "together", fields), Err(NodeBindingError::InvalidField(message)) if message == "noncanonical ownership map order")
         );

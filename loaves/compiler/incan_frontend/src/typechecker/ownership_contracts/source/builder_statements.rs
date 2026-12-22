@@ -732,7 +732,10 @@ impl Builder<'_> {
             && matches!(target, Some(ResolvedType::Generic(name, _))
                 if incan_lang::lang::types::collections::from_str(name)
                     == Some(incan_lang::lang::types::collections::CollectionTypeId::List))
-            && info.expr_type(assignment.value.span) == target;
+            && info
+                .expr_type(assignment.value.span)
+                .zip(target)
+                .is_some_and(|(value, target)| self.same_source_value_type(value, target));
         let checked_text = target == Some(&ResolvedType::Str)
             && assignment.op == crate::ast::CompoundOp::Add
             && info
@@ -761,6 +764,8 @@ impl Builder<'_> {
             assignment.name_span,
         );
         let incoming = self.expression(&assignment.value, incoming, false)?;
+        // A list extended in place keeps every loan its new elements hold, as an append does.
+        let incoming = self.store_held_value(&assignment.value, &path.place, false, incoming)?;
         Ok(self.event(
             incoming,
             Event::Access {
@@ -864,6 +869,7 @@ impl Builder<'_> {
                         // permission only for the loop header's producer-owned replacement on every poll.
                         writable: true,
                         transferable: true,
+                        caller_visible: false,
                     },
                 );
                 self.constrained.insert(root);
@@ -931,6 +937,7 @@ impl Builder<'_> {
                             // The binding stays source-immutable; only the authenticated loop poll replaces it.
                             writable: true,
                             transferable: true,
+                            caller_visible: false,
                         });
                     items.push(identity);
                 }

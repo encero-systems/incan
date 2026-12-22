@@ -136,6 +136,9 @@ pub def consume(reader: Owned[Reader]) -> int:
         }
     }
     held_values_keep_their_source_loans()?;
+    holders_that_outlive_the_body_keep_no_local_loan()?;
+    captured_values_keep_their_loans()?;
+    awaited_values_keep_their_loans()?;
     receiver_access_does_not_store_its_own_loan()?;
     fluent_receiver_keeps_its_access_without_storing_it()?;
     borrowed_constructor_fields_retain_their_source()?;
@@ -177,6 +180,18 @@ fn held_values_keep_their_source_loans() -> Result<(), Box<dyn std::error::Error
         ("kept, count = (selection, 1)", "View"),
         ("first = (selection, 1)\n    kept, count = first", "View"),
         ("first = kept = Some(selection)", "Option[View]"),
+        ("mut kept: list[View] = []\n    kept += [selection]", "list[View]"),
+        ("mut kept: list[View] = []\n    kept += [select(reader)]", "list[View]"),
+        ("mut kept: list[View] = []\n    kept.extend([selection])", "list[View]"),
+        (
+            "mut kept: list[View] = []\n    kept.append(select(reader))\n    kept[0] = selection",
+            "list[View]",
+        ),
+        (
+            "mut kept: dict[int, View] = {}\n    kept[0] = selection",
+            "dict[int, View]",
+        ),
+        ("kept = {0: selection}", "dict[int, View]"),
     ];
     for borrowed in [true, false] {
         let provider = source(borrowed);
@@ -188,7 +203,7 @@ fn held_values_keep_their_source_loans() -> Result<(), Box<dyn std::error::Error
                     "seen = holds(kept)\n    return seen + consume(reader)"
                 };
                 let consumer = format!(
-                    "from views import Reader, View, Kept, Chosen, Wrapped, select, consume\n\ndef holds(value: Borrowed[{ty}]) -> int:\n    return 1\n\ndef main() -> int:\n    reader = Reader(text=\"a\")\n    selection = select(reader)\n    {make}\n    {body}\n"
+                    "from views import Reader, View, Kept, Chosen, Wrapped, select, consume\n\ndef holds(value: Borrowed[{ty}]) -> int:\n    return 1\n\ndef width(value: Borrowed[View]) -> int:\n    return 1\n\ndef main() -> int:\n    reader = Reader(text=\"a\")\n    selection = select(reader)\n    {make}\n    {body}\n"
                 );
                 for (route, checker) in consumer_checkers(&provider, &consumer)? {
                     assert!(
@@ -208,6 +223,121 @@ fn held_values_keep_their_source_loans() -> Result<(), Box<dyn std::error::Error
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// A writable parameter, a `mut self` receiver and a static outlive the body, so a loan they still hold at return
+/// would outlive its source. A local holder ends with the body, and a value that owns what it holds is no loan.
+fn holders_that_outlive_the_body_keep_no_local_loan() -> Result<(), Box<dyn std::error::Error>> {
+    let provider = |borrowed: bool| {
+        let (field, from, made) = if borrowed {
+            ("Borrowed[Reader]", " from reader", "reader")
+        } else {
+            ("str", "", "reader.text")
+        };
+        format!(
+            "pub class Reader:\n    pub text: str\n\npub class View:\n    pub reader: {field}\n\npub def select(reader: Borrowed[Reader]) -> View{from}:\n    return View(reader={made})\n"
+        )
+    };
+    let bodies = [
+        (
+            "a mutable parameter",
+            "def fill(mut out: list[View]) -> None:\n    reader = Reader(text=\"a\")\n    out.append(select(reader))\n",
+            Some("INCAN-T0126"),
+        ),
+        (
+            "a mutable receiver",
+            "class Bag:\n    pub views: list[View]\n\n    def fill(mut self) -> None:\n        reader = Reader(text=\"a\")\n        self.views.append(select(reader))\n",
+            Some("INCAN-T0126"),
+        ),
+        (
+            "a mutable parameter given another parameter's loan",
+            "def fill(mut out: list[View], reader: Borrowed[Reader]) -> None:\n    out.append(select(reader))\n",
+            Some("INCAN-T0126"),
+        ),
+        (
+            "a static",
+            "static KEPT: list[View] = []\n\ndef fill() -> None:\n    reader = Reader(text=\"a\")\n    KEPT.append(select(reader))\n",
+            // A loan-holding store into a static is not a checked source place yet, so it is refused before any loan
+            // is held.
+            Some("INCAN-T0123"),
+        ),
+        (
+            "an owned mutable parameter",
+            "def fill(mut out: Owned[list[View]]) -> int:\n    reader = Reader(text=\"a\")\n    out.append(select(reader))\n    return len(out)\n",
+            None,
+        ),
+        (
+            "a local holder",
+            "def count() -> int:\n    reader = Reader(text=\"a\")\n    mut kept: list[View] = []\n    kept.append(select(reader))\n    return len(kept)\n",
+            None,
+        ),
+    ];
+    for borrowed in [true, false] {
+        let provider = provider(borrowed);
+        for (name, body, refusal) in bodies {
+            let consumer = format!("from views import Reader, View, select\n\n{body}");
+            for (route, checker) in consumer_checkers(&provider, &consumer)? {
+                let expected = refusal.filter(|_| borrowed).map(Some).into_iter().collect::<Vec<_>>();
+                assert_eq!(
+                    error_codes(&checker),
+                    expected,
+                    "{name}, borrowed {borrowed}, {route}: {:?}",
+                    checker.errors
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A Callable that captures a loan-holding value keeps that value's loans until the Callable's last use. Storing a
+/// capturing Callable elsewhere is refused by source analysis before any store.
+fn captured_values_keep_their_loans() -> Result<(), Box<dyn std::error::Error>> {
+    let source = |make: &str, body: &str| {
+        format!(
+            "class Reader:\n    pub text: str\n\nclass View:\n    pub reader: Borrowed[Reader]\n\ndef select(reader: Borrowed[Reader]) -> View from reader:\n    return View(reader=reader)\n\ndef consume(reader: Owned[Reader]) -> int:\n    return len(reader.text)\n\ndef width(value: Borrowed[View]) -> int:\n    return 1\n\ndef main() -> int:\n    reader = Reader(text=\"a\")\n    selection = select(reader)\n    {make}\n    {body}\n"
+        )
+    };
+    for (make, used) in [
+        ("kept = () => width(selection)", "kept()"),
+        ("kept = () => width(selection) + 1", "kept()"),
+    ] {
+        for (body, refused) in [
+            (format!("gone = consume(reader)\n    return gone + {used}"), true),
+            (format!("seen = {used}\n    return seen + consume(reader)"), false),
+        ] {
+            let checker = super::checked(&source(make, &body))?;
+            let codes = error_codes(&checker);
+            assert!(
+                codes.iter().all(|code| *code == Some("INCAN-T0126")) && codes.is_empty() != refused,
+                "{make}, {body}: {:?}",
+                checker.errors
+            );
+        }
+    }
+    Ok(())
+}
+
+/// An awaited result that holds a loan is stored with that loan, as the call's own result would be.
+fn awaited_values_keep_their_loans() -> Result<(), Box<dyn std::error::Error>> {
+    let source = |body: &str| {
+        format!(
+            "class Reader:\n    pub text: str\n\nclass View:\n    pub reader: Borrowed[Reader]\n\nasync def fetch(reader: Borrowed[Reader]) -> View from reader:\n    return View(reader=reader)\n\ndef consume(reader: Owned[Reader]) -> int:\n    return len(reader.text)\n\nasync def main() -> int:\n    reader = Reader(text=\"a\")\n    mut kept: list[View] = []\n    kept.append(await fetch(reader))\n    {body}\n"
+        )
+    };
+    for (body, refused) in [
+        ("gone = consume(reader)\n    return gone + len(kept)", true),
+        ("seen = len(kept)\n    return seen + consume(reader)", false),
+    ] {
+        let checker = super::checked(&source(body))?;
+        let codes = error_codes(&checker);
+        assert!(
+            codes.iter().all(|code| *code == Some("INCAN-T0126")) && codes.is_empty() != refused,
+            "{body}: {:?}",
+            checker.errors
+        );
     }
     Ok(())
 }

@@ -247,6 +247,13 @@ impl SourceAccesses<'_, '_> {
             });
             if moved {
                 self.place_evaluation(expression)?;
+                // A moved local that holds loans reads them first, as any use of it does.
+                if let flow::Root::Binding(root) = &place.root
+                    && let Some(loans) = self.proof.graph.dependent_locals.get(root)
+                {
+                    let loans = loans.clone();
+                    self.closure_capture_accesses(expression.span, &loans)?;
+                }
                 return self.access(expression.span, &place, through, flow::Access::Move);
             }
             if self.has_access(expression.span) {

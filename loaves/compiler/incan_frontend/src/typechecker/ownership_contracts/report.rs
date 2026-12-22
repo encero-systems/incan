@@ -85,6 +85,7 @@ pub(super) fn conflicts(graph: &Graph, analysis: &Analysis, facts: &TypeCheckInf
             ConflictKind::ActiveLoan(_) => "This operation conflicts with a live borrow of the same storage",
             ConflictKind::Moved(_) => "This storage may already have been moved on a path reaching this operation",
             ConflictKind::UnavailableLoan(_) => "This borrow has not been established on every path reaching its use",
+            ConflictKind::Outlives(_) => "This stored value keeps a borrow that ends before its holder",
         };
         let error = CompileError::type_error(message.into(), operation.span).with_stable_code("INCAN-T0126");
         let error = match conflict.kind {
@@ -95,6 +96,9 @@ pub(super) fn conflicts(graph: &Graph, analysis: &Analysis, facts: &TypeCheckInf
             ConflictKind::UnavailableLoan(loan) => error
                 .with_related_span(graph.loans[loan.0].span, "this borrow is established here")
                 .with_hint("Establish the borrow on every path that reaches its use"),
+            ConflictKind::Outlives(loan) => error
+                .with_related_span(graph.loans[loan.0].span, "the borrowed storage is reached here")
+                .with_hint("Store a value that owns what it holds, or keep the holder local to this function"),
             ConflictKind::ActiveLoan(loan) => {
                 let use_ = dependent_use(graph, analysis, conflict.node, loan);
                 let mut error = error;
@@ -195,7 +199,9 @@ fn builtin_conflict_loan(
     conflict: &super::flow::Conflict,
 ) -> Option<LoanId> {
     let direct = match conflict.kind {
-        ConflictKind::ActiveLoan(loan) | ConflictKind::UnavailableLoan(loan) => Some(loan),
+        ConflictKind::ActiveLoan(loan) | ConflictKind::UnavailableLoan(loan) | ConflictKind::Outlives(loan) => {
+            Some(loan)
+        }
         ConflictKind::Permission | ConflictKind::Moved(_) => match graph.nodes[conflict.node].event {
             Event::Access {
                 through: Some(loan), ..

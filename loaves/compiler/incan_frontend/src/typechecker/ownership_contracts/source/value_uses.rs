@@ -66,7 +66,7 @@ fn element_field_path(projection: &[super::Projection]) -> bool {
 
 impl Builder<'_> {
     /// Compare two checked value types through the nominal scope this builder retained.
-    fn same_source_value_type(&self, actual: &ResolvedType, expected: &ResolvedType) -> bool {
+    pub(super) fn same_source_value_type(&self, actual: &ResolvedType, expected: &ResolvedType) -> bool {
         super::super::projection::same_checked_value_type_in(&self.nominal_scope, actual, expected)
     }
 

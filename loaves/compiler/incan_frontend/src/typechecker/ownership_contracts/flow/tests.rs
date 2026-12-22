@@ -29,6 +29,7 @@ fn graph(events: Vec<Event>, edges: Vec<Vec<usize>>, loans: Vec<Loan>) -> Graph 
                     exclusive: true,
                     writable: true,
                     transferable: true,
+                    caller_visible: false,
                 },
             ),
             (
@@ -37,6 +38,7 @@ fn graph(events: Vec<Event>, edges: Vec<Vec<usize>>, loans: Vec<Loan>) -> Graph 
                     exclusive: true,
                     writable: true,
                     transferable: true,
+                    caller_visible: false,
                 },
             ),
         ]

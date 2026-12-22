@@ -1,6 +1,10 @@
 //! Value-held loans follow source stores; holder liveness decides how long each dependency remains live.
 
-use super::{Access, BTreeMap, BTreeSet, CanonicalSymbolId, Event, Graph, LoanId, Root, Validated, retain_parents};
+use super::{
+    Access, BTreeMap, BTreeSet, CanonicalSymbolId, Conflict, ConflictKind, Event, Graph, LoanId, Root, Validated,
+    retain_parents,
+};
+use incan_semantics_core::SemanticSourceTargetKind;
 
 /// A checked value store. A whole assignment replaces the destination's holdings; a projected store adds to them.
 #[derive(Clone, Debug)]
@@ -85,28 +89,89 @@ fn used_root(graph: &Graph, node: usize) -> Option<&CanonicalSymbolId> {
     }
 }
 
+/// A holder whose value the caller or the program still reads after the body returns: a caller-visible parameter or
+/// receiver, or a static. Its stored loans stay live through every exit.
+fn outlives_body(graph: &Graph, holder: &CanonicalSymbolId) -> bool {
+    match holder.kind {
+        SemanticSourceTargetKind::Static => true,
+        SemanticSourceTargetKind::Parameter | SemanticSourceTargetKind::Receiver => graph
+            .permissions
+            .get(&Root::Binding(holder.clone()))
+            .is_some_and(|permission| permission.caller_visible),
+        _ => false,
+    }
+}
+
+/// A loan held by a value that outlives the body must have a source that outlives the holder too. Only a static
+/// does: a local ends at return, and a parameter's referent has no declared relation to the holder. Each escaping
+/// loan is reported once, at the first store that put it in that holder.
+fn escaping(graph: &Graph, validated: &Validated, held_after: &[Holdings]) -> Vec<Conflict> {
+    let mut escaping = BTreeSet::new();
+    for &node in &validated.reachable {
+        if !graph.nodes[node].successors.is_empty() {
+            continue;
+        }
+        for (holder, loans) in &held_after[node] {
+            if !outlives_body(graph, holder) {
+                continue;
+            }
+            for &loan in loans {
+                let source_outlives = matches!(&graph.loans[loan.0].source.root,
+                    Root::Binding(source) if source.kind == SemanticSourceTargetKind::Static);
+                if !source_outlives {
+                    escaping.insert((holder.clone(), loan));
+                }
+            }
+        }
+    }
+    let mut conflicts = Vec::new();
+    for (holder, loan) in escaping {
+        let store = graph.held.iter().find(|(node, store)| {
+            store.local == holder && held_after[**node].get(&holder).is_some_and(|held| held.contains(&loan))
+        });
+        if let Some((&node, _)) = store {
+            conflicts.push(Conflict {
+                node,
+                kind: ConflictKind::Outlives(loan),
+            });
+        }
+    }
+    conflicts
+}
+
 /// Keep dependencies only while their holders are live. Base loan liveness also uses the value in a borrowed root,
-/// so nested holders retain their transitive dependencies without manufacturing a loan or access per use.
+/// so nested holders retain their transitive dependencies without manufacturing a loan or access per use. A holder
+/// that outlives the body is live at every exit; the loans it still holds there are returned as conflicts.
 pub(super) fn retain(
     graph: &Graph,
     validated: &Validated,
     live_before: &mut [BTreeSet<LoanId>],
     live_after: &mut [BTreeSet<LoanId>],
-) -> Vec<Holdings> {
+) -> (Vec<Holdings>, Vec<Conflict>) {
     if graph.held.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let (held_before, held_after) = holdings(graph, validated);
+    let outliving = graph
+        .held
+        .values()
+        .map(|store| &store.local)
+        .filter(|holder| outlives_body(graph, holder))
+        .cloned()
+        .collect::<BTreeSet<_>>();
     let mut before = vec![BTreeSet::<CanonicalSymbolId>::new(); graph.nodes.len()];
     let mut after = before.clone();
     loop {
         let mut changed = false;
         for &node in validated.reachable.iter().rev() {
-            let output = graph.nodes[node]
+            let mut output = graph.nodes[node]
                 .successors
                 .iter()
                 .flat_map(|&successor| before[successor].iter().cloned())
                 .collect::<BTreeSet<_>>();
+            if graph.nodes[node].successors.is_empty() {
+                output.extend(outliving.iter().cloned());
+            }
             let mut input = output.clone();
             if let Event::Access {
                 place,
@@ -175,5 +240,6 @@ pub(super) fn retain(
             break;
         }
     }
-    held_before
+    let conflicts = escaping(graph, validated, &held_after);
+    (held_before, conflicts)
 }
