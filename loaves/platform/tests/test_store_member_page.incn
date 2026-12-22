@@ -9,7 +9,9 @@ from loaf.store import (
 from loaf.store.codec import value_length
 from loaf.store.disk import root as disk_root
 from loaf.store.files import index_failure
-from loaf.store.index import Location, page_file, read_page
+from loaf.store.index import (
+    Entry, IndexCursor, Location, page_cache_usage, page_directory, page_file, read_page, view_hash_work, write_index,
+)
 from loaf.store.memory import root
 from loaf.store.page_request import observed_page_backings
 from loaf.store.path import StorePath
@@ -80,6 +82,7 @@ pub def test_checked_page_admission_belongs_to_the_requested_backing() -> Result
     """A warm page cannot admit an absent pack or a replacement first seen by another request."""
     scratch = io_result(TemporaryDirectory.try_new())?
     for store in [root(), disk_root(scratch.path().0)]:
+        check_shared_cursor_proofs(store.joinpath("cursor-proofs"))?
         check_replaced_backing(store)?
     return Ok(None)
 
@@ -154,3 +157,49 @@ def replace_inside_request(store: StorePath, index: str, path: StorePath, replac
     _ = store_io_result(replacement.store_replace(path))?
     _ = store_result(read_page(store, index).map_err(index_failure))?
     return Ok(None)
+
+
+def check_shared_cursor_proofs(store: StorePath) -> Result[None, str]:
+    """Independent cursors share a request's checked page metadata, but a fresh request authenticates again."""
+    location = Location.shared_value("".join(list.repeat("0", 64)), 1, list.repeat(0u8, 32))
+    names = sorted([f"member-{number}" for number in range(256)])
+    entries = [Entry(key=key, location=Some(location), child="") for key in names]
+    store_io_result(page_directory(store).store_mkdir(true, true))?
+    index = store_result(write_index(store, store.joinpath("stage"), entries).map_err(index_failure))?
+    before = view_hash_work().bytes
+    capacity = page_cache_usage().bytes()
+    begin_request_reads()
+    mut deferred = IndexCursor.open(store, index, "member-")
+    first = walk_cursor(store, index)
+    cold = view_hash_work().bytes
+    second = walk_cursor(store, index)
+    warm = view_hash_work().bytes
+    end_request_reads()
+    assert first? == 256 and second? == 256
+    println(f"cursor page hashing: cold={cold - before}, two walks={warm - before}")
+    assert cold > before, "the first cursor did not authenticate its pages"
+    assert warm == cold, "the next cursor rehashed its request's immutable page owner"
+    assert page_cache_usage().bytes() == capacity, "a streaming cursor enrolled owned page copies"
+    assert count_cursor(deferred)? == 256
+    after_deferred = view_hash_work().bytes
+    assert after_deferred - warm == cold - before, "a cursor retained a dead request's page proof"
+    begin_request_reads()
+    fresh = walk_cursor(store, index)
+    end_request_reads()
+    assert fresh? == 256
+    assert view_hash_work().bytes - after_deferred == cold - before, "a fresh request reused another owner's proof"
+    return Ok(None)
+
+
+def walk_cursor(store: StorePath, index: str) -> Result[int, str]:
+    """Consume a streaming walk without requesting an owned cached-page copy."""
+    mut cursor = IndexCursor.open(store, index, "member-")
+    return count_cursor(cursor)
+
+
+def count_cursor(mut cursor: IndexCursor) -> Result[int, str]:
+    """Count an existing cursor, including one created before its outer request ended."""
+    mut count = 0
+    while store_result(cursor.next().map_err(index_failure))? is not None:
+        count += 1
+    return Ok(count)
