@@ -1224,7 +1224,21 @@ fn checked_library_declares_static_aliases_and_scalar_wrappers() -> Result<(), B
     issue_fixture_module(directory, source, check()?)?;
     let (plan, headers, checked) = prepare_frames(directory, "library", &[])?;
     let eager = eager_fixture_plan_for(directory, source, "library", &[], check()?)?;
-    assert_eq!(plan.exports.len(), 15);
+    let mut exported = plan
+        .exports
+        .iter()
+        .map(|export| library_layouts::exported_static_operation(&plan, &export.path))
+        .collect::<Vec<_>>();
+    exported.sort();
+    let mut expected = ["answer", "scalar cell body", "scalar cell body"]
+        .map(String::from)
+        .to_vec();
+    for name in ["ITEMS", "MEMBERS", "NAME"] {
+        let operations = ["force", "read_guard", "store", "with_mut", "with_ref"];
+        expected.extend(operations.map(|operation| format!("{name} {operation}")));
+    }
+    expected.sort();
+    assert_eq!(exported, expected);
     assert_eq!(plan.exports, eager.exports);
     assert_eq!(plan.statics, eager.statics);
     assert_eq!(plan.externals, eager.externals);
