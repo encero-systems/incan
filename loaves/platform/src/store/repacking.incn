@@ -181,4 +181,3 @@ def require_level(reference: str, level: int, parent_level: int) -> Result[None,
 def pack_page(page: Page) -> Result[bytes, StoreError]:
     """Qualify encoding errors as store format failures."""
     return encode_page(page).map_err((detail) => failure(StoreFailure.Format, "index page", detail))
-
