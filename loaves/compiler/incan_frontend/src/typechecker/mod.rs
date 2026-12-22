@@ -971,7 +971,7 @@ pub struct TypeChecker {
     ///
     /// This keeps trait/supertrait compatibility available for imported function signatures without making those trait
     /// names ambient in user source.
-    pub transitive_pub_traits: HashMap<String, Vec<TransitiveLayout<TraitInfo>>>,
+    pub transitive_pub_traits: NominalInventory<Vec<TransitiveLayout<TraitInfo>>>,
     /// Tracks which `pub::` libraries have already seeded the internal transitive semantic caches for this checker
     /// run.
     pub cached_pub_libraries: NominalInventory<()>,

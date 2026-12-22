@@ -499,7 +499,7 @@ impl TypeChecker {
         self.predeclare_dependency_interfaces(&programs, public_only);
         let source = self.collected_source_layouts();
         *self.transitive_pub_types = source.types;
-        self.transitive_pub_traits = source.traits;
+        *self.transitive_pub_traits = source.traits;
         let mut receipts = Vec::with_capacity(modules.len());
         {
             let _trace = tracing::trace_span!(
