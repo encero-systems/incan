@@ -28,6 +28,7 @@ mod list_views;
 #[cfg(test)]
 mod list_views_tests;
 mod lists;
+mod loop_views;
 mod model_values;
 mod newtype_hooks;
 mod numerics;
@@ -37,6 +38,7 @@ mod race;
 mod raises_assertions;
 mod seed_calls;
 mod static_collections;
+mod static_loans;
 mod statics;
 mod strings;
 mod text_codecs;
@@ -45,6 +47,11 @@ mod tuple_iterators;
 mod validation_errors;
 
 use std::io::Write;
+
+pub use loop_views::{
+    EnumeratedListView, SortedListView, ZippedListView, enumerate_list_view, sorted_list_view, zip_list_view,
+};
+pub use static_loans::{StaticReadGuard, static_cell_read, static_guard_value, static_loop_guard};
 
 pub use async_::{run_async_entry, run_future_entry, run_result_future_entry};
 pub use builtins::{

@@ -526,6 +526,14 @@ fn validate_declarations(
         let arguments = external.type_arguments.iter().map(scalar).collect::<Vec<_>>();
         let site = paths.entry(path_key).or_insert_with(Vec::new);
         let open_local = external.path.strip_prefix("crate::").is_some_and(|name| {
+            // A whole-loop guard accessor is injected from this exact checked cell, outside the source-function roster.
+            if plan
+                .statics
+                .iter()
+                .any(|cell| name == incan_mir_plan_native::plan::static_loan_accessor(&cell.initializer))
+            {
+                return true;
+            }
             if let Some((owner, slot)) = name.split_once("::") {
                 return plan.open_traits.iter().any(|definition| {
                     definition.name == owner

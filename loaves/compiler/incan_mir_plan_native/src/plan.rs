@@ -609,6 +609,11 @@ pub fn static_accessor_name(slot: i64, operation: &str) -> String {
     format!("__incan_static_{operation}_{slot}")
 }
 
+/// Name a whole-loop guard accessor from an existing stable initializer or published shared-access identity.
+pub fn static_loan_accessor(owner: &str) -> String {
+    format!("{owner}__read_guard")
+}
+
 /// Checked source poll and item carrier authorizing an ordinary native SDK iterator implementation.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct IteratorMethods {

@@ -119,6 +119,12 @@ pub struct Builder {
     pub step_element: Option<PlanType>,
     pub anchor: Option<SourceSpan>,
     pub iteration_locals: BTreeSet<i64>,
+    /// Checked iterator slots whose whole loop admits a guarded static loan.
+    pub(crate) static_loop_candidates: std::collections::BTreeMap<i64, crate::static_loop_loans::LoopSource>,
+    /// Producer temporaries replaced by their single borrowing loop consumer.
+    pub(crate) static_loop_elided: BTreeSet<i64>,
+    /// Active iterator slot and native guard owner, released at that loop's common exit.
+    pub(crate) static_loop_owners: Vec<(i64, i64)>,
     pub step_bindings: Vec<i64>,
     pub step_clauses: Vec<(i64, i64, Vec<i64>)>,
     pub scoped_locals: Vec<(i64, i64)>,

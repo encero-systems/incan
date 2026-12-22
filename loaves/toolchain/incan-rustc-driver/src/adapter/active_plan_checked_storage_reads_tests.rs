@@ -7,6 +7,9 @@ use incan_mir_plan_native::{CalleeKind, Plan, PlanType, TerminatorKind};
 use super::super::program_tests::verify_checked_program;
 use super::assert_owned_answers;
 
+#[path = "active_plan_checked_static_loop_tests.rs"]
+mod static_loops;
+
 /// Each read of one element of a constant or static list, with a control that reads the whole list.
 const ELEMENT_READS: &str = r#"
 model Row:

@@ -443,7 +443,8 @@ pub def bind_standard_registry_facets(
 
 pub def standard_source_root(root: Path) -> Result[bool, str]:
     """Whether a resolved source project is a child of the selected standard-library directory."""
-    return Ok(root.parent().0 == standard_library_dir()?.0)
+    standard = standard_library_dir()?.resolve().map_err((error) => f"cannot {error.message()}")?
+    return Ok(root.parent().0 == standard.0)
 
 
 pub def resolve_registry(

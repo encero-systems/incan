@@ -104,6 +104,9 @@ fn lower_selected_assignment(
         PlaceRoot::Local(local) => *local,
         PlaceRoot::Global(global) => return write_static(module, builder, destination, global, value, span),
     };
+    if crate::static_loop_loans::initialize(builder, destination, span)? {
+        return Ok(());
+    }
     // RFC 164: a write through a whole exclusive reference (`*x = value`) replaces its referent; it is no element,
     // index or field write.
     let through_reference = matches!(destination.projection.as_slice(), [PlaceElem::Deref]);

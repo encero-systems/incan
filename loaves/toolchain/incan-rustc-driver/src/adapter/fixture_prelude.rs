@@ -48,3 +48,37 @@ fn load(profile: &str) -> Result<Arc<LoafIndex>, String> {
     );
     Ok(Arc::new(index))
 }
+
+/// Give held opaque Rust declarations their real Rust owners without adding them to the authored fixture archive.
+/// The modules carry declarations only; their fields and executable bodies remain owned by rustc.
+pub(super) fn native_modules(
+    module: &incan_semantics_core::body_ir::BodyIrModule,
+) -> Vec<incan_semantics_core::body_ir::BodyIrModule> {
+    use incan_semantics_core::body_ir::{BodyIrModule, held_rust_items, native_nominal_module};
+    let existing = module
+        .nominal_declarations
+        .iter()
+        .map(|declaration| &declaration.canonical)
+        .chain(
+            module
+                .enum_declarations
+                .iter()
+                .map(|declaration| &declaration.canonical),
+        )
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut owners = std::collections::BTreeMap::<String, BodyIrModule>::new();
+    for declaration in held_rust_items(std::slice::from_ref(module)) {
+        if existing.contains(&declaration.canonical) {
+            continue;
+        }
+        let Some(owner) = native_nominal_module(&declaration.canonical) else {
+            continue;
+        };
+        owners
+            .entry(owner.clone())
+            .or_insert_with(|| BodyIrModule::declarations_only(owner))
+            .nominal_declarations
+            .push(declaration);
+    }
+    owners.into_values().collect()
+}

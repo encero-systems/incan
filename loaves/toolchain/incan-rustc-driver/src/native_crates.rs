@@ -100,8 +100,8 @@ impl<'ast> Visitor<'ast> for MacroAttributeRoots {
 /// still refer to the selected artifact. Private provider aliases enter only native compilation, after source
 /// checking; transitive imports remain private, and conflicting artifacts require rebuilding and publishing a
 /// coherent dependency closure.
-/// Ambient standard packages contribute bindings only when the checked executable declaration closure reaches
-/// them. Explicit non-standard providers retain their existing exact-binding authority.
+/// Ambient standard packages and toolchain-provided facades contribute bindings only when the checked executable
+/// declaration closure reaches them. Explicit non-standard providers retain their existing exact-binding authority.
 /// A toolchain-provided facade can supply its own profile archive only when the checked declaration closure
 /// reaches it and the plan requires its native root. These ambient archives are omitted from the direct inputs.
 /// Each closure's anchored references resolve against the current home's `anchors`.
@@ -125,7 +125,7 @@ pub(crate) fn link_externs(
         .collect::<BTreeSet<_>>();
     let closures = loaves
         .iter()
-        .filter(|loaf| !loaf.standard || reached.contains(&loaf.name))
+        .filter(|loaf| (!loaf.standard && !loaf.toolchain_provided) || reached.contains(&loaf.name))
         .map(|loaf| LoafNativeClosure::read(&loaf.dir, &loaf.name, anchors).map_err(|error| error.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
     let facade_archives: Vec<_> = loaves
@@ -365,6 +365,36 @@ mod tests {
         let with = link(&[LibraryFacade::new("read_key", "::native::read_key")])?;
         assert!(with.contains(&("native".to_owned(), native)), "{with:?}");
         assert!(with.iter().any(|(name, _)| name == "models"), "{with:?}");
+
+        // An implicit facade contributes its native closure only after a checked declaration reaches it.
+        let [mut implicit] = loaves;
+        implicit.toolchain_provided = true;
+        let implicit = [implicit];
+        let facades = [LibraryFacade::new("read_key", "::native::read_key")];
+        let unreached = link_externs(
+            &requirements,
+            &facades,
+            &direct,
+            &implicit,
+            &BTreeSet::new(),
+            &NativeAnchors::default(),
+            None,
+        );
+        assert_eq!(
+            unreached,
+            Err("unsupported Body IR native dependency `native` in the selected Loaf closure".into()),
+        );
+        let reached = BTreeSet::from(["models".to_owned()]);
+        let linked = link_externs(
+            &requirements,
+            &facades,
+            &direct,
+            &implicit,
+            &reached,
+            &NativeAnchors::default(),
+            None,
+        )?;
+        assert!(linked.iter().any(|(name, _)| name == "native"));
         Ok(())
     }
 }

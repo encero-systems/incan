@@ -252,17 +252,45 @@ pub(crate) fn lower_text_helper(
     if arguments.len() != helper.arity() {
         return Err("invalid Body IR string helper arity".into());
     }
-    if let [argument] = arguments
-        && let Some(SourceOperand::Place(read)) = argument.as_one()
+    if let Some(SourceOperand::Place(read)) = arguments.first().and_then(ArgumentElement::as_one)
+        && arguments.iter().skip(1).all(|argument| match argument.as_one() {
+            Some(SourceOperand::Constant(_)) => true,
+            Some(SourceOperand::Place(read)) => {
+                read.place.local_id().is_some()
+                    && !read.place.projection.iter().any(|step| {
+                        matches!(
+                            step,
+                            incan_semantics_core::body_ir::PlaceElem::Index(_)
+                                | incan_semantics_core::body_ir::PlaceElem::Slice { .. }
+                        )
+                    })
+            }
+            None => false,
+        })
         && read.fact == OwnershipFact::Borrow
         && let Some(observation) = StaticObservation::for_place(builder, &read.place, span)?
         && observation.selected == PlanType::String
     {
-        let text = observation.emit(builder, helper.result().clone(), Vec::new(), span, |frame, source| {
-            let input = borrow_string(frame, source, span);
-            let answer = helper.emit(frame, vec![input], span)?;
+        let incoming = builder.owned.clone();
+        let mut inputs = Vec::new();
+        for argument in arguments.iter().skip(1) {
+            let value = argument.as_one().ok_or("static text helper lost its ordinary input")?;
+            inputs.push((PlanType::StringRef, borrow_text_operand(builder, value, span)?));
+        }
+        let count = inputs.len();
+        let text = observation.emit(builder, helper.result().clone(), inputs, span, |frame, source| {
+            let mut inputs = vec![borrow_string(frame, source, span)];
+            for index in 0..count {
+                let slot = i64::try_from(index).map_err(|_| "static text helper input index exceeds native limits")?;
+                let slot = slot
+                    .checked_add(2)
+                    .ok_or("static text helper input index exceeds native limits")?;
+                inputs.push(read_place(incan_mir_plan_native::place(slot, span), false, span));
+            }
+            let answer = helper.emit(frame, inputs, span)?;
             Ok(read_place(answer, snapshot_owns(helper.result()), span))
         })?;
+        drop_borrowed_text_temporaries(builder, &incoming, text.local, span);
         return assign_text_helper_result(builder, helper.result(), text, destination, span);
     }
     let incoming = builder.owned.clone();

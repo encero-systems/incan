@@ -43,3 +43,9 @@ println(before)
 ```
 
 The explicit clone owns the snapshot. See the [local binding rules](../reference/explicit_ownership.md#local-bindings-from-a-place).
+
+## Reading static collections in a loop
+
+A static owns one live value behind its storage lock. An eager loop that only reads that value can keep the read guard for the loop and lend its elements, avoiding a copy of the collection or a read-only element. The compiler checks the complete body and the source functions it calls. A write, suspension, an escaping reference, or an effect it cannot establish keeps the existing snapshot behavior. Owning an element still copies that requested element when its type requires it.
+
+The guard is released when the loop finishes, breaks, returns, propagates an error, or unwinds. Nested readers on the same thread share the active guard; readers on other threads take their own shared guards. This storage access does not change an explicit ownership obligation or allow a returned view to escape its source. Lazy generators follow their separate [source-dependency rules](../reference/generators.md#generator-expressions).

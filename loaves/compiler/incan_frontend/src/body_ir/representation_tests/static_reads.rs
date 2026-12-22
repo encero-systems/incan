@@ -17,7 +17,9 @@ pub(super) fn copies(plan: &incan_lowering::Plan, name: &str) -> Result<usize, S
         match &callee.kind {
             CalleeKind::StaticLoad(_) => count += 1,
             CalleeKind::External(path) if path == "incan_native_runtime::read_static_text_in_unit" => count += 1,
-            CalleeKind::StaticMethod(_, accessor) => count += copies(plan, accessor)?,
+            CalleeKind::StaticMethod(_, accessor) | CalleeKind::LinkedStaticMethod(_, accessor) => {
+                count += copies(plan, accessor)?
+            }
             CalleeKind::External(path)
                 if path.starts_with("incan_native_runtime::clone_")
                     && arguments
