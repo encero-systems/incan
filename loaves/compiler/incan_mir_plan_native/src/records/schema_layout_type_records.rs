@@ -960,3 +960,46 @@ pub(crate) const HASHED_LENDING_TYPE_VARIANTS: &[ShapeVariant] = &[
     LENDING_TYPE_VARIANTS[2],
     LENDING_TYPE_VARIANTS[3],
 ];
+
+/// The open callable's native binder, shared by scalar, list and tuple layouts.
+pub(crate) const PARAMETER: &[u8] = b"\xdd\x06\x6e\xc1\xbf\x1d";
+/// A producer-native generic nominal application.
+pub(crate) const APPLIED: &[u8] = b"\x0c\x79\xa9\xc2\x22\x84";
+const OPEN_PARAMETER_VARIANT: ShapeVariant = variant(
+    PARAMETER,
+    "Parameter",
+    &[
+        field(b"_\xec\xebf\xff\xc8", "0", "i64"),
+        field(b"k\x86\xb2s\xff4", "1", "string"),
+    ],
+);
+
+const OPEN_APPLIED_VARIANT: ShapeVariant = variant(
+    APPLIED,
+    "Applied",
+    &[
+        field(b"_\xec\xebf\xff\xc8", "0", "string"),
+        field(b"k\x86\xb2s\xff4", "1", "list<enum@bf18bf9e46ed>"),
+    ],
+);
+
+/// Keep previously admitted aggregate alternatives when an element uses a binder.
+pub(crate) const OPEN_LIST_VARIANTS: &[ShapeVariant] = &[
+    AGGREGATE_CALLABLE_VARIANTS[0],
+    AGGREGATE_CALLABLE_VARIANTS[1],
+    AGGREGATE_CALLABLE_VARIANTS[2],
+    OPEN_PARAMETER_VARIANT,
+    OPEN_APPLIED_VARIANT,
+];
+/// Keep previously admitted tuple alternatives when a field uses a binder.
+pub(crate) const OPEN_TUPLE_VARIANTS: &[ShapeVariant] = OPEN_LIST_VARIANTS;
+/// Keep previously admitted scalar alternatives when a frame uses a binder.
+pub(crate) const OPEN_TYPE_VARIANTS: &[ShapeVariant] = &[
+    HASHED_LENDING_TYPE_VARIANTS[0],
+    HASHED_LENDING_TYPE_VARIANTS[1],
+    HASHED_LENDING_TYPE_VARIANTS[2],
+    HASHED_LENDING_TYPE_VARIANTS[3],
+    HASHED_LENDING_TYPE_VARIANTS[4],
+    OPEN_PARAMETER_VARIANT,
+    OPEN_APPLIED_VARIANT,
+];

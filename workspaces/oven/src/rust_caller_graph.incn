@@ -1,0 +1,196 @@
+"""Select workspace caller edges before local graph activation settles."""
+
+from std.fs import Path
+from std.json import JsonValue
+from driver_command import driver_command
+from error_text import intake_result, json_result
+from files import parse_json, read
+from intake import ManifestReader, library_source, read_project
+from json_fields import required_text
+from pub::incan_platform.error_text import io_result
+from retained_readings import file_reading
+from retained_reading_records import ReadingKind
+from rust_macro_inputs import rust_source_files
+from rust_caller_receipt import STANDARD_CALLER_CRATE, StandardCaller, standard_caller
+from rust_manifest import RustFacet, rust_facet
+from rust_target import decoded
+from toolchain import Toolchain
+from workspace import find_workspace
+from workspace_inheritance import root_members
+
+
+pub model CallerSelection:
+    """The source-selected edges and exact caller items this facet names."""
+
+    pub inferred: list[tuple[str, str]] = []
+    pub usages: JsonValue = JsonValue.object({})
+    pub standard: Option[StandardCaller] = None
+
+
+pub model CallerIntake:
+    """One graph's scope, installed compiler, and workspace crate-name bindings."""
+
+    pub root: Path = Path("")
+    pub toolchain: Option[Toolchain] = None
+    pub profile: str = "debug"
+    pub test_sources: list[str] = []
+    workspace: Option[CallerWorkspace] = None
+
+    pub def candidates(mut self, project: str, alias: str, reader: ManifestReader) -> Result[list[str], str]:
+        """Read workspace members only on demand and share the index across facet and alias selections."""
+        if self.workspace is None:
+            self.workspace = Some(caller_members(self.root, reader)?)
+        if let Some(index) = self.workspace:
+            if project in index.paths:
+                return Ok(index.names.get(alias, []))
+        return Ok([])
+
+    pub def select(
+        mut self, project: str, package: str, local: list[tuple[str, str]], registry: list[str],
+        reader: ManifestReader, target: str, host: bool, test: bool,
+    ) -> Result[CallerSelection, str]:
+        """
+        1. Read the selected Rust crate roots once for this facet activation.
+        2. Prefer an authored edge. Otherwise select the unique workspace member.
+        3. Admit only checked Incan library providers and retain their reference facts for facet unioning.
+        """
+        # 1. Rust units can reach the installed standard facade even in a standalone project.
+        toolchain = match self.toolchain:
+            Some(selected) => selected
+            None => return Ok(CallerSelection())
+        declared = rust_facet(project, false, reader)?
+        extra = match test:
+            true => self.test_sources
+            false => []
+        references = rust_references(project, declared, self.root, toolchain, extra)?
+        mut usages: Dict[str, JsonValue] = {}
+        mut inferred: list[tuple[str, str]] = []
+        authored = {alias.replace("-", "_"): provider for alias, provider in local}
+        registry_names = set([name.replace("-", "_") for name in registry])
+        mut standard: Option[StandardCaller] = None
+        for alias in sorted([name for name in references.keys()]):
+            items = references[alias]
+            if alias == STANDARD_CALLER_CRATE and items.contains_key("std"):
+                if alias in authored or alias in registry_names:
+                    return Err(f"Loaf {package}: alias `{alias}` conflicts with the installed standard caller facade")
+                standard = Some(standard_caller(host, target, self.profile)?)
+                continue
+            first = sorted(items.keys())[0]
+            site = required_text(items, first)?
+            namespace = match "::" in first:
+                true => first.split("::")[0]
+                false => "incan"
+            reason = f"Loaf {package}, Rust facet at {site}: {alias}::caller::{namespace}"
+            # 2. An existing alias remains the authority, including a registry dependency's Rust namespace.
+            if alias in authored:
+                provider = authored[alias]
+                if not can_supply_caller(provider, reader)?:
+                    return Err(f"{reason} is ineligible: dependency {provider} has no checked Incan library facet")
+                usages[alias] = items
+                continue
+            if alias in registry_names:
+                continue
+            candidates = self.candidates(project, alias, reader)?
+            if len(candidates) == 0:
+                continue
+            # 3. Only this named member and its authored dependencies enter the production graph.
+            if len(candidates) != 1:
+                return Err(f"{reason} is ambiguous among workspace members: {", ".join(candidates)}")
+            provider = candidates[0]
+            if provider == project:
+                continue
+            if not can_supply_caller(provider, reader)?:
+                return Err(f"{reason} is ineligible: workspace member {provider} has no checked Incan library facet")
+            inferred.append((alias, provider))
+            usages[alias] = items
+        return Ok(CallerSelection(inferred=inferred, usages=JsonValue.object(usages), standard=standard))
+
+
+pub model CallerWorkspace:
+    """Canonical workspace paths indexed by their derived Rust crate spelling."""
+
+    pub paths: set[str] = set()
+    pub names: Dict[str, list[str]] = {}
+
+
+def caller_members(project: Path, reader: ManifestReader) -> Result[CallerWorkspace, str]:
+    """Index workspace members under the same exclusion and glob policy as explicit CLI selection."""
+    if intake_result(root_members(project))? is None:
+        return Ok(CallerWorkspace())
+    workspace = find_workspace(project)?
+    mut paths: set[str] = set()
+    mut names: Dict[str, list[str]] = {}
+    for member in workspace.members:
+        physical = io_result(member.root.resolve())?.0
+        if physical in paths:
+            continue
+        paths.add(physical)
+        declared = intake_result(read_project(Path(physical), reader))?
+        name = declared.intent.rust_name
+        names[name] = names.get(name, []) + [physical]
+    return Ok(CallerWorkspace(paths=paths, names=names))
+
+
+pub def can_supply_caller(project: str, reader: ManifestReader) -> Result[bool, str]:
+    """A pure Incan library or an admitted mixed library has checked declarations to project."""
+    declared = rust_facet(project, false, reader)?
+    if declared.mixed:
+        return Ok(true)
+    if declared.kind != "":
+        return Ok(false)
+    return Ok(library_source(Path(project), reader)?.is_file())
+
+
+def rust_references(
+    project: str, declared: RustFacet, root: Path, toolchain: Toolchain, extra: list[str],
+) -> Result[Dict[str, JsonValue], str]:
+    """Read the selected crate roots from the normal Rust build and merge references from their source reach."""
+    mut entries: list[str] = []
+    if declared.library.endswith(".rs"):
+        entries.append(declared.library)
+    if project == root.0:
+        entries.extend([binary.source for binary in declared.binaries])
+        entries.extend(extra)
+    if len(entries) == 0:
+        return Ok({})
+    mut references: Dict[str, Dict[str, JsonValue]] = {}
+    for path in sorted(list(set(rust_source_files(Path(project), entries)?))):
+        found = source_references(Path(path), toolchain)?
+        for alias in found.keys():
+            items = json_result(found.require(alias))?
+            mut merged = references.get(alias, {})
+            for name in items.keys():
+                if name not in merged:
+                    merged[name] = json_result(items.require(name))?
+            references[alias] = merged
+    return Ok({alias: JsonValue.object(references[alias]) for alias in references.keys()})
+
+
+def source_references(path: Path, toolchain: Toolchain) -> Result[JsonValue, str]:
+    """Retain the compiler's lexical projection against the exact generation of this Rust input."""
+    mut receipt = file_reading(
+        path, f"rust-caller-references/2:{toolchain.driver_observation}", ReadingKind.RustProbe,
+    )?
+    if let Some(value) = receipt.recalled():
+        if let Some(encoded) = value.as_str():
+            return parse_json(encoded)
+    receipt.before_read()
+    text = read(path)?
+    mut output = "{}"
+    native_caller = "incan" in text and ("caller" in text or "std" in text)
+    blocking_caller = "caller" in text and "blocking" in text
+    if native_caller or blocking_caller:
+        output = caller_driver(toolchain, ["--rust-caller-references", path.0])?
+    document = parse_json(output)?
+    _ = json_result(document.expect_object())?
+    receipt.retain(JsonValue.string(output))
+    return Ok(document)
+
+
+pub def caller_driver(toolchain: Toolchain, arguments: list[str]) -> Result[str, str]:
+    """Run the selected compiler's source or library declaration projection."""
+    mut command = driver_command(toolchain, rust_request=true)?
+    child = command.args(arguments).output().map_err((error) => str(error))?
+    if not child.status.success():
+        return Err(decoded(child.stderr))
+    return Ok(decoded(child.stdout))

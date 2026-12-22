@@ -25,6 +25,8 @@ from rust_activation import (
 )
 from intake import ManifestReader, read_project
 from manifest_intent import LocalDependency, ProjectIntent
+from rust_caller_graph import CallerIntake
+from rust_caller_receipt import StandardCaller
 from pub::incan_platform.trace import Operation
 from jec import begin, record
 from error_text import intake_result
@@ -162,7 +164,7 @@ pub model LocalDemand:
         substitutes: Dict[str, str],
         reader: ManifestReader,
         issued: Option[IssuedSourceResolver],
-    ) -> Result[Tuple[LocalFacet, list[LocalDemand]], str]:
+    ) -> Result[FacetActivation, str]:
         """
         One self's facet, with its effective features and active edges, and the local demands its path edges make.
 
@@ -234,7 +236,7 @@ pub model LocalDemand:
             version=intent.version,
             purpose=self.purpose,
         )
-        return Ok((facet, children))
+        return Ok(FacetActivation(facet=facet, children=children))
 
 
 pub model IssuedSourceCandidate:
@@ -429,6 +431,10 @@ pub model LocalFacet:
     pub package: str = ""
     pub version: str = ""
     pub purpose: ActivationPurpose = ActivationPurpose.Normal
+    # Rust aliases that consume the checked Incan caller extension of their selected local provider.
+    pub caller_aliases: list[str] = []
+    pub caller_references: JsonValue = JsonValue.object({})
+    pub standard_caller: Option[StandardCaller] = None
 
     pub def key(self) -> str:
         """Identify the package, compilation domain, and environment that supplied its direct edges."""
@@ -445,6 +451,13 @@ pub def root_purpose(facets: Borrowed[list[LocalFacet]], project: str) -> Activa
         if facet.is_root(project, ActivationPurpose.Test):
             return ActivationPurpose.Test
     return ActivationPurpose.Normal
+
+
+pub model FacetActivation:
+    """A local facet and the child demands it owns before graph activation settles."""
+
+    pub facet: LocalFacet
+    pub children: list[LocalDemand]
 
 
 model FacetSelection:
@@ -469,6 +482,7 @@ pub class LocalFacetSession:
     substitutes: Dict[str, str]
     reader: ManifestReader = ManifestReader()
     issued: Option[IssuedSourceResolver] = None
+    pub caller_intake: CallerIntake = CallerIntake()
     selections: list[FacetSelection] = []
     by_owner: Dict[str, int] = {}
 
@@ -540,10 +554,25 @@ pub class LocalFacetSession:
             if known.demand == demand:
                 return Ok(position)
             current = known.previous
-        facet, children = demand.facet(self.configuration, self.substitutes, self.reader, self.issued)?
+        mut activated = demand.facet(self.configuration, self.substitutes, self.reader, self.issued)?
+        if self.caller_intake.toolchain is not None:
+            selected = self.caller_intake.select(
+                activated.facet.project, activated.facet.package,
+                [(edge.alias, edge.project) for edge in activated.facet.local],
+                activated.facet.registry_aliases, self.reader, self.configuration.domain_triple(activated.facet.domain),
+                activated.facet.domain == DependencyDomain.Host, demand.purpose == ActivationPurpose.Test,
+            )?
+            for alias, project in selected.inferred:
+                domain = activated.facet.domain
+                activated.facet.local.append(LocalEdge(alias=alias, project=project, domain=domain))
+                activated.children.append(LocalDemand(project=project, domain=domain, features=[], defaults=true))
+            activated.facet.caller_references = selected.usages
+            activated.facet.standard_caller = selected.standard
         trace(f"local facet activation {owner} features={demand.features} defaults={demand.defaults}")
         position = len(self.selections)
-        self.selections.append(FacetSelection(demand=demand, facet=facet, children=children, previous=first))
+        self.selections.append(FacetSelection(
+            demand=demand, facet=activated.facet, children=activated.children, previous=first,
+        ))
         self.by_owner[owner] = position
         return Ok(position)
 
@@ -555,11 +584,14 @@ pub def local_facets(
     reader: ManifestReader = ManifestReader(),
     additional_roots: list[LocalDemand] = [],
     issued: Option[IssuedSourceResolver] = None,
+    caller_intake: Option[CallerIntake] = None,
 ) -> Result[list[LocalFacet], str]:
     """Select explicit roots in one shared feature graph, retaining the caller's reconciled manifest reader."""
     clock = begin()
     selected = root.compiled_domain(reader)?
     mut session = local_facet_session(configuration, substitutes, reader, issued)
+    if let Some(intake) = caller_intake:
+        session.caller_intake = intake
     facets = session.facets(selected, additional_roots)?
     mut domain = "target"
     if selected.domain == DependencyDomain.Host:

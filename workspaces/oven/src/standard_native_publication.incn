@@ -1,0 +1,94 @@
+"""Bind prepared standard units to the native producer identity and settle their publications."""
+
+from rust::incan_loaf_names import native_crate_name
+from std.environ import get_or
+from std.fs import Path
+from codegen import compiled_arguments
+from compiler_worker import macro_handoff_status
+from files import read
+from graph_bindings import read_graph_bindings
+from graph_incan import inspect_prepared, publish_prepared_graph
+from native_macro_handoff import retire_native_macro_worker
+from publication import publish
+from toolchain import load_toolchain
+from unit import dependency_source_roots
+from unit_freshness import published_artifact_files, record, record_standard_graph, unit_key
+from unit_reading import read_unit
+from unit_transport import read_unit_document
+from vocabulary import published_workers
+
+# Operands after the seed helper or candidate Oven selects prepared native publication.
+const MODE_ARGUMENT: int = 0
+const UNIT_ARGUMENT: int = 1
+const DIRECTORY_ARGUMENT: int = 2
+
+
+pub def publish_prepared(arguments: list[str], open_callables: bool = false) -> Result[None, str]:
+    """
+    Identify a prepared native build before compilation, then publish its native or requested graph outputs under
+    that same identity.
+
+    1. Read the exact compiler unit and select its metadata-only emission mode when requested.
+    2. Retain its identity before compilation or refuse input changes after compilation.
+    3. Complete any native handoff and record its products, or publish a graph from the checked export.
+    """
+    # 1. The script supplies the same prepared inputs the compiler consumes, including checked source interfaces.
+    if len(arguments) < 2:
+        return Err("prepared native publication expects a mode and a unit")
+    mode = arguments[MODE_ARGUMENT]
+    identifying = mode == "identify" and len(arguments) == 2
+    publishing = mode in ["publish", "codegraph"] and len(arguments) == 3
+    if not identifying and not publishing:
+        return Err("expected identify UNIT, publish UNIT DIRECTORY, or codegraph UNIT DIRECTORY")
+    path = Path(arguments[UNIT_ARGUMENT])
+    mut unit = read_unit(read_unit_document(path)?)?
+    if get_or("SELFBUILD_METADATA_ONLY", "") == "1":
+        unit.kind = "metadata-only"
+    unit.open_native_callables = open_callables
+    # 2. An input edit during compilation cannot be certified as the completed producer's identity.
+    toolchain = load_toolchain()?
+    key = unit_key(unit, toolchain)?
+    identity = Path(f"{path.0}.identity")
+    if mode == "identify":
+        publish(identity, key.digest)?
+        mut native = compiled_arguments(
+            unit.profile, key.codegen, unit.project_root, unit.kind in ["program", "test"],
+            dependency_source_roots(unit), toolchain.sysroot,
+        )?
+        if unit.open_native_callables:
+            native.append("--open-native-callables")
+        return publish(Path(f"{path.0}.arguments"), "\n".join(native))
+    if read(identity)? != key.digest:
+        return Err("prepared unit inputs changed while compiling")
+    # 3. Graph publication reuses the checked export producer and binds its independent proof to this native view.
+    directory = Path(arguments[DIRECTORY_ARGUMENT])
+    if mode == "codegraph":
+        graph_reads = read_graph_bindings()?
+        graph = inspect_prepared(unit, toolchain)?
+        if publish_prepared_graph(unit, toolchain, directory, graph)? is None:
+            return Err("native publication changed while exporting its graph")
+        return Ok(None)
+    native_name = native_crate_name(unit.package)
+    is_program = unit.kind == "program"
+    stem = match is_program:
+        true => native_name
+        false => "lib" + native_name
+    packet = directory.joinpath(f"{stem}.rustc-handoff")
+    if packet.is_file():
+        compiled = macro_handoff_status(toolchain, packet)
+        retire_native_macro_worker()
+        match compiled?:
+            Some(0) => pass
+            Some(code) => return Err(f"prepared native compiler exited {code}")
+            None => return Err("a prepared native macro handoff has no selected reach")
+        if unit_key(unit, toolchain)?.digest != key.digest:
+            return Err("prepared unit inputs changed while compiling")
+    # Checking-only interfaces have no native library; their emission mode already distinguishes their identity.
+    artifacts = match is_program:
+        true => [directory.joinpath(native_name)]
+        false => published_artifact_files(directory, unit.package)?
+    outputs = [artifact for artifact in artifacts if artifact.is_file()]
+    if len(outputs) == 0:
+        return Err("native compilation published no unit payloads")
+    record_standard_graph(directory, unit.package, key)?
+    return record(directory.joinpath(".oven-inputs.sha256"), key, outputs, published_workers(unit, directory)?)

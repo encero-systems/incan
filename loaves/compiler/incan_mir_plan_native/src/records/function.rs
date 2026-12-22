@@ -124,6 +124,9 @@ pub(crate) fn encode_interface_function(
 
 /// Project a final function under its module's shared nominal ordinals.
 pub(super) fn project_positioned_function(function: &Function, remap: &mut NominalRemap) -> Result<Wire, String> {
+    if !function.open_parameters.is_empty() {
+        return Err("open callable headers belong to the owning native interface".into());
+    }
     wire_stored_function(&store_function(function, remap)?)
 }
 

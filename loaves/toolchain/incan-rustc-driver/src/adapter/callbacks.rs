@@ -46,6 +46,24 @@ impl Callbacks {
                 Ok(item) => item,
                 Err(error) => compiler.sess.dcx().fatal(error.to_string()),
             };
+            if let Some(owner) = &function.open_owner {
+                item.attrs.extend(owner.default_docs.iter().map(|doc| {
+                    crate::native_attributes::doc_attribute(&compiler.sess.psess.attr_id_generator, doc, span)
+                }));
+                match crate::open_methods::declaration(item, function, span) {
+                    Ok(implementation) => krate.items.push(implementation),
+                    Err(error) => compiler.sess.dcx().fatal(error.to_string()),
+                }
+                continue;
+            }
+            if !function.open_parameters.is_empty()
+                && !plan
+                    .exports
+                    .iter()
+                    .any(|export| export.path.strip_prefix("crate::") == Some(&function.name))
+            {
+                item.vis = crate::ast_build::inherited(span);
+            }
             if let Some(input) = plan.function_input(&function.name) {
                 item.attrs.push(tracked_input_attribute(
                     &compiler.sess.psess.attr_id_generator,

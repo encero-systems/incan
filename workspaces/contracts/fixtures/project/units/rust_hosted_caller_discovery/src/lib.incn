@@ -1,0 +1,16 @@
+pub def unused(value: int) -> int:
+    return value
+
+
+pub def hidden_function_type(callback: Callable[(int) -> int]) -> int:
+    return callback(1)
+
+
+pub trait Hostless:
+    def value(self) -> int:
+        pass
+
+
+pub def read_hostless[T with Hostless](item: T) -> int:
+    """Read through an Incan trait without a Rust trait identity."""
+    return item.value()

@@ -131,6 +131,9 @@ fn concatenation_helper(ty: &PlanType) -> Option<HelperOp> {
 
 /// Replace a checked reference value's own slot; source receiver and projected writes still address their referents.
 pub fn assignment_place(builder: &mut Builder, destination: &SourcePlace, span: &SourceSpan) -> Result<Place, String> {
+    if let Some(field) = crate::open_trait_fields::project(builder, destination, true, span)? {
+        return Ok(field);
+    }
     if destination.projection.is_empty()
         && let Some(local) = destination.local_id()
     {
@@ -437,7 +440,7 @@ fn store_operation(
             return lower_checked_int_assignment(builder, target, operation, span);
         }
     }
-    if is_nominal_type(&ty) || is_future(&ty) {
+    if matches!(ty, PlanType::Parameter(..) | PlanType::Applied(..)) || is_nominal_type(&ty) || is_future(&ty) {
         replace_owned_destination(builder, target, operation, span);
         return Ok(());
     }
@@ -633,7 +636,11 @@ fn element_assignment(
 /// Replace an owned destination's old value, or overwrite a plain one.
 fn write_replacement(builder: &mut Builder, target: Place, ty: &PlanType, argument: Operand, span: &SourceSpan) {
     let operation = RvalueKind::Use(argument);
-    if *ty == PlanType::String || is_owned_list(ty) || is_owned_collection(ty) || is_nominal_type(ty) {
+    if matches!(ty, PlanType::String | PlanType::Parameter(..) | PlanType::Applied(..))
+        || is_owned_list(ty)
+        || is_owned_collection(ty)
+        || is_nominal_type(ty)
+    {
         replace_owned_destination(builder, target, operation, span);
     } else {
         builder.emit(plan_assign(target, operation, span));

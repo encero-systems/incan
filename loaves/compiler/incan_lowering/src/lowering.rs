@@ -284,6 +284,10 @@ pub struct Inventories {
     pub functions: Vec<FunctionSlot>,
     pub externals: Vec<ExternalFunction>,
     pub instances: Vec<Instance>,
+    /// Canonical native aliases for the defining library's open declarations.
+    pub open_exports: Vec<PlanExport>,
+    /// Checked traits and implementations the selected native caller bodies use.
+    pub open_traits: Vec<incan_mir_plan_native::OpenTrait>,
 }
 
 /// Lower a checked unit once, preserving ordinary frames when exact runtime declarations need resolution.
@@ -839,6 +843,7 @@ fn completed_plan(
         programs: Vec::new(),
         generic_models: templates,
         generic_enums: enum_templates,
+        open_traits: inventories.open_traits,
     };
     // Library publication can still add static accessors and alias arguments. Close the complete tables once.
     let folding = planning_stage("fold_native_layouts");

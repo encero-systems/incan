@@ -102,7 +102,7 @@ fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan
             if structural_debug_type(&ty)
                 && let Some(place) = SharedDisplayPath::local(builder, &read.place, span)?
             {
-                return debug_borrowed_storage(builder, place, &ty, span);
+                return format_borrowed_storage(builder, place, &ty, true, span);
             }
         } else if read.place.global().is_none() {
             let place = scalar_place(builder, &read.place, span)?;
@@ -117,7 +117,9 @@ fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan
                 PlanType::StringRef | PlanType::StrRef => {
                     return debug_plan_operand(builder, read_place(place, false, span), span);
                 }
-                _ if structural_debug_type(&ty) => return debug_borrowed_storage(builder, place, &ty, span),
+                _ if structural_debug_type(&ty) || open_parameter(&ty) => {
+                    return format_borrowed_storage(builder, place, &ty, true, span);
+                }
                 _ => {}
             }
         }
@@ -151,6 +153,13 @@ fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan
     Err("unsupported Body IR nonmodel FormatStyle.Debug".into())
 }
 
+/// Keep an open parameter in its original storage while native formatting borrows it.
+fn open_parameter(ty: &PlanType) -> bool {
+    matches!(ty, PlanType::Parameter(..))
+        || matches!(ty, PlanType::ScalarRef(types) | PlanType::ScalarMutRef(types)
+            if matches!(types.as_slice(), [PlanType::Parameter(..)]))
+}
+
 /// Containers format through their exact native structural Debug implementations.
 fn structural_debug_type(ty: &PlanType) -> bool {
     matches!(
@@ -175,10 +184,11 @@ fn structural_debug_type(ty: &PlanType) -> bool {
 }
 
 /// Observe a container where it is stored, reborrowing an exclusive view for this one formatting call.
-fn debug_borrowed_storage(
+fn format_borrowed_storage(
     builder: &mut Builder,
     place: Place,
     ty: &PlanType,
+    debug: bool,
     span: &SourceSpan,
 ) -> Result<Place, String> {
     let argument = match reference_contract(ty) {
@@ -189,7 +199,7 @@ fn debug_borrowed_storage(
         }
         Err(_) => borrow_observed_place(builder, place, span)?,
     };
-    debug_plan_operand(builder, argument, span)
+    native_format_text(builder, argument, debug, span)
 }
 
 /// Produce an owned `String` holding a value's display text, honoring the value's ownership fact.
@@ -235,6 +245,9 @@ fn display_value_operand(
         }
         let place = scalar_place(builder, &read.place, span)?;
         let ty = place_type(&builder.locals, &place);
+        if open_parameter(&ty) {
+            return format_borrowed_storage(builder, place, &ty, false, span);
+        }
         let whole = read.place.projection.is_empty().then_some(read.fact);
         if let Some(text) = display_structured_place(builder, &place, &ty, whole, span)? {
             return Ok(text);

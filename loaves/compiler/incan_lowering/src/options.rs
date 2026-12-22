@@ -299,8 +299,11 @@ impl CarrierInventory {
             return Ok(true);
         }
         for declaration in &declarations[self.checked_layouts..] {
-            let key = declaration.semantic_key.as_ref().map(native_checked_type).transpose()?;
             self.checked_layouts += 1;
+            if crate::layout_types::is_open_carrier(declaration) {
+                continue;
+            }
+            let key = declaration.semantic_key.as_ref().map(native_checked_type).transpose()?;
             if let Some(key) = key {
                 let matches = key == *ty;
                 self.types.entry(key).or_default().declares_layout = true;
@@ -594,10 +597,13 @@ fn retain_carrier_with_inventory(
             if !is_option && !is_result && !ty.is_union() {
                 return Ok(());
             }
-            if inventory.has_layout(declarations, ty)? {
+            if constructors.open_templates.is_none() && inventory.has_layout(declarations, ty)? {
                 return Ok(());
             }
             if ty.is_union() {
+                if constructors.open_templates.is_some() && inventory.has_layout(declarations, ty)? {
+                    return Ok(());
+                }
                 let declaration = lower_union_declaration(constructors, module, ty, file, declarations)?;
                 declarations.push(declaration);
                 return Ok(());
@@ -619,39 +625,47 @@ fn retain_carrier_with_inventory(
                 .map_err(|reason| format!("{reason} in {base} payload {index} of {ty}"))?;
                 fields.push(field);
             }
-            let (variants, carrier) = if is_result {
-                (
-                    vec![
-                        EnumVariant {
-                            name: "Ok".into(),
-                            fields: vec![fields[0].clone()],
-                        },
-                        EnumVariant {
-                            name: "Err".into(),
-                            fields: vec![fields[1].clone()],
-                        },
-                    ],
-                    Carrier::Result,
-                )
+            let carrier = if is_result { Carrier::Result } else { Carrier::Option };
+            let open = fields.iter().any(PlanType::uses_open_parameter);
+            if open {
+                if crate::layout_types::open_carrier_layout(declarations, &carrier, &fields).is_some() {
+                    return Ok(());
+                }
+            } else if constructors.open_templates.is_some() && inventory.has_layout(declarations, ty)? {
+                return Ok(());
+            }
+            let variants = if is_result {
+                vec![
+                    EnumVariant {
+                        name: "Ok".into(),
+                        fields: vec![fields[0].clone()],
+                    },
+                    EnumVariant {
+                        name: "Err".into(),
+                        fields: vec![fields[1].clone()],
+                    },
+                ]
             } else {
-                (
-                    vec![
-                        EnumVariant {
-                            name: "None".into(),
-                            fields: Vec::new(),
-                        },
-                        EnumVariant {
-                            name: "Some".into(),
-                            fields: vec![fields[0].clone()],
-                        },
-                    ],
-                    Carrier::Option,
-                )
+                vec![
+                    EnumVariant {
+                        name: "None".into(),
+                        fields: Vec::new(),
+                    },
+                    EnumVariant {
+                        name: "Some".into(),
+                        fields: vec![fields[0].clone()],
+                    },
+                ]
             };
             let semantic_key =
                 authored_plan_checked_type(ty, file, &constructors.source_files, &constructors.package_versions)?;
+            let name = if open {
+                format!("{}{}", incan_mir_plan_native::OPEN_CARRIER_PREFIX, declarations.len())
+            } else {
+                format!("__IncanCarrier{}", declarations.len())
+            };
             let mut declaration = EnumDeclaration::new(
-                format!("__IncanCarrier{}", declarations.len()),
+                name,
                 false,
                 variants,
                 vec![derives::as_str(DeriveId::Clone).into()],
@@ -673,6 +687,21 @@ fn retain_carrier_with_inventory(
             retain_carrier_with_inventory(constructors, module, declarations, inner, file, inventory)?;
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// Retain the checked result and local carrier types once in the open frame's lexical scope.
+pub(crate) fn retain_open_frame_carriers(
+    constructors: &ConstructorIndex,
+    module: &BodyIrModule,
+    declarations: &mut Vec<EnumDeclaration>,
+    body: &Body,
+    file: &str,
+) -> Result<(), String> {
+    let mut inventory = CarrierInventory::default();
+    for ty in std::iter::once(&body.return_type).chain(body.locals.iter().map(|local| &local.ty)) {
+        retain_carrier_with_inventory(constructors, module, declarations, ty, file, &mut inventory)?;
     }
     Ok(())
 }
@@ -740,6 +769,7 @@ pub fn carrier_payload_value(builder: &mut Builder, place: Place, span: &SourceS
         _ => {}
     }
     let reference_type = match &ty {
+        PlanType::Parameter(..) | PlanType::Applied(..) => PlanType::ScalarRef(vec![ty.clone()]),
         PlanType::String => PlanType::StringRef,
         PlanType::ValidationError => PlanType::ValidationErrorRef,
         PlanType::List(leaf, depth) => PlanType::ListRef(leaf.clone(), *depth),
@@ -754,9 +784,10 @@ pub fn carrier_payload_value(builder: &mut Builder, place: Place, span: &SourceS
             ));
         }
     };
+    let clone_trait = incan_lang::lang::traits::rust_paths(incan_lang::lang::traits::TraitId::Clone)[0];
     let output = borrowed_native_value(
         builder,
-        "core::clone::Clone::clone",
+        &format!("{clone_trait}::clone"),
         place,
         ty.clone(),
         reference_type,

@@ -26,6 +26,7 @@ from loaf_local_graph import LocalFacet
 from preparation_evidence import PreparationEvidence
 from provider_body_work import PreparedUnitCompletion, ProviderBodyWork
 from rust_activation import ActivationPurpose, DependencyDomain
+from rust_caller_receipt import CallerArtifact, STANDARD_CALLER_CRATE
 from target_link import ShippedHostUnit, cross_link, shipped_host_units
 from target_selection import cross_target, output_profile, rustc_target_arguments, toolchain_host
 from registry_units import RegistryUnits, is_dynamic_library, sole_library
@@ -63,6 +64,8 @@ pub model BuiltUnit:
     # other alias links the provider's Incan facade. Both empty for a provider without a Rust facet.
     pub native_crate: str = ""
     pub native_artifact: str = ""
+    # The Oven-selected projection of this Incan facade for the Rust units that request it.
+    pub caller: Option[CallerArtifact] = None
     # The shape member from the same immutable binding as this Incan facade's artifact.
     pub provider_call_shapes: Option[FactFile] = None
     pub provider_project: str = ""
@@ -142,7 +145,7 @@ pub model RustBuild:
     # The Incan unit orchestrator supplies its compiler without a reverse module dependency.
     pub incan_compiler: Option[
         Callable[(str, str, list[str], str, list[Tuple[str, str]], list[Tuple[str, str]], list[str], Toolchain, str,
-         ManifestReader, bool, Option[bool], Option[PreparationEvidence]) -> Result[PreparedUnitCompletion, str]]
+         ManifestReader, bool, Option[bool], Option[PreparationEvidence], list[str]) -> Result[PreparedUnitCompletion, str]]
     ] = None
     # A requested Records proof collects successful provider work in this preparation only.
     pub provider_body_work: Option[ProviderBodyWork] = None
@@ -479,7 +482,15 @@ pub def facet_search(facet: LocalFacet, built: Dict[str, BuiltUnit]) -> Result[l
         if edge.key() not in built:
             return Err(f"{facet.project} links {edge.alias}, which has no compiled library")
         unit = built[edge.key()]
-        for directory in [unit.directory] + unit.search:
+        mut locations = [unit.directory] + unit.search
+        if edge.alias.replace("-", "_") in facet.caller_aliases:
+            if let Some(carrier) = unit.caller:
+                locations.append(Path(carrier.artifact).parent().0)
+        for directory in locations:
+            if directory not in directories:
+                directories.append(directory)
+    if let Some(standard) = facet.standard_caller:
+        for directory in standard.search:
             if directory not in directories:
                 directories.append(directory)
     return Ok(sorted(directories))
@@ -502,7 +513,17 @@ def local_bindings(facet: LocalFacet, built: Dict[str, BuiltUnit]) -> Result[lis
         mut path = unit.artifact.clone()
         if unit.native_artifact != "" and alias == unit.native_crate:
             path = unit.native_artifact
+        if alias in facet.caller_aliases:
+            carrier = match unit.caller:
+                Some(selected) => selected
+                None => return Err(
+                    f"Loaf {facet.package}: missing caller facet of {unit.loaf} for Rust alias {alias}",
+                )
+            carrier.require_callee(facet.package, unit.loaf, Path(unit.artifact))?
+            path = carrier.artifact
         bindings.append(NativeCrate(name=alias, path=path))
+    if let Some(standard) = facet.standard_caller:
+        bindings.append(NativeCrate(name=STANDARD_CALLER_CRATE, path=standard.artifact.artifact))
     return Ok(bindings)
 
 
@@ -525,7 +546,7 @@ def registry_bindings(facet: LocalFacet, registry: RegistryUnits) -> Result[list
     return Ok(bindings)
 
 
-def extern_arguments(bindings: list[NativeCrate]) -> list[str]:
+pub def extern_arguments(bindings: list[NativeCrate]) -> list[str]:
     """
     Render selected structured bindings once at rustc's argument boundary. A procedural macro of a cross build is
     bound twice, to its host and its target build: rustc's dual loading takes from the same crate name's paths the
@@ -813,6 +834,33 @@ pub def target_toolchain_libraries(rustc: str, sysroot: str, target: str) -> Res
             target=target,
         ),
     )
+
+
+pub def source_scope_arguments(source_root: str) -> list[str]:
+    """Pass the selected authored root to the driver, outside the rustc argument vector."""
+    if source_root == "":
+        return []
+    return ["--incan-rust-source-root", source_root]
+
+
+pub def invoke_rust_source(
+    project: str,
+    source_root: str,
+    rustc: str,
+    arguments: list[str],
+    environment: Dict[str, str],
+    unstable: bool,
+    unit: str,
+    toolchain: Toolchain,
+    receipt_path: Option[Path] = None,
+) -> Result[None, str]:
+    """Use the ordinary invocation, with rustc's source loader bound when a facet declares a root."""
+    if source_root == "":
+        return invoke_rustc(rustc, arguments, environment, unstable, unit, receipt_path=receipt_path)
+    mut scoped = ["--rust-scoped", project, source_root] + arguments
+    if "--sysroot" not in arguments:
+        scoped.extend(["--sysroot", toolchain.sysroot])
+    return invoke_rustc(toolchain.driver, scoped, environment, unstable, unit, Some(toolchain), receipt_path)
 
 
 pub def invoke_rustc(

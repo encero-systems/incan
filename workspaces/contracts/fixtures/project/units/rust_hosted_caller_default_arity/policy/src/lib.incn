@@ -1,0 +1,3 @@
+pub def evaluate(requested: int, amount: int = 1) -> int:
+    """Return the quantity adjusted by the declared amount."""
+    return requested + amount

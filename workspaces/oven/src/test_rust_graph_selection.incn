@@ -28,6 +28,7 @@ enum SourceScopeCase:
     LiteralInclude
     ComputedInclude
     ExternalLibraryModule
+    ExternalBinaryModule
 
 
 pub def test_a_definition_query_sees_the_first_native_publication() -> Result[None, str]:
@@ -55,6 +56,11 @@ pub def test_a_declared_rust_library_refuses_a_module_outside_its_root() -> Resu
     return source_scope_case(SourceScopeCase.ExternalLibraryModule)
 
 
+pub def test_a_declared_rust_binary_refuses_a_module_outside_its_root() -> Result[None, str]:
+    """The executable route checks the same Rust source boundary as the library route."""
+    return source_scope_case(SourceScopeCase.ExternalBinaryModule)
+
+
 def source_scope_case(test_case: SourceScopeCase) -> Result[None, str]:
     """Run one source-boundary case against private output and stop its resident after either outcome."""
     scratch = scratch_directory()?
@@ -69,6 +75,7 @@ def source_scope_case(test_case: SourceScopeCase) -> Result[None, str]:
         SourceScopeCase.LiteralInclude => verify_rust_include(binary, project, store)
         SourceScopeCase.ComputedInclude => verify_computed_include(binary, project, store)
         SourceScopeCase.ExternalLibraryModule => verify_external_module(binary, project, store)
+        SourceScopeCase.ExternalBinaryModule => verify_external_binary_module(binary, project, store)
     if store.joinpath("CURRENT").is_file():
         stop_example_engine(binary, store)?
     return result
@@ -133,6 +140,27 @@ def verify_external_module(binary: str, project: Path, store: Path) -> Result[No
     assert "Rust source reach is incomplete" in inspected.stderr, inspected.stderr
     assert "outside.rs" in inspected.stderr, inspected.stderr
     return require_outside_refusal(binary, project, store, ["run", "src/main.incn"])
+
+
+def verify_external_binary_module(binary: str, project: Path, store: Path) -> Result[None, str]:
+    """Run a Rust-only executable with an admitted include, then refuse its edit to an external module."""
+    standalone = project.joinpath("standalone")
+    make_directory(standalone.joinpath("rust/src"))?
+    manifest = '[project]\nname = "scope_binary"\nversion = "0.1.0"\n\n[rust.source]\nroot = "rust"\n'
+    program = '\n[[rust.bin]]\nname = "scope_binary"\npath = "rust/src/main.rs"\n'
+    write(standalone.joinpath("loaf.toml"), manifest + program)?
+    source = standalone.joinpath("rust/src/main.rs")
+    write(standalone.joinpath("rust/src/value.rs"), "fn value() -> i64 { 17 }\n")?
+    write(source, 'include!("value.rs");\nfn main() { println!("{}", value()); }\n')?
+    built = run_command(binary, standalone, store, ["build", "."])?
+    executables = [line[8:] for line in built.stdout.split("\n") if line.startswith("binary: ")]
+    if len(executables) != 1:
+        return Err(f"expected a Rust executable path in {built.stdout}")
+    outcome = run_command(executables[0], standalone, store, [])?
+    assert outcome.stdout == "17\n", outcome.stdout
+    write(standalone.joinpath("outside.rs"), "pub fn value() -> i64 { 19 }\n")?
+    write(source, '#[path = "../../outside.rs"]\nmod outside;\nfn main() { println!("{}", outside::value()); }\n')?
+    return require_outside_refusal(binary, standalone, store, ["build", "."])
 
 
 def require_outside_refusal(binary: str, project: Path, store: Path, arguments: list[str]) -> Result[None, str]:

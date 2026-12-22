@@ -76,6 +76,8 @@ fn complete_runtime_plan(
         functions: std::mem::take(&mut c.functions),
         externals: std::mem::take(&mut c.externals),
         instances: std::mem::take(&mut c.instances),
+        open_exports: Vec::new(),
+        open_traits: Vec::new(),
     };
     resume_plan_roots(
         &mut c.program,

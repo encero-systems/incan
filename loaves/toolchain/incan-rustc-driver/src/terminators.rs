@@ -5,8 +5,9 @@ use crate::error::PlanError;
 use crate::plan::{Terminator, TerminatorKind, Unwind};
 use crate::spans::Sources;
 use crate::values::{binary, index, operand, place};
+use rustc_hir::def_id::LocalDefId;
 use rustc_middle::mir;
-use rustc_middle::ty::TyCtxt;
+use rustc_middle::ty::{TyCtxt, TypeVisitableExt, TypingEnv};
 use rustc_span::Spanned;
 use thin_vec::ThinVec;
 
@@ -30,6 +31,7 @@ pub fn terminator<'tcx>(
     sources: &Sources<'_>,
     function: &crate::plan::Function,
     value: &Terminator,
+    open_owner: Option<LocalDefId>,
 ) -> Result<mir::Terminator<'tcx>, PlanError> {
     let span = sources.span(&value.span)?;
     let kind = match &value.kind {
@@ -41,7 +43,7 @@ pub fn terminator<'tcx>(
             targets: mir::SwitchTargets::new([(0, block(*false_target)?)].into_iter(), block(*true_target)?),
         },
         TerminatorKind::Call(callee, arguments, destination, target, action) => mir::TerminatorKind::Call {
-            func: call_operand(tcx, sources, callee)?,
+            func: call_operand(tcx, sources, callee, open_owner)?,
             args: arguments
                 .iter()
                 .enumerate()
@@ -112,11 +114,17 @@ fn call_operand<'tcx>(
     tcx: TyCtxt<'tcx>,
     sources: &Sources<'_>,
     callee: &crate::plan::Callee,
+    open_owner: Option<LocalDefId>,
 ) -> Result<mir::Operand<'tcx>, PlanError> {
     if let crate::plan::CalleeKind::Value(value) = &callee.kind {
         return operand(tcx, sources, value);
     }
     let (definition, arguments) = call_instance(tcx, callee)?;
+    if let Some(owner) = open_owner
+        && arguments.has_param()
+    {
+        callees::verify_bounds_in(tcx, definition, arguments, TypingEnv::non_body_analysis(tcx, owner))?;
+    }
     Ok(mir::Operand::function_handle(
         tcx,
         definition,
@@ -213,7 +221,9 @@ pub(crate) fn call_instance<'tcx>(
     if let crate::plan::CalleeKind::FormatValue(ty, _) = &callee.kind {
         let definition = callees::resolve(tcx, callee)?;
         let closed = callees::arguments(tcx, definition, std::slice::from_ref(ty))?;
-        callees::verify_bounds(tcx, definition, closed)?;
+        if !closed.has_param() {
+            callees::verify_bounds(tcx, definition, closed)?;
+        }
         arguments.extend(closed.iter());
     }
     if let crate::plan::CalleeKind::External(path) = &callee.kind {

@@ -301,6 +301,7 @@ fn fold_rvalue(kind: &mut RvalueKind, remap: &mut NominalRemap) -> Result<(), St
         }
         RvalueKind::Array(operands)
         | RvalueKind::Model(_, operands)
+        | RvalueKind::OpenModel(_, operands)
         | RvalueKind::Tuple(operands)
         | RvalueKind::Range(operands) => fold_operands(operands, remap)?,
         RvalueKind::Enum(owner, _, operands) => {

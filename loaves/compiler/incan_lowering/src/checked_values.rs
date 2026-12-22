@@ -95,6 +95,9 @@ pub fn builder_location(builder: &Builder, span: &HirSourceSpan) -> SourceSpan {
 /// Map a local or proven model field into the native frame, which reserves local zero for return.
 pub fn scalar_place(builder: &mut Builder, value: &SourcePlace, span: &SourceSpan) -> Result<Place, String> {
     validate_callback_place(builder, value)?;
+    if let Some(field) = crate::open_trait_fields::project(builder, value, false, span)? {
+        return Ok(field);
+    }
     if let Some(projected) = union_projection(builder, value, span)? {
         return Ok(projected);
     }
@@ -487,6 +490,9 @@ fn borrowed_target_read(
     // clones `self` to return it.
     match &selected {
         PlanType::StringRef => return Ok(read_place(target, false, span)),
+        PlanType::Parameter(..) | PlanType::Applied(..) => {
+            return shared_nominal_read(builder, target, span);
+        }
         PlanType::Enum(..) => match target.projection {
             Projection::Field(..) | Projection::VariantField(..) | Projection::Fields(_) => {
                 return clone_nominal_operand(builder, target, span);
@@ -599,6 +605,7 @@ pub fn clone_nominal_operand(builder: &mut Builder, value: Place, span: &SourceS
     match place_type(&builder.locals, &value) {
         PlanType::FunctionPointer(_)
         | PlanType::ScalarRef(_)
+        | PlanType::Applied(..)
         | PlanType::FrozenStr
         | PlanType::FrozenBytes
         | PlanType::StringRef

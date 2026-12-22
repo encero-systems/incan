@@ -15,8 +15,8 @@ use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::NominalInstance;
 
-/// Retain source model, class and newtype templates needed by consumers. A newtype's governed storage stays
-/// local to its users until the producer itself needs an instance in its compiled layout or code.
+/// Retain source model, class and newtype templates needed by consumers. A newtype's governed storage stays local
+/// until a closed instance or open native callable requires the defining Loaf to publish the layout.
 ///
 /// 1. Inventory template references in checked frame and field types.
 /// 2. Select public, instantiated or referenced source templates.
@@ -26,6 +26,7 @@ pub fn generic_models(
     module: &BodyIrModule,
     referenced: &[String],
     instances: &[NominalInstance],
+    open_native_callables: bool,
     file: &str,
 ) -> Result<Vec<GenericModelDeclaration>, String> {
     let mut models = Vec::new();
@@ -40,7 +41,7 @@ pub fn generic_models(
         if !declaration.public && !instantiated && !referenced.contains(&declaration.name) {
             continue;
         }
-        if declaration.canonical.kind == SemanticSourceTargetKind::Newtype && !instantiated {
+        if declaration.canonical.kind == SemanticSourceTargetKind::Newtype && !instantiated && !open_native_callables {
             continue;
         }
         if matches!(declaration.newtype_deserialize, NewtypeDeserialize::Checked(_)) {
@@ -61,7 +62,7 @@ pub fn generic_models(
             fields.push(GenericLayoutField {
                 name: name.clone(),
                 ty,
-                public: declaration.field_public[index],
+                public: crate::decls::native_field_public(declaration, index),
             });
         }
         let derives = generic_derives(declaration)?;
@@ -202,7 +203,7 @@ fn generic_callable_signature(
 
 /// Preserve the settled input ABI around the same structural layout in every instantiation. An open binder
 /// without a shared passing mode keeps its by-value ABI.
-fn generic_callable_input(
+pub(crate) fn generic_callable_input(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,
     parameter: &IncanCallableParam,
@@ -248,11 +249,11 @@ fn generic_layout_path(module: &BodyIrModule, base: &str) -> Result<String, Stri
         Some(CollectionTypeId::Result) => return Ok("std::result::Result".into()),
         _ => {}
     }
-    if let Some(declaration) = module
-        .nominal_declarations
-        .iter()
-        .find(|declaration| declaration.name == base)
-    {
+    if let Some(declaration) = module.nominal_declarations.iter().find(|declaration| {
+        declaration.name == base
+            || (base.starts_with(incan_semantics_core::body_ir::NOMINAL_CARRIER_KEY_PREFIX)
+                && declaration.template_carrier_name() == base)
+    }) {
         let item = library_item(declaration);
         if !item.is_empty() {
             return Ok(item.to_string());

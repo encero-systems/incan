@@ -66,6 +66,7 @@ pub(super) fn native_bridge_items(plan: &Plan, span: rustc_span::Span) -> Result
     items.extend(crate::fallible_bridges::ordinary_items(plan, span)?);
     items.extend(crate::callable_bridges::items(plan, span)?);
     items.extend(crate::native_trait_bridges::items(plan, span)?);
+    items.extend(crate::open_traits::items(plan, span)?);
     Ok(items)
 }
 
@@ -345,6 +346,9 @@ pub(super) fn enum_items(
     generator: &ast::attr::AttrIdGenerator,
     span: rustc_span::Span,
 ) -> Result<Vec<Box<ast::Item>>, PlanError> {
+    if value.carrier != Carrier::Declared && value.name.starts_with(incan_mir_plan_native::OPEN_CARRIER_PREFIX) {
+        return Ok(Vec::new());
+    }
     let value_enum = !value.raw_kind.is_empty();
     let mut item = declarations::enum_declaration(plan, value, span)?;
     if value.carrier == Carrier::Declared && value.library_item.is_empty() {

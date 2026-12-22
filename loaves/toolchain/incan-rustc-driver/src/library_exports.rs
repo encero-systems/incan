@@ -130,18 +130,24 @@ pub(crate) fn items(
     Ok(items)
 }
 
-/// Select concrete Loaf facades and explicit aliases of checked Rust items. Rust reexports retain the original item's
-/// parameters; generic Incan bodies and open Incan nominals still have no single Rust item to name. Overload ambiguity
-/// remains the identity graph's decision. Package-owned source traits stay in checked metadata: they have no native
-/// item to reexport, even when their alias has a nominal type projection. Actual Rust traits retain their native items.
-fn public_names(manifest: &LibraryManifest) -> BTreeSet<&str> {
+/// Select native Loaf facades and aliases of checked Rust items. Generic functions require an open publication
+/// outcome; overload ambiguity remains the identity graph's decision. Package-owned source traits use checked
+/// metadata. Checked Rust traits reexport their original native items.
+pub(crate) fn public_names(manifest: &LibraryManifest) -> BTreeSet<&str> {
     let exports = &manifest.exports;
     let mut names = BTreeSet::new();
     names.extend(
         exports
+            .traits
+            .iter()
+            .filter(|item| native_open(manifest, &item.name).is_some_and(str::is_empty))
+            .map(|item| item.name.as_str()),
+    );
+    names.extend(
+        exports
             .functions
             .iter()
-            .filter(|item| item.type_params.is_empty())
+            .filter(|item| item.type_params.is_empty() || native_open(manifest, &item.name).is_some_and(str::is_empty))
             .map(|item| item.name.as_str()),
     );
     names.extend(
@@ -180,20 +186,36 @@ fn public_names(manifest: &LibraryManifest) -> BTreeSet<&str> {
         if canonical.as_ref().is_some_and(|identity| {
             identity.kind == SemanticSourceTargetKind::Trait && matches!(identity.origin, SymbolOrigin::Package { .. })
         }) {
+            if native_open(manifest, &alias.name).is_some_and(str::is_empty) {
+                names.insert(alias.name.as_str());
+            }
             continue;
         }
         let rust_item = canonical.is_some_and(|identity| matches!(identity.origin, SymbolOrigin::RustCrate(_)));
         if rust_item
-            || alias
-                .projected_function
-                .as_ref()
-                .is_some_and(|function| function.type_params.is_empty())
+            || alias.projected_function.as_ref().is_some_and(|function| {
+                function.type_params.is_empty() || native_open(manifest, &alias.name).is_some_and(str::is_empty)
+            })
             || matches!(alias.projected_type, Some(TypeRef::Named { .. }))
         {
             names.insert(alias.name.as_str());
         }
     }
     names
+}
+
+/// Read the open item's outcome for this exact checked export, including through a public alias.
+pub(crate) fn native_open<'a>(manifest: &'a LibraryManifest, name: &str) -> Option<&'a str> {
+    let identity = manifest
+        .contract_metadata
+        .identity_graph
+        .canonical_for_public_name(name)?;
+    manifest
+        .contract_metadata
+        .provider
+        .open_native_callables
+        .get(&encode_incan_symbol_identity(&identity))
+        .map(String::as_str)
 }
 
 /// Resolve an already injected root's retained target so identical checked aliases need no duplicate Rust binding.

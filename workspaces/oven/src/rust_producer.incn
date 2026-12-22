@@ -12,8 +12,8 @@ from observation import trace
 from publication import place
 from rust_macro_inputs import macro_artifacts
 from rust_build import (
-    RustBuild, artifact_context, extern_artifacts, incremental_directory, invoke_rustc,
-    materialized_arguments,
+    RustBuild, artifact_context, extern_artifacts, incremental_directory, invoke_rust_source, invoke_rustc,
+    materialized_arguments, source_scope_arguments,
 )
 from rust_freshness import (
     compilation_observations,
@@ -59,7 +59,10 @@ pub def compile_rust_producer(
         scratch = Some(stage)
     dependencies = output.joinpath("library.d")
     discovered = dependency_arguments(invocation, dependencies) + ["--sysroot", toolchain.sysroot]
-    invoke_rustc(request.rustc, discovered, environment, declared.library_unstable(), declared.crate_name)?
+    invoke_rust_source(
+        facet.project, declared.source_root, request.rustc, discovered, environment, declared.library_unstable(),
+        declared.crate_name, toolchain,
+    )?
     sources, variables = dependency_inputs(read(dependencies)?)?
     observations = compilation_observations(
         Path(facet.project), dependencies, arguments, linked, toolchain, Some(sources),
@@ -77,7 +80,8 @@ pub def compile_rust_producer(
     pending = output.joinpath(f"{declared.crate_name}.incngraph.{id()}.pending")
     incremental = rust_incremental_arguments(incremental_directory(request, facet, "library"), arguments)
     session = session_environment_arguments(variables)
-    graph_arguments = ["--rust-compile-codegraph", pending.0, facet.project] + session + [
+    scope = source_scope_arguments(declared.source_root)
+    graph_arguments = ["--rust-compile-codegraph", pending.0, facet.project] + scope + session + [
         "--sysroot", toolchain.sysroot,
     ] + incremental + materialized_arguments(invocation, identified)
     receipt = output.joinpath(macro_receipt_name())
