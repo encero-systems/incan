@@ -3,7 +3,6 @@
 from rust::std::cell import RefCell
 from rust::std::rc import Rc
 from std.primitives.crumb.values import IntegerValue, Value
-from rust::std::process import id
 from loaf.store import HOME_VIEW, Snapshot, ViewRoot, lease_coordinates, read_manifest
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, ensure_directory, failure, io_failure, publication_staging, unreadable_failure
@@ -14,9 +13,6 @@ from loaf.store.path import StorePath
 from loaf.store.record_rows import StoreRow
 from loaf.store.view_layers import layer_parent
 from loaf.store.work_budget import WorkBudget, inventory_bytes, reserve_decode
-
-
-static next_scratch: int = 0
 
 
 pub class CollectionManifests:
@@ -30,9 +26,12 @@ pub class CollectionManifests:
 
     @staticmethod
     pub def open(root: StorePath) -> CollectionManifests:
-        """Name this publication-scoped projection owner before any selection borrows it."""
-        next_scratch += 1
-        return CollectionManifests(scratch=publication_staging(root).joinpath(f"mark-{id()}-{next_scratch}"))
+        """
+        Name this publication-scoped projection owner before any selection borrows it. Every owner that writes here
+        holds publication's exclusive lock, so one fixed name serves them all, and a replayed process makes the same
+        paths; `initialize` clears what a stopped owner left.
+        """
+        return CollectionManifests(scratch=publication_staging(root).joinpath("mark"))
 
     @staticmethod
     pub def for_inventory(root: StorePath) -> CollectionManifests:
@@ -120,7 +119,7 @@ pub class CollectionManifests:
                 return Err(error)
 
     def initialize(self) -> Result[None, StoreError]:
-        """Never reuse a crashed operation's rows after PID reuse; aliases share this one initialization boundary."""
+        """Never reuse a stopped operation's rows; aliases share this one initialization boundary."""
         if not self.initialized.replace(true):
             if self.scratch.exists():
                 self.scratch.store_remove_tree().map_err((error) => io_failure(self.scratch, error))?

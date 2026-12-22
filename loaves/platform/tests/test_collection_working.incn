@@ -6,7 +6,7 @@ from loaf.error_text import io_result, store_io_result, store_result
 from loaf.store import (
     admit_manifest, begin, commit, commit_group, get, lease, manifest_path, put, snapshot, view_snapshot,
 )
-from loaf.store.collection import collect_layouts, collect_records, registered_readers
+from loaf.store.collection import collect_layouts, collect_records, inspect_payloads, registered_readers
 from loaf.store.collection_manifests import CollectionManifests
 from loaf.store.collection_names import CollectionNames, collection_marks_written
 from loaf.store.disk import root as disk_root
@@ -65,6 +65,7 @@ pub def test_collection_bounds_retained_manifests_in_one_mark_page() -> Result[N
     physical_marks_stay_bounded(store)?
     repacking_releases_the_collectors_starting_pin(store.joinpath("repacking"))?
     collection_opens_each_pack_once(store.joinpath("pack-build"), store.joinpath("pack-admission"))?
+    observation_scratch_has_one_name(store.joinpath("scratch-name"))?
     return resource_failures_name_the_phase()
 
 def retained_payload_fixture(store: StorePath) -> Result[tuple[int, str, list[str], list[str], str], str]:
@@ -204,6 +205,20 @@ def collection_opens_each_pack_once(build: StorePath, store: StorePath) -> Resul
     assert marks == 0, f"a small collection wrote {marks} mark files"
     assert opens <= packs, f"collection mapped its {packs} packs {opens} times"
     assert collected.mark_peak_bytes <= COLLECTION_WORK_BYTES
+    return Ok(None)
+
+
+def observation_scratch_has_one_name(store: StorePath) -> Result[None, str]:
+    """
+    Observation names its scratch the same way in every process, so a replayed process makes the same paths and
+    clears what a stopped one left there.
+    """
+    store_io_result(store.store_mkdir(true, true))?
+    _ = store_result(commit(put(begin(store_result(snapshot(store))?), "key", b"value")))?
+    stale = store.joinpath("publication-staging").joinpath("mark").joinpath("stopped")
+    store_io_result(stale.store_mkdir(true, true))?
+    _ = store_result(inspect_payloads(store, [""], set(), (_key, _value) => Ok([])))?
+    assert not stale.parent().exists(), "observation left a stopped process's scratch under its own name"
     return Ok(None)
 
 
