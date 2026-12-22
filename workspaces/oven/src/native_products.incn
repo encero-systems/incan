@@ -4,6 +4,7 @@ from rust::std::fs import metadata
 from rust::std::os::unix::fs import MetadataExt
 from std.fs import Path
 from pub::incan_platform.error_text import io_result
+from files import make_directory
 from publication import place
 
 
@@ -28,6 +29,27 @@ pub def publish_native_product(product: Path, destination: Path) -> Result[None,
     verify_native_product(product)?
     place(product, destination)?
     return separate(destination)
+
+
+pub def publish_native_report(report: Path, destination: Path) -> Result[None, str]:
+    """Publish completed report files, keeping the request's existing admission directory.
+
+    Lowering already wrote admission notes before the native handoff copied the report. The native compiler
+    returns those notes with its own additions, so each completed note replaces its corresponding file.
+    """
+    for path in io_result(report.iterdir())?:
+        target = destination.joinpath(path.name())
+        if path.name() == "admissions":
+            if path.is_symlink() or not path.is_dir():
+                return Err(f"native admission report is not an ordinary directory: {path.0}")
+            make_directory(target)?
+            for note in io_result(path.iterdir())?:
+                if not note.is_file():
+                    return Err(f"native admission note is not a regular file: {note.0}")
+                publish_native_product(note, target.joinpath(note.name()))?
+        elif path.is_file():
+            publish_native_product(path, target)?
+    return Ok(None)
 
 
 def separate(published: Path) -> Result[None, str]:
