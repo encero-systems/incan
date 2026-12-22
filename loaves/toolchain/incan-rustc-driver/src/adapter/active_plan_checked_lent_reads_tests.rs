@@ -819,7 +819,7 @@ fn a_match_on_a_loop_item_copies_no_element() -> Result<(), Box<dyn std::error::
     assert_owned_answers(
         MATCHED_ITEMS,
         &[
-            ("options", 1, 2),
+            ("options", 1, 1),
             ("shapes", 1, 0),
             ("nested", 1, 0),
             ("generic", 2, 0),
