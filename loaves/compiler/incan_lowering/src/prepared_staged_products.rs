@@ -70,8 +70,8 @@ pub(super) struct ProductExtent {
     offset: u64,
     size: usize,
     digest: [u8; 32],
-    /// The digest of the unit slots of the static cells the payload's functions name, which their native code spells
-    /// as literals; `None` when they name none.
+    /// The digest of the unit slots of the static cells a lowered or placed payload's function names, which its native
+    /// code spells as literals; `None` when it names none, and for a retained record, whose functions carry their own.
     cells: Option<[u8; 32]>,
 }
 
@@ -81,7 +81,12 @@ pub(super) enum NativeProduct {
     /// A function that this build lowered.
     Lowered(ProductExtent),
     /// A function of a retained record: the frame's own first, then the helpers its lowering synthesized.
-    Retained { record: ProductExtent, function: usize },
+    Retained {
+        record: ProductExtent,
+        function: usize,
+        /// The digest of the static cell slots this function names, as [`NativeProduct::cells`] gives it.
+        cells: Option<[u8; 32]>,
+    },
     /// An open callable, already placed under the unit's native positions.
     Placed(ProductExtent),
     /// A member of a module page that the unit admitted whole.
@@ -89,10 +94,21 @@ pub(super) enum NativeProduct {
 }
 
 impl NativeProduct {
+    /// One function of a retained record, the frame's own at 0 and its helpers after it, read from the function the
+    /// record restored to, so a reused frame names the same cells as the frame this build would lower.
+    pub(super) fn retained(record: ProductExtent, function: usize, restored: &Function) -> Result<Self, String> {
+        Ok(Self::Retained {
+            record,
+            function,
+            cells: cell_digest(&named_cells(restored))?,
+        })
+    }
+
     /// The digest of the static cell slots the frame's product names, which its native code spells as literals.
     pub(super) fn cells(&self) -> Option<[u8; 32]> {
         match self {
-            Self::Lowered(extent) | Self::Placed(extent) | Self::Retained { record: extent, .. } => extent.cells,
+            Self::Lowered(extent) | Self::Placed(extent) => extent.cells,
+            Self::Retained { cells, .. } => *cells,
             Self::Positioned { .. } => None,
         }
     }
@@ -218,13 +234,8 @@ impl StagedProducts {
     pub(super) fn retain(&mut self, name: &str, record: &[u8], frame: &RetainedFrame) -> Result<ProductExtent, String> {
         frame_body("retained", name);
         let header = postcard::to_allocvec(frame).map_err(|why| why.to_string())?;
-        let cells: Vec<i64> = frame
-            .references
-            .iter()
-            .filter(|reference| reference.kind == "static")
-            .map(|reference| reference.index)
-            .collect();
-        self.write(name, &[&header, record], &cells)
+        // Each of the record's functions names its own cells (`NativeProduct::retained`).
+        self.write(name, &[&header, record], &[])
     }
 
     /// Append one payload to the store, with the static cells its functions name.
@@ -260,7 +271,7 @@ impl StagedProducts {
                 let function = postcard::from_bytes(&self.bytes(extent)?).map_err(refused)?;
                 Ok((function, Vec::new()))
             }
-            NativeProduct::Retained { record, function } => {
+            NativeProduct::Retained { record, function, .. } => {
                 let payload = self.bytes(record)?;
                 let (frame, record) = postcard::take_from_bytes::<RetainedFrame>(&payload).map_err(refused)?;
                 frame.restore(record, *function)
@@ -323,7 +334,7 @@ impl RetainedFrame {
 #[cfg(test)]
 mod cell_tests {
     use incan_mir_plan_native::{
-        Callee, CalleeKind, EventReference, Function, PlanType, TerminatorKind, Unwind, block, place, source_span,
+        Callee, CalleeKind, Function, PlanType, TerminatorKind, Unwind, block, place, source_span,
     };
 
     use super::{NativeProduct, RecordPlacement, RetainedFrame, StagedProducts};
@@ -357,15 +368,11 @@ mod cell_tests {
         )
     }
 
-    /// A retained record's frame whose resolved declarations put its static at unit slot `slot`.
-    fn retained(slot: i64) -> RetainedFrame {
+    /// A retained record's frame, placed where the record put it.
+    fn retained() -> RetainedFrame {
         RetainedFrame {
             placement: RecordPlacement::Kept,
-            references: vec![EventReference {
-                kind: "static".to_owned(),
-                index: slot,
-                name: String::new(),
-            }],
+            references: Vec::new(),
             declared: None,
         }
     }
@@ -381,15 +388,12 @@ mod cell_tests {
         assert!(lowered_at_0.is_some() && lowered_at_0 != lowered_at_1);
         assert!(cells(staged.stage(&reading(None), &[])?).is_none());
         assert!(cells(staged.stage_placed(&reading(Some(1)))?) == lowered_at_1);
-        let record = staged.retain("read_count", b"record", &retained(1))?;
-        assert!(cells(NativeProduct::Retained { record, function: 0 }) == lowered_at_1);
-        let moved = staged.retain("read_count", b"record", &retained(0))?;
-        assert!(
-            cells(NativeProduct::Retained {
-                record: moved,
-                function: 0
-            }) == lowered_at_0
-        );
+        // A reused frame names the cells of the function its record restored to: the same input as the frame lowered.
+        let record = staged.retain("read_count", b"record", &retained())?;
+        let reused = |slot| NativeProduct::retained(record, 0, &reading(slot)).map(cells);
+        assert!(reused(Some(1))? == lowered_at_1);
+        assert!(reused(Some(0))? == lowered_at_0);
+        assert!(reused(None)?.is_none());
         Ok(())
     }
 

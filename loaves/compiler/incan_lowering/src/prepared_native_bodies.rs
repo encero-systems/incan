@@ -124,9 +124,11 @@ impl PreparedOrdinaryFrames {
         let products = match held {
             Some((product, record)) => {
                 self.verify_product(frame, &product)?;
-                (0..=product.3.len())
-                    .map(|function| NativeProduct::Retained { record, function })
-                    .collect()
+                std::iter::once(&product.0)
+                    .chain(&product.3)
+                    .enumerate()
+                    .map(|(function, restored)| NativeProduct::retained(record, function, restored))
+                    .collect::<Result<_, _>>()?
             }
             None => {
                 let lines = self
