@@ -147,9 +147,13 @@ def require_view(value: Option[MappedView]) -> Result[MappedView, str]:
 
 def crumb_result[T](result: Result[T, CrumbError]) -> Result[T, str]:
     """Preserve a Crumb fixture construction error in the test result."""
-    return result.map_err((error) => error.message())
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
 
 
 def column_result[T](result: Result[T, ColumnError]) -> Result[T, str]:
     """Preserve a column admission or projection error in the test result."""
-    return result.map_err((error) => error.message())
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
