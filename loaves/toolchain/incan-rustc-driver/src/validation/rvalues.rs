@@ -484,7 +484,7 @@ pub(super) fn trait_object_result(
         (Scalar::Closure(_) | Scalar::ExclusiveClosure(_), Scalar::Boxed(inner)) => {
             matches!(inner.as_slice(), [Scalar::Model(_)]) && matches!(value.kind, OperandKind::Move(_))
         }
-        (Scalar::ExclusiveClosure(target), Scalar::Closure(source)) => {
+        (Scalar::ExclusiveClosure(target) | Scalar::NativeClosure(target, ..), Scalar::Closure(source)) => {
             target == &source && matches!(value.kind, OperandKind::Move(_))
         }
         _ => false,

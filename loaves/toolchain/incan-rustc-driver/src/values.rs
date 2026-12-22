@@ -570,15 +570,23 @@ fn trait_object_rvalue<'tcx>(
     target: &PlanType,
     destination: &PlanType,
 ) -> Result<mir::Rvalue<'tcx>, PlanError> {
-    let source = native_type(tcx, source)?;
-    let target = native_type(tcx, target)?;
-    if target != native_type(tcx, destination)? {
+    let mut native_source = native_type(tcx, source)?;
+    let native_target = native_type(tcx, target)?;
+    if native_target != native_type(tcx, destination)? {
         return Err(PlanError::Invalid {
             function: "trait object conversion".into(),
             reason: "the coercion target differs from the destination type".into(),
         });
     }
-    trait_object_coercion(tcx, operand(tcx, sources, value)?, source, target)
+    let mut operand = self::operand(tcx, sources, value)?;
+    // A stored view hands Rust's owned callback box the allocation it already owns.
+    if let (PlanType::Closure(signature), PlanType::NativeClosure(..), mir::Operand::Move(owner)) =
+        (source, target, &operand)
+    {
+        native_source = Ty::new_box(tcx, crate::types::callable_object_type(tcx, signature)?);
+        operand = mir::Operand::Move(tcx.mk_place_field(*owner, FieldIdx::from_u32(0), native_source));
+    }
+    trait_object_coercion(tcx, operand, native_source, native_target)
 }
 
 /// Prove a native pointer unsizing with the rustc trait solver before emitting its MIR.

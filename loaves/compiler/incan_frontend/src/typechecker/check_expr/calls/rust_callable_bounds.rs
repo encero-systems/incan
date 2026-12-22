@@ -6,8 +6,8 @@ use super::TypeChecker;
 use crate::ast::{CallArg, Expr, Spanned};
 use crate::diagnostics::errors;
 use crate::resolved_type_subst::map_resolved_type_leaves;
-use crate::symbols::{CallableParam, ResolvedType};
-use incan_lang::interop::{RustFunctionSig, rust_auto_trait, rust_callable_trait};
+use crate::symbols::{CallableParam, ResolvedType, SymbolKind};
+use incan_lang::interop::{RustFunctionSig, RustParam, rust_auto_trait, rust_callable_trait};
 use incan_lang::lang::traits::TraitId;
 use incan_semantics_core::body_ir::NativeClosureStorage;
 
@@ -126,24 +126,12 @@ impl TypeChecker {
         } else {
             HashMap::new()
         };
-        let parameters = if Self::rust_signature_has_receiver(signature) {
-            &signature.params[1..]
-        } else {
-            &signature.params
-        };
         args.iter()
             .zip(types)
             .enumerate()
             .map(|(index, (argument, ty))| {
                 let expression = Self::call_arg_expr(argument);
-                let parameter = match argument {
-                    CallArg::Positional(_) => parameters.get(index),
-                    CallArg::Named(name, _) => parameters
-                        .iter()
-                        .find(|parameter| parameter.name.as_ref() == Some(&name.node)),
-                    _ => None,
-                };
-                let Some(parameter) = parameter else {
+                let Some(parameter) = Self::rust_argument_parameter(signature, argument, index) else {
                     return ty.clone();
                 };
                 let checked = if matches!(expression.node, Expr::Closure(_, _))
@@ -158,6 +146,60 @@ impl TypeChecker {
                 checked
             })
             .collect()
+    }
+
+    /// Check a Rust function's arguments before its callback binders are bound. A Callable literal written for a
+    /// callable-bounded binder takes its parameter types from that bound once the other arguments settle it, in
+    /// [`Self::contextualize_rust_bound_closures`], so its first reading without them reports nothing, as for a Rust
+    /// method's arguments.
+    pub(in crate::typechecker::check_expr) fn check_rust_call_argument_types(
+        &mut self,
+        signature: &RustFunctionSig,
+        args: &[CallArg],
+        params: &[CallableParam],
+    ) -> Vec<ResolvedType> {
+        let rechecked = args
+            .iter()
+            .enumerate()
+            .filter_map(|(index, argument)| {
+                let expression = Self::call_arg_expr(argument);
+                let parameter = Self::rust_argument_parameter(signature, argument, index)?;
+                (matches!(expression.node, Expr::Closure(..))
+                    && self
+                        .rust_bound_callable_type(signature, &parameter.type_display)
+                        .is_some())
+                .then_some(expression.span)
+            })
+            .collect::<Vec<_>>();
+        let errors_before = self.errors.len();
+        let types = self.check_call_arg_types_for_params(args, params);
+        let checked = self.errors.split_off(errors_before);
+        self.errors.extend(checked.into_iter().filter(|error| {
+            !rechecked
+                .iter()
+                .any(|span| span.start <= error.span.start && error.span.end <= span.end)
+        }));
+        types
+    }
+
+    /// The declared parameter a call argument binds, by position or by name, after any receiver.
+    fn rust_argument_parameter<'signature>(
+        signature: &'signature RustFunctionSig,
+        argument: &CallArg,
+        index: usize,
+    ) -> Option<&'signature RustParam> {
+        let parameters = if Self::rust_signature_has_receiver(signature) {
+            &signature.params[1..]
+        } else {
+            &signature.params
+        };
+        match argument {
+            CallArg::Positional(_) => parameters.get(index),
+            CallArg::Named(name, _) => parameters
+                .iter()
+                .find(|parameter| parameter.name.as_ref() == Some(&name.node)),
+            _ => None,
+        }
     }
 
     /// Validate a source callable directly against its instantiated native predicate. Return whether this argument
@@ -285,10 +327,55 @@ impl TypeChecker {
                 }
             }
         }
+        // Only an environment no stored view can hold is created as Rust's owned box. A reusable Callable keeps its
+        // own storage and is boxed where it is passed, so a named Callable stays copyable.
+        if !self.native_environment_at_creation(origin) {
+            return;
+        }
         let retained = self.type_info.rust.closure_storage.entry(origin).or_default();
         retained.move_capture |= storage.move_capture;
         retained.send |= storage.send;
         retained.sync |= storage.sync;
+    }
+
+    /// Select the owned native box, with its Send and Sync obligations, that one native binder receives for a
+    /// callable argument. A closure that captures a value which cannot cross threads is that box from its creation.
+    /// Any other callable is boxed where it is passed when the binder requires an auto trait or the declaration keeps
+    /// the binder beyond the call. A closure holding loans, a capture-free closure and a named function keep their
+    /// own storage, and so does every callable at a call-scoped binder.
+    pub(in crate::typechecker) fn native_callback_box(
+        &self,
+        signature: &RustFunctionSig,
+        parameter: &str,
+        expression: &Spanned<Expr>,
+    ) -> Option<(bool, bool)> {
+        let obligations = native_binder_obligations(signature, parameter);
+        let Some(origin) = self.native_closure_origin(expression) else {
+            let named_function = matches!(&expression.node, Expr::Ident(name) if self.lookup_symbol(name).is_some_and(
+                |symbol| matches!(symbol.kind, SymbolKind::Function(_) | SymbolKind::FunctionOverloads(_))
+            ));
+            return obligations.filter(|_| !named_function);
+        };
+        if self.native_environment_at_creation(origin) {
+            return Some(obligations.unwrap_or_default());
+        }
+        obligations.filter(|_| self.owns_its_captures(origin))
+    }
+
+    /// Whether this closure's environment must be Rust's owned box when it is created: it owns a value that cannot
+    /// cross threads, so no stored view can hold it, and it borrows nothing.
+    fn native_environment_at_creation(&self, origin: crate::ast::Span) -> bool {
+        self.owns_its_captures(origin) && self.closure_stays_in_its_thread(origin)
+    }
+
+    /// Whether the closure at `origin` carries an environment that holds no loan.
+    fn owns_its_captures(&self, origin: crate::ast::Span) -> bool {
+        self.closure_has_capture_environment(origin) == Some(true)
+            && self.closure_captures(origin).is_some_and(|captures| {
+                !captures
+                    .iter()
+                    .any(|capture| matches!(capture.ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_)))
+            })
     }
 
     /// Native callback lowering passes capture-free functions as pointers and owns capturing environments in a box.
@@ -339,6 +426,35 @@ impl TypeChecker {
             _ => None,
         }
     }
+}
+
+/// The Send and Sync obligations of a binder that needs Rust's owned box, read from the declaration: it requires an
+/// auto trait, its result or another input names the binder, or its result is opaque (`impl` or `dyn`), which can keep
+/// the binder without naming it. A further input of exactly the binder is one more call-scoped callback.
+fn native_binder_obligations(signature: &RustFunctionSig, parameter: &str) -> Option<(bool, bool)> {
+    let mut send = false;
+    let mut sync = false;
+    for bound in signature.bounds.iter().filter(|bound| bound.self_type == parameter) {
+        match rust_auto_trait(&bound.path) {
+            Some("Send") => send = true,
+            Some("Sync") => sync = true,
+            _ => {}
+        }
+    }
+    let segments = |display: &str| {
+        display
+            .split(|character: char| !(character.is_alphanumeric() || character == '_'))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let result = segments(&signature.return_type);
+    let kept = result
+        .iter()
+        .any(|segment| segment == parameter || segment == "impl" || segment == "dyn")
+        || signature.params.iter().any(|input| {
+            input.type_display != parameter && segments(&input.type_display).iter().any(|s| s == parameter)
+        });
+    (send || sync || kept).then_some((send, sync))
 }
 
 #[cfg(test)]

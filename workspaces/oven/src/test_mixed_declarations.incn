@@ -95,6 +95,56 @@ pub fn twice<F: Fn() -> i64>(callback: F) -> i64 {
 }
 """
 
+const EVERY_FORM_INCAN: str = """
+from rust::round_trip_native import once, sent, twice
+from rust::std::iter import repeat_with
+
+
+model Holder:
+    apply: Callable[(int) -> int]
+
+
+def add_one(value: int) -> int:
+    return value + 1
+
+
+def main() -> None:
+    offset = 10
+    message = "four"
+    view: Borrowed[str] = message
+    first: Callable[(int) -> int] = (value) => offset + value
+    again = first
+    holder = Holder(apply=first)
+    println(once(() => offset + 13))
+    println(once(() => len(view) + 7))
+    println(twice((value) => offset + value))
+    println(twice((value) => len(view) + value))
+    println(twice(add_one))
+    println(twice(again))
+    println(twice(holder.apply))
+    println(sent(first) + sent(again) + sent(add_one))
+    count: Callable[() -> int] = () => offset + 5
+    recount = count
+    mut kept = repeat_with(count)
+    mut rekept = repeat_with(recount)
+    println(kept.next().unwrap_or(0) + rekept.next().unwrap_or(0) + count() + recount())
+    println(first(0) + again(0))
+"""
+
+const EVERY_FORM_RUST: str = """
+pub fn once<F: Fn() -> i64>(callback: F) -> i64 {
+    callback()
+}
+
+pub fn sent<F: Fn(i64) -> i64 + Send>(callback: F) -> i64 {
+    callback(4)
+}
+
+pub fn twice<F: Fn(i64) -> i64>(callback: F) -> i64 {
+    callback(1) + callback(2)
+}
+"""
+
 const NOMINAL_INCAN: str = """
 from rust::round_trip_native import Packet, Choice, Score, choose, measure
 
@@ -236,6 +286,16 @@ pub fn other_signature<F: Fn(bool) -> bool>(callback: F) -> bool {
 """
     fixture(project, incan, "main.incn", native)?
     return finish(expected(project, store, ["run", "."], "10\n46\ntrue\n"), store)
+
+
+pub def test_a_callable_reaches_rust_in_every_form() -> Result[None, str]:
+    """Pass each form of Callable, and copies of a named one, to call-scoped, Send-bound and retaining Rust binders."""
+    scratch = scratch_directory()?
+    project = io_result(scratch.path().resolve())?
+    store = project.joinpath("bakery")
+    fixture(project, EVERY_FORM_INCAN, "main.incn", EVERY_FORM_RUST)?
+    rows = ["23", "11", "23", "11", "5", "23", "23", "33", "60", "20"]
+    return finish(expected(project, store, ["run", "."], "\n".join(rows) + "\n"), store)
 
 
 pub def test_a_mixed_cyclic_signature_identifies_the_rust_dependency() -> Result[None, str]:
