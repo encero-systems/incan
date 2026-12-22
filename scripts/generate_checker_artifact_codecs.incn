@@ -69,6 +69,7 @@ def call_fields() -> list[ArtifactField]:
 def rust_fields() -> list[ArtifactField]:
     """Declare every RustInteropArtifacts collection exactly once, in native declaration order."""
     return [
+        ArtifactField(name="layout_demands", codec="legacy"),
         ArtifactField(name="storage_types", codec="refused"),
         ArtifactField(name="owner_parameters", codec="refused"),
         ArtifactField(name="copy_receivers", codec="refused"),
@@ -98,7 +99,7 @@ def rust_fields() -> list[ArtifactField]:
         ArtifactField(name="native_return_consumers", codec="span-set"),
         ArtifactField(name="closure_param_type_displays", codec="refused"),
         ArtifactField(name="closure_storage", codec="closure-storage"),
-        ArtifactField(name="native_callable_parameters", codec="refused"),
+        ArtifactField(name="native_callable_parameters", codec="legacy"),
         ArtifactField(name="function_param_type_displays", codec="refused"),
         ArtifactField(name="async_call_realizations", codec="refused"),
         ArtifactField(name="await_conversions", codec="refused"),
@@ -686,7 +687,7 @@ mod generated_tests {
 
     #[test]
     fn generated_rust_artifact_schema_and_values_round_trip() -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(RUST_ARTIFACT_SCHEMA.len(), 34);
+        assert_eq!(RUST_ARTIFACT_SCHEMA.len(), 35);
         let source = "def owner() -> None:\n    pass\n";
         let (program, checker, owner) = super::super::fixture(source, "owner")?;
         let positions = super::super::Positions::new(&checker, &program, owner, false)?;

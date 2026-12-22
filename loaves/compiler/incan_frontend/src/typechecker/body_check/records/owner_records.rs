@@ -132,7 +132,7 @@ impl TypeChecker {
             .callable_final_record_reuse
             .remove(&owner)
             .ok_or(NodeBindingError::MissingOwner)?;
-        super::rust_artifact_admission::restore_callable_native_demands(self, program, owner, &fields.rows)?;
+        super::rust_artifact_admission::restore_callable_native_demands(self, program, owner, &fields)?;
         self.selected_final_records.insert(owner, Arc::new(fields));
         Ok(())
     }

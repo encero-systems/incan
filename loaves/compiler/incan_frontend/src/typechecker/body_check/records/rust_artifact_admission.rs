@@ -1,14 +1,13 @@
 //! Structural admission for Rust interop artifacts and scalar callable native dependencies.
 
 use super::{
-    NodeBindingError, Positions, Program, Rows, Span, TypeChecker, native_types, next, parameter_fields, read_bool,
-    read_number, read_parameters, read_type, type_fields,
+    Fields, NodeBindingError, Positions, Program, Rows, Span, TypeChecker, native_types, next, parameter_fields,
+    read_bool, read_number, read_parameters, read_type, type_fields,
 };
 use crate::typechecker::type_info::{RustCheckedCall, RustCheckedSignature, RustIterationHooks};
 use std::collections::{BTreeMap, HashMap};
 
 const RUST_ARTIFACT: &str = "artifact-rust";
-const CHECKED_CALLS: &str = "checked_calls";
 
 /// Project one checked Rust call per source site: the calls themselves, or the conversion of each element of a list
 /// argument.
@@ -69,44 +68,14 @@ pub(super) fn restore_call_list(
     Ok(())
 }
 
-/// Recover the native declarations a retained scalar body still needs from its authenticated final value.
-/// The stored body already represents its expressions. Retain the native Rust signatures and the implicit SDK
-/// carrier before the current module assembles its ordinary dependencies.
+/// Restore dependencies still consumed by module assembly when a scalar product supplies its executable frame.
 pub(super) fn restore_callable_native_demands(
     checker: &mut TypeChecker,
     program: &Program,
     owner: Span,
-    fields: &Rows,
+    fields: &Fields,
 ) -> Result<(), NodeBindingError> {
-    let mut positions = None;
-    let mut restored = HashMap::new();
-    let mut metadata_types = Vec::new();
-    for row in fields {
-        match row.as_slice() {
-            [family, node, selector, values @ ..] if family == RUST_ARTIFACT && selector == CHECKED_CALLS => {
-                let positions = match &positions {
-                    Some(found) => found,
-                    None => positions.insert(Positions::new(checker, program, owner, false)?),
-                };
-                let mut values = values.iter();
-                restore_checked_calls(positions, &mut restored, positions.span(node)?, &mut values)?;
-                if values.next().is_some() {
-                    return Err(NodeBindingError::InvalidField(
-                        "trailing callable Rust call fields".into(),
-                    ));
-                }
-            }
-            [family, _, selector, outer, inner, name]
-                if family == "type" && selector == "expr" && outer == "frozen-list" && inner == "named" =>
-            {
-                metadata_types.push(name.as_str());
-            }
-            _ => {}
-        }
-    }
-    checker.type_info.rust.checked_calls.extend(restored);
-    checker.restore_field_metadata_carrier(metadata_types.into_iter());
-    Ok(())
+    super::native_demands::restore(checker, program, owner, fields)
 }
 
 /// Restore one checked Rust call without re-running metadata selection.

@@ -86,8 +86,11 @@ struct BodyProduct {
     header_source: String,
     source: String,
     reads: Vec<ReadGuard>,
+    #[serde(with = "internal_models_native::checker_record_transport::declaration")]
     declaration: CheckerFields,
+    #[serde(with = "internal_models_native::checker_record_transport::local")]
     local: CheckerFields,
+    #[serde(with = "internal_models_native::checker_record_transport::final_value")]
     final_value: CheckerFields,
     contexts: Vec<(CanonicalSymbolId, CanonicalSymbolId, u32)>,
     body: Body,

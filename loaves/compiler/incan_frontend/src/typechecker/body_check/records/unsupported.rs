@@ -188,6 +188,7 @@ pub(super) fn rust_interop_artifacts(value: &RustInteropArtifacts) -> Result<(),
 /// are represented.
 fn collect_rust_interop_artifacts(value: &RustInteropArtifacts, refusals: &mut Vec<&'static str>) {
     let RustInteropArtifacts {
+        layout_demands: _,
         storage_types,
         owner_parameters,
         copy_receivers,
@@ -217,13 +218,13 @@ fn collect_rust_interop_artifacts(value: &RustInteropArtifacts, refusals: &mut V
         native_return_consumers: _,
         closure_param_type_displays,
         closure_storage: _,
-        native_callable_parameters,
+        native_callable_parameters: _,
         function_param_type_displays,
         async_call_realizations,
         await_conversions,
         type_aliases,
     } = value;
-    collect_nonempty!(refusals, "RustInteropArtifacts"; storage_types, owner_parameters, copy_receivers, checked_layouts, checked_enums, declared_conversions, validated_rusttype_edges, field_projection_paths, checked_function_values, receiver_contracts, rusttype_canonical_paths, item_public_paths, trait_imports, rusttype_forwarded_trait_adoptions, closure_param_type_displays, native_callable_parameters, function_param_type_displays, async_call_realizations, await_conversions, type_aliases);
+    collect_nonempty!(refusals, "RustInteropArtifacts"; storage_types, owner_parameters, copy_receivers, checked_layouts, checked_enums, declared_conversions, validated_rusttype_edges, field_projection_paths, checked_function_values, receiver_contracts, rusttype_canonical_paths, item_public_paths, trait_imports, rusttype_forwarded_trait_adoptions, closure_param_type_displays, function_param_type_displays, async_call_realizations, await_conversions, type_aliases);
 }
 
 /// Refuse every unrepresented nonempty TraitArtifacts field; additions must choose a canonical capability.

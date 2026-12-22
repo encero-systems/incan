@@ -30,7 +30,10 @@ impl TypeChecker {
                 self.rust_bound_callable_type(signature, &parameter.type_display)?;
                 Some((slot, index))
             })
-            .collect();
+            .collect::<Vec<_>>();
+        if slots.is_empty() {
+            return;
+        }
         self.type_info
             .rust
             .native_callable_parameters

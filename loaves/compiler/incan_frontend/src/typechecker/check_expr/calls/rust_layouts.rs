@@ -1,5 +1,6 @@
 //! Retain metadata-selected native struct layouts and construction bindings for Body IR.
 
+use internal_models_native::NativeLayoutKind;
 use std::collections::HashMap;
 
 use incan_lang::interop::{RustItemKind, RustItemMetadata, RustTypeInfo};
@@ -138,6 +139,7 @@ impl TypeChecker {
             };
             self.type_info.record_resolved_identity(span, identity);
             self.candidate_map_write(|checker| &mut checker.type_info.rust.checked_enums, &public_path);
+            self.record_native_layout_demand(&public_path, NativeLayoutKind::Enum);
             self.type_info.rust.checked_enums.insert(public_path, layout);
         }
 
@@ -306,6 +308,7 @@ impl TypeChecker {
     pub(in crate::typechecker) fn retain_rust_copy_owner(&mut self, path: &str, info: &RustTypeInfo) {
         if !info.variants.is_empty() {
             let owner = self.rust_public_type_path(path);
+            self.record_native_layout_demand(&owner, NativeLayoutKind::Enum);
             if !self.type_info.rust.checked_enums.contains_key(&owner)
                 && let Some(layout) = self.checked_rust_enum_layout(path, info)
             {
@@ -324,6 +327,18 @@ impl TypeChecker {
         }
         let path = Self::rust_generic_base_and_args(path).map_or(path, |(base, _)| base);
         let owner = self.rust_public_type_path(path);
+        let kind = if self
+            .type_info
+            .rust
+            .checked_layouts
+            .get(&owner)
+            .is_some_and(|layout| !layout.fields.is_empty())
+        {
+            NativeLayoutKind::Struct
+        } else {
+            NativeLayoutKind::OpaqueCopy
+        };
+        self.record_native_layout_demand(&owner, kind);
         self.type_info
             .rust
             .checked_layouts
@@ -342,11 +357,22 @@ impl TypeChecker {
     pub(in crate::typechecker::check_expr) fn retain_rust_layout(&mut self, path: &str, info: &RustTypeInfo) {
         let path = Self::rust_generic_base_and_args(path).map_or(path, |(base, _)| base);
         let owner = self.rust_public_type_path(path);
+        self.record_native_layout_demand(&owner, NativeLayoutKind::Struct);
         let existing = self.type_info.rust.checked_layouts.get(&owner);
         if let Some(layout) = self.rust_layout_from_metadata(path, info, existing) {
             self.candidate_map_write(|checker| &mut checker.type_info.rust.checked_layouts, &owner);
             self.type_info.rust.checked_layouts.insert(owner, layout);
         }
+    }
+
+    /// Keep a body-owned demand even when the module already holds the storage. Speculative overloads journal the
+    /// write with their other facts, and a complete struct demand supersedes an earlier opaque Copy demand.
+    pub(in crate::typechecker) fn record_native_layout_demand(&mut self, owner: &str, kind: NativeLayoutKind) {
+        if self.type_info.rust.layout_demands.get(owner) == Some(&NativeLayoutKind::Struct) {
+            return;
+        }
+        self.candidate_map_write(|checker| &mut checker.type_info.rust.layout_demands, owner);
+        self.type_info.rust.layout_demands.insert(owner.to_owned(), kind);
     }
 
     /// Build a shared native layout from admitted metadata when the retained definition needs its fields.

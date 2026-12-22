@@ -3,9 +3,9 @@
 pub use crate::checker_field_grammar::{CanonicalField, CodecFault};
 use crate::checker_field_grammar::{allocated_scope_index, full_digest, validate_field};
 pub use crate::checker_record_models::{
-    CheckedFamily, CheckedRecord, CheckedReflection, CheckerFields, CompiledBodyDependencyRead, CompiledBodyFallback,
-    CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue, GraphBodyFields, GraphBodyValue,
-    GraphNamespaceValue, GraphNamespaceView, SettledCallRead,
+    CheckedFamily, CheckedNativeCallback, CheckedNativeLayout, CheckedRecord, CheckedReflection, CheckerFields,
+    CompiledBodyDependencyRead, CompiledBodyFallback, CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue,
+    GraphBodyFields, GraphBodyValue, GraphNamespaceValue, GraphNamespaceView, NativeLayoutKind, SettledCallRead,
 };
 use crate::crumb_rows::{
     ModelField, admit_rows_view, decode_rows, encode_rows, model_description, operation_budget, required_value,
@@ -24,16 +24,20 @@ use internal_models_bindings::{
 use sha2::{Digest, Sha256};
 
 /// Checker fields with record-local text atoms and typed field tuples.
-pub const CHECKER_SCHEMA: &str = "incan.checker-fields/15";
+pub const CHECKER_SCHEMA: &str = "incan.checker-fields/17";
 /// A checked row containing independently selected typed reflection facts.
-pub const CHECKER_REFLECTION_SCHEMA: &str = "incan.checker-fields/16";
-pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/29";
+pub const CHECKER_REFLECTION_SCHEMA: &str = "incan.checker-fields/18";
+pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/30";
 pub(crate) const MAX_FIELDS: usize = 4096;
 #[path = "checker_record_atoms.rs"]
 mod atoms;
+#[path = "checker_native_callbacks.rs"]
+mod native_callbacks;
+#[path = "checker_native_layouts.rs"]
+mod native_layouts;
 
-const CHECKER_SELECTOR: &[u8] = b"chkat1\x00";
-const CHECKER_REFLECTION_SELECTOR: &[u8] = b"chkar1\x00";
+const CHECKER_SELECTOR: &[u8] = b"chkat2\x00";
+const CHECKER_REFLECTION_SELECTOR: &[u8] = b"chkar2\x00";
 const SIGNATURE_REFLECTION_FIELD: &[u8] = b"sigref";
 const GRAPH_BODY_SELECTOR: &[u8] = b"grbody\x00";
 const GRAPH_CHECKING_SELECTOR: &[u8] = b"grchec\x00";
@@ -136,6 +140,11 @@ fn record_value(record: &CheckedRecord) -> Result<(&'static [u8], Value), CodecF
         required_value(b"atoms_", atoms),
         required_value(b"family", Value::Text(family_name(record.family).to_owned())),
         required_value(b"fields", fields),
+        required_value(
+            native_callbacks::FIELD,
+            native_callbacks::encode(&record.native_callbacks),
+        ),
+        required_value(native_layouts::FIELD, native_layouts::encode(&record.native_layouts)),
         required_value(b"owner_", Value::Text(record.owner.clone())),
         required_value(b"profil", Value::Text(record.profile.clone())),
         required_value(b"root__", Value::Text(record.root.clone())),
@@ -159,7 +168,7 @@ fn record_value(record: &CheckedRecord) -> Result<(&'static [u8], Value), CodecF
 }
 
 /// Admit exactly one checker-model row and reconstruct all schema-owned fields.
-fn decoded_record(encoded: &[u8]) -> Result<CheckedRecord, CodecFault> {
+pub(super) fn decoded_record(encoded: &[u8]) -> Result<CheckedRecord, CodecFault> {
     if record_length(encoded.len()) > MAX_CHECKER_ROW_BYTES {
         return Err(LimitExceeded(
             "checker-record-bytes".into(),
@@ -180,23 +189,25 @@ fn decoded_record(encoded: &[u8]) -> Result<CheckedRecord, CodecFault> {
         return Err(Malformed);
     };
     let reflections = row.key == CHECKER_REFLECTION_SELECTOR;
-    if values.len() != 6 + usize::from(reflections) {
+    if values.len() != 8 + usize::from(reflections) {
         return Err(Malformed);
     }
     let family = text_value(&values[1].value)?;
     let fields = atoms::decode(&values[0].value, &values[2].value)?;
     let reflections = if reflections {
-        decoded_reflections(&values[6].value)?
+        decoded_reflections(&values[8].value)?
     } else {
         Vec::new()
     };
     let record = CheckedRecord {
-        profile: text_value(&values[4].value)?,
-        owner: text_value(&values[3].value)?,
-        root: text_value(&values[5].value)?,
+        profile: text_value(&values[6].value)?,
+        owner: text_value(&values[5].value)?,
+        root: text_value(&values[7].value)?,
         family: read_family(&family)?,
         fields,
         reflections,
+        native_layouts: native_layouts::decode(&values[4].value)?,
+        native_callbacks: native_callbacks::decode(&values[3].value)?,
     };
     validate(&record)?;
     Ok(record)
@@ -263,6 +274,12 @@ fn checker_description(selector: &[u8]) -> Description {
         ModelField::new(b"atoms_", "atoms", "list<string>"),
         ModelField::new(b"family", "family", "string"),
         ModelField::new(b"fields", "fields", "list<tuple<u8,u32,u32,list<u32>>>"),
+        ModelField::new(
+            native_callbacks::FIELD,
+            "native_callbacks",
+            "list<tuple<string,list<tuple<u32,u32>>>>",
+        ),
+        ModelField::new(native_layouts::FIELD, "native_layouts", "list<tuple<string,u8>>"),
         ModelField::new(b"owner_", "owner", "string"),
         ModelField::new(b"profil", "profile", "string"),
         ModelField::new(b"root__", "root", "string"),
@@ -420,6 +437,14 @@ pub(crate) fn validate(record: &CheckedRecord) -> Result<(), CodecFault> {
         }
         previous = &reflection.node;
     }
+    native_layouts::validate(
+        &record.native_layouts,
+        MAX_FIELDS - record.fields.len() - record.reflections.len(),
+    )?;
+    native_callbacks::validate(
+        &record.native_callbacks,
+        MAX_FIELDS - record.fields.len() - record.reflections.len() - record.native_layouts.len(),
+    )?;
     Ok(())
 }
 
@@ -461,11 +486,16 @@ fn native_rows(rows: &[Vec<String>]) -> Result<Vec<CanonicalField>, CodecFault> 
 
 /// Convert native field primitives into the schema; this boundary never accepts native dump bytes.
 pub fn from_native_fields(rows: &[Vec<String>]) -> Result<CheckedRecord, CodecFault> {
-    from_headed_fields(rows, Vec::new())
+    from_headed_fields(rows, Vec::new(), Vec::new(), Vec::new())
 }
 
 /// Read rows whose header names their family, with the reflections that travel beside them, and validate them once.
-fn from_headed_fields(rows: &[Vec<String>], reflections: Vec<CheckedReflection>) -> Result<CheckedRecord, CodecFault> {
+fn from_headed_fields(
+    rows: &[Vec<String>],
+    reflections: Vec<CheckedReflection>,
+    native_layouts: Vec<CheckedNativeLayout>,
+    native_callbacks: Vec<CheckedNativeCallback>,
+) -> Result<CheckedRecord, CodecFault> {
     let Some(header) = rows.first() else {
         return Err(Malformed);
     };
@@ -480,6 +510,8 @@ fn from_headed_fields(rows: &[Vec<String>], reflections: Vec<CheckedReflection>)
         family: read_family(&header[3])?,
         fields,
         reflections,
+        native_layouts,
+        native_callbacks,
     };
     validate(&record)?;
     Ok(record)
@@ -487,12 +519,12 @@ fn from_headed_fields(rows: &[Vec<String>], reflections: Vec<CheckedReflection>)
 
 /// Assign the schema-owned pending family to native owner/root/profile metadata and canonical field primitives.
 pub fn from_native_local_fields(rows: &[Vec<String>]) -> Result<CheckedRecord, CodecFault> {
-    from_family_fields(rows, CheckedFamily::Local, Vec::new())
+    from_family_fields(rows, CheckedFamily::Local, Vec::new(), Vec::new(), Vec::new())
 }
 
 /// Assign the schema-owned settled family to native owner/root/profile metadata and canonical field primitives.
 pub fn from_native_final_fields(rows: &[Vec<String>]) -> Result<CheckedRecord, CodecFault> {
-    from_family_fields(rows, CheckedFamily::Final, Vec::new())
+    from_family_fields(rows, CheckedFamily::Final, Vec::new(), Vec::new(), Vec::new())
 }
 
 /// Attach or verify one family on fresh producer rows or a decoded graph value retained for re-publication.
@@ -500,6 +532,8 @@ fn from_family_fields(
     rows: &[Vec<String>],
     family: CheckedFamily,
     reflections: Vec<CheckedReflection>,
+    native_layouts: Vec<CheckedNativeLayout>,
+    native_callbacks: Vec<CheckedNativeCallback>,
 ) -> Result<CheckedRecord, CodecFault> {
     let Some(header) = rows.first() else {
         return Err(Malformed);
@@ -520,6 +554,8 @@ fn from_family_fields(
         family,
         fields,
         reflections,
+        native_layouts,
+        native_callbacks,
     };
     validate(&record)?;
     Ok(record)
@@ -547,9 +583,13 @@ fn native_fields(record: &CheckedRecord) -> Vec<Vec<String>> {
 /// field; the typed reflections travel beside them unchanged.
 pub fn from_checker_fields(fields: &CheckerFields, family: CheckedFamily) -> Result<CheckedRecord, CodecFault> {
     let reflections = fields.reflections.clone();
+    let native_layouts = fields.native_layouts.clone();
+    let native_callbacks = fields.native_callbacks.clone();
     let record = match family {
-        CheckedFamily::Declaration => from_headed_fields(&fields.rows, reflections)?,
-        CheckedFamily::Local | CheckedFamily::Final => from_family_fields(&fields.rows, family, reflections)?,
+        CheckedFamily::Declaration => from_headed_fields(&fields.rows, reflections, native_layouts, native_callbacks)?,
+        CheckedFamily::Local | CheckedFamily::Final => {
+            from_family_fields(&fields.rows, family, reflections, native_layouts, native_callbacks)?
+        }
     };
     if record.family != family {
         return Err(Malformed);
@@ -568,6 +608,8 @@ pub fn decoded_checker_fields(record: &CheckedRecord) -> CheckerFields {
     CheckerFields {
         rows: native_fields(record),
         reflections: record.reflections.clone(),
+        native_layouts: record.native_layouts.clone(),
+        native_callbacks: record.native_callbacks.clone(),
     }
 }
 
