@@ -960,7 +960,7 @@ pub class PublicationOrder:
         )
         remove_tree(staged)
         mut published = staged_result?
-        return Ok(published.maintain_selection(Some(latest)))
+        return Ok(published.maintain_selection())
 
 
 def stage_and_switch(

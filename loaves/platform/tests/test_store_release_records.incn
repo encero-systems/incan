@@ -4,15 +4,18 @@ from rust::std::env import current_exe
 from rust::std::process import Command
 from std.primitives.environ import read
 from std.primitives.hash import sha256
+from std.primitives.crumb.values import IntegerValue, Value
 from std.primitives.hex import hexlify
 from std.tempfile import TemporaryDirectory
 from loaf.error_text import io_result, store_io_result, store_result
-from loaf.store import begin, commit, get, lease_token, put, snapshot
+from loaf.store import Snapshot, begin, commit, get, lease, lease_token, put, snapshot
 from loaf.store.collection import registered_readers
 from loaf.store.disk import root as disk_root
 from loaf.store.path import StorePath
 from loaf.store.release_state import load_reference, release_directory
 from loaf.store.releases import manage_layouts
+from loaf.store.release_records import ReleaseImage, checked_release_bytes
+from loaf.store.record_rows import StoreRow
 
 const CHILD_ROOT: str = "INCAN_TEST_RELEASE_RECORD_ROOT"
 
@@ -64,6 +67,7 @@ pub def test_release_records_recover_a_legacy_store_after_current_switches() -> 
     queue = store_io_result(directory.joinpath("queue").store_read_bytes())?
     assert queue[65:69] == b"CRMB"
     assert store_result(get(recovered, "key"))? == Some(b"interrupted")
+    verify_base_typed_records(store, recovered)?
     return Ok(None)
 
 
@@ -71,3 +75,67 @@ def write_legacy(path: StorePath, text: str) -> Result[None, str]:
     """Write the pre-Crumb checksum followed by the exact historical positional payload."""
     digest = hexlify(sha256.digest(text.encode("utf-8")))
     return store_io_result(path.store_write_bytes((digest + "\n" + text).encode("utf-8")))
+
+
+def verify_base_typed_records(root: StorePath, selected: Snapshot) -> Result[None, str]:
+    """Admit actual /1 typed rows and redo, then upgrade the live current manifest in the next transaction."""
+    pin = store_result(lease(selected))?
+    directory = release_directory(root)
+    key = f"n:{selected.generation}.{selected.digest}"
+    current = match store_result(load_reference(directory, key))?:
+        Some(found) => found
+        None => return Err("the selected manifest has no reference")
+    old = base_reference_shape()
+    cells = [
+        Value.Text(key), Value.Some([integer(current.count)]), Value.List([Value.Text(edge) for edge in current.edges]),
+    ]
+    digest = hexlify(sha256.digest(key.encode("utf-8")))
+    path = directory.joinpath(f"refs/{digest[:2]}/{digest}")
+    store_io_result(path.store_write_bytes(checked_release_bytes(store_result(old.encode(key, cells))?)))?
+    admitted = match store_result(load_reference(directory, key))?:
+        Some(found) => found
+        None => return Err("the base typed reference was not admitted")
+    assert admitted.readers is None
+    verify_base_typed_redo(directory, selected, old, cells)?
+    _ = store_result(commit(put(begin(selected), "typed upgrade", b"complete")))?
+    upgraded = match store_result(load_reference(directory, key))?:
+        Some(found) => found
+        None => return Err("a live base manifest was retired before its reader ended")
+    assert upgraded.readers is not None, "the base manifest's reader facts were not upgraded transactionally"
+    return Ok(None)
+
+
+def verify_base_typed_redo(root: StorePath, selected: Snapshot, reference: StoreRow, cells: list[Value]) -> Result[None, str]:
+    """Read the exact base-toolchain nested reference and redo schemas with no unchecked text projection."""
+    queue = StoreRow.define(b"\x34\x21\xa3\x6b\xe1\x46\x00", "incan.store.release-queue-entry/1", [
+        ("position", "i64"), ("key", "option<string>"),
+    ])
+    redo = StoreRow.define(b"\xf3\xf2\x3a\xf6\x32\xf6\x00", "incan.store.release-redo/1", [
+        ("generation", "i64"), ("digest", "string"), ("head", "i64"), ("tail", "i64"), ("initialize", "boolean"),
+        ("references", f"list<{reference.selector()}>"), ("queue", f"list<{queue.selector()}>"),
+        ("files", "list<string>"),
+    ])
+    path = root.joinpath("base-typed-redo")
+    data = store_result(redo.encode(path.value, [
+        integer(selected.generation), Value.Text(selected.digest), integer(0), integer(0), Value.Boolean(false),
+        Value.List([store_result(reference.record(path.value, cells))?]), Value.List([]), Value.List([]),
+    ], [reference, queue]))?
+    store_io_result(path.store_write_bytes(checked_release_bytes(data)))?
+    admitted = store_result(store_result(ReleaseImage.read(path))?.redo())?
+    assert admitted.coordinate.generation == selected.generation and len(admitted.references) == 1
+    match admitted.references[0].replacement:
+        Some(item) => assert item.readers is None
+        None => return Err("the base typed redo lost its reference replacement")
+    return Ok(None)
+
+
+def base_reference_shape() -> StoreRow:
+    """The base release's exact typed count/edges schema, before reader-group facts were added."""
+    return StoreRow.define(b"\x40\xe1\x3d\xf6\xbd\xd4\x00", "incan.store.release-reference/1", [
+        ("key", "string"), ("count", "option<i64>"), ("edges", "list<string>"),
+    ])
+
+
+def integer(value: int) -> Value:
+    """Encode a fixture integer in the base record's declared signed representation."""
+    return Value.Integer(IntegerValue.Signed(value.saturating_resize[i128]()))
