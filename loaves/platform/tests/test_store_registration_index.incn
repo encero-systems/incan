@@ -6,7 +6,11 @@ from rust::std::process import Command
 from rust::std::time import Instant
 from std.primitives.environ import read
 from loaf.error_text import io_result, store_io_result, store_result
-from loaf.store import snapshot
+from std.primitives.crumb.values import IntegerValue, Value
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from loaf.store import begin, commit, get, snapshot, stage_put
+from loaf.store.record_rows import StoreRow
 from loaf.store.disk import root as disk_root
 from loaf.store.memory import root as memory_root
 from loaf.store.path import StorePath
@@ -162,7 +166,7 @@ def file_count(path: StorePath) -> Result[int, str]:
 pub def test_a_project_adopts_its_owner_less_legacy_slot() -> Result[None, str]:
     """
     A slot imported from a legacy directory without an owner file is replaced by its project's next result, and one
-    that no project adopts is retired with the other orphaned slots; the index counts the slots still waiting.
+    that no project adopts is retired with the other orphaned slots.
     """
     directory = io_result(TemporaryDirectory.try_new())?
     mut index = store_result(RegistrationIndex.open(disk_root(directory.path().joinpath("registrations").0)))?
@@ -185,3 +189,73 @@ pub def test_a_project_adopts_its_owner_less_legacy_slot() -> Result[None, str]:
     store_result(index.register("other", "app", ["other-unit"], legacy="roots/unadopted"))?
     assert len(store_result(index.slots())?) == 3
     return Ok(None)
+
+
+pub def test_a_table_written_with_the_counted_ready_row_stays_readable_by_every_oven() -> Result[None, str]:
+    """
+    A development build wrote the ready root as the order beside a legacy count, and legacy markers as the number
+    1, under the unchanged format name, so an Oven reading the order alone could not open the table. That table is
+    still read and adopted, and its next commit writes the ready root back in the form every Oven reads.
+    """
+    directory = io_result(TemporaryDirectory.try_new())?
+    root = disk_root(directory.path().joinpath("registrations").0)
+    mut index = store_result(RegistrationIndex.open(root))?
+    store_result(index.migrate([
+        RegistrationSlot(project="roots/adopted", label="app", used=5, identities=["old-unit"], legacy=true),
+        RegistrationSlot(project="owned", label="app", used=7, identities=["shared-unit"]),
+    ]))?
+    # Rewrite both rows exactly as the development build's row types wrote them.
+    counted = StoreRow.define(b"regrd1\x00", "incan.store.registration-ready/1", [("order", "i64"), ("legacy", "i64")])
+    marker = "legacy/" + registration_slot_key("roots/adopted", "app")
+    mut writing = begin(store_result(snapshot(root))?)
+    stage_put(writing, READY, store_result(counted.encode(READY, [signed(7), signed(1)]))?)
+    stage_put(writing, marker, store_result(order_row().encode(marker, [signed(1)]))?)
+    _ = store_result(commit(writing))?
+    assert store_result(order_row().decode(READY, ready_bytes(root)?)).is_err(), "the fixture wrote the order alone"
+
+    mut reopened = store_result(RegistrationIndex.open(root))?
+    legacy = [slot.project for slot in store_result(reopened.slots())? if slot.legacy]
+    assert legacy == ["roots/adopted"], f"the development build's marker named {legacy}"
+    store_result(reopened.register("project", "app", ["new-unit"], legacy="roots/adopted"))?
+    assert len(store_result(reopened.uses(["old-unit"]))?) == 0, "the legacy slot was not adopted"
+    order = store_result(order_row().decode(READY, ready_bytes(root)?))
+    assert order.is_ok(), "the next commit left a ready root an Oven reading the order alone cannot open"
+    return Ok(None)
+
+
+pub def test_a_legacy_slot_written_again_is_no_longer_legacy() -> Result[None, str]:
+    """A legacy marker names the exact imported row, so a slot another Oven wrote again is a project's own slot."""
+    directory = io_result(TemporaryDirectory.try_new())?
+    mut index = store_result(RegistrationIndex.open(disk_root(directory.path().joinpath("registrations").0)))?
+    store_result(index.migrate([
+        RegistrationSlot(project="roots/imported", label="app", used=5, identities=["old-unit"], legacy=true),
+    ]))?
+    assert [slot.legacy for slot in store_result(index.slots())?] == [true]
+    _ = store_result(index.allocate("roots/imported", "app"))?
+    assert [slot.legacy for slot in store_result(index.slots())?] == [false], "a rewritten slot stayed legacy"
+    return Ok(None)
+
+
+const READY: str = "registration-format/1"
+
+
+def order_row() -> StoreRow:
+    """The ready root's one form, as every Oven reads it."""
+    return StoreRow.define(b"regor1\x00", "incan.store.registration-order/1", [("order", "i64")])
+
+
+def registration_slot_key(project: str, label: str) -> str:
+    """The table's key of one slot."""
+    return "slot/" + hexlify(sha256.digest(f"{len(project)}:{project}{label}".encode("utf-8")))
+
+
+def signed(value: int) -> Value:
+    """One signed integer cell."""
+    return Value.Integer(IntegerValue.Signed(value.saturating_resize[i128]()))
+
+
+def ready_bytes(root: StorePath) -> Result[bytes, str]:
+    """The committed ready root's stored row."""
+    match store_result(get(store_result(snapshot(root))?, READY))?:
+        Some(data) => return Ok(data)
+        None => return Err("the table has no ready root")
