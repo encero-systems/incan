@@ -517,9 +517,23 @@ fn selected_scalar_frames_rebind_comments_and_documentation() -> Result<(), Box<
                     .map(|(_, meaning)| meaning),
                 Some(expected_meaning.as_str())
             );
+            let before = TypeChecker::computed_physical_input_digests();
+            let retained = warm
+                .graph_body_inputs(&after, decl.span, true)
+                .ok_or("missing retained proof")?;
             assert_eq!(
-                warm.completed_graph_body_digest(decl.span),
-                warm.graph_body_physical_inputs(&after, decl.span)
+                TypeChecker::computed_physical_input_digests(),
+                before,
+                "coordinates reuse the admitted digest"
+            );
+            assert_eq!(warm.completed_graph_body_digest(decl.span), Some(retained.0));
+            let independent = fresh
+                .graph_body_inputs(&after, decl.span, true)
+                .ok_or("missing fresh proof")?;
+            assert_eq!(TypeChecker::computed_physical_input_digests() - before, 1);
+            assert_eq!(
+                retained, independent,
+                "stored digest and coordinates must match independent fresh inputs"
             );
         }
         assert_eq!(lower_graph_test_module(&after, &warm).bodies, fresh_module.bodies);
@@ -638,6 +652,7 @@ fn graph_body_republication_with_a_competing_scalar_product() -> Result<(), Box<
                     source: "main.incn",
                     identity: &owner.identity,
                     physical_inputs: Some(physical),
+                    meaning: None,
                     coordinates: &[],
                     call_witness: None,
                     scope_digest: None,
