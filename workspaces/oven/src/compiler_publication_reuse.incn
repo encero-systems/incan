@@ -1,0 +1,103 @@
+"""Carry selected evaluations through publication while the edit and current namespace order leave them valid."""
+
+from pub::incan_platform.store import Snapshot
+from pub::internal_models import NamespaceOrder
+from pub::internal_models.compiled_body_rows import compiled_namespace_row_suffix, compiled_owner_row_suffix
+from pub::internal_models.records import RecordKey, encode_record_key
+from compiler_body_keys import namespace_key
+from compiler_body_row_headers import CompiledRowHeader
+from compiler_body_values import SelectedBodyAuthority
+from compiler_graph_records import EditCutoff
+
+
+pub class PublicationReuse:
+    """Index only the addressing evidence already admitted with this request's selected evaluations."""
+
+    pub selected: Option[Snapshot] = None
+    pub cutoff: EditCutoff = EditCutoff()
+    pub order: Dict[str, NamespaceOrder] = {}
+    pub origin: str = ""
+    pub records: Dict[str, SelectedBodyAuthority] = {}
+    pub namespace_ranks: Dict[str, tuple[int, str]] = {}
+    pub covered: Dict[str, str] = {}
+    pub restored: set[str] = set()
+    pub frames: set[str] = set()
+    pub owners: Dict[str, CompiledRowHeader] = {}
+    pub namespaces: set[str] = set()
+    addresses: Dict[str, CompiledRowHeader] = {}
+
+    pub def enabled(self) -> bool:
+        """Retention requires a selected graph, a transitive edit cutoff and the current import certificate."""
+        return self.selected is not None and self.cutoff.active and len(self.order) > 0
+
+    pub def prepare_addresses(mut self, excluded: set[str] = set()) -> Result[None, str]:
+        """Index current selected authority once, independently of native rechecks; fresh method reads remain explicit."""
+        if not self.enabled():
+            return Ok(None)
+        for module in self.namespace_ranks.keys():
+            if module not in self.order:
+                continue
+            position = self.order[module]
+            key = namespace_key(self.origin, module)
+            if not self.cutoff.revalidates(encode_record_key(key)?) and (
+                self.namespace_ranks[module] == (position.rank, position.evidence)
+            ):
+                self.addresses[compiled_namespace_row_suffix(module)] = CompiledRowHeader(module=module)
+        for owner in self.records.keys():
+            if owner in excluded:
+                continue
+            authority = self.records[owner]
+            if self.current(authority)?:
+                self.addresses[compiled_owner_row_suffix(authority.module, owner)] = CompiledRowHeader(
+                    module=authority.module, identity=owner, name=authority.name, declaration=authority.declaration,
+                )
+        for owner in self.restored:
+            if owner not in self.records and owner in self.frames and owner in self.covered and owner not in excluded:
+                self.addresses[compiled_owner_row_suffix(self.covered[owner], owner)] = CompiledRowHeader(
+                    module=self.covered[owner], identity=owner,
+                )
+        return Ok(None)
+
+    def current(self, authority: Borrowed[SelectedBodyAuthority]) -> Result[bool, str]:
+        """Require every admitted output's exact key and certified rank to remain current in this edit."""
+        if authority.module not in self.order or authority.name == "" or authority.declaration is None:
+            return Ok(false)
+        if len(authority.keys) != 3 or len(authority.ranks) != 3:
+            return Ok(false)
+        position = self.order[authority.module]
+        for rank in authority.ranks:
+            if rank != (position.rank, position.evidence):
+                return Ok(false)
+        for key in authority.keys:
+            if self.cutoff.revalidates(encode_record_key(key)?):
+                return Ok(false)
+        return Ok(true)
+
+    pub def retain(mut self, filename: str) -> Option[CompiledRowHeader]:
+        """Match one emitted row address to selected authority; covered scalars also require their namespace row."""
+        if len(filename) < 9:
+            return None
+        for character in filename[:8]:
+            if character not in "0123456789":
+                return None
+        suffix = filename[8:]
+        header = match self.addresses.get(suffix):
+            Some(found) => found
+            None => return None
+        if header.identity == "":
+            self.namespaces.add(header.module)
+        else:
+            if header.identity not in self.records and header.module not in self.namespaces:
+                return None
+            self.owners[header.identity] = header
+        return Some(header)
+
+    pub def evaluation_keys(self) -> list[RecordKey]:
+        """Keep only the omitted current evaluations as in-memory guards for publication onto a moved view."""
+        mut keys: list[RecordKey] = []
+        for owner in self.owners.keys():
+            if owner in self.records:
+                keys.extend(self.records[owner].keys)
+        for module in self.namespaces:
+            keys.append(namespace_key(self.origin, module))
+        return keys

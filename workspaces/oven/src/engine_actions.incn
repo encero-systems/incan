@@ -393,7 +393,9 @@ def reconcile_publication(
                 current, transaction, produced.graph_readers, kept, unchanged_sources,
             )?
         else:
-            moved = settle_on_moved_view(base, current, transaction, produced.changed_records, kept)?
+            moved = settle_on_moved_view(
+                base, current, transaction, produced.changed_records, kept, produced.carried_evaluations,
+            )?
             attempts.moves += 1
             attempts.validations += moved.validated
             if len(moved.stale) > 0:

@@ -189,7 +189,7 @@ pub def select_program_records(
         origin=origin, pages=selected_bodies, checker_page_count=checker_page_count, ranked=checking,
         body_selection=BodyPublicationSelection(
             selected=Some(graph.clone()), retained=retained_bodies, plan_modules=plan_modules.records, covered=covered,
-            plan_reads=plan_frames,
+            plan_reads=plan_frames, namespace_ranks=namespaces.ranks,
         ),
         kept_plans=plan_modules.kept,
         kept_plans_unchanged=plan_modules.kept_unchanged,
@@ -258,6 +258,7 @@ pub def stage_program_bodies(
     )
     bodies = prepare_compiled_bodies(request_transaction, ready, output, CompiledBodyInputs(
         plan_output=plan_output, restored=checker_counts.restored, restored_body_ir=checker_counts.restored_body_ir,
+        expected_owners=Some(checker_counts.reusable_declarations),
         changed_sources=projected.keys, captured_positions=take(projected.positioned), admission_report=notes,
         cutoff=cutoff, compiler=request.record_writer,
         captured_sources=take(captured_sources),

@@ -2,7 +2,15 @@
 
 from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily, CheckedRecord, encode_record
 
-from pub::internal_models import NamespaceAtom, NamespaceField
+from std.fs import Path
+from pub::internal_models import (
+    NamespaceAtom, NamespaceField, CompiledBodyValue, CompiledNamespaceValue, CompiledBodyOutputs,
+    encode_compiled_body_rows,
+)
+from pub::internal_models.compiled_body_rows import compiled_namespace_row_suffix, compiled_owner_row_suffix
+from pub::internal_models.namespace_order import IMPORT_ORDER_FILE, encode_import_closures, ranked_output_suffix
+from pub::incan_platform.error_text import io_result
+from publication import publish_binary
 from pub::internal_models.crumb_rows import ModelField
 from pub::internal_models.executable_body_wire import encode_executable_namespace_frame, encode_executable_owner_frame
 from pub::internal_models.executable_graph_schema import executable_namespace_fields, executable_owner_fields
@@ -143,3 +151,24 @@ def selector(identity: bytes) -> u64:
     for byte in identity:
         number = (number << 8) | byte.saturating_resize[u64]()
     return number
+
+
+pub def compiled_owner_rows(
+    root: Path, label: str, values: list[CompiledBodyValue], namespaces: list[CompiledNamespaceValue] = [],
+) -> Result[Path, str]:
+    """Write the existing bounded sidecar and exact import certificate, without another record format."""
+    output = root.joinpath(label + ranked_output_suffix())
+    io_result(output.mkdir(true, true))?
+    for index, row in enumerate(encode_compiled_body_rows(CompiledBodyOutputs(
+        namespaces=namespaces, values=values, fallbacks=[],
+    )).map_err((error) => f"{error:?}")?):
+        mut suffix = ".crumb"
+        if index < len(namespaces):
+            suffix = compiled_namespace_row_suffix(namespaces[index].module)
+        else:
+            suffix = compiled_owner_row_suffix(
+                values[index - len(namespaces)].module, values[index - len(namespaces)].identity,
+            )
+        publish_binary(output.joinpath(str(10000000 + index) + suffix), row)?
+    publish_binary(output.joinpath(IMPORT_ORDER_FILE), encode_import_closures([["src/main.incn"]])?)?
+    return Ok(output)

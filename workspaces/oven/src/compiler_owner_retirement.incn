@@ -12,6 +12,7 @@ from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.records import ReadWitness, RecordKey, encode_record_key
 from pub::internal_models.source_value_records import SOURCE_PROFILE, source_value
 from compiler_body_keys import IDENTITY_PROFILE, body_identity_profile
+from compiler_body_row_headers import CompiledRowHeader
 from compiler_graph_records import (
     InputReaders, OutputSlots, decode_record_key, family_outputs, output_index_key, readers_of,
     reusable_evaluation, select_edit_readers,
@@ -31,6 +32,7 @@ pub const OWNER_FAMILIES: FrozenList[str] = ["local", "final", "body-ir", "lower
 pub def retire_missing_functions(
     selected: Snapshot, mut transaction: Transaction, origin: str,
     changes: Borrowed[list[RecordKey]], projections: Borrowed[Dict[str, SourceProjection]], rechecked: Borrowed[list[str]], outputs: Borrowed[CompiledBodyOutputs],
+    carried: Dict[str, CompiledRowHeader] = {},
 ) -> Result[None, str]:
     """Use changed source slots and the compiler's checked free-function census in the same source module."""
     mut changed: Dict[str, list[RecordKey]] = {}
@@ -41,7 +43,10 @@ pub def retire_missing_functions(
             changed[key.identity].append(key)
     if len(changed) == 0:
         return Ok(None)
-    census_by_module = checked_function_censuses(outputs, set([module for module in rechecked if module in changed]))
+    mut census_by_module = checked_function_censuses(outputs, set([module for module in rechecked if module in changed]))
+    for header in carried.values():
+        if header.module in census_by_module:
+            census_by_module[header.module].report(header.name, header.identity)
     mut retired: set[str] = set()
     for module in rechecked:
         if module not in changed:
@@ -123,7 +128,7 @@ def checked_function_censuses(
 
 pub def retire_missing_methods(
     selected: Snapshot, mut transaction: Transaction, origin: str, changes: Borrowed[list[RecordKey]],
-    outputs: Borrowed[CompiledBodyOutputs],
+    outputs: Borrowed[CompiledBodyOutputs], carried: set[str] = set(),
 ) -> Result[None, str]:
     """
     Withdraw the output slots of methods whose enclosing declaration's source changed and that the compile no longer
@@ -137,6 +142,8 @@ pub def retire_missing_methods(
     if len(changed) == 0:
         return Ok(None)
     mut named: set[str] = set([value.identity for value in outputs.values])
+    for identity in carried:
+        named.add(identity)
     for fallback in outputs.fallbacks:
         match fallback.identity:
             Some(identity) => named.add(identity)

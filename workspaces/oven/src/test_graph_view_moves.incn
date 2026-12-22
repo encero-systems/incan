@@ -10,6 +10,8 @@ from pub::incan_platform.store import (
     HOME_VIEW, PublicationOrder, Snapshot, SnapshotAdmission, Transaction, begin, begin_compared,
     commit, get, stage_delete, stage_put,
 )
+from pub::incan_platform.store.codec import EXPECT_ANY, KIND_VALUE, Write, matches_value_frame
+from pub::incan_platform.store.index import Location
 from pub::internal_models import ProducerRank, ProducerStage
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.records import (
@@ -57,6 +59,61 @@ pub def test_a_move_that_changed_nothing_read_publishes_onto_the_current_view() 
     published = store_result(order.commit([transaction], HOME_VIEW))?
     other = encode_record_key(key("source", "other"))?
     assert store_result(get(published.snapshot, other))? == Some(b"after"), "the earlier publication was lost"
+    return check_carried_publication(scratch.path().joinpath("carried"))
+
+
+def check_carried_publication(root: Path) -> Result[None, str]:
+    """Keep omitted evaluations on unrelated moves and equal refreshes; refuse changed products and new stale reads."""
+    read = dependency(root, "read", "before")?
+    initial = store_result(snapshot(root))?
+    output = key("body-ir", "function:carried")
+    encoded = encode_record_key(output)?
+    base = store_result(commit(evaluated(initial, output, [read])?))?
+    _ = dependency(root, "unread", "before")?
+    current = store_result(snapshot(root))?
+    mut unchanged = begin_compared(base)
+    observed = settle_on_moved_view(base, current, unchanged, [], nothing(), [output])?
+    assert len(observed.stale) == 0, "an unrelated move lost a carried evaluation"
+
+    refreshed = store_result(commit(evaluated(current, output, [read])?))?
+    mut identical = begin_compared(base)
+    renewed = settle_on_moved_view(base, refreshed, identical, [], nothing(), [output])?
+    assert len(renewed.stale) == 0, "equal products with current receipt evidence lost reuse"
+
+    replaced = store_result(commit(evaluated(refreshed, output, [read], Some(b"changed"))?))?
+    mut older = begin_compared(base)
+    changed = settle_on_moved_view(base, replaced, older, [], nothing(), [output])?
+    assert changed.stale == [encoded], "a different product replaced the compiler's carried frame"
+    mut removing = begin_compared(replaced)
+    retire_output(removing, CHECKER_PROFILE, output)?
+    removed = store_result(commit(removing))?
+    mut absent = begin_compared(base)
+    missing = settle_on_moved_view(base, removed, absent, [], nothing(), [output])?
+    assert missing.stale == [encoded], "an omitted evaluation disappeared without a retry"
+
+    another = dependency(root, "new-read", "before")?
+    before = store_result(snapshot(root))?
+    extended = store_result(commit(evaluated(before, output, [read, another])?))?
+    mut equal = begin_compared(base)
+    stage_put(equal, encode_record_key(another.key)?, b"before")
+    held = settle_on_moved_view(base, extended, equal, [another.key], nothing(), [output])?
+    assert len(held.stale) == 0, "a staged write with equal bytes lost reuse"
+    mut edited = begin_compared(base)
+    stage_put(edited, encode_record_key(another.key)?, b"after")
+    invalid = settle_on_moved_view(base, extended, edited, [another.key], nothing(), [output])?
+    assert invalid.stale == [encoded], "a current receipt gained a read this request changes"
+
+    # Whole shared values and framed values use the same staged-payload comparison without copies.
+    ordinary = Write.create(key="shared", kind=KIND_VALUE, value=b"before", expect=EXPECT_ANY)
+    shared = Write.create(key="shared", kind=KIND_VALUE, value=b"before", expect=EXPECT_ANY, shared=true)
+    different = Write.create(key="shared", kind=KIND_VALUE, value=b"after!", expect=EXPECT_ANY)
+    location = Location.shared_value("payload", 6, ordinary.payload_digest())
+    assert store_result(matches_value_frame(ordinary, location))?
+    assert store_result(matches_value_frame(shared, location))?
+    assert not store_result(matches_value_frame(different, location))?
+    framed = Location(segment="frame", offset=0, length=20, digest=ordinary.payload_digest(),
+        tombstone=false, inline_value=true)
+    assert store_result(matches_value_frame(shared, framed))?
     return Ok(None)
 
 
@@ -450,11 +507,15 @@ def dependency(root: Path, name: str, value: str) -> Result[RecordRequest, str]:
     return Ok(RecordRequest(key=record, selection=RecordSelection.Field("value")))
 
 
-def evaluated(base: Snapshot, output: RecordKey, reads: list[RecordRequest]) -> Result[Transaction, str]:
+def evaluated(
+    base: Snapshot, output: RecordKey, reads: list[RecordRequest], replacement: Option[bytes] = None,
+) -> Result[Transaction, str]:
     """A transaction compared against `base` that stages one checker evaluation of `output` making `reads`."""
     mut transaction = begin_compared(base)
     rank = ProducerRank(namespace=2, stage=ProducerStage.CheckBody, dependency=1)
-    value = f"{output.identity}".encode("utf-8")
+    value = match replacement:
+        Some(selected) => selected
+        None => f"{output.identity}".encode("utf-8")
     _ = prepare_evaluation(transaction, "claim", rank, value, receipt(base, output, reads)?)?
     return Ok(transaction)
 
