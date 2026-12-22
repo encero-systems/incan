@@ -1,6 +1,11 @@
 //! A decorated binding adds only its checked decorator application to the namespace and planning records.
 
-use super::*;
+use super::{
+    Body, BodyIrModule, ExecutableScopeRecords, GraphExecutableBodyRows, SharedIdentities,
+    encode_graph_executable_namespace, encode_namespace_plan_roster, open_graph_executable_scope,
+    open_namespace_plan_roster, planning_roster, restore_graph_executable_namespace, static_initializer_scope_range,
+    to_atom, verify_positioned_planning,
+};
 use crate::body_ir::{BodyIrContext, ProviderOperationCatalog};
 use crate::checker_records::{NamespaceDeclarationUse, NamespacePlanningError};
 use crate::typechecker::TypeChecker;
@@ -13,8 +18,7 @@ const DECORATE: &str = "pub def keep[F](func: F) -> F:\n    return func\n";
 const BINDINGS: usize = 16;
 
 /// What one binding's row adds besides its application's contents: its frame and storage positions, the field
-/// identities of the row and of the application, and the scope slots of the original and the initializer (72 bytes for
-/// these bindings).
+/// identities of the row and of the application, and the scope slots of the original and the initializer.
 const ROW_BYTES: usize = 128;
 
 const SOURCE: &str = "src/decorated.incn";
@@ -170,14 +174,15 @@ fn verify_indexed_rows(module: &BodyIrModule, records: &Records) -> Result<(), S
         assert_eq!(rows.body(position, body, |digest| records.scope(digest))?, *body);
     }
     let scope_positions = static_initializer_scope_range(module, records.scopes.slots.len())?;
-    let computed = module
-        .static_declarations
-        .iter()
-        .enumerate()
-        .filter_map(|(position, declaration)| match &declaration.initial {
-            StaticInitializer::Computed(body) => Some((position, body.as_ref())),
-            _ => None,
-        });
+    let computed =
+        module
+            .static_declarations
+            .iter()
+            .enumerate()
+            .filter_map(|(position, declaration)| match &declaration.initial {
+                StaticInitializer::Computed(body) => Some((position, body.as_ref())),
+                _ => None,
+            });
     for ((position, body), scope) in computed.zip(scope_positions) {
         let restored = rows.static_initializer(position, body, scope, |digest| records.scope(digest))?;
         assert_eq!(restored, *body);
@@ -188,6 +193,19 @@ fn verify_indexed_rows(module: &BodyIrModule, records: &Records) -> Result<(), S
 /// Decorated functions grow both records by their applications and a fixed row each, and the records reopen whole.
 #[test]
 fn decorated_bindings_grow_records_by_their_application_only() -> Result<(), Box<dyn std::error::Error>> {
+    for version in 1_u32..=6 {
+        let legacy = postcard::to_stdvec(&(version, 0_usize))?;
+        let result = open_namespace_plan_roster(
+            &legacy,
+            SOURCE,
+            NamespaceDeclarationUse::NativePreparation(&Default::default()),
+            |_, _, _| Err(NamespacePlanningError::MissingScope),
+        );
+        assert!(
+            matches!(result, Err(NamespacePlanningError::Version(_))),
+            "version {version}: {result:?}"
+        );
+    }
     let mut plain = checked_module(&functions(BINDINGS, false))?;
     let mut decorated = checked_module(&functions(BINDINGS, true))?;
     assert!(plain.decorated_bindings.is_empty());
