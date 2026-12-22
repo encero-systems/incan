@@ -2,6 +2,7 @@
 //! model is generic, and whether the field holds a model, a collection, text or a type parameter's value.
 
 use super::{bir, checked_seed};
+use incan_lang::lang::traits::{self, TraitId};
 
 const MODELS: &str = "@derive(Clone)\nmodel Held:\n    pub rank: int\n    pub items: list[int]\n    pub label: str\n@derive(Clone)\nmodel Pair:\n    pub key: int\n    pub value: Held\n@derive(Clone)\nmodel Entry[K with Clone, V with Clone]:\n    pub key: K\n    pub value: V\ndef held() -> Held:\n    return Held(rank=1, items=[1], label=\"a\")\n";
 
@@ -129,8 +130,8 @@ fn a_matched_owned_model_hands_a_bound_field_over() -> Result<(), Box<dyn std::e
             .ok_or_else(|| format!("missing planned function {name}"))
     };
     let moved = blocks("moved")?;
-    assert!(!moved.contains("Clone"), "{moved}");
+    assert!(!moved.contains(traits::as_str(TraitId::Clone)), "{moved}");
     let copied = blocks("copied")?;
-    assert!(copied.contains("Clone"), "{copied}");
+    assert!(copied.contains(traits::as_str(TraitId::Clone)), "{copied}");
     Ok(())
 }
