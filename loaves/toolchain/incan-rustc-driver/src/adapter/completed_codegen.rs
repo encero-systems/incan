@@ -139,7 +139,13 @@ impl CodegenBackend for NativeCodegen {
             *allocator = development_allocator::link_arguments(tcx);
             drop(allocator);
         }
-        self.backend.codegen_crate(tcx)
+        let ongoing = self.backend.codegen_crate(tcx);
+        // Every codegen unit has now been compiled or taken from the previous session, so the opt-in query report
+        // sees the colors this compile settled.
+        if let Err(error) = super::query_report::write(tcx) {
+            tcx.dcx().fatal(error);
+        }
+        ongoing
     }
 
     /// rustc has finished every query before invoking this step. Remaining work reads the backend's own modules.
