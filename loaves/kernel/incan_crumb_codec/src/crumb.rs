@@ -17,6 +17,8 @@ pub mod hash;
 pub mod row_cells;
 #[path = "crumb/semantic_row_cursor.rs"]
 pub mod row_cursor;
+#[path = "crumb/semantic_row_list.rs"]
+pub mod row_list;
 #[path = "crumb/semantic_row_write.rs"]
 pub mod row_write;
 #[path = "crumb/semantic_rows.rs"]
