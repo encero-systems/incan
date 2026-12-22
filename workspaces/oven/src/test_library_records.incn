@@ -1,6 +1,9 @@
 """A tested project's shared library is one records unit: `oven test` settles it, compiled with its records."""
 
 from std.fs import Path
+from std.environ import get_or
+from rust::std::process import Command
+from rust::std::str import from_utf8
 from std.primitives.text import copy_frozen_bytes
 from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.store import SnapshotAdmission, Transaction, begin, commit, get, put
@@ -19,6 +22,8 @@ from engine_programs import prepare_program
 from features import FeatureRequest
 from files import make_directory, read, write
 from freshness_fixtures import make_executable
+from lowering_record_fixtures import engine_trace_records, stop_example_engine
+from json_fields import required_text
 from project_library import RootUnit, library_key, shared_library, with_project_library
 from rust_activation import ActivationPurpose
 from scratch import scratch_directory
@@ -64,6 +69,7 @@ pub def test_a_test_epoch_prepares_its_projects_library_as_the_one_unit() -> Res
     2. The unit is the project's shared library, which takes the records route.
     3. Its identity is the one the test runner's own library compile computes, so the runner reuses what the engine
        sealed instead of compiling the library again.
+    4. An edited library and its test module each compile once through the normal test entry.
     """
     # 1. The epoch's root stays the module the request named, and its capture admits the shared library.
     scratch = scratch_directory()?
@@ -90,6 +96,57 @@ pub def test_a_test_epoch_prepares_its_projects_library_as_the_one_unit() -> Res
     match prepared.key:
         Some(selected) => assert selected.digest == expected.digest, "the engine and the runner key different libraries"
         None => return Err("the prepared library has no unit key")
+    # 4. The completed library's native reports do not send the runner into another library compile.
+    return check_edited_library_compiles_once(scratch.path().joinpath("edited"))
+
+
+def check_edited_library_compiles_once(root: Path) -> Result[None, str]:
+    """Count one library compile and one test compile after an edit retains another module's Plan admissions."""
+    write_project(root)?
+    write(
+        root.joinpath("loaf.toml"),
+        read(root.joinpath("loaf.toml"))?
+        + '\n[dependencies]\nserde = { loaf = "crates-io/serde", version = "1", features = ["derive"] }\n',
+    )?
+    write(
+        root.joinpath("src/shelf.incn"),
+        "from rust::serde import Serialize\n\n@rust.derive(Serialize)\npub model Marker:\n    pub n: int\n"
+        + "\npub def shelf() -> int:\n    return 1\n",
+    )?
+    write(root.joinpath("src/steady.incn"), "pub def steady() -> int:\n    return 1\n")?
+    reader = root.joinpath("src/reader.incn")
+    original = (
+        "from shelf import Marker\nfrom steady import steady\n\npub def total() -> int:\n"
+        + "    marker = Marker(n=steady())\n    return marker.n\n"
+    )
+    write(reader, original)?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    store = root.joinpath("bakery")
+    result = run_edited_library(binary, root, store, reader, original)
+    stopped = stop_example_engine(binary, store)
+    result?
+    return stopped
+
+
+def run_edited_library(binary: str, root: Path, store: Path, reader: Path, original: str) -> Result[None, str]:
+    """Prime the normal test entry, then count compiler activations for a same-path, one-body edit."""
+    arguments = ["test", "src/test_total.incn", "-k", "test_total", "--fail-on-empty"]
+    first = Command.new(binary).args(arguments).current_dir(root.0).env("INCAN_BAKERY", store.0).output()
+        .map_err((error) => str(error))?
+    assert first.status.success(), str(from_utf8(first.stderr).map_err((error) => str(error))?)
+    write(reader, original.replace("return marker.n", "return marker.n + 0"))?
+    trace = root.joinpath("trace")
+    make_directory(trace)?
+    edited = Command.new(binary).args(arguments).current_dir(root.0).env("INCAN_BAKERY", store.0)
+        .env("INCAN_ENGINE_TRACE", trace.0).output().map_err((error) => str(error))?
+    assert edited.status.success(), str(from_utf8(edited.stderr).map_err((error) => str(error))?)
+    mut compiles = 0
+    for row in engine_trace_records(trace)?:
+        if required_text(row, "operation")? != "invocation" or required_text(row, "kind")? != "begin":
+            continue
+        if required_text(row, "function")?.endswith("::compile_unit"):
+            compiles += 1
+    assert compiles == 2, f"one edited library and one test unit require two compiles, observed {compiles}"
     return Ok(None)
 
 
