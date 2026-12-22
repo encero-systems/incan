@@ -1,7 +1,5 @@
 //! Registry description and provider operation decorators and registry structural values.
 
-use std::collections::BTreeMap;
-
 use incan_lang::lang::stdlib;
 
 use super::{
@@ -292,7 +290,7 @@ impl TypeChecker {
     fn error_contains_identity(
         error: &ResolvedType,
         denial: &CanonicalSymbolId,
-        names: &BTreeMap<String, CanonicalSymbolId>,
+        names: &dyn incan_semantics_core::body_ir::NominalLookup,
     ) -> bool {
         if let Some(alternatives) = error.union_members() {
             return alternatives
@@ -302,7 +300,7 @@ impl TypeChecker {
         let ResolvedType::Named(name) = error else {
             return false;
         };
-        names.get(name) == Some(denial)
+        names.binding(name) == Some(denial)
     }
 
     /// Resolve an operation decorator's capability reference to the declaration identity it actually names.

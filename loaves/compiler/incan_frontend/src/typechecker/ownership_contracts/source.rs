@@ -131,7 +131,7 @@ pub(super) enum ViewSource {
 struct Builder<'a> {
     checker: &'a TypeChecker,
     /// Full source-time nominal scope retained for exact comparison while the current checked body is active.
-    nominal_scope: Arc<BTreeMap<String, CanonicalSymbolId>>,
+    nominal_scope: Arc<incan_semantics_core::body_ir::IdentityScope>,
     owner: CanonicalSymbolId,
     /// Whether an ordinary iteration-only profile may evaluate fresh aggregate list elements. Explicit ownership
     /// profiles keep their established refusal until retained aggregate storage has a complete transfer proof.

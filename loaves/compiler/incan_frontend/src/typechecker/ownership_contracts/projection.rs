@@ -142,20 +142,23 @@ fn aliased_reads(graph: &flow::Graph, analysis: &flow::Analysis) -> BTreeSet<Hir
 
 /// Resolve one spelling against the exact nominal scope selected by the caller's checking phase.
 pub(in crate::typechecker) fn checked_nominal_identity_in<'a>(
-    identities: &'a BTreeMap<String, CanonicalSymbolId>,
+    identities: &'a dyn incan_semantics_core::body_ir::NominalLookup,
     name: &str,
 ) -> Option<&'a CanonicalSymbolId> {
-    if let Some(exact) = identities.get(name) {
+    if let Some(exact) = identities.binding(name) {
         return Some(exact);
     }
-    let mut matches = identities.values().filter(|identity| identity.declaration_name == name);
+    let mut matches = identities
+        .entries()
+        .map(|(_, identity)| identity)
+        .filter(|identity| identity.declaration_name == name);
     let first = matches.next()?;
     matches.all(|identity| identity == first).then_some(first)
 }
 
 /// Compare two checked value types through one explicit retained nominal scope.
 pub(in crate::typechecker) fn same_checked_value_type_in(
-    identities: &BTreeMap<String, CanonicalSymbolId>,
+    identities: &dyn incan_semantics_core::body_ir::NominalLookup,
     actual: &crate::symbols::ResolvedType,
     expected: &crate::symbols::ResolvedType,
 ) -> bool {

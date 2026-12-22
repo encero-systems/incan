@@ -22,12 +22,12 @@ impl AdoptedDefaults {
     /// Index only named adopter rows and preserve conflicting defaults as explicit refusals for a member.
     pub(super) fn from_checked(
         adoptions: &HashMap<String, Vec<BodyIrCheckedTraitAdoption>>,
-        types: &BTreeMap<String, CanonicalSymbolId>,
+        types: &dyn incan_semantics_core::body_ir::NominalLookup,
         defaults: &HashSet<CanonicalSymbolId>,
     ) -> Self {
         let mut index = Self::default();
         for (name, adoptions) in adoptions {
-            let Some(owner) = types.get(name) else { continue };
+            let Some(owner) = types.binding(name) else { continue };
             let location = (owner.scope_discriminant, owner.declaration_span);
             Self::retain_unique(
                 index.locations.entry(owner.origin.clone()).or_default().entry(location),
@@ -141,8 +141,8 @@ pub struct DeclarationArtifacts {
     /// Builtins and inspected exported derive macros retain their canonical targets; expansion predictions are absent.
     pub rust_native_derive_types: HashSet<String>,
     /// Active source and package nominal bindings and their canonical carrier keys, retained by the checker before
-    /// lexical context is discarded. Body IR copies this proof without rebuilding a name table.
-    pub named_type_identities: std::collections::BTreeMap<String, CanonicalSymbolId>,
+    /// lexical context is discarded. Body IR shares this proof without rebuilding a name table.
+    pub named_type_identities: incan_semantics_core::body_ir::IdentityScope,
     /// Active compiler-owned native nominal bindings for Body IR only. Legacy continues to consume the ordinary
     /// nominal table; a real source binding under the same spelling cannot authorize this foreign ABI.
     pub body_ir_native_type_identities: std::collections::BTreeMap<String, CanonicalSymbolId>,

@@ -235,7 +235,7 @@ impl TypeChecker {
         self.nominal_scope_index = index;
         #[cfg(test)]
         assert_eq!(
-            scope.table(),
+            &scope.table(),
             &self.collect_checked_nominal_scope(),
             "the index must select the same declarations as a scope collected from nothing"
         );

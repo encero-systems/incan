@@ -470,7 +470,7 @@ struct NominalScopeInputs {
 /// One current nominal scope, shared with immutable declaration snapshots only when their inputs are identical.
 struct CheckingNominalScope {
     /// Private bindings; only successful checking can transfer this still-valid snapshot into published facts.
-    identities: Arc<std::collections::BTreeMap<String, CanonicalSymbolId>>,
+    identities: Arc<incan_semantics_core::body_ir::IdentityScope>,
     /// Mutation-owned inputs that admitted these identities.
     inputs: NominalScopeInputs,
 }

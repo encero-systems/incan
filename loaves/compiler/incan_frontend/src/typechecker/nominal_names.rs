@@ -39,9 +39,17 @@ impl Node {
 /// unit bind mostly the same names to the same declarations, so their scopes point to the same nodes instead of each
 /// holding its own copy of every name and declaration.
 #[derive(Clone, Debug, Default)]
-pub struct NominalNamePool(Arc<Mutex<HashMap<String, Vec<Arc<Node>>>>>);
+pub struct NominalNamePool(
+    Arc<Mutex<HashMap<String, Vec<Arc<Node>>>>>,
+    incan_semantics_core::body_ir::NominalBindingPool,
+);
 
 impl NominalNamePool {
+    /// Share checked binding payloads across every module and dependency-set directory of this unit.
+    pub(super) fn checked_identities(&self) -> &incan_semantics_core::body_ir::NominalBindingPool {
+        &self.1
+    }
+
     /// The node that binds `name` to `identity`, made the first time a scope of this unit binds it.
     fn node(&self, hash: u64, name: &str, identity: &CanonicalSymbolId) -> Arc<Node> {
         let mut nodes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -185,7 +193,7 @@ fn remove(slot: &mut Option<Arc<Node>>, hash: u64, depth: u32, name: &str) {
 #[derive(Clone, Debug)]
 pub(super) enum DeclarationScope {
     /// The table that the provider published.
-    Published(Arc<Table>),
+    Published(incan_semantics_core::body_ir::SharedIdentities),
     /// The scope of a module that this checker imported from source.
     Imported {
         names: SharedNames,
@@ -203,18 +211,18 @@ impl DeclarationScope {
         }
     }
 
-    /// Borrow every name in order.
-    pub(super) fn table(&self) -> &Table {
-        match self {
-            Self::Published(table) => table,
-            Self::Imported { names, table } => table.get_or_init(|| names.table()),
-        }
+    /// Materialize a complete map only for the independent test oracle; production readers borrow entries directly.
+    #[cfg(test)]
+    pub(super) fn table(&self) -> Table {
+        self.entries()
+            .map(|(name, identity)| (name.clone(), identity.clone()))
+            .collect()
     }
 
     /// Visit every declaration in the order of the names that select them.
     #[cfg(test)]
     pub(super) fn values(&self) -> impl Iterator<Item = &CanonicalSymbolId> {
-        self.table().values()
+        self.entries().map(|(_, identity)| identity)
     }
 }
 
@@ -231,7 +239,10 @@ impl From<SharedNames> for DeclarationScope {
 impl Serialize for DeclarationScope {
     /// Write the names in order, whichever form holds them.
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.table().serialize(serializer)
+        match self {
+            Self::Published(scope) => scope.serialize(serializer),
+            Self::Imported { names, table } => table.get_or_init(|| names.table()).serialize(serializer),
+        }
     }
 }
 
@@ -243,7 +254,10 @@ impl NominalLookup for DeclarationScope {
 
     /// Borrow every name in order.
     fn entries(&self) -> IdentityBindings<'_> {
-        self.table().entries()
+        match self {
+            Self::Published(scope) => scope.entries(),
+            Self::Imported { names, table } => table.get_or_init(|| names.table()).entries(),
+        }
     }
 }
 
