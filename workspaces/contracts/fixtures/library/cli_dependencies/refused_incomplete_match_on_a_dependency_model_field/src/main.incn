@@ -1,0 +1,16 @@
+# behavior: a match over an enum field of a dependency's model that leaves a variant uncovered is refused, as it is for the enum itself
+# expect-diagnostic: INCAN-T0001
+
+from pub::outcomes.failures.kinds import Kind
+from pub::outcomes.failures.records import Failure
+
+
+def code(failure: Failure) -> int:
+    value = match failure.kind:
+        Kind.Missing => 1
+        Kind.Busy => 2
+    return value
+
+
+def main() -> None:
+    println(code(Failure(kind=Kind.Closed)))

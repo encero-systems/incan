@@ -1,0 +1,33 @@
+"""Explicit maintenance for completed release reference censuses."""
+
+from rust::std::env import args
+from rust::std::io import Write, stderr
+from rust::std::process import exit
+from std.fs import Path
+from storage import prune_censuses
+
+
+def main() -> None:
+    """Require a cache root and an age in seconds before considering any completed entry."""
+    arguments = [argument for argument in args()][1:]
+    if len(arguments) != 2 or not retention_age(arguments[1]):
+        write_stderr("usage: incan run scripts/reference_cache_maintenance -- CACHE_DIR KEEP_SECONDS\n")
+        exit(2)
+    root = Path(arguments[0])
+    keep_seconds = int(arguments[1])
+    match prune_censuses(root, keep_seconds):
+        Ok(retired) => println(f"retired {retired} reference censuses")
+        Err(message) =>
+            write_stderr(message + "\n")
+            exit(1)
+
+
+def retention_age(value: str) -> bool:
+    """Accept an ASCII decimal age in the range parsed by the command."""
+    return 0 < len(value) and len(value) <= 18 and len([digit for digit in value if digit not in "0123456789"]) == 0
+
+
+def write_stderr(message: str) -> None:
+    """Print a complete diagnostic even when standard output is used for the maintenance count."""
+    mut output = stderr()
+    _ = output.write_all(message.encode())

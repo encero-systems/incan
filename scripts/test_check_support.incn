@@ -7,6 +7,7 @@ from std.json import JsonValue
 from std.regex import Regex
 from std.tempfile import TemporaryDirectory
 from std.testing import fail
+from std.toml import TomlValue
 from check_environment import environ_result
 from check_support import (
     compile_pattern,
@@ -21,6 +22,7 @@ from check_support import (
     required_items,
     required_text,
     write,
+    toml_result,
 )
 
 
@@ -46,6 +48,9 @@ def test_converters_carry_exactly_the_failure_message() -> Result[None, str]:
     match unhexlify("zz"):
         Ok(_) => fail("non-hex text decoded")
         Err(error) => assert refusal(encoding_result(unhexlify("zz"))) == error.message()
+    match TomlValue.parse("["):
+        Ok(_) => fail("an unclosed TOML table was parsed")
+        Err(error) => assert refusal(toml_result(TomlValue.parse("["))) == error.message()
     return Ok(None)
 
 

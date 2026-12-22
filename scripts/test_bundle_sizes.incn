@@ -1,6 +1,6 @@
 """Verify that a release measures each bundle component and names the ones that grew since the previous line."""
 
-from std.compression import zstd
+from std.compression import CompressionError, zstd
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from check_support import io_result, make_directory, write
@@ -85,7 +85,13 @@ def test_each_tree_and_each_loaf_of_an_archive_is_measured_on_its_own() -> Resul
     _ = command_text("tar", ["-cf", plain.0, "-C", content.0, "."])?
     mut source = io_result(plain.open("rb"))?
     mut target = io_result(archive.open("wb"))?
-    zstd.compress_stream(source, target, Some(3)).map_err((error) => error.message())?
+    match zstd.compress_stream(source, target, Some(99)):
+        Ok(_) => return Err("an unsupported compression level was accepted")
+        Err(expected) =>
+            match compression_result(zstd.compress_stream(source, target, Some(99))):
+                Ok(_) => return Err("the converter accepted an unsupported compression level")
+                Err(actual) => assert actual == expected.message()
+    compression_result(zstd.compress_stream(source, target, Some(3)))?
 
     bundle = measure_bundle(archive, root.joinpath("scratch"))?
     sizes = bundle.sizes
@@ -97,3 +103,10 @@ def test_each_tree_and_each_loaf_of_an_archive_is_measured_on_its_own() -> Resul
         assert size.bytes > 0, size.component
     assert sizes[0].bytes == len(io_result(archive.read_bytes())?)
     return Ok(None)
+
+
+def compression_result[T](result: Result[T, CompressionError]) -> Result[T, str]:
+    """Keep the codec's operation and diagnostic when a bundle fixture cannot be compressed."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

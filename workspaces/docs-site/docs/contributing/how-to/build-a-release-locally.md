@@ -29,6 +29,12 @@ Options:
 
 The program exits `0` and prints `release receipt:` with the receipt's path when the release qualifies. It exits `1` when a phase refuses the release, and `2` when the arguments are wrong.
 
+## Use an intermediate toolchain as the seed
+
+1. Select the published seed pinned by the stage commit and run `incan run scripts/release.incn -- STAGE /path/to/stage-output --build-stage`. The stage builds its closure, packs the archive, and installs it in `stage-output/verification-home`. Its `stage-installed` receipt records the archive and installed identities.
+2. In the top commit's `build-toolchain.comic`, set `stage_source` to the full stage commit and `stage_<target>` to that host's archive digest with the `sha256:` prefix. Keep the published seed pin for that host.
+3. Set `INCAN_HOME` to the stage's `verification-home` and run `incan run scripts/release.incn -- TOP /path/to/top-output --stage-seed-release /path/to/stage-output --prove-fixed-point`. The top authenticates the stage and runs its fixed point and installed gates.
+
 ## What the release does
 
 1. Clones the commit and prepares a fresh home bound to the seed.

@@ -1,63 +1,48 @@
-"""Return unused installed-verification payloads through Oven's collector."""
+"""Release the exact build Bakery after its last verification reader and maintain the retained installation."""
 
-from rust::std::mem import drop
 from std.fs import Path
+from pub::incan_platform.resident_processes import remove_resident_scratch
 from check_support import io_result
 from release_residents import ReleaseResidents
 from release_support import Step, require_step
 
 
-pub def verification_bakery_barrier(home: Path) -> Path:
-    """The private home's gate lock, shared until each phase finishes using its residents."""
-    return home.joinpath("verification-bakery")
-
-
-pub def collect_verification_phase(
-    home: Path, evidence: Path, phase: str, timeout_seconds: int, retire_residents: bool,
-) -> Result[None, str]:
-    """
-    Return a finished phase's storage. When the home is idle, give back its private residents before collection
-    so an engine's old snapshot does not keep the completed workers' payloads live. A concurrent phase retains
-    its resident and lease. The caller preserves residents reserved for a later phase.
-    """
+pub def collect_retained_verification_bakery(home: Path, evidence: Path, timeout_seconds: int) -> Result[None, str]:
+    """Collect the retained private Bakery once, after its gates and residents have settled."""
     bakery = home.joinpath("bakery")
     if bakery.is_symlink():
         return Err(f"installed verification Bakery changed location: {bakery.0}")
     if not bakery.joinpath("CURRENT").is_file():
         return Ok(None)
-    idle = io_result(verification_bakery_barrier(home).try_lock_exclusive())?
-    if idle.is_some() and retire_residents:
-        residents = ReleaseResidents(
-            oven=home.joinpath("bin/oven"), home=home, bakery=bakery.0, compilers_only=true,
-        )
-        residents.retire()?
-    collected = collect_verification_bakery(home, bakery, evidence, phase, timeout_seconds)
-    drop(idle)
-    return collected
+    oven = home.joinpath("bin/oven")
+    residents = ReleaseResidents(oven=oven, home=home, bakery=bakery.0, private_oven=true)
+    residents.retire()?
+    return require_step(
+        Step(
+            name="retained verification Bakery collection",
+            executable=oven.0,
+            arguments=["bakery", "gc"],
+            environment={"INCAN_HOME": home.0, "INCAN_BAKERY": bakery.0},
+            remove_environment=[],
+            directory=Some(evidence),
+            log=evidence.joinpath("bakery-collection-retained.log"),
+            timeout_seconds=timeout_seconds,
+        ),
+    )
 
 
-def collect_verification_bakery(
-    home: Path, bakery: Path, evidence: Path, phase: str, timeout_seconds: int,
-) -> Result[None, str]:
-    """
-    Collect the installed home's private Bakery after a gate. The completed test workers have already retired
-    their private projects. Oven retains units reached by live projects, native selections, installed libraries
-    and active readers. The builder's Bakery can belong to the outer release and is outside this collection.
+pub def owned_verification_builder(home: Path, selected: str, disposable: bool) -> Option[Path]:
+    """Name only this release's owned build Bakery beside its installed home."""
+    bakery = home.parent().joinpath("build-home/bakery")
+    if disposable and selected == bakery.0:
+        return Some(bakery)
+    return None
 
-    Expiring unit roots and reclaiming their bytes use separate passes. The first collection can still hold
-    the earlier snapshot, so the second pass runs after that command exits and releases its leases.
-    """
-    for pass_kind in ["roots", "payloads"]:
-        require_step(
-            Step(
-                name=f"bakery collection after {phase} ({pass_kind})",
-                executable=home.joinpath("bin/oven").0,
-                arguments=["bakery", "gc"],
-                environment={"INCAN_HOME": home.0, "INCAN_BAKERY": bakery.0},
-                remove_environment=[],
-                directory=Some(evidence),
-                log=evidence.joinpath(f"bakery-collection-{phase}-{pass_kind}.log"),
-                timeout_seconds=timeout_seconds,
-            ),
-        )?
-    return Ok(None)
+
+pub def retire_used_builder_bakery(bakery: Path, oven: Path) -> Result[None, str]:
+    """Retire the assigned build Bakery and its residents after all its scheduled consumers have joined."""
+    if not bakery.exists():
+        return Ok(None)
+    if io_result(bakery.resolve())?.0 != bakery.0 or bakery.is_symlink():
+        return Err(f"verification build Bakery changed location: {bakery.0}")
+    return remove_resident_scratch(oven, bakery)

@@ -1,7 +1,10 @@
 """The pin is read and printed only as canonical COMIC, whose host lines are exactly what the install action matches."""
 
 from build_toolchain_pin import PIN_FILE, PIN_TARGETS, BuildToolchainPin, pin_text, read_pin, target_field
-from check_support import compile_pattern, read, repository_from_working_directory
+from std.tempfile import TemporaryDirectory
+from check_support import compile_pattern, io_result, make_directory, read, repository_from_working_directory, write
+from release_helpers import command_text
+from rust_release_pin import RUST_DRIVER_COMPONENT, RUST_LINT_COMPONENT, RUST_RELEASE
 
 const ACTION: str = ".github/actions/install-build-toolchain/action.yml"
 # The install action's bootstrap match, as its step spells it in bash.
@@ -67,6 +70,31 @@ def test_the_checked_in_pin_is_canonical_and_names_every_host() -> Result[None, 
         reference = pin.reference(target)?
         assert reference.endswith(f"-{target}@" + reference.split("@")[1]), reference
     assert pin_text(pin)? == text
+    require_ci_rust_pin()?
+    return Ok(None)
+
+
+def require_ci_rust_pin() -> Result[None, str]:
+    """Change one fixture declaration and observe the actual CI bootstrap selecting every changed value."""
+    root = repository_from_working_directory()?
+    action = read(root.joinpath(ACTION))?
+    step = action.split("    - name: Install pinned Rust\n")
+    assert len(step) == 2, "the install action needs one Rust bootstrap step"
+    body = step[1].split("      run: |\n")[1].split("    - name: Pull")[0]
+    pin = "workspaces/oven/src/rust_release_pin.incn"
+    temporary = io_result(TemporaryDirectory.try_new())?
+    fixture = temporary.path().joinpath(pin)
+    make_directory(fixture.parent())?
+    replacement = read(root.joinpath(pin))?.replace(RUST_RELEASE, "999.2.3").replace(
+        RUST_DRIVER_COMPONENT, "compiler-libs",
+    ).replace(RUST_LINT_COMPONENT, "lint-driver")
+    write(fixture, replacement)?
+    observer = "set -e\ncd -- \"$1\"\nexport GITHUB_OUTPUT=/dev/null\nrustup() { printf '%s\\n' \"$@\"; }\n"
+    observed = command_text("bash", ["-c", observer + body, "ci-rust-pin", temporary.path().0])?
+    assert observed.split("\n") == [
+        "toolchain", "install", "999.2.3", "--profile", "minimal",
+        "--component", "compiler-libs", "--component", "lint-driver", "",
+    ], observed
     return Ok(None)
 
 

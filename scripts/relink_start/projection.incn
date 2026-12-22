@@ -11,7 +11,11 @@ from support_closure import PLATFORM, support_paths
 
 # The seed tool predates this entry point. Its main is exposed only inside the projected bootstrap program.
 const NATIVE_MAIN: str = "def main() -> Result[None, str]:"
+const RUST_PIN_MODULE: str = "rust_release_pin.incn"
+const SEED_SEARCH_MODULE: str = "relink_seed_search.incn"
 pub const BOOTSTRAP_PACKAGE: str = "incan_relink_bootstrap"
+# The helper's own program declaration in a seed Oven manifest that builds it beside the Oven.
+const NATIVE_DECLARATION: str = "toolchain-native = \"src/toolchain_native.incn\"\n"
 
 
 pub def prepare_bootstrap(location: RelinkLocation, platform: Path, seed: str) -> Result[Path, str]:
@@ -46,17 +50,24 @@ pub def prepare_bootstrap(location: RelinkLocation, platform: Path, seed: str) -
 
 
 def name_bootstrap_package(manifest: Path) -> Result[None, str]:
-    """Keep the helper's checked records under its own package while reusing the seed workspace's dependencies."""
+    """
+    Keep the helper's checked records under its own package while reusing the seed workspace's dependencies. The
+    bootstrap is the projection's one program: without a second declaration it links no shared library of every module.
+    """
     document = read(manifest)?
     original = "[project]\nname = \"oven\"\n"
     if len(document.split(original)) != 2:
         return Err(f"{manifest.0}: expected one Oven project name")
-    return write(manifest, document.replace(original, f"[project]\nname = \"{BOOTSTRAP_PACKAGE}\"\n"))
+    named = document.replace(original, f"[project]\nname = \"{BOOTSTRAP_PACKAGE}\"\n")
+    return write(manifest, named.replace(NATIVE_DECLARATION, ""))
 
 
 pub def prepare_seed_scripts(repo: Path, root: Path, platform: Path, seed: str) -> Result[None, str]:
     """Keep the one project locator while the launcher holds the projection lock."""
-    paths = ["scripts", "loaves/kernel/incan_loaf_names", "loaves/toolchain/incan_registry_contract"]
+    paths = [
+        "scripts", "loaves/kernel/incan_loaf_names", "loaves/toolchain/incan_registry_contract",
+        "workspaces/oven/src/" + RUST_PIN_MODULE,
+    ]
     git = ["-C", repo.0, "rev-parse"]
     objects = command_text("git", git + ["HEAD"] + [f"HEAD:{path}" for path in paths])?.strip().split("\n")
     head = objects[0]
@@ -69,8 +80,81 @@ pub def prepare_seed_scripts(repo: Path, root: Path, platform: Path, seed: str) 
     else:
         if seed == "":
             return Err(f"the installed toolchain at {platform.parent().0} has no selected Platform sources")
-        archive_paths(repo, root, seed, ["loaves/platform"])?
-    return bind_seed_platform(root, platform, seed, shipped_platform)
+        legacy = command_text("git", git + [f"{seed}:loaves/platform"])?.strip()
+    witness = ProjectionWitness(
+        scripts=objects[1], loaf_names=objects[2], registry_contract=objects[3], rust_pin=objects[4],
+        live=live.digest, shipped_platform=physical, legacy_platform_tree=legacy,
+    ).canonical()?
+    admission = root.joinpath("projection.comic")
+    # A projection made before the shared modules were copied still links them, and is made again.
+    if admission.is_file() and io_result(admission.read_bytes())? == witness and not links_shared_module(root):
+        return Ok(None)
+
+    make_directory(root)?
+    temporary = io_result(TemporaryDirectory.try_new_with(".seed-sources-", "", Some(root.parent())))?
+    staged = temporary.path()
+    archive_paths(repo, staged, head, paths)?
+    live.place(staged)?
+    copy_linked_modules(staged.joinpath("scripts"))?
+    if shipped:
+        io_result(staged.joinpath("loaves/platform").symlink_to(Path(physical)))?
+    else:
+        archive_paths(repo, staged, seed, ["loaves/platform"])?
+        bind_seed_platform(staged, platform, seed, false)?
+    return replace_seed_projection(root, staged, paths + ["loaves/platform"], admission, witness)
+
+
+def copy_linked_modules(scripts: Path) -> Result[None, str]:
+    """
+    Give the seed its own copy of each shared module the scripts link to, as `stage_scripts` does for the bootstrap.
+
+    A seed of 0.6.0-dev.15 or earlier lowers an item imported through a source symlink as unknown (#4561), so the
+    release programs that import the shared seed search and the Rust pin through links would not compile.
+    """
+    for name in [SEED_SEARCH_MODULE, RUST_PIN_MODULE]:
+        link = scripts.joinpath(name)
+        if link.is_symlink():
+            contents = read(link)?
+            io_result(link.unlink())?
+            write(link, contents)?
+    return Ok(None)
+
+
+def links_shared_module(root: Path) -> bool:
+    """Whether a projected scripts directory still links one of the shared modules the seed reads as files."""
+    for name in [SEED_SEARCH_MODULE, RUST_PIN_MODULE]:
+        if root.joinpath("scripts").joinpath(name).is_symlink():
+            return true
+    return false
+
+
+def replace_seed_projection(
+    root: Path, staged: Path, paths: list[str], admission: Path, witness: bytes,
+) -> Result[None, str]:
+    """Install complete staged sources and publish their witness only after the stable project is ready."""
+    # The target belongs to the project locator, so source replacement does not retire previous builds.
+    target = root.joinpath("target")
+    old_target = root.joinpath("scripts/target")
+    if not old_target.is_symlink() and old_target.is_dir():
+        _ = io_result(old_target.move(target))?
+    make_directory(target)?
+    io_result(staged.joinpath("scripts/target").symlink_to(target))?
+    if admission.is_file():
+        io_result(admission.unlink())?
+    for path in paths:
+        destination = root.joinpath(path)
+        if destination.is_symlink() or destination.is_file():
+            io_result(destination.unlink())?
+        elif destination.is_dir():
+            io_result(destination.remove_tree())?
+        source = staged.joinpath(path)
+        if source.exists() or source.is_symlink():
+            make_directory(destination.parent())?
+            _ = io_result(source.move(destination))?
+    staged_admission = staged.joinpath("projection.comic")
+    io_result(staged_admission.write_bytes(witness))?
+    _ = io_result(staged_admission.replace(admission))?
+    return Ok(None)
 
 
 def bind_seed_platform(root: Path, platform: Path, seed: str, shipped_platform: bool) -> Result[None, str]:
@@ -122,9 +206,16 @@ def stage_scripts(scripts: Path, sources: Path) -> Result[None, str]:
     """Add current script modules beside the seed modules, refusing a name collision."""
     for script in io_result(scripts.iterdir())?:
         name = script.name()
-        shared_seed_source = name == "relink_seed_search.incn"
-        if name.endswith(".incn") and not name.startswith("test_") and (shared_seed_source or not script.is_symlink()):
+        shared_seed_source = name == SEED_SEARCH_MODULE
+        rust_pin = name == RUST_PIN_MODULE
+        if name.endswith(".incn") and not name.startswith("test_") and (
+            shared_seed_source or rust_pin or not script.is_symlink()
+        ):
             destination = sources.joinpath(name)
+            if rust_pin:
+                # The bootstrap compiles the calling checkout's release programs against their own pin.
+                write(destination, read(script)?)?
+                continue
             if destination.exists():
                 return Err(f"{name} names both a relink script and a native support module")
             _ = io_result(script.copy(destination, true, false))?

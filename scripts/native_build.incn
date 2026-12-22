@@ -1,5 +1,6 @@
 """Native release build steps over the existing Oven-owned unit-description authority."""
 
+from rust_release_pin import RUST_RELEASE
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from rust::std::time import Instant
@@ -763,7 +764,7 @@ pub def common_environment(context: NativeContext) -> Dict[str, str]:
         # A seed of 0.6.0-dev.9 or earlier still starts resident owners unless told not to.
         "OVEN_OWNER": "off",
         "OVEN_ENGINE_BINARY": context.builder,
-        "RUSTUP_TOOLCHAIN": "1.98.0",
+        "RUSTUP_TOOLCHAIN": RUST_RELEASE,
         "INCAN_RUST_INCREMENTAL": "0",
         "DEV8_LANE": context.lane.0,
         "SELFBUILD_HOME": context.home.0,
@@ -947,12 +948,7 @@ def require_reserved_success(context: NativeContext, planned: list[ReservedStep]
     failed = run_reserved_steps(planned, context.jobs, context.memory, context.timings)?
     if len(failed) == 0:
         return Ok(None)
-    mut details: list[str] = []
-    for index in failed:
-        details.append(
-            f"{planned[index].child.name}: {planned[index].child.log.0}\n{log_tail(planned[index].child.log)}",
-        )
-    return Err("native build failures:\n" + "\n".join(details))
+    return Err("native build failures:\n" + "\n".join(failed))
 
 
 def complete_build_plan(plan: NativeBuildPlan) -> Result[Path, str]:

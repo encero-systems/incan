@@ -22,10 +22,22 @@ pub def verification_bakery(paths: ReleasePaths) -> Path:
     return paths.output.joinpath("verification-home/bakery")
 
 
-pub def fixed_point_before_verification(paths: ReleasePaths, options: ReleaseOptions, selected_bakery: str) -> bool:
-    """Reclaim the candidate before verification only for a disposable proof with no shared build units."""
-    local_proof = options.prove_fixed_point and options.verified_bundle == ""
-    return local_proof and not options.keep_trees and selected_bakery == verification_bakery(paths).0
+pub def fixed_point_before_verification(options: ReleaseOptions) -> bool:
+    """Finish local fixed-point work before allocating the installed verifier's fresh work trees."""
+    return options.prove_fixed_point and options.verified_bundle == "" and not options.keep_trees
+
+
+pub def fixed_point_retirement(paths: ReleasePaths, verifier_bakery: Option[str]) -> Result[list[Path], str]:
+    """Release the finished proof's source and products, preserving only a verifier-selected Bakery under its home."""
+    mut retired = [paths.lane, paths.source]
+    if let Some(selected) = verifier_bakery:
+        if selected == paths.home.joinpath("bakery").0:
+            entries = io_result(paths.home.iterdir())?
+            return Ok(retired + [path for path in entries if path.0 != selected])
+        if selected == paths.home.0 or selected.startswith(paths.home.0 + "/"):
+            return Ok(retired)
+    retired.append(paths.home)
+    return Ok(retired)
 
 
 pub def packed_build_scratch(

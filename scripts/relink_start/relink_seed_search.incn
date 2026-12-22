@@ -10,11 +10,11 @@ from rust::std::str import FromStr
 from rust::std::string import String as RustString
 from rust::std::vec import Vec
 from std.encoding.hex import hexlify
-from std.fs import Path
+from std.fs import IoError, Path
 from std.hash import sha256
-from std.json import JsonValue
+from std.json import JsonError, JsonValue
 from std.tempfile import NamedTemporaryFile
-from std.toml import TomlValue
+from std.toml import TomlError, TomlValue
 
 pub const SEED_SOURCE_OPTION: str = "SELFBUILD_SEED_SOURCE"
 const PLATFORM_PROJECT: str = "loaves/platform"
@@ -99,7 +99,7 @@ def installed_platform_proof[Rules with SeedSourceRules](
 
 def platform_source_paths(root: Path) -> Result[list[str], str]:
     """List the Platform manifest and authored Incan modules inside its source directory."""
-    modules = root.joinpath("src").rglob("*.incn").map_err((error) => error.message())?
+    modules = io_result(root.joinpath("src").rglob("*.incn"))?
     names = [path.0[len(root.0) + 1:] for path in modules if path.is_file()]
     return Ok(sorted(["loaf.toml"] + names))
 
@@ -110,7 +110,7 @@ def source_fingerprint[Rules with SeedSourceRules](
     """Hash each selected source once with the seed proof's existing path and content framing."""
     mut facts: list[str] = []
     for path in paths:
-        bytes = project.joinpath(path).read_bytes().map_err((error) => error.message())?
+        bytes = io_result(project.joinpath(path).read_bytes())?
         facts.append(f"{bindings.binding_name(path)} {hexlify(sha256.digest(bytes))}")
     return bindings.fingerprint(sorted(facts))
 
@@ -134,7 +134,7 @@ pub def native_sources_changed[Rules with SeedSourceRules](repo: Path, toolchain
             source = project.joinpath(path)
             if not source.is_file():
                 return Ok(true)
-            bytes = source.read_bytes().map_err((error) => error.message())?
+            bytes = io_result(source.read_bytes())?
             facts.append(f"{bindings.binding_name(path)} {hexlify(sha256.digest(bytes))}")
         if bindings.fingerprint(sorted(facts))? != proof.digest:
             return Ok(true)
@@ -145,8 +145,8 @@ def installed_proofs[Rules with SeedSourceRules](
     repo: Path, toolchain: Path, bindings: Rules, require_all: bool = true,
 ) -> Result[list[NativeSourceProof], str]:
     """Read the selected artifact and producer proof for each native project the seed source overlays."""
-    manifest = JsonValue.parse(read(toolchain.joinpath("toolchain.json"))?).map_err((error) => error.message())?
-    externs = manifest.require("externs").and_then((entry) => entry.expect_array()).map_err((error) => error.message())?
+    manifest = json_result(JsonValue.parse(read(toolchain.joinpath("toolchain.json"))?))?
+    externs = json_result(manifest.require("externs").and_then((entry) => entry.expect_array()))?
     if len(externs) == 0 and not require_all:
         return Ok([])
     mut proofs: list[NativeSourceProof] = []
@@ -180,8 +180,8 @@ def installed_proofs[Rules with SeedSourceRules](
 
 pub def manifest_field(text: Borrowed[str], field: Borrowed[str]) -> Result[str, str]:
     """Read a required string from the project or Rust section of a Loaf manifest."""
-    manifest = TomlValue.parse(text).map_err((error) => error.message())?
-    value = manifest.get_optional[str](field).map_err((error) => error.message())?
+    manifest = toml_result(TomlValue.parse(text))?
+    value = toml_result(manifest.get_optional[str](field))?
     match value:
         Some(found) => return Ok(found)
         None => return Err(f"the seed Loaf manifest is missing {field}")
@@ -320,10 +320,10 @@ def producer_facts[Rules with SeedSourceRules](
     """Hash a producer's exact checked blob IDs in one Git process, one framed blob at a time."""
     if len(paths) == 0:
         return Ok([])
-    request = NamedTemporaryFile.try_new().map_err((error) => error.message())?
-    request.path().write_text(
+    request = io_result(NamedTemporaryFile.try_new())?
+    io_result(request.path().write_text(
         "\n".join([files[path] for path in paths]) + "\n", "utf-8", "strict", None,
-    ).map_err((error) => error.message())?
+    ))?
     input = File.open(request.path().0).map_err((error) => str(error))?
     mut command = Command.new("git")
     command.current_dir(repo.0).args(["cat-file", "--batch"]).stdin(input).stdout(Stdio.piped())
@@ -398,9 +398,30 @@ def git_bytes(repo: Path, arguments: list[str]) -> Result[bytes, str]:
 
 def read(path: Path) -> Result[str, str]:
     """Read one UTF-8 source evidence document using the selected standard library."""
-    return path.read_text("utf-8", "strict").map_err((error) => error.message())
+    return io_result(path.read_text("utf-8", "strict"))
 
 
 def required_text(value: JsonValue, key: str) -> Result[str, str]:
     """Extract one required string from installed source evidence."""
-    return value.require(key).and_then((item) => item.expect_str()).map_err((error) => error.message())
+    return json_result(value.require(key).and_then((item) => item.expect_str()))
+
+
+def io_result[T](result: Result[T, IoError]) -> Result[T, str]:
+    """Keep the IoError diagnostic while this module is shared by scripts and the seed launcher."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+def json_result[T](result: Result[T, JsonError]) -> Result[T, str]:
+    """Keep the JsonError diagnostic while this module is shared by scripts and the seed launcher."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+def toml_result[T](result: Result[T, TomlError]) -> Result[T, str]:
+    """Keep the TomlError diagnostic while this module is shared by scripts and the seed launcher."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

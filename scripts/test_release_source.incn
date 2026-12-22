@@ -1,0 +1,154 @@
+"""The seed's tools come from the seed's commit alone."""
+
+from rust::std::time import Instant
+from std.environ import get_or
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, make_directory, read, repository_from_working_directory, write
+from registry_checksums import REGISTRY_CHECKSUMS
+from release_archive_writer import require_archive_writer
+from release_helpers import command_text, host_target
+from release_run import ReleasePaths, ReleaseRun, release_paths
+from release_source import require_seed_manifest_forms, seed_tool_source
+from release_support import parse_release_options
+from release_trace import ReleaseTrace
+
+# One file per source the old tool checkout took from either side: the qualified tree, the restored kernel crates,
+# and the Platform's Rust.
+const SOURCES: FrozenList[str] = [
+    "workspaces/oven/src/main.incn",
+    "loaves/kernel/incan_lang/src/lib.rs",
+    "loaves/kernel/incan_crumb_codec/src/lib.rs",
+    "loaves/platform/rust/src/lib.rs",
+    "loaves/compiler/internal_models_native/src/lib.rs",
+]
+
+
+def test_seed_tools_check_out_the_seed_commit_whole() -> Result[None, str]:
+    """
+    The tool checkout is the seed's commit, byte for byte, however far the qualified commit has moved:
+
+    1. Every source reads the seed's text, the kernel crates as much as Oven, Platform and the compiler's crates.
+    2. The checkout's HEAD is the seed's commit and its tree has no change against it.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    paths = release_paths(temporary.path().joinpath("out"))
+    repository = paths.source
+    seed = commit_sources(repository, "seed")?
+    qualified = commit_sources(repository, "qualified")?
+    run = fixture_run(paths, repository, qualified, seed, paths.home)?
+    checkout = seed_tool_source(run)?
+    # 1. Every source is the seed's.
+    for source in SOURCES:
+        assert read(checkout.joinpath(source))? == f"seed {source}\n", source
+    # 2. The checkout is the seed's commit, unchanged.
+    assert command_text("git", ["-C", checkout.0, "rev-parse", "HEAD"])?.strip() == seed
+    assert command_text("git", ["-C", checkout.0, "status", "--porcelain"])?.strip() == ""
+    return Ok(None)
+
+
+def test_a_manifest_form_the_seed_cannot_read_stops_the_release_before_any_build() -> Result[None, str]:
+    """
+    The seed's installed Oven reads the release commit's manifests first, and a form it does not know stops the release:
+
+    1. The refusal names the project, the form as the seed's Oven reports it, and the rule the route rests on.
+    2. Nothing was built: neither the candidate home nor the build lane exists.
+    """
+    home = get_or("INCAN_HOME", "")
+    assert home != "", "the release-script tests run with the installed home selected by INCAN_HOME"
+    temporary = io_result(TemporaryDirectory.try_new())?
+    paths = release_paths(temporary.path().joinpath("out"))
+    repository = paths.source
+    driver = repository.joinpath("loaves/toolchain/incan-rustc-driver")
+    make_directory(driver.joinpath("src"))?
+    write(driver.joinpath("src/lib.incn"), "pub def value() -> int:\n    return 1\n")?
+    write(
+        driver.joinpath("loaf.toml"),
+        "[project]\nname = \"driver_fixture\"\nversion = \"0.1.0\"\n\n[future_section]\nform = \"unknown\"\n",
+    )?
+    sha = commit_sources(repository, "release")?
+    run = fixture_run(paths, repository, sha, sha, Path(home))?
+    # 1. The refusal names the project, the form and the rule.
+    match require_seed_manifest_forms(run, Path(home).joinpath("bin/oven")):
+        Ok(_) => return Err("the seed's Oven read a manifest form it does not know")
+        Err(message) =>
+            assert "loaves/toolchain/incan-rustc-driver" in message, message
+            assert "future_section" in message, message
+            assert "a manifest form ships one release before Oven uses it" in message, message
+    # 2. Nothing was built.
+    assert not paths.home.exists()
+    assert not paths.lane.exists()
+    return Ok(None)
+
+
+def test_a_seed_without_the_archive_writer_is_refused_with_the_seed_to_take() -> Result[None, str]:
+    """
+    The release's launcher links the archive writer's pinned Loaves, so the seed's closure has to carry them:
+
+    1. A closure without them is refused, naming each missing Loaf and the seed to release with instead.
+    2. A closure holding every pinned unit in the pinned profile passes.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    source = temporary.path().joinpath("source")
+    make_directory(source.joinpath("scripts"))?
+    policy = read(repository_from_working_directory()?.joinpath(REGISTRY_CHECKSUMS))?
+    write(source.joinpath(REGISTRY_CHECKSUMS), policy)?
+    toolchain = temporary.path().joinpath("toolchain")
+    make_directory(toolchain)?
+    write(toolchain.joinpath("toolchain.json"), "{\"registry_units\": \"closure.json\"}\n")?
+    # 1. A dev.15-era closure, with an unrelated unit only.
+    write(toolchain.joinpath("closure.json"), closure_text([("crates-io/libc", "0.2.190")]))?
+    match require_archive_writer(source, toolchain):
+        Ok(_) => return Err("a seed without the archive writer was accepted")
+        Err(message) =>
+            assert "crates-io/ar_archive_writer 0.5.3" in message, message
+            assert "crates-io/object 0.39.1" in message, message
+            assert "seeds of 0.6.0-dev.15 and older" in message, message
+            assert "release with a 0.6.0-dev.16 or later seed" in message, message
+    # 2. A closure carrying the writer.
+    units = [("crates-io/ar_archive_writer", "0.5.3"), ("crates-io/object", "0.39.1")]
+    write(toolchain.joinpath("closure.json"), closure_text(units))?
+    require_archive_writer(source, toolchain)?
+    return Ok(None)
+
+
+def closure_text(units: list[tuple[str, str]]) -> str:
+    """A selected registry closure holding each unit in the debug profile."""
+    rows = [
+        "{\"loaf\": \"" + loaf + "\", \"version\": \"" + version + "\", \"profile\": \"debug\"}"
+        for loaf, version in units
+    ]
+    return "{\"units\": [" + ", ".join(rows) + "]}\n"
+
+
+def fixture_run(paths: ReleasePaths, repository: Path, qualified: str, seed: str, home: Path) -> Result[ReleaseRun, str]:
+    """A release over the fixture repository that has started no build."""
+    options = parse_release_options([qualified, paths.output.0, "--seed-source", seed])?
+    return Ok(ReleaseRun(
+        root=repository,
+        options=options,
+        paths=paths,
+        seed_home=home,
+        seed_oven=home.joinpath("bin/incan"),
+        seed_lsp=paths.bundle.joinpath("incan-lsp"),
+        target=host_target()?,
+        started=Instant.now(),
+        trace=ReleaseTrace.open(paths.output.joinpath("trace"))?,
+    ))
+
+
+def commit_sources(repository: Path, side: str) -> Result[str, str]:
+    """Write every source with text naming `side`, commit them, and return the commit."""
+    if not repository.joinpath(".git").is_dir():
+        make_directory(repository)?
+        _ = command_text("git", ["-C", repository.0, "init", "--quiet"])?
+    for source in SOURCES:
+        path = repository.joinpath(source)
+        make_directory(path.parent())?
+        write(path, f"{side} {source}\n")?
+    _ = command_text("git", ["-C", repository.0, "add", "--all"])?
+    _ = command_text("git", [
+        "-C", repository.0, "-c", "user.name=Release Test", "-c", "user.email=release@example.com",
+        "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", side,
+    ])?
+    return Ok(command_text("git", ["-C", repository.0, "rev-parse", "HEAD"])?.strip())
