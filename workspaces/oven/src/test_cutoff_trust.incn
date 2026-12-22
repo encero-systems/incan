@@ -3,6 +3,7 @@ An edit's cutoff trusts an evaluation only while nothing it read has changed or 
 whichever request made the change and whichever unit the evaluation belongs to.
 """
 
+from rust::std::os::unix::process import CommandExt
 from rust::std::process import Child, Command, Stdio
 from rust::std::str import from_utf8
 from std.environ import get_or
@@ -46,10 +47,10 @@ pub def test_a_signature_one_project_changes_is_checked_again_for_another_projec
 pub def test_a_retired_reader_is_checked_again_and_its_callers_are_kept() -> Result[None, str]:
     """
     The second project's `helper` reads the signature of `dep`'s `base`, and `twice` reads `helper`'s. When the first
-    project's build changes `base`, it retires `helper` with every later stage of its check. The second project's next
-    build checks `helper` again and keeps `twice` and `main`, whose reads did not change, whether `helper`'s checked
-    output then differs (a new parameter) or not (a new docstring), and never runs twice. Each unit's first build
-    validates it in full and marks it; later builds trust the mark.
+    project's build changes `base`, it retires `helper` with every later stage of its check. After a new parameter the
+    second project's next build checks `helper` again and keeps `twice` and `main`, whose reads did not change. A new
+    docstring changes no code the second project compiles, so its next build reuses its executable and checks nothing.
+    Neither build runs twice. Each unit's first build validates it in full and marks it; later builds trust the mark.
     """
     scratch = scratch_directory()?
     home = linked_home(scratch.path().joinpath("home"))?
@@ -66,18 +67,26 @@ pub def test_a_retired_reader_is_checked_again_and_its_callers_are_kept() -> Res
     second = run(root.joinpath("second"), home, store)?
     assert second.value == "22", f"the second project printed {second.value}"
     assert required_int(second.report, "unit_validations")? == 1, "the second project's first build marks it"
-    for docstring in ["The base.", "The base, a base."]:
+    # The compiled units, checked bodies, their later stages and the kept bodies after each edit of `base`.
+    # A new docstring reaches no code, so since d2a48db0a5 the second project keeps its executable. Readers of the
+    # docstring (`oven inspect facts --docs`, hover, the API reference) take it from the admitted library's
+    # documentation record, which must hold the new text.
+    for docstring, work in [("The base.", (1, 1, 1, 2)), ("The base, a base.", (0, 0, 0, 0))]:
+        units, checked, lowered, kept = work
         write(root.joinpath("dep/src/lib.incn"), base(", step: int = 0", docstring))?
         changed = run(root.joinpath("first"), home, store)?
         assert required_int(changed.report, "stale_readers_retired")? > 0, "the change retired no reader"
         assert required_int(changed.report, "unit_validations")? == 0, "a marked unit was validated again"
         after = run(root.joinpath("second"), home, store)?
         assert after.value == "22", f"after `{docstring}` the second project printed {after.value}"
-        assert required_int(after.report, "body_evaluations")? == 1, "only `helper` is checked again"
-        assert required_int(after.report, "body_ir_evaluations")? == 1, "`helper`'s later stages follow its check"
-        assert required_int(after.report, "body_reuses")? == 2, "`twice` and `main` are kept"
+        assert required_int(after.report, "unit_evaluations")? == units, f"after `{docstring}`: compiled units"
+        assert required_int(after.report, "body_evaluations")? == checked, f"after `{docstring}`: checked bodies"
+        assert required_int(after.report, "body_ir_evaluations")? == lowered, f"after `{docstring}`: later stages"
+        assert required_int(after.report, "body_reuses")? == kept, f"after `{docstring}`: kept bodies"
         assert required_int(after.report, "stale_retries")? == 0, "the second project met a stale reader"
         assert required_int(after.report, "unit_validations")? == 0, "a marked unit was validated again"
+        documented = documentation(root.joinpath("second"), home, store)?
+        assert f"authored_docstring=\"{docstring}\"" in documented, f"after `{docstring}`: {documented}"
     return owner_stop(binary(), home, store)
 
 
@@ -176,6 +185,19 @@ def finished(project: Path, child: Child) -> Result[Ran, str]:
         return Err(f"{project.name()} failed: {printed}{failed}")
     lines = printed.split("\n")
     return Ok(Ran(report=command_proof(outcome.stdout)?, value="\n".join(lines[1:]).strip()))
+
+
+def documentation(project: Path, home: Path, store: Path) -> Result[str, str]:
+    """The documentation record of `base` in the `dep` library `project` admitted, as `oven inspect facts` prints it."""
+    mut command = Command.new(binary())
+    library = "target/incan/loaves/dep/release/dep.incnlib"
+    command.arg0("oven").args(["inspect", "facts", library, "base", "--docs"]).current_dir(project.0)
+    command.env("INCAN_HOME", home.0).env("INCAN_BAKERY", store.0).env_remove("INCAN_ENGINE_TRACE")
+    outcome = command.stdin(Stdio.null()).output().map_err((error) => str(error))?
+    printed = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
+    if not outcome.status.success():
+        return Err(f"inspect facts failed: {printed}{str(from_utf8(outcome.stderr).map_err((error) => str(error))?)}")
+    return Ok(printed)
 
 
 def binary() -> str:
