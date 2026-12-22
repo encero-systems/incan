@@ -237,6 +237,7 @@ impl TypeChecker {
         }
         self.restore_dependency_import_function_views(module_ast, &mut direct_symbols);
         let scope = self.module_nominal_scope();
+
         let mut retained_scope = false;
         for (name, kind) in &mut direct_symbols {
             if let Some(identity) = direct_identities.get(name) {
@@ -848,6 +849,10 @@ impl TypeChecker {
                 .dependency_direct_member_symbols
                 .get(&key)
                 .is_some_and(|members| members.contains_key(name))
+                || self
+                    .dependency_direct_member_identities
+                    .get(&key)
+                    .is_some_and(|members| members.contains_key(name))
             {
                 DependencyMemberStep::Direct
             } else if let Some(link) = self

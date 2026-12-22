@@ -27,7 +27,7 @@ impl SymbolTable {
     /// spellings share the canonical entry), for overload sets (each overload declaration owns a span-keyed identity
     /// of its own; a set-level identity would name an arbitrary member), and for definitions whose kind is a
     /// placeholder the site must classify via [`Self::define_with_target_kind`].
-    pub(super) fn mint_identity(&self, symbol: &Symbol) -> Option<CanonicalSymbolId> {
+    pub(crate) fn mint_identity(&self, symbol: &Symbol) -> Option<CanonicalSymbolId> {
         if self.minting_builtins {
             return None;
         }
