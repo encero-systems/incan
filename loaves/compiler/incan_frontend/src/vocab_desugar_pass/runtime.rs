@@ -871,7 +871,9 @@ mod tests {
             runtime.write_cached(
                 digest,
                 &json!({
-                    "Ok": {
+                    (incan_lang::lang::surface::constructors::as_str(
+                        incan_lang::lang::surface::constructors::ConstructorId::Ok
+                    )): {
                         "schema_version": LEGACY_VOCAB_SYNTAX_VERSION,
                         "output": { "Expression": { "kind": { "Int": answer } } }
                     }
