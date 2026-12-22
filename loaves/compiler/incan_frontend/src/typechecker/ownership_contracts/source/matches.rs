@@ -375,20 +375,17 @@ impl Builder<'_> {
         self.restore_carrier_state(&CarrierState { bound, taken });
     }
 
-    /// A bare `Ok`, `Err` or `Some` that resolves to the builtin constructor, through the shared admission definition.
-    pub(super) fn carrier_constructor(&self, callee: &Spanned<Expr>) -> bool {
-        super::super::builtins::carrier_constructor(&self.checker.type_info, callee).is_some()
-    }
-
     /// The builtin carrier construction a value applies, through the shared admission definition.
     fn carrier_value<'a>(&self, value: &'a Spanned<Expr>) -> Option<(ConstructorId, &'a [CallArg])> {
         super::super::builtins::carrier_construction(&self.checker.type_info, value)
     }
 
-    /// A builtin carrier wraps one payload in fresh storage. Consuming evaluation records a checked move for an
-    /// `Owned` place, while the source graph rejects a move through borrowed or otherwise nontransferable storage.
+    /// A builtin carrier wraps one payload in fresh storage, by the rule of every construction that takes a value: a
+    /// fresh or Copy payload is evaluated, an owned place moves, and a borrowed or indexed place is copied field-wise
+    /// into the payload slot, as a tuple or list element is.
     pub(super) fn carrier_construction(
         &mut self,
+        variant: ConstructorId,
         arguments: &[CallArg],
         span: Span,
         incoming: Vec<usize>,
@@ -399,7 +396,31 @@ impl Builder<'_> {
                 reason: "carrier construction needs one positional payload".into(),
             });
         };
-        self.expression(payload, incoming, true)
+        let slot = usize::from(variant == ConstructorId::Err);
+        let member = match self.checker.type_info.expr_type(span) {
+            Some(ResolvedType::Generic(_, members)) => members.get(slot),
+            _ => None,
+        };
+        // An owned payload moves, as before; only a place that cannot be moved out is copied into the slot.
+        let copied = !self.fresh_or_copy_field(payload)
+            && self.optional_place(payload)?.is_some_and(|path| {
+                path.through.is_some()
+                    || self.borrowed_inputs.contains(&path.place.root)
+                    || path
+                        .place
+                        .projection
+                        .iter()
+                        .any(|projection| matches!(projection, Projection::Element(_)))
+            });
+        let Some(member) = member.filter(|_| copied) else {
+            return self.expression(payload, incoming, true);
+        };
+        if let Some(plan) =
+            self.classify_value_use(payload, super::value_uses::ValueUseContext::AggregateElement(member))?
+        {
+            return self.apply_value_use(payload, plan, incoming);
+        }
+        self.stored_value(payload, member, incoming)
     }
 
     /// A statement `match` evaluates its scrutinee once. Every arm starts from that evaluation and binds its payload

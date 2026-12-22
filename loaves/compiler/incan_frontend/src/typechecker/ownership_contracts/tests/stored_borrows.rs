@@ -137,6 +137,7 @@ pub def consume(reader: Owned[Reader]) -> int:
     }
     held_values_keep_their_source_loans()?;
     holders_that_outlive_the_body_keep_no_local_loan()?;
+    constructions_copy_borrowed_values_alike()?;
     captured_values_keep_their_loans()?;
     awaited_values_keep_their_loans()?;
     receiver_access_does_not_store_its_own_loan()?;
@@ -346,6 +347,30 @@ fn awaited_values_keep_their_loans() -> Result<(), Box<dyn std::error::Error>> {
             "{body}: {:?}",
             checker.errors
         );
+    }
+    Ok(())
+}
+
+/// Every construction that takes a value stores a borrowed input by one rule: the new value receives a copy, the
+/// input stays the caller's, and a later use of the input is accepted.
+fn constructions_copy_borrowed_values_alike() -> Result<(), Box<dyn std::error::Error>> {
+    let forms = [
+        ("[record]", "list[Record]"),
+        ("(record, 1)", "tuple[Record, int]"),
+        ("Some(record)", "Option[Record]"),
+        ("Ok(record)", "Result[Record, str]"),
+        ("Err(record)", "Result[str, Record]"),
+        ("{1: record}", "dict[int, Record]"),
+    ];
+    for (made, ty) in forms {
+        let source = format!(
+            "class Record:\n    pub value: str\n\ndef keep(record: Borrowed[Record], proof: Owned[int] = 0) -> {ty}:\n    return {made}\n\ndef main() -> int:\n    record = Record(value=\"a\")\n    kept = keep(record)\n    return len(record.value)\n"
+        );
+        let mut checker = TypeChecker::default();
+        if let Err(errors) = checker.check_test_program(&parsed(&source)?) {
+            checker.errors = errors;
+        }
+        assert!(checker.errors.is_empty(), "{made}: {:?}", checker.errors);
     }
     Ok(())
 }
