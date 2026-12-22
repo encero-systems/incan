@@ -34,6 +34,7 @@ use crate::records::wire_function_records::{
 };
 use crate::records::wire_schema::{STORED_EXTERNAL_SCHEMA, STORED_FUNCTION_SCHEMA, STORED_PRODUCT_SCHEMA};
 use crate::types::{PlanType, SourceSpan};
+use crate::unit_cells::{is_unit_keyed_runtime_call, rebind_cell_argument};
 use crate::wire::{Wire, admit_root_view, read_wire, write_wire};
 
 /// The root selector of a keyed function product.
@@ -1041,10 +1042,19 @@ fn store_call(
     unwind: &Unwind,
     remap: &mut NominalRemap,
 ) -> Result<StoredExit, String> {
+    let stored_target = store_target(&callee.kind, remap)?;
+    let stored_arguments = match &callee.kind {
+        CalleeKind::External(path) if is_unit_keyed_runtime_call(path) => {
+            let mut bound = arguments.to_vec();
+            rebind_cell_argument(path, &mut bound, remap)?;
+            store_operands(&bound, remap)?
+        }
+        _ => store_operands(arguments, remap)?,
+    };
     Ok(StoredExit::Call(
-        store_target(&callee.kind, remap)?,
+        stored_target,
         store_span(&callee.span),
-        store_operands(arguments, remap)?,
+        stored_arguments,
         store_place(destination, remap)?,
         target,
         store_unwind(unwind),
@@ -1061,12 +1071,17 @@ fn restore_call(
     unwind: &StoredUnwind,
     remap: &mut NominalRemap,
 ) -> Result<TerminatorKind, String> {
+    let kind = restore_target(callee, remap)?;
+    let mut arguments = restore_operands(arguments, remap)?;
+    if let CalleeKind::External(path) = &kind {
+        rebind_cell_argument(path, &mut arguments, remap)?;
+    }
     Ok(TerminatorKind::Call(
         Callee {
-            kind: restore_target(callee, remap)?,
+            kind,
             span: restore_span(span),
         },
-        restore_operands(arguments, remap)?,
+        arguments,
         restore_place(destination, remap)?,
         target,
         restore_unwind(unwind),

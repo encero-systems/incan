@@ -23,6 +23,7 @@ pub mod records;
 pub mod shape_metadata;
 mod span_file;
 pub mod types;
+pub mod unit_cells;
 mod wire;
 
 pub use body::{

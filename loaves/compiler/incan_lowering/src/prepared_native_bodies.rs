@@ -64,6 +64,7 @@ impl PreparedOrdinaryFrames {
                 Some(product) => product,
                 None => self.settle_generated(frame.declaration)?,
             };
+            let input = input.map(|input| bind_cells(input, product.cells())).transpose()?;
             frames.push(NativeFrame { input, product });
         }
         let (mut generation, mut admissions, mut selected_pages) = Default::default();
@@ -227,6 +228,17 @@ impl PreparedOrdinaryFrames {
         };
         self.staged.stage(&function, &externals).map_err(Into::into)
     }
+}
+
+/// Bind a frame's checked input to the static cell slots its product names. Its native code spells each slot as a
+/// literal, and an edit elsewhere can move one without changing the frame's checked meaning, so native reuse must not
+/// keep the code the frame compiled to before the move. A frame that names no static keeps its checked input.
+pub(super) fn bind_cells(input: String, cells: Option<[u8; 32]>) -> Result<String, String> {
+    let Some(cells) = cells else {
+        return Ok(input);
+    };
+    incan_semantics_core::semantic_digest::semantic_digest(&("incan.checked-native-cells/1", input, cells))
+        .map_err(|why| why.to_string())
 }
 
 impl NativeBodies {

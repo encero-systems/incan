@@ -19,9 +19,10 @@ use crate::frame::{Builder, literal, temporary, terminate_call};
 use crate::native_calls::ClaimedCall;
 use crate::plan_indices::plan_index;
 
-const BEGIN_MODULE_INITIALIZATION: &str = "incan_native_runtime::begin_unit_module_initialization";
-const END_MODULE_INITIALIZATION: &str = "incan_native_runtime::end_unit_module_initialization";
-const FAIL_MODULE_INITIALIZATION: &str = "incan_native_runtime::fail_unit_module_initialization";
+pub use incan_mir_plan_native::unit_cells::is_unit_keyed_runtime_call;
+use incan_mir_plan_native::unit_cells::{
+    BEGIN_MODULE_INITIALIZATION, END_MODULE_INITIALIZATION, FAIL_MODULE_INITIALIZATION,
+};
 
 /// Report whether a static participates in its declaring module's computed initialization.
 pub fn is_computed_static(declaration: &StaticDeclaration) -> bool {
@@ -103,29 +104,6 @@ pub fn module_initializer_name(owner: &str) -> String {
 /// the first argument of every call [`is_unit_keyed_runtime_call`] names.
 pub fn unit_operand(span: &SourceSpan) -> Operand {
     literal(Constant::Numeric("0".into(), PlanType::U64), span)
-}
-
-/// Whether a runtime call keys a process-wide cell by its first argument, the unit, and its second, a unit-local
-/// static slot or module key.
-pub fn is_unit_keyed_runtime_call(path: &str) -> bool {
-    matches!(
-        path,
-        BEGIN_MODULE_INITIALIZATION
-            | END_MODULE_INITIALIZATION
-            | FAIL_MODULE_INITIALIZATION
-            | "incan_native_runtime::read_static_bool_in_unit"
-            | "incan_native_runtime::write_static_bool_in_unit"
-            | "incan_native_runtime::read_static_float_in_unit"
-            | "incan_native_runtime::write_static_float_in_unit"
-            | "incan_native_runtime::read_static_int_in_unit"
-            | "incan_native_runtime::write_static_int_in_unit"
-            | "incan_native_runtime::read_static_int_set_in_unit"
-            | "incan_native_runtime::write_static_int_set_in_unit"
-            | "incan_native_runtime::read_static_text_in_unit"
-            | "incan_native_runtime::write_static_text_in_unit"
-            | "incan_native_runtime::read_static_text_int_dict_in_unit"
-            | "incan_native_runtime::write_static_text_int_dict_in_unit"
-    )
 }
 
 #[cfg(test)]
