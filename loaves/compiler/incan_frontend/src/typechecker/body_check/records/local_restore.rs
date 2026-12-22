@@ -17,11 +17,12 @@ pub(super) fn restore_local(
     local: &mut BodyLocal,
     record_identities: &mut BTreeMap<String, CanonicalSymbolId>,
     row: &[String],
+    held: &[internal_models_native::CheckedHeldStore],
 ) -> Result<(), NodeBindingError> {
     if row[0] == "native-read" {
         return local.rust_record_reads.restore(row);
     }
-    if restore_delegated_row(positions, local, row)? {
+    if restore_delegated_row(positions, local, row, held)? {
         return Ok(());
     }
     let span = positions.span(&row[1])?;
@@ -234,6 +235,7 @@ fn restore_delegated_row(
     positions: &Positions,
     local: &mut BodyLocal,
     row: &[String],
+    held: &[internal_models_native::CheckedHeldStore],
 ) -> Result<bool, NodeBindingError> {
     if call_artifacts_generated::restore(positions, &mut local.calls, row)? {
         return Ok(true);
@@ -248,7 +250,7 @@ fn restore_delegated_row(
         row[0].as_str(),
         "input-call" | "input-local" | "input-flow" | "input-copy"
     ) {
-        inputs::restore(positions, local, row)?;
+        inputs::restore(positions, local, row, held)?;
         return Ok(true);
     }
     if row[0] == "scope" {
@@ -330,7 +332,8 @@ fn read_ident_kind(values: &mut Values<'_>) -> Result<super::super::super::type_
 }
 
 /// Restore the identity of one type component of the expression at `span`. A stable identity the record positions do
-/// not hold may still name an unbound Rust item the current ABI validates. Each component is restored once.
+/// not hold may still name an unbound Rust item the current ABI validates. Each component is restored once into the
+/// fresh local map, which is immutable after publication; restoration does not mutate a shared checker snapshot.
 fn restore_type_identity(
     checker: &TypeChecker,
     positions: &Positions,

@@ -1,7 +1,7 @@
 //! Keep the by-value input of a parameter its body consumes on any path. A caller that passes such a value at its
 //! last use moves it into the frame, so lending it would only turn that caller's free transfer into a copy inside the
-//! callee, on the paths that consume it. A method that hands a payload on consumes its receiver, and the arm of a
-//! generic frame that consumes a payload consumes the input it came from. A published callable also keeps each input
+//! callee, on the paths that consume it. A method that hands a payload on consumes its receiver, and the arm of an
+//! inferred frame that consumes a payload consumes the input it came from. A published callable also keeps each input
 //! the base's read-only rule lends.
 
 use std::collections::{HashMap, HashSet};
@@ -10,7 +10,7 @@ use incan_lang::lang::types::collections::CollectionTypeId;
 
 use crate::typechecker::LendingSlot;
 
-use super::call_proofs::{Checks, Proof, names_type_parameter};
+use super::call_proofs::{Checks, Proof};
 use super::carrier_reads::{self, Callbacks};
 use super::closure_reads::{self, FrameClosures};
 use super::match_reads;
@@ -30,9 +30,8 @@ struct FrameMoves<'a> {
     statements: &'a [bir::Statement],
     by_root: HashMap<LendingSlot<'a>, Vec<Use<'a>>>,
     aliases: HashMap<bir::LocalId, Vec<Use<'a>>>,
-    /// The locals that take a local over: a temporary it moves into, and a payload whose type an instance closes, when
-    /// a match binds it and nothing reads the carrier afterward. What consumes one of them consumes that local. Such a
-    /// payload may be a Rust value that cannot be cloned. One of a closed type is a part that its arm can copy.
+    /// The locals that take a local over: a temporary it moves into, or a non-Copy payload a match binds when nothing
+    /// reads the carrier afterward. What consumes one consumes its source, whether the payload is open or concrete.
     successors: HashMap<bir::LocalId, HashSet<bir::LocalId>>,
     callbacks: Callbacks<'a>,
 }
@@ -54,12 +53,12 @@ impl<'a> FrameMoves<'a> {
                 moves.successors.entry(source).or_default().insert(temporary);
             }
             if let Some((source, payloads)) = match_reads::leaving_payloads(statement) {
-                let open = payloads.into_iter().filter(|payload| {
+                let transferred = payloads.into_iter().filter(|payload| {
                     locals
                         .get(payload.index())
-                        .is_some_and(|payload| names_type_parameter(&payload.ty))
+                        .is_some_and(|payload| !payload.ty.abi_v0_facts().ownership.is_trivially_copy())
                 });
-                moves.successors.entry(source).or_default().extend(open);
+                moves.successors.entry(source).or_default().extend(transferred);
             }
             if let Some(place) = bound_payload(statement) {
                 moves.add(place, Use::Payload, locals, field_types, &mut alias_roots);
@@ -109,11 +108,14 @@ impl<'a> FrameMoves<'a> {
     /// A local and every local that takes it over, directly or through another.
     fn owners(&self, local: bir::LocalId) -> Vec<bir::LocalId> {
         let mut owners = vec![local];
+        let mut seen = HashSet::from([local]);
         let mut position = 0;
-        while let Some(owner) = owners.get(position) {
-            let successors = self.successors.get(owner).into_iter().flatten().copied();
-            let added = successors.filter(|local| !owners.contains(local)).collect::<Vec<_>>();
-            owners.extend(added);
+        while let Some(owner) = owners.get(position).copied() {
+            for successor in self.successors.get(&owner).into_iter().flatten().copied() {
+                if seen.insert(successor) {
+                    owners.push(successor);
+                }
+            }
             position += 1;
         }
         owners

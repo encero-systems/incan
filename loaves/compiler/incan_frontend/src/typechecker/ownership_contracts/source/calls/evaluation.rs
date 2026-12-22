@@ -151,6 +151,9 @@ impl Builder<'_> {
             && conditional_result(result))
         .then(|| result.clone());
         let closed_source_result = self.closed_source_call_result(call, contract, result);
+        // A source value with stored loans follows the evaluated inputs into its holder; it is not an opaque native
+        // result whose lifetime relationship needs rustc evidence.
+        let structural_result = call.kind == InputCallKind::Ordinary && self.value_holds_loan(result);
         if !has_view
             && native_dependencies.is_none()
             && !native_independent_result
@@ -162,6 +165,7 @@ impl Builder<'_> {
             && !independent_callable_result
             && result_requirement.is_none()
             && !closed_source_result
+            && !structural_result
             && call.generic_result_source.is_none()
             && !lends_nothing
             && !self.independent_call_results.contains(&span)
@@ -178,6 +182,7 @@ impl Builder<'_> {
             selected_result_map_err,
             path_join_independent_result,
             check_retained_sources: !has_view
+                && !structural_result
                 && !owned_dependent_result
                 && !owned_independent_result
                 && !native_independent_result

@@ -69,8 +69,8 @@ pub fn result_combinator(method: ResultMethodId) -> Option<Combinator> {
 }
 
 /// Take the receiver, then branch on its active variant and call the callback on one side. A lent receiver keeps both
-/// payloads where they are, so the callback reads its side in place when it only reads, and the result copies the
-/// other.
+/// payloads where they are. A checked mixed local result lends the untouched component; an owned result materializes
+/// its required snapshot. The callback reads its side in place when it only reads.
 pub fn lower_result_combinator(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -205,7 +205,8 @@ fn callback_place(
 /// Call the callback with the selected payload, then return the receiver unchanged.
 ///
 /// Legacy hands the callback a borrow of the payload. A callback cannot change or keep its parameter, so one that takes
-/// its parameter by value observes a copy identically.
+/// its parameter by value observes a copy identically. Returning an owned carrier from a mixed local layout
+/// materializes its lent component at that existing typed boundary.
 fn observe(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -249,6 +250,8 @@ fn observe(
     } else {
         carrier_payload_value(builder, source, span)?
     };
+    let target = place_type(&builder.locals, &output);
+    let kept = boundary_plan_operand(builder, kept, &target, span)?;
     track_rvalue_moves(builder, &RvalueKind::Use(kept.clone()));
     replace_owned_destination(builder, output, RvalueKind::Use(kept), span);
     Ok(())
@@ -299,12 +302,14 @@ fn transform(
     let kept_slot = 1 - slot;
     let kept_type = input.variants[table_position(kept_slot)].fields[0].clone();
     let kept = carrier_payload_place(&source, kept_slot, kept_type, span)?;
-    let kept = if owned {
+    let kept_target = result.variants[table_position(kept_slot)].fields[0].clone();
+    let kept = if !owned && shared_receiver_type(place_type(&builder.locals, &kept)).is_ok_and(|ty| ty == kept_target) {
+        borrow_observed_place(builder, kept, span)?
+    } else if owned {
         read_place(kept, true, span)
     } else {
         carrier_payload_value(builder, kept, span)?
     };
-    let kept_target = result.variants[table_position(kept_slot)].fields[0].clone();
     let converted = boundary_plan_operand(builder, kept, &kept_target, span)?;
     if value_type(builder, &converted)? != kept_target {
         return Err("unsupported Body IR Result combinator changing the untouched side".into());

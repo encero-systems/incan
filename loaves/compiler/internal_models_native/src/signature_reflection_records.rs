@@ -211,6 +211,14 @@ mod tests {
             Some(("dependency".into(), "prices::price".into(), "absent".into())),
         );
         let mut record = CheckedRecord {
+            held: vec![crate::CheckedHeldStore {
+                graph: "owner-node".into(),
+                node: 1,
+                holder: "destination".into(),
+                replaces: true,
+                loans: vec![0, 2],
+                sources: vec!["source".into()],
+            }],
             profile: CHECKER_PROFILE.into(),
             owner: "probe".into(),
             root: format!("sha256:{}", "a1".repeat(32)),

@@ -135,6 +135,80 @@ pub def consume(reader: Owned[Reader]) -> int:
             }
         }
     }
+    held_values_keep_their_source_loans()?;
+    receiver_access_does_not_store_its_own_loan()?;
+    fluent_receiver_keeps_its_access_without_storing_it()?;
+    borrowed_constructor_fields_retain_their_source()?;
+    Ok(())
+}
+
+/// Carriers, nominal fields, stores and copied holders retain a loan only until their value's last use.
+fn held_values_keep_their_source_loans() -> Result<(), Box<dyn std::error::Error>> {
+    let source = |borrowed: bool| {
+        let (field, from, made) = if borrowed {
+            ("Borrowed[Reader]", " from reader", "reader")
+        } else {
+            ("str", "", "reader.text")
+        };
+        format!(
+            "pub class Reader:\n    pub text: str\n\npub class View:\n    pub reader: {field}\n\npub model Kept:\n    pub view: View\n\npub enum Chosen:\n    Of(View)\n    Empty\n\npub type Wrapped = newtype View\n\npub def select(reader: Borrowed[Reader]) -> View{from}:\n    return View(reader={made})\n\npub def consume(reader: Owned[Reader]) -> int:\n    return len(reader.text)\n"
+        )
+    };
+    let holders = [
+        ("kept = Some(selection)", "Option[View]"),
+        ("kept = Some(select(reader))", "Option[View]"),
+        ("kept: Result[View, str] = Ok(selection)", "Result[View, str]"),
+        ("kept: Result[str, View] = Err(selection)", "Result[str, View]"),
+        ("kept = (selection, 1)", "tuple[View, int]"),
+        ("kept = [select(reader)]", "list[View]"),
+        ("kept = [selection for index in range(1)]", "list[View]"),
+        ("kept = {index: selection for index in range(1)}", "dict[int, View]"),
+        ("kept = Kept(view=selection)", "Kept"),
+        ("kept = Chosen.Of(select(reader))", "Chosen"),
+        ("kept = Wrapped(selection)", "Wrapped"),
+        ("mut kept: list[View] = []\n    kept.append(selection)", "list[View]"),
+        (
+            "mut kept: Option[View] = None\n    kept = Some(selection)",
+            "Option[View]",
+        ),
+        ("first = Some(selection)\n    kept = first", "Option[View]"),
+        ("mut kept = Some(selection)\n    kept = kept", "Option[View]"),
+        ("mut first = Some(selection)\n    first = kept = first", "Option[View]"),
+        ("kept, count = (selection, 1)", "View"),
+        ("first = (selection, 1)\n    kept, count = first", "View"),
+        ("first = kept = Some(selection)", "Option[View]"),
+    ];
+    for borrowed in [true, false] {
+        let provider = source(borrowed);
+        for (make, ty) in holders {
+            for move_first in [true, false] {
+                let body = if move_first {
+                    "gone = consume(reader)\n    return gone + holds(kept)"
+                } else {
+                    "seen = holds(kept)\n    return seen + consume(reader)"
+                };
+                let consumer = format!(
+                    "from views import Reader, View, Kept, Chosen, Wrapped, select, consume\n\ndef holds(value: Borrowed[{ty}]) -> int:\n    return 1\n\ndef main() -> int:\n    reader = Reader(text=\"a\")\n    selection = select(reader)\n    {make}\n    {body}\n"
+                );
+                for (route, checker) in consumer_checkers(&provider, &consumer)? {
+                    assert!(
+                        checker
+                            .errors
+                            .iter()
+                            .all(|error| error.stable_code() == Some("INCAN-T0126")),
+                        "{route}: {consumer}: {:?}",
+                        checker.errors
+                    );
+                    assert_eq!(
+                        !checker.errors.is_empty(),
+                        borrowed && move_first,
+                        "{route}: {consumer}: {:?}",
+                        checker.errors
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -245,6 +319,113 @@ fn an_import_cycle_keeps_the_loans_of_its_private_types() -> Result<(), Box<dyn 
                 modules[0].0,
                 checker.errors
             );
+        }
+    }
+    Ok(())
+}
+
+/// Reborrowing the receiver of an iterator-style method stores no new value in that receiver.
+fn receiver_access_does_not_store_its_own_loan() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"class Reader:
+    pub text: str
+
+class View:
+    reader: Borrowed[Reader]
+
+    pub def poll(mut self) -> int:
+        return len(self.reader.text)
+
+class Cursor:
+    current: Option[View]
+
+    pub def poll(mut self) -> int:
+        match self.current.as_mut():
+            Some(value) => value.poll()
+            None => return 0
+        self.current = None
+        return 1
+"#;
+    TypeChecker::default()
+        .check_test_program(&parsed(source)?)
+        .map_err(|errors| format!("{errors:?}"))?;
+    Ok(())
+}
+
+/// Returning the receiver continues its access; invoking another method must not store that access in the receiver.
+fn fluent_receiver_keeps_its_access_without_storing_it() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"class Reader:
+    pub text: str
+
+class View:
+    pub reader: Borrowed[Reader]
+
+    pub def next(mut self) -> Reference[Self] from self:
+        return self
+
+    pub def width(self) -> int:
+        return len(self.reader.text)
+
+class Outer:
+    pub view: View
+
+    pub def next(mut self) -> Reference[View] from self.view:
+        return self.view
+
+def next_view(mut view: BorrowedMut[View]) -> Reference[View] from view:
+    return view
+
+def main(mut view: View) -> int:
+    CHAIN
+    return view.width()
+"#;
+    for chain in [
+        "view.next().next().next()",
+        "next_view(view.next()).next()",
+        "next_view(next_view(view)).next()",
+    ] {
+        TypeChecker::default()
+            .check_test_program(&parsed(&source.replace("CHAIN", chain))?)
+            .map_err(|errors| format!("{chain}: {errors:?}"))?;
+    }
+    let projected = source.replace(
+        "def main(mut view: View) -> int:\n    CHAIN\n    return view.width()",
+        "def main(mut outer: Outer) -> int:\n    outer.next().next().next()\n    return outer.view.width()",
+    );
+    TypeChecker::default()
+        .check_test_program(&parsed(&projected)?)
+        .map_err(|errors| format!("projected: {errors:?}"))?;
+    Ok(())
+}
+
+/// A constructor stores the borrow named by its field, even when the input owns the referent.
+fn borrowed_constructor_fields_retain_their_source() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"class Reader:
+    pub text: str
+
+class View:
+    pub reader: Borrowed[Reader]
+
+    pub def width(self) -> int:
+        return len(self.reader.text)
+
+def take(reader: Owned[Reader]) -> int:
+    return len(reader.text)
+
+def main() -> int:
+    reader = Reader(text="a")
+    view = View(reader=reader)
+    USES
+"#;
+    for (uses, refused) in [
+        ("return view.width() + take(reader)", false),
+        ("gone = take(reader)\n    return gone + view.width()", true),
+    ] {
+        let mut checker = TypeChecker::default();
+        let result = checker.check_test_program(&parsed(&source.replace("USES", uses))?);
+        match (result, refused) {
+            (Ok(_), false) => {}
+            (Err(errors), true) if errors.iter().all(|error| error.stable_code() == Some("INCAN-T0126")) => {}
+            (result, _) => return Err(format!("{uses}: {result:?}").into()),
         }
     }
     Ok(())

@@ -141,10 +141,10 @@ pub use checker_publication::{
     CheckerRecordCounts, checker_report_suffix, decode_checker_counts, encode_checker_counts,
 };
 pub use checker_record_models::{
-    CanonicalField, CheckedFamily, CheckedNativeCallback, CheckedNativeLayout, CheckedRecord, CheckedReflection,
-    CheckerFields, CodecFault, CompiledBodyDependencyRead, CompiledBodyFallback, CompiledBodyOutputs,
-    CompiledBodyValue, CompiledNamespaceValue, GraphBodyFields, GraphBodyValue, GraphNamespaceValue,
-    GraphNamespaceView, NativeLayoutKind, SettledCallContract, SettledCallRead,
+    CanonicalField, CheckedFamily, CheckedHeldStore, CheckedNativeCallback, CheckedNativeLayout, CheckedRecord,
+    CheckedReflection, CheckerFields, CodecFault, CompiledBodyDependencyRead, CompiledBodyFallback,
+    CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue, GraphBodyFields, GraphBodyValue,
+    GraphNamespaceValue, GraphNamespaceView, NativeLayoutKind, SettledCallContract, SettledCallRead,
 };
 pub use checker_record_rust_calls::rust_artifact_end;
 pub use checker_record_types::{canonical_decimal, checked_type_end, parameters_end};

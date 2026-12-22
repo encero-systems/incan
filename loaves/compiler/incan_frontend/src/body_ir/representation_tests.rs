@@ -29,6 +29,7 @@ mod index_order;
 mod lent_reads;
 mod metadata;
 mod module_path_newtypes;
+mod named_payloads;
 mod native_defaults;
 mod native_payloads;
 mod never_defaults;
@@ -182,3 +183,5 @@ fn assert_union_layouts_match(seed: &bir::BodyIrModule) -> Result<(), Box<dyn st
     assert_eq!(independent.len(), 2);
     Ok(())
 }
+
+mod mixed_carriers;

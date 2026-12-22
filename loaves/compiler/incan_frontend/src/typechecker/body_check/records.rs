@@ -4,6 +4,7 @@ mod artifact_admission;
 mod call_artifacts_generated;
 mod diagnostics;
 mod function_calls;
+mod held_values;
 mod identities;
 pub(in crate::typechecker) mod imported_members;
 mod input_flow;
@@ -88,6 +89,7 @@ fn produce_local(
         reflections,
         native_layouts,
         native_callbacks,
+        held,
     } = local_fields(&positions, local)?;
     for (kind, slots, writer) in [
         ("error", &local.diagnostic_slots, &checker.errors),
@@ -114,6 +116,7 @@ fn produce_local(
         reflections,
         native_layouts,
         native_callbacks,
+        held,
     })
 }
 
@@ -560,12 +563,12 @@ impl<'a> Positions<'a> {
             }
         }
         // The store adds the family's selector to each native header and can return canonical rows in codec order.
-        // Hash the completed products' logical rows and node-ordered reflections in their fixed
+        // Hash the completed products' logical rows, reflections and typed holder stores in their fixed
         // declaration/local/final order.
         let values = records.map(|fields| {
             let mut rows = fields.rows.iter().skip(1).collect::<Vec<_>>();
             rows.sort_unstable();
-            (rows, &fields.reflections)
+            (rows, &fields.reflections, &fields.held)
         });
         let nodes = placement
             .map_or_else(|| self.nodes.physical_nodes(), |layout| layout.nodes())
@@ -871,6 +874,7 @@ fn restore(
         },
         ..Rebinding::default()
     };
+    held_values::validate(&fields.held)?;
     let mut previous: Option<&[String]> = None;
     for row in &fields.rows[1..] {
         if row.len() < 4 || previous.is_some_and(|previous| previous[..3] >= row[..3]) {
@@ -880,9 +884,10 @@ fn restore(
         }
         previous = Some(row);
         rebound
-            .field(checker, current, positions, header, row)
+            .field(checker, current, positions, header, row, &fields.held)
             .map_err(|error| name_unbound_row(error, row))?;
     }
+    held_values::finish(&rebound.local, &fields.held)?;
     restore_reflections(positions, &mut rebound.local, &fields.reflections)?;
     native_demands::restore_artifacts(checker, fields, &mut rebound.local.rust)?;
     if rebound.shadowed_modes != positions.nodes.shadowed_modes() {
@@ -937,6 +942,7 @@ fn restore_pending(
     let mut restored = Rebinding::default();
     restored.local.owner = owner;
     restored.local.kind = LocalOwnerKind::Body;
+    held_values::validate(&fields.held)?;
     let mut previous: Option<&[String]> = None;
     let mut pending = false;
     for row in &fields.rows[1..] {
@@ -963,12 +969,15 @@ fn restore_pending(
             &mut restored.local,
             &mut restored.record_identities,
             row,
+            &fields.held,
         )
         .map_err(|error| name_unbound_row(error, row))?;
     }
     if !pending {
         return Err(NodeBindingError::InvalidField("missing pending status".into()));
     }
+    compact_expression_identities(&mut restored.local);
+    held_values::finish(&restored.local, &fields.held)?;
     restore_reflections(positions, &mut restored.local, &fields.reflections)?;
     native_demands::restore_artifacts(positions.checker, fields, &mut restored.local.rust)?;
     restored
@@ -1046,6 +1055,7 @@ impl Rebinding {
         positions: &Positions,
         header: &[String],
         row: &[String],
+        held: &[internal_models_native::CheckedHeldStore],
     ) -> Result<(), NodeBindingError> {
         match row[0].as_str() {
             "status" if row[1].is_empty() && row[2] == "refused" && row.len() == 4 => {
@@ -1077,7 +1087,14 @@ impl Rebinding {
             "final-type" => self.final_type(positions, row)?,
             "native-call" if row[1].is_empty() && row[2] == "empty" && row.len() == 4 && row[3] == "true" => {}
             "diagnostic" => self.diagnostic(current, positions, row)?,
-            _ => restore_local(checker, positions, &mut self.local, &mut self.record_identities, row)?,
+            _ => restore_local(
+                checker,
+                positions,
+                &mut self.local,
+                &mut self.record_identities,
+                row,
+                held,
+            )?,
         }
         Ok(())
     }
@@ -1153,6 +1170,7 @@ impl Rebinding {
 
     /// Finish one independently settled owner; pending producer values are never decoded by this adapter.
     fn finish(mut self, stage: &str) -> Result<RestoredOwner, NodeBindingError> {
+        compact_expression_identities(&mut self.local);
         mutation::ordered_arguments(&mut self.mutation)?;
         self.local.mutation =
             super::super::ownership_contracts::mutation::MutationLocal::from_record_projection(self.mutation);
@@ -1182,6 +1200,14 @@ impl Rebinding {
             final_types: self.final_types,
             ownership: self.ownership,
         })
+    }
+}
+
+/// Consume each restored expression's component builder once before its owner is published. Source-produced maps are
+/// already compact, and no field is parsed or resolved again.
+fn compact_expression_identities(local: &mut BodyLocal) {
+    for identities in local.expressions.expression_type_identities.values_mut() {
+        identities.compact();
     }
 }
 

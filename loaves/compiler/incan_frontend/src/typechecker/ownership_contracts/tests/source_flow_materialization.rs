@@ -52,10 +52,10 @@ fn ordinary_argument_accepts_only_fresh_closed_selected_call_results() -> Result
     Ok(())
 }
 
-/// A selected ordinary call returning a closed model is fresh list-element storage. A previously stored model keeps
-/// its root and still needs retained-owner projection instead of acquiring transfer authority from the list literal.
+/// Fresh and stored closed models and returned byte views use checked list-element materialization. The resulting
+/// list owns its elements instead of acquiring transfer authority over the borrowed source.
 #[test]
-fn list_element_accepts_only_fresh_closed_selected_model_results() -> Result<(), Box<dyn std::error::Error>> {
+fn list_elements_materialize_fresh_and_stored_closed_models() -> Result<(), Box<dyn std::error::Error>> {
     let accepted_source = "model Field:\n    value: bytes\ndef make(seed: int) -> Field:\n    return Field(value=b\"row\")\ndef collect(seed: Owned[int]) -> list[Field]:\n    return [make(seed)]\n";
     let accepted = checked(accepted_source)?;
     assert!(accepted.errors.is_empty(), "{:?}", accepted.errors);
@@ -84,47 +84,26 @@ fn list_element_accepts_only_fresh_closed_selected_model_results() -> Result<(),
             && value_use.accesses.is_empty()
     }));
 
-    for (label, refused_source, reason, stop) in [
+    for (label, source) in [
         (
             "stored model",
             "model Field:\n    value: bytes\ndef collect(seed: Owned[int]) -> list[Field]:\n    field = Field(value=b\"row\")\n    return [field]\n",
-            "list element needs checked retained-owner projection",
-            "field",
         ),
         (
             "dependent call result",
             "def view(value: Borrowed[bytes], marker: Owned[int] = 0) -> Borrowed[bytes] from value:\n    return value\ndef collect(value: Borrowed[bytes]) -> list[bytes]:\n    return [view(value)]\n",
-            "a returned view needs a local binding, a receiver or a returned view position",
-            "view(value)",
         ),
     ] {
-        let refused = checked(refused_source)?;
-        let state = refused
+        let checker = checked(source)?;
+        let state = checker
             .type_info
             .protocols
             .explicit_input_flow
             .iter()
             .find(|(owner, _)| owner.declaration_name == "collect")
             .map(|(_, state)| state)
-            .ok_or_else(|| format!("missing {label} list flow"))?;
-        let InputFlow::Unavailable(unavailable) = state else {
-            return Err(format!("{label} entered fresh list route: {state:?}").into());
-        };
-        assert_eq!(unavailable.reason, reason, "{label}");
-        assert_eq!(
-            refused_source.get(unavailable.span.start..unavailable.span.end),
-            Some(stop),
-            "{label}"
-        );
-        assert!(
-            !refused.errors.is_empty()
-                && refused
-                    .errors
-                    .iter()
-                    .all(|error| error.stable_code() == Some("INCAN-T0123")),
-            "{label} produced unrelated diagnostics: {:?}",
-            refused.errors
-        );
+            .ok_or("missing materialized list flow")?;
+        assert_materialized(&checker, state, label)?;
     }
     Ok(())
 }
@@ -187,6 +166,10 @@ fn constructor_field_index_requires_fresh_transferable_loop_row() -> Result<(), 
             .find(|(owner, _)| owner.declaration_name == "collect")
             .map(|(_, state)| state)
             .ok_or_else(|| format!("missing {label} constructor flow"))?;
+        if label == "non-constructor list element" {
+            assert_materialized(&refused, state, label)?;
+            continue;
+        }
         let InputFlow::Unavailable(unavailable) = state else {
             return Err(format!("{label} entered fresh loop-row route: {state:?}").into());
         };
@@ -323,26 +306,7 @@ fn parenthesized_short_circuit_loop_validation_preserves_exact_edges() -> Result
         .find(|(owner, _)| owner.declaration_name == "inspect")
         .map(|(_, state)| state)
         .ok_or("missing returned-view validation flow")?;
-    let InputFlow::Unavailable(unavailable) = dependent_state else {
-        return Err(format!("returned-view carrier bypassed validation dependencies: {dependent_state:?}").into());
-    };
-    assert_eq!(
-        unavailable.reason,
-        "a non-Copy builtin method argument needs checked ownership transfer materialization"
-    );
-    assert_eq!(
-        dependent_source.get(unavailable.span.start..unavailable.span.end),
-        Some("view(field.value)?")
-    );
-    assert!(
-        !dependent.errors.is_empty()
-            && dependent
-                .errors
-                .iter()
-                .all(|error| error.stable_code() == Some("INCAN-T0123")),
-        "returned-view carrier produced unrelated diagnostics: {:?}",
-        dependent.errors
-    );
+    assert_materialized(&dependent, dependent_state, "returned-view carrier")?;
     assert!(accepted.errors.is_empty(), "{:?}", accepted.errors);
     assert!(
         accepted
@@ -356,8 +320,8 @@ fn parenthesized_short_circuit_loop_validation_preserves_exact_edges() -> Result
 }
 
 /// A builtin borrow-free slice of one fresh loop row may materialize an exact constructor field. This is a
-/// constructor-only fact: stored and borrowed roots, user-selected slice operators, unproven element cloning,
-/// closed cloneable non-scalar elements and the identical slice nested as a list element retain their refusals.
+/// constructor boundary: stored and borrowed roots, user-selected slice operators, unproven element cloning and
+/// closed cloneable non-scalar elements retain their refusals. An owned builtin slice also materializes in a list.
 #[test]
 fn constructor_field_slice_requires_fresh_transferable_loop_row() -> Result<(), Box<dyn std::error::Error>> {
     let accepted_source = "model Field:\n    family: str\n    values: list[str]\ndef from_native(rows: Borrowed[list[list[str]]], proof: Owned[int] = 0) -> list[Field]:\n    mut fields: list[Field] = []\n    for row in rows[1:]:\n        fields.append(Field(family=row[0], values=row[3:]))\n    return fields\ndef from_family(rows: Borrowed[list[list[str]]], proof: Owned[int] = 0) -> list[Field]:\n    mut fields: list[Field] = []\n    for row in rows[1:]:\n        fields.append(Field(family=row[0], values=row[3:]))\n    return fields\n";
@@ -410,6 +374,10 @@ fn constructor_field_slice_requires_fresh_transferable_loop_row() -> Result<(), 
             .find(|(owner, _)| owner.declaration_name == "collect")
             .map(|(_, state)| state)
             .ok_or_else(|| format!("missing {label} constructor-slice flow"))?;
+        if label == "non-constructor list element" {
+            assert_materialized(&refused, state, label)?;
+            continue;
+        }
         let InputFlow::Unavailable(unavailable) = state else {
             return Err(format!("{label} entered constructor-slice materialization: {state:?}").into());
         };
@@ -481,5 +449,19 @@ fn omitted_fields_refuse_effectful_nested_defaults() -> Result<(), Box<dyn std::
         "def make_labels() -> list[str]:\n    return [\"user\"]\n@derive(Eq)\nmodel Detail:\n    labels: list[str] = make_labels()\nmodel Row:\n    value: int\n    detail: Detail = Detail()\ndef make(value: Borrowed[int], proof: Owned[int] = 0) -> Row:\n    return Row(value=value)\n",
     )?;
     assert!(checker.type_info.protocols.explicit_input_flow.iter().any(|(id, flow)| id.declaration_name == "make" && matches!(flow, InputFlow::Unavailable(stop) if stop.reason == "construction needs declaration-owned fresh defaults for all omitted fields")), "{:?}", flow_summary(&checker));
+    Ok(())
+}
+
+/// Accepted materialization keeps the full ownership graph and has no unsupported route or ownership conflict.
+fn assert_materialized(
+    checker: &TypeChecker,
+    state: &InputFlow,
+    label: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert!(checker.errors.is_empty(), "{label}: {:?}", checker.errors);
+    let InputFlow::Checked { analysis, .. } = state else {
+        return Err(format!("{label} lost its checked ownership graph: {state:?}").into());
+    };
+    assert!(analysis.conflicts.is_empty(), "{label}: {analysis:?}");
     Ok(())
 }

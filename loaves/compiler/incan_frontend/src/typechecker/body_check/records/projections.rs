@@ -24,6 +24,7 @@ pub(crate) fn produce_declaration(
         reflections,
         native_layouts,
         native_callbacks,
+        held,
     } = local_fields(&positions, &view.local)?;
     ownership::project(checker, owner, &positions, &mut fields)?;
     project_signature(checker, program, owner, &positions, &mut fields)?;
@@ -51,6 +52,7 @@ pub(crate) fn produce_declaration(
         reflections,
         native_layouts,
         native_callbacks,
+        held,
     })
 }
 
@@ -93,6 +95,7 @@ pub(super) fn encode_final(
         reflections,
         native_layouts,
         native_callbacks,
+        held,
     } = match pending {
         Some(record) => settled_rows(record),
         None => local_fields(positions, &view.local).map_err(|error| final_boundary_error("local fields", error))?,
@@ -123,6 +126,7 @@ pub(super) fn encode_final(
         reflections,
         native_layouts,
         native_callbacks,
+        held,
     })
 }
 
@@ -137,6 +141,7 @@ fn settled_rows(record: &Fields) -> Fields {
         reflections: record.reflections.clone(),
         native_layouts: record.native_layouts.clone(),
         native_callbacks: record.native_callbacks.clone(),
+        held: record.held.clone(),
     }
 }
 
@@ -400,7 +405,7 @@ pub(super) fn project_expressions(
         fields.push(row);
     }
     for (span, identities) in &expressions.expression_type_identities {
-        for (path, identity) in identities {
+        for (path, identity) in identities.iter() {
             fields.push(vec![
                 "type-identity".into(),
                 positions.nodes.anchor(*span)?.path,

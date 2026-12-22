@@ -28,6 +28,7 @@ pub(super) mod calls;
 mod closures;
 mod comprehensions;
 mod dictionaries;
+mod held_values;
 mod matches;
 mod observers;
 mod operations;
@@ -401,6 +402,7 @@ fn empty_graph(owner: &CanonicalSymbolId, span: Span) -> Graph {
         builtin_store_reads: BTreeSet::new(),
         pattern_reads: BTreeMap::new(),
         dependent_locals: BTreeMap::new(),
+        held: BTreeMap::new(),
         dependent_values: BTreeSet::new(),
         owned_locals: BTreeMap::new(),
         value_uses: BTreeMap::new(),
@@ -628,7 +630,7 @@ impl<'a> Builder<'a> {
             {
                 self.evaluate_dict_entries(entries, incoming, !self.checker.native_borrow_pass)
             }
-            Expr::Dict(_) | Expr::Set(_) if self.prospective => {
+            Expr::Dict(_) | Expr::Set(_) => {
                 let ty = self.checker.type_info.expr_type(expression.span).ok_or(Unavailable {
                     span: expression.span,
                     reason: "display has no checked storage type".into(),

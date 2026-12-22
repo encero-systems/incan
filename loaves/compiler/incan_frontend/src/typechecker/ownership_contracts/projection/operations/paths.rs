@@ -68,6 +68,10 @@ impl SourcePaths<'_> {
                     let incoming = self.expression(&value.value, incoming)?;
                     self.region(statement.span, incoming)
                 }
+                Statement::ChainedAssignment(value) => {
+                    let incoming = self.expression(&value.value, incoming)?;
+                    self.region(statement.span, incoming)
+                }
                 Statement::CompoundAssignment(value) => {
                     let incoming = self.expression(&value.value, incoming)?;
                     self.region(statement.span, incoming)

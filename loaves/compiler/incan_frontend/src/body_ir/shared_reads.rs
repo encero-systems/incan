@@ -19,6 +19,7 @@ use incan_lang::lang::types::collections::CollectionTypeId;
 mod call_copies;
 mod call_proofs;
 mod callable_slots;
+mod carrier_components;
 mod carrier_reads;
 mod closure_reads;
 mod consumed_reads;
@@ -705,6 +706,7 @@ fn retain_body_calls(
         }
         visited += 1;
     });
+    carrier_components::retain(body, signatures, field_types, candidates);
     ended_loans::drop_after_last_loans(body, signatures, candidates, &field_types.places, &ended);
     if !copies.is_empty() {
         call_copies::insert(&mut Arc::make_mut(&mut body.block).stmts, &mut copies);

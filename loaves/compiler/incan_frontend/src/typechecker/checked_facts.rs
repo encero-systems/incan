@@ -18,7 +18,7 @@ impl TypeChecker {
             self.type_info
                 .expressions
                 .expression_type_identities
-                .insert(span, identities);
+                .insert(span, identities.into());
         }
         self.refuse_unbounded_nominal_expression_type(&ty, span);
         self.type_info.expressions.expr_types.insert(span, ty);

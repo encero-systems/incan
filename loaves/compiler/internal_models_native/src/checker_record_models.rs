@@ -75,11 +75,28 @@ pub struct CheckedNativeCallback {
     pub slots: Vec<(u32, u32)>,
 }
 
+/// A stored value's loan dependencies at one event of its structurally identified graph.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct CheckedHeldStore {
+    /// Structural source anchor of the owning callable graph.
+    pub graph: String,
+    /// Graph-local event ordinal at which the holder receives its value.
+    pub node: u32,
+    /// Stable declaration handle of the destination holder.
+    pub holder: String,
+    /// Whether this store replaces the entire previous value.
+    pub replaces: bool,
+    /// Strictly ordered graph-local loan ordinals created for the value.
+    pub loans: Vec<u32>,
+    /// Strictly ordered stable handles of contributing holders.
+    pub sources: Vec<String>,
+}
+
 /// One checked owner; owner is its checked stable source identity, root its position-free semantic syntax.
 ///
-/// Signature reflections are typed records beside the positional fields, ordered by node.
+/// Signature reflections and value-held dependencies are typed records beside the positional fields.
 ///
-/// Defaults: `reflections` empty.
+/// Defaults: typed reflection, native-demand and held-store lists are empty.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CheckedRecord {
     pub profile: String,
@@ -92,6 +109,8 @@ pub struct CheckedRecord {
     pub native_layouts: Vec<CheckedNativeLayout>,
     /// Native callback slots required by the module callable catalog, ordered uniquely by callee.
     pub native_callbacks: Vec<CheckedNativeCallback>,
+    /// Typed value-held dependencies, ordered by graph anchor and event ordinal.
+    pub held: Vec<CheckedHeldStore>,
 }
 crate::incan_debug::incan_debug!(CheckedRecord {
     profile,
@@ -101,12 +120,14 @@ crate::incan_debug::incan_debug!(CheckedRecord {
     fields,
     reflections,
     native_layouts,
-    native_callbacks
+    native_callbacks,
+    held
 });
 
 /// The transient native form of one checker record: positional rows for its field families, and its typed signature
-/// reflections beside them.
+/// reflections and holder dependencies beside them.
 #[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CheckerFields {
     pub rows: Vec<Vec<String>>,
     pub reflections: Vec<CheckedReflection>,
@@ -114,12 +135,16 @@ pub struct CheckerFields {
     pub native_layouts: Vec<CheckedNativeLayout>,
     /// Native callback slots required by the module callable catalog, ordered uniquely by callee.
     pub native_callbacks: Vec<CheckedNativeCallback>,
+    /// Typed value-held dependencies, carried by the Crumb codec and excluded from the legacy serde adapter.
+    #[serde(skip)]
+    pub held: Vec<CheckedHeldStore>,
 }
 crate::incan_debug::incan_debug!(CheckerFields {
     rows,
     reflections,
     native_layouts,
-    native_callbacks
+    native_callbacks,
+    held
 });
 
 /// One graph-selected owner's checker values and opaque kernel-owned executable frame.

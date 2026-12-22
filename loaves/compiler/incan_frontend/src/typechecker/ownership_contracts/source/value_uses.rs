@@ -118,7 +118,11 @@ impl Builder<'_> {
             }
             ValueUseContext::ConstructorField(expected) => {
                 let kind = if self.constructor_move(value, expected)? {
-                    Some(ValueUseKind::Move)
+                    Some(if self.prospective && self.source_can_copy(expected) {
+                        ValueUseKind::Read
+                    } else {
+                        ValueUseKind::Move
+                    })
                 } else if self.constructor_read(value, expected)? {
                     Some(ValueUseKind::Read)
                 } else if self.closed_call_result(value, expected) {
@@ -138,7 +142,11 @@ impl Builder<'_> {
                 let kind = if self.closed_call_result(value, expected) {
                     Some(ValueUseKind::CallResult)
                 } else if self.aggregate_move(value, expected)? {
-                    Some(ValueUseKind::Move)
+                    Some(if self.prospective && self.source_can_copy(expected) {
+                        ValueUseKind::Read
+                    } else {
+                        ValueUseKind::Move
+                    })
                 } else {
                     None
                 };
@@ -658,8 +666,6 @@ impl Builder<'_> {
             .expr_type(value.span)
             .is_some_and(|actual| self.same_source_value_type(actual, expected))
             || self.copy_value(expected)
-            || self.checker.type_holds_borrow(expected)
-            || self.checker.type_holds_native_loan(expected)
         {
             return Ok(false);
         }
@@ -689,7 +695,11 @@ impl Builder<'_> {
                             || self.source_nominal_identity(owner)
                                 .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Enum)));
         let owned_input = self.explicit_owned_input(&path);
-        Ok(transferable && (owned_input || plain_parameter || self.independent_local(identity, &path.place.root)))
+        let held_owner = identity.kind == SemanticSourceTargetKind::Local
+            && self.graph.dependent_locals.contains_key(identity)
+            && !self.aliases.contains_key(identity);
+        Ok(transferable
+            && (owned_input || plain_parameter || held_owner || self.independent_local(identity, &path.place.root)))
     }
 
     /// A whole local owns independent storage only while no alias, retained loan, or explicit mode constrains it.
@@ -702,8 +712,17 @@ impl Builder<'_> {
             && !self.constrained.contains(root)
     }
 
-    /// Whether one constructor field reads a scalar element from an authenticated independent local snapshot.
+    /// A borrowed field observes the referent it stores. An owned field may read a scalar element from an
+    /// authenticated independent local snapshot. Both retain an exact read for source-access authentication.
     fn constructor_read(&mut self, value: &Spanned<Expr>, expected: &ResolvedType) -> Result<bool, Unavailable> {
+        if let Some((_, inner)) = self.borrowed_field_type(expected)
+            && self.checker.type_info.expr_type(value.span).is_some_and(|actual| {
+                self.same_source_value_type(actual, inner) || self.same_source_value_type(actual, expected)
+            })
+        {
+            return Ok(self.optional_place(value)?.is_some());
+        }
+
         if !self.immutable_projection_read(value, expected, false) {
             return Ok(false);
         }
@@ -712,6 +731,9 @@ impl Builder<'_> {
 
     /// Whether an aggregate element consumes an exact owned input or field-only stored projection.
     fn aggregate_move(&mut self, value: &Spanned<Expr>, expected: &ResolvedType) -> Result<bool, Unavailable> {
+        if self.constructor_move(value, expected)? {
+            return Ok(true);
+        }
         if !self
             .checker
             .type_info
