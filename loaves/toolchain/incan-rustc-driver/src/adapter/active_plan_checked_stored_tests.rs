@@ -407,7 +407,7 @@ fn verify_oven_collection_declarations(native: &CheckedNativeCompilation) -> Res
     verify_body_externals(native, "default_label_queue", &[])?;
     verify_body_externals(native, "combine_labels_from_cells", &[])?;
     verify_body_externals(native, "display_carrier", &["incan_native_runtime::format_carrier"])?;
-    verify_body_externals(native, "display_path_text", &["incan_native_runtime::clone_text"])?;
+    verify_body_externals(native, "display_path_text", &["incan_native_runtime::clone_text_slice"])?;
     verify_body_externals(
         native,
         "replace_frozen_text",
