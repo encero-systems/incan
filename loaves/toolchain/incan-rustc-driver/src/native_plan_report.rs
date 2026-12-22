@@ -103,6 +103,7 @@ fn whole_plan_digest(plan: &Plan, functions: &(impl Serialize + ?Sized)) -> Resu
 }
 
 /// Bind native library symbols to the compiled inputs, target and logical compiler options.
+/// Emission requests select output and evidence destinations, so they are excluded from symbol identity.
 pub(crate) fn library_metadata(
     target: &str,
     args: &mut [String],
@@ -115,7 +116,8 @@ pub(crate) fn library_metadata(
     };
     let compiled_inputs = compiled_inputs()?;
     let options = args.iter().enumerate().filter_map(|(index, arg)| {
-        if index == metadata || arg == "--remap-path-prefix" {
+        let emission = arg == "--emit" || arg.starts_with("--emit=") || index > 0 && args[index - 1] == "--emit";
+        if index == metadata || arg == "--remap-path-prefix" || emission {
             None
         } else {
             let follows_remap = index > 0 && args[index - 1] == "--remap-path-prefix";
@@ -175,6 +177,30 @@ mod digest_tests {
         assert_ne!(metadata[0], "-Cmetadata=incan-unit-input");
         assert_eq!(metadata[0], metadata[1]);
         assert_ne!(metadata[1], metadata[2]);
+        library_metadata_ignores_emission_destinations()
+    }
+
+    /// A governed macro worker writes dependency evidence to its private exchange, not to a semantic input.
+    fn library_metadata_ignores_emission_destinations() -> Result<(), String> {
+        let metadata = |options: &[&str]| -> Result<String, String> {
+            let mut args = vec!["-Cmetadata=incan-unit-input".to_owned()];
+            args.extend(options.iter().map(|option| (*option).to_owned()));
+            library_metadata("aarch64-apple-darwin", &mut args, || Ok([7; 32]))?;
+            assert_eq!(&args[1..], options, "emission destinations must still reach rustc");
+            Ok(args.remove(0))
+        };
+        let first = metadata(&["--emit=link,dep-info=/exchange/first/out/compile.d"])?;
+        let second = metadata(&["--emit=link,dep-info=/exchange/second/out/compile.d"])?;
+        assert_eq!(
+            first, second,
+            "worker evidence paths changed the native library identity"
+        );
+        assert_eq!(first, metadata(&[])?);
+        assert_eq!(
+            first,
+            metadata(&["--emit", "link,dep-info=/exchange/third/out/compile.d"])?
+        );
+        assert_ne!(first, metadata(&["-Copt-level=1"])?);
         Ok(())
     }
 }
