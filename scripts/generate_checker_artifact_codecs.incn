@@ -5,7 +5,7 @@ from std.encoding.hex import hexlify
 from std.environ import args
 from std.fs import Path
 from std.hash import sha256
-from check_support import read, repository_root, write, write_stderr
+from check_support import environ_result, read, repository_root, write, write_stderr
 
 
 model ArtifactField:
@@ -948,7 +948,7 @@ def run() -> Result[None, str]:
     root = repository_root()?
     generator = read(root.joinpath("scripts/generate_checker_artifact_codecs.incn"))?
     records = root.joinpath("loaves/compiler/incan_frontend/src/typechecker/body_check/records")
-    if "--check" in args().map_err((error) => error.message())?:
+    if "--check" in environ_result(args())?:
         stamp = "// Generator SHA-256: " + hexlify(sha256.digest(generator.encode()))
         for name in ["call_artifacts_generated.rs", "rust_artifacts_generated.rs", "protocol_artifacts_generated.rs"]:
             if stamp not in read(records.joinpath(name))?.split("\n"):

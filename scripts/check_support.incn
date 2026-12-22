@@ -5,8 +5,10 @@ from rust::std::io import Write, stderr
 from rust::std::path import Path as RustPath
 from rust::std::process import Command
 from rust::std::string import String as RustString
+from std.toml import TomlError
+from std.primitives.crumb.errors import CrumbError
 from std.encoding import EncodingError
-from std.environ import args
+from std.environ import EnvironError, args
 from std.fs import IoError, Path
 from std.json import JsonError, JsonValue
 from std.regex import Regex, RegexError
@@ -61,7 +63,7 @@ pub def regex_result[T](result: Result[T, RegexError]) -> Result[T, str]:
 
 pub def command_line_args() -> Result[list[str], str]:
     """Read the process arguments and retain the argument reader's error message."""
-    return args().map_err((error) => error.message())
+    return environ_result(args())
 
 
 pub def encoding_result[T](result: Result[T, EncodingError]) -> Result[T, str]:
@@ -146,3 +148,24 @@ pub def source_lines(source: str) -> Result[list[str], str]:
     if len(lines) > 0 and lines[len(lines) - 1] == "":
         lines = lines[:-1]
     return Ok(lines)
+
+
+pub def environ_result[T](result: Result[T, EnvironError]) -> Result[T, str]:
+    """Preserve an EnvironError failure verbatim at a script text boundary."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def toml_result[T](result: Result[T, TomlError]) -> Result[T, str]:
+    """Preserve a TomlError failure verbatim at a script text boundary."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def crumb_result[T](result: Result[T, CrumbError]) -> Result[T, str]:
+    """Preserve a CrumbError failure verbatim at a script text boundary."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

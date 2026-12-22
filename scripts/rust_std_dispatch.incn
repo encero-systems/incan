@@ -8,7 +8,7 @@ from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.rust_std_dispatch import DISPATCH_LIBRARY, darwin_std_member
-from check_support import io_result, write
+from check_support import encoding_result, io_result, write
 from release_helpers import command_text, manifest_string, read_json
 from release_support import digest
 
@@ -165,7 +165,7 @@ def section_bytes(library: Path, section: str) -> Result[bytes, str]:
                     return Err(f"{library.0}: invalid hex word for Mach-O section {section}")
     if len(rows) == 0:
         return Err(f"{library.0}: missing Mach-O section {section}")
-    return unhexlify("".join(rows)).map_err((error) => error.message())
+    return encoding_result(unhexlify("".join(rows)))
 
 
 def run(executable: str, arguments: list[str], scratch: Path) -> Result[None, str]:

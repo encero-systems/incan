@@ -1,5 +1,6 @@
 """The typed input witness retained after a complete seed projection replacement."""
 
+from bootstrap_io import comic_text_result, crumb_result
 from std.primitives.crumb import Budget, TextContext, TextDescription, TextDocument, TextRootValue, print_comic
 from std.primitives.crumb.identity import member_identity
 from std.primitives.crumb.types import AbsentPolicy, FieldShape, NominalKind, ScalarKind, TypeNode
@@ -27,11 +28,11 @@ pub model ProjectionWitness:
             ("live", self.live), ("shipped_platform", self.shipped_platform),
             ("legacy_platform_tree", self.legacy_platform_tree),
         ]
-        mut budget = Budget.create(bytes=1048576, elements=65536, depth=16).map_err((error) => error.message())?
+        mut budget = crumb_result(Budget.create(bytes=1048576, elements=65536, depth=16))?
         mut fields: list[FieldShape] = []
         mut values: list[ValueField] = []
         for name, value in entries:
-            identity = member_identity(name, budget).map_err((error) => error.message())?
+            identity = crumb_result(member_identity(name, budget))?
             fields.append(FieldShape(
                 identity=identity, storage_type=TypeNode.Scalar(ScalarKind.String), canonical=true,
                 absent=AbsentPolicy.Required, name=name, renamed_from=[],
@@ -48,5 +49,5 @@ pub model ProjectionWitness:
             value=Value.Record(values),
         )
         document = TextDocument(descriptions=[description], values=[root])
-        context = TextContext.core(budget).map_err((error) => error.message())?
-        return print_comic(document, context, budget).map_err((error) => error.message())
+        context = crumb_result(TextContext.core(budget))?
+        return comic_text_result(print_comic(document, context, budget))

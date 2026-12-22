@@ -7,6 +7,7 @@ from rust::std::time import Duration, Instant
 from std.fs import Path
 from proc_identities import identity_row, linux_identity_rows
 from release_processes import parse_process_identities, process_identities
+from check_support import read
 
 
 def test_a_stat_record_gives_its_group_and_start_time() -> Result[None, str]:
@@ -53,7 +54,7 @@ def observe_zombie(pid: int) -> Result[bool, str]:
     stat = Path(f"/proc/{pid}/stat")
     started = Instant.now()
     while started.elapsed().as_secs() < 5:
-        line = stat.read_text("utf-8", "strict").map_err((error) => error.message())?
+        line = read(stat)?
         if line.contains(") Z "):
             return Ok(pid in process_identities()?)
         sleep(Duration.from_millis(10))

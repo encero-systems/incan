@@ -6,7 +6,7 @@ from std.toml import TomlValue
 from archive_registry_generation import (
     RegistryProducerSelection, prepare_registry_generation, select_registry_generation,
 )
-from check_support import make_directory, read, required_items, required_text, write
+from check_support import make_directory, read, required_items, required_text, toml_result, write
 from native_build import NativeContext, common_environment, require_native_step, step
 from registry_checksums import PreparedRegistrySupply
 from registry_pin_transition import prepare_registry_transition, registry_pin_transition
@@ -76,9 +76,9 @@ pub def assert_stage_registry_pin_transition(root: Path) -> Result[None, str]:
     for profile in ["debug", "release"]:
         carriers = refresh_carriers(transition.roots, profile)?
         assert len(carriers) == 1
-        carrier = TomlValue.parse(carriers[0]).map_err((error) => error.message())?
-        assert carrier.get[str]("dependencies.published_0.loaf").map_err((error) => error.message())? == LINKED
-        assert carrier.get[str]("dependencies.published_1.loaf").map_err((error) => error.message())? == MOVED
+        carrier = toml_result(TomlValue.parse(carriers[0]))?
+        assert toml_result(carrier.get[str]("dependencies.published_0.loaf"))? == LINKED
+        assert toml_result(carrier.get[str]("dependencies.published_1.loaf"))? == MOVED
         output = root.joinpath(profile)
         rows = registry_rows(profile, NEW_ARCHIVE, "candidate", reused_entry)?
         write_registry(output, rows, profile)?
