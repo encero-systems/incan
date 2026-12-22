@@ -209,16 +209,17 @@ fn program_owner_publishes_exact_package_declaration_read() -> Result<(), Box<dy
     Ok(())
 }
 
-/// Public-package members retain the selected model, including fields bound through a module-qualified constructor.
+/// Public-package members retain their selected nominal, including module-qualified constructors and wrapped slots
+/// read from a returned newtype without importing its declaration.
 #[test]
 fn public_package_member_reads_keep_their_selected_nominal() -> Result<(), Box<dyn std::error::Error>> {
-    let provider = "pub model First:\n    pub pin: Option[int] = None\n\n    pub def message(self) -> str:\n        return \"first\"\n\npub model Second:\n    pub pin: Option[int] = None\n\n    pub def message(self) -> str:\n        return \"second\"\n\npub model Constructed:\n    pub pin: int\n";
+    let provider = "pub model First:\n    pub pin: Option[int] = None\n\n    pub def message(self) -> str:\n        return \"first\"\n\npub model Second:\n    pub pin: Option[int] = None\n\n    pub def message(self) -> str:\n        return \"second\"\n\npub model Constructed:\n    pub pin: int\n\n\npub type WrappedText = newtype str\n\npub def wrapped_text() -> WrappedText:\n    return WrappedText(\"body\")\n\npub def optional_text() -> Option[WrappedText]:\n    return Some(wrapped_text())\n";
     let (loaves, _directory) = provider_index(provider)?;
     let source = "from pub::provider import First, Second\nimport pub::provider as dep\n\ndef first(value: First) -> Option[int]:\n    return value.pin\n\ndef second(value: Second) -> Option[int]:\n    return value.pin\n\ndef first_message(value: First) -> str:\n    return value.message()\n\ndef second_message(value: Second) -> str:\n    return value.message()\n\ndef construct() -> None:\n    _value = dep.Constructed(pin=1)\n";
     let consumer = program(source)?;
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["main".into()]));
-    checker.set_loaves(loaves);
+    checker.set_loaves(Arc::clone(&loaves));
     checker
         .check_test_program(&consumer)
         .map_err(|errors| format!("{errors:?}"))?;
@@ -244,6 +245,53 @@ fn public_package_member_reads_keep_their_selected_nominal() -> Result<(), Box<d
             "member/method:pub::provider::lib::message#in(model:pub::provider::lib::Second)[0]",
         ]
     );
+    // A returned newtype is not a lexical import, including after a match extracts its value.
+    let reader = program(concat!(
+        "from pub::provider import wrapped_text, optional_text\n\n",
+        "def direct() -> str:\n    return wrapped_text().0\n\n",
+        "def matched() -> str:\n    match optional_text():\n",
+        "        case Some(view):\n            return view.0\n",
+        "        case None:\n            return \"\"\n",
+    ))?;
+    let mut cold = TypeChecker::new();
+    cold.set_current_module_path(Some(vec!["main".into()]));
+    cold.set_loaves(Arc::clone(&loaves));
+    cold.check_test_program(&reader)
+        .map_err(|errors| format!("{errors:?}"))?;
+    for owner in reader
+        .declarations
+        .iter()
+        .filter(|owner| matches!(owner.node, crate::ast::Declaration::Function(_)))
+    {
+        assert!(
+            cold.available_local_record(owner.span).is_some(),
+            "returned newtype has no local record: {:?}",
+            cold.local_record_refusal(owner.span)
+        );
+    }
+    let mut selected = Vec::new();
+    for output in checked_graph_record_outputs(&reader, &cold, &["main".into()])? {
+        let CheckedOwnerRecordOutput::Value(value) = output else {
+            return Err("a returned newtype reader fell back".into());
+        };
+        selected.push(selected_graph_record(value)?);
+    }
+    let mut warm = TypeChecker::new();
+    warm.set_current_module_path(Some(vec!["main".into()]));
+    warm.set_loaves(loaves);
+    warm.set_graph_body_records(GraphBodyRecords::new(selected)?);
+    warm.check_test_program(&reader)
+        .map_err(|errors| format!("{errors:?}"))?;
+    for owner in reader
+        .declarations
+        .iter()
+        .filter(|owner| matches!(owner.node, crate::ast::Declaration::Function(_)))
+    {
+        assert!(
+            warm.restored_body_record(owner.span),
+            "returned newtype reader was checked again"
+        );
+    }
     Ok(())
 }
 
