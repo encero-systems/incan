@@ -68,7 +68,7 @@ pub struct CheckedNamespaceInterface {
     )>,
     /// What its private nominal declarations store, by carrier key.
     private_borrows: Arc<std::collections::BTreeMap<String, crate::ownership_metadata::StoredBorrows>>,
-    nominal_scope: Arc<std::collections::BTreeMap<String, CanonicalSymbolId>>,
+    nominal_scope: incan_semantics_core::body_ir::SharedIdentities,
     /// Keys in the lexical scope the completed provider actually admitted for consumer Body IR.
     provider_carriers: Option<Vec<String>>,
     compiled_libraries: BTreeSet<String>,
@@ -218,13 +218,17 @@ impl CheckedNamespaceInterface {
         Ok(projected.is_empty().then_some(retained))
     }
 
-    /// Capture the checked lexical and native nominal names, keeping the lexical spelling's existing precedence.
-    fn capture_nominal_scope(checker: &TypeChecker) -> BTreeMap<String, CanonicalSymbolId> {
+    /// Share checked lexical bindings and add only missing native nominal names, preserving lexical precedence.
+    fn capture_nominal_scope(checker: &TypeChecker) -> incan_semantics_core::body_ir::IdentityScope {
         let mut nominal_scope = checker.type_info().declarations.named_type_identities.clone();
         for (name, identity) in &checker.type_info().declarations.body_ir_native_type_identities {
-            nominal_scope.entry(name.clone()).or_insert_with(|| identity.clone());
+            if !nominal_scope.contains_key(name) {
+                nominal_scope.insert(name.clone(), identity.clone());
+            }
             if let Some(key) = incan_semantics_core::body_ir::nominal_carrier_key(identity) {
-                nominal_scope.entry(key).or_insert_with(|| identity.clone());
+                if !nominal_scope.contains_key(&key) {
+                    nominal_scope.insert(key, identity.clone());
+                }
             }
         }
         nominal_scope
@@ -258,7 +262,7 @@ impl CheckedNamespaceInterface {
     /// Keep exact provider identities once per namespace and refer to the existing canonical scope where possible.
     fn capture_compiled_types(
         checker: &TypeChecker,
-        scope: &BTreeMap<String, CanonicalSymbolId>,
+        scope: &incan_semantics_core::body_ir::IdentityScope,
     ) -> Result<(Vec<LoafIdentity>, BTreeMap<String, NamespaceCompiledType>), String> {
         let providers: BTreeSet<_> = checker
             .public_library_type_identities
@@ -417,7 +421,7 @@ impl CheckedNamespaceInterface {
         } = self.restore_declared_symbols(&mut converter, &foreign_aliases, &keys)?;
         let (exports, mut identities) = self.exports_and_identities(&keys);
         identities.retain(|name, _| !reexports.contains_key(name));
-        self.retain_interface_nominal_scope(&mut converter, &symbols, &identities);
+        self.retain_interface_nominal_scope(&mut converter, &symbols, &identities)?;
         let layouts = provider_layouts(&symbols, &identities);
         let registry_definitions = self.restore_registry_definitions(&symbols)?;
         let symbols = Arc::new(symbols);
@@ -576,13 +580,14 @@ impl CheckedNamespaceInterface {
     }
 
     /// Retain the nominal scopes of the installed declarations, and the provider's carriers: its recorded carrier
-    /// keys, or, for a direct in-memory projection, the provider's own admitted declarations.
+    /// keys, or, for a direct in-memory projection, the provider's own admitted declarations. Reject a recorded carrier
+    /// that has no binding before admitting incomplete namespace evidence.
     fn retain_interface_nominal_scope(
         &self,
         converter: &mut TypeChecker,
         symbols: &HashMap<String, SymbolKind>,
         identities: &HashMap<String, CanonicalSymbolId>,
-    ) {
+    ) -> Result<(), String> {
         let nominal_scope = &self.nominal_scope;
         let shared = Arc::new(DeclarationScope::Published(Arc::clone(nominal_scope)));
         let mut retained_scope = false;
@@ -593,7 +598,10 @@ impl CheckedNamespaceInterface {
         }
         if let Some(keys) = &self.provider_carriers {
             for key in keys {
-                converter.admit_nominal_carrier(&nominal_scope[key], key);
+                let identity = nominal_scope
+                    .get(key)
+                    .ok_or("checked namespace has no recorded carrier binding")?;
+                converter.admit_nominal_carrier(identity, key);
             }
         } else if retained_scope {
             converter.retain_nominal_scope_carriers(
@@ -602,6 +610,7 @@ impl CheckedNamespaceInterface {
                     .filter(|identity| identity_owned_by(identity, &self.module_path)),
             );
         }
+        Ok(())
     }
 
     /// Rebuild each overload set the checker declared, by name: every member with its own identity, its declared
@@ -883,8 +892,7 @@ mod tests {
             incan_semantics_core::HirSourceSpan::new(1, 9).with_expansion(Some([11; 32])),
         );
         Arc::make_mut(&mut retained.nominal_scope).insert("PrivateState".into(), external.clone());
-        let checked_scope =
-            incan_semantics_core::body_ir::IdentityScope::share(retained.nominal_scope.as_ref().clone());
+        let checked_scope = Arc::clone(&retained.nominal_scope);
         let reopened_scope = restore_executable_scope_value(executable_scope_value(&checked_scope))?;
         assert_eq!(reopened_scope, checked_scope);
         let providers = crate::body_ir::ProviderOperationCatalog::new();

@@ -141,7 +141,7 @@ impl TypeChecker {
     fn record_nominal_source_identities(
         &self,
         declaration: &Spanned<Declaration>,
-        nominals: &BTreeMap<String, CanonicalSymbolId>,
+        nominals: &dyn NominalLookup,
         rust_items: &BTreeMap<String, CanonicalSymbolId>,
         identities: &mut BTreeMap<CanonicalSymbolId, StableDeclarationId>,
     ) {
@@ -207,7 +207,7 @@ impl TypeChecker {
         method: &'a MethodInfo,
         owner: &StableDeclarationId,
         mut binders: Vec<String>,
-        nominals: &BTreeMap<String, CanonicalSymbolId>,
+        nominals: &dyn NominalLookup,
         rust_items: &BTreeMap<String, CanonicalSymbolId>,
     ) -> Option<(&'a CanonicalSymbolId, StableDeclarationId)> {
         let canonical = method.identity.as_ref()?;

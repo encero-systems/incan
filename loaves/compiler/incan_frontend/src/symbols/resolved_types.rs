@@ -1,10 +1,10 @@
 //! The checked `ResolvedType` vocabulary, its queries, and its source and descriptor display.
 
-use std::collections::BTreeMap;
+use incan_semantics_core::body_ir::NominalLookup;
 
 use super::{
-    BuiltinTypeName, CallableParam, CanonicalSymbolId, CollectionTypeId, Hash, NumericTypeId, ParamKind, StringLikeId,
-    SurfaceTypeId, TraitId, UNION_TYPE_NAME, builtin_type_name, collections, constructors, conventions, numerics,
+    BuiltinTypeName, CallableParam, CollectionTypeId, Hash, NumericTypeId, ParamKind, StringLikeId, SurfaceTypeId,
+    TraitId, UNION_TYPE_NAME, builtin_type_name, collections, constructors, conventions, numerics,
     split_module_qualified_nominal_name, stringlike, surface_types, traits,
 };
 use crate::typechecker::split_canonical_public_library_type_name;
@@ -43,12 +43,9 @@ pub(super) fn write_type_name(
 
 /// Spell a checked carrier by its declaration's name. Standard packages also encode their export name in provider
 /// keys. The standard-package registry identifies those keys even when there is no local declaration entry.
-pub(crate) fn diagnostic_nominal_name<'a>(
-    name: &'a str,
-    identities: &'a BTreeMap<String, CanonicalSymbolId>,
-) -> &'a str {
+pub(crate) fn diagnostic_nominal_name<'a>(name: &'a str, identities: &'a dyn NominalLookup) -> &'a str {
     identities
-        .get(name)
+        .binding(name)
         .map(|identity| identity.declaration_name.as_str())
         .or_else(|| {
             let (provider, export) = split_canonical_public_library_type_name(name)?;
@@ -62,7 +59,7 @@ pub(crate) fn diagnostic_nominal_name<'a>(
 /// Both diagnostic styles use this rule and differ only in how they spell built-in types.
 #[derive(Clone, Copy)]
 pub(super) struct DiagnosticNames<'a> {
-    identities: &'a BTreeMap<String, CanonicalSymbolId>,
+    identities: &'a dyn NominalLookup,
     provider_name: Option<&'a dyn Fn(&str) -> Option<&'a str>>,
 }
 
@@ -271,7 +268,7 @@ impl ResolvedType {
     /// Borrow a checked type and resolve each private provider key through the caller's checked naming scope.
     pub(crate) fn for_diagnostic<'a>(
         &'a self,
-        identities: &'a BTreeMap<String, CanonicalSymbolId>,
+        identities: &'a dyn NominalLookup,
         provider_name: Option<&'a dyn Fn(&str) -> Option<&'a str>>,
     ) -> impl std::fmt::Display + 'a {
         DisplayType {
@@ -287,7 +284,7 @@ impl ResolvedType {
     /// checked carriers named by their declarations.
     pub(crate) fn for_source_diagnostic<'a>(
         &'a self,
-        identities: &'a BTreeMap<String, CanonicalSymbolId>,
+        identities: &'a dyn NominalLookup,
         provider_name: Option<&'a dyn Fn(&str) -> Option<&'a str>>,
     ) -> impl std::fmt::Display + 'a {
         DisplayType {

@@ -1,6 +1,7 @@
 //! Qualified spellings indexed by the same selected declaration equality as the owning identity inventory.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use incan_semantics_core::body_ir::{NominalBindingPool, PooledBindings};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use super::{PublicLibraryTypeIdentity, split_canonical_public_library_type_name};
@@ -39,6 +40,8 @@ impl Bindings {
 pub(in crate::typechecker) struct IdentityBase {
     pub(super) rows: Arc<HashMap<String, PublicLibraryTypeIdentity>>,
     bindings: OnceLock<Bindings>,
+    /// Exact nominal baseline for this immutable admitted inventory; module snapshots retain shared handles.
+    nominal_scope: OnceLock<Arc<PooledBindings>>,
 }
 
 impl IdentityBase {
@@ -47,7 +50,33 @@ impl IdentityBase {
         Self {
             rows: Arc::new(rows),
             bindings: OnceLock::new(),
+            nominal_scope: OnceLock::new(),
         }
+    }
+
+    /// Prepare the immutable nominal baseline once for this exact admitted dependency inventory. Module scopes
+    /// keep only deviations; neither names nor declaration payloads are copied for their common entries.
+    pub(super) fn nominal_scope(&self, pool: &NominalBindingPool) -> Arc<PooledBindings> {
+        use std::borrow::Cow;
+
+        Arc::clone(self.nominal_scope.get_or_init(|| {
+            let mut bindings = self
+                .rows
+                .iter()
+                .filter_map(|(name, row)| Some((Cow::Borrowed(name.as_str()), row.canonical.as_ref()?)))
+                .collect::<BTreeMap<_, _>>();
+            let carriers = bindings
+                .values()
+                .filter_map(|identity| {
+                    incan_semantics_core::body_ir::nominal_carrier_key(identity)
+                        .map(|name| (Cow::Owned(name), *identity))
+                })
+                .collect::<Vec<_>>();
+            for (name, identity) in carriers {
+                bindings.entry(name).or_insert(identity);
+            }
+            Arc::new(pool.collect(bindings.iter().map(|(name, identity)| (name.as_ref(), *identity))))
+        }))
     }
 
     /// Read each qualified row once for this immutable base, independent of the number of consuming modules.

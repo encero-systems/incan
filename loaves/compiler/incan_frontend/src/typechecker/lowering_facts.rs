@@ -322,12 +322,12 @@ impl TypeChecker {
     /// the declaration here, and the declaration's carrier where it does not (a newtype reached only through its
     /// module path). A checked hook's binding returns this type, so lowering meets the construction's own type.
     fn newtype_declaration_type(
-        scope: &std::collections::BTreeMap<String, CanonicalSymbolId>,
+        scope: &dyn incan_semantics_core::body_ir::NominalLookup,
         name: &str,
         identity: &CanonicalSymbolId,
         info: &NewtypeInfo,
     ) -> ResolvedType {
-        let spelling = if scope.get(name) == Some(identity) {
+        let spelling = if scope.binding(name) == Some(identity) {
             name.to_owned()
         } else {
             incan_semantics_core::body_ir::nominal_carrier_key(identity).unwrap_or_else(|| name.to_owned())

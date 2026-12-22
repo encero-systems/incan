@@ -96,7 +96,9 @@ pub use enum_declarations::{
     NewtypeStringConversion, ValueEnumBacking, ValueEnumDeclaration, ValueEnumVariantDeclaration,
     native_enum_declaration, native_enum_variant,
 };
-pub use identity_scopes::{IdentityBindings, IdentityScope, NominalLookup, SharedIdentities};
+pub use identity_scopes::{
+    IdentityBase, IdentityBindings, IdentityScope, NominalBindingPool, NominalLookup, PooledBindings, SharedIdentities,
+};
 pub use locals_and_places::{
     GlobalPlace, GlobalWritePolicy, LocalDecl, LocalId, LocalOrigin, Operand, Place, PlaceElem, PlaceOperand,
     PlaceRoot, ScopeId, ScopeInfo,

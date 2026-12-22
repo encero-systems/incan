@@ -133,6 +133,14 @@ pub struct LibraryTypeRows {
 }
 
 impl LibraryTypeRows {
+    /// Borrow the nominal baseline owned by this exact immutable dependency inventory.
+    pub(super) fn nominal_base(
+        &self,
+        pool: &incan_semantics_core::body_ir::NominalBindingPool,
+    ) -> Arc<incan_semantics_core::body_ir::PooledBindings> {
+        self.base.nominal_scope(pool)
+    }
+
     /// Adopt compiled dependency rows without making them part of this source module's publication.
     pub(super) fn install_base(&mut self, base: Arc<IdentityBase>) {
         self.rows.install_base(Arc::clone(&base.rows));

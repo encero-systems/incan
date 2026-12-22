@@ -450,31 +450,81 @@ impl TypeChecker {
     ///
     /// Imported source types already carry their declaring identity in the symbol table. Body IR must retain that
     /// fact before publication; recovering it from a spelling in lowering would lose aliases and module ownership.
-    pub(super) fn collect_checked_nominal_scope(&self) -> std::collections::BTreeMap<String, CanonicalSymbolId> {
-        let mut identities = self.checked_nominal_bindings();
-        // Immutable declaration scopes contribute through their admission index, not a scan of every prior snapshot.
+    pub(super) fn collect_checked_nominal_scope(&self) -> incan_semantics_core::body_ir::IdentityScope {
+        use incan_semantics_core::body_ir::{IdentityScope, nominal_carrier_key};
+        use std::borrow::Cow;
+
+        // ---- Current source bindings: borrow payloads until the immutable snapshot is formed ----
+        let mut identities = self
+            .public_library_type_identities
+            .iter()
+            .filter_map(|(name, row)| Some((Cow::Borrowed(name.as_str()), row.canonical.as_ref()?)))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for (id, symbol) in self.symbols.active_module_symbols() {
+            if let Some(identity) = self.symbols.identity_of(id)
+                && names_nominal(identity)
+            {
+                identities
+                    .entry(Cow::Borrowed(symbol.name.as_str()))
+                    .or_insert(identity);
+            }
+        }
+        let mut ambiguous = HashSet::new();
+        for (name, alias) in &self.type_aliases {
+            if !self.names_type_alias(name) {
+                continue;
+            }
+            for (leaf, identity) in &alias.nominal_identities {
+                if identities.get(leaf.as_str()).is_some_and(|bound| *bound != identity) {
+                    ambiguous.insert(leaf.as_str());
+                } else {
+                    identities.insert(Cow::Borrowed(leaf.as_str()), identity);
+                }
+            }
+        }
+        for name in ambiguous {
+            identities.remove(name);
+        }
+
+        // ---- Carrier keys: retain the original binding precedence and first declaring owner ----
         let carriers = identities
             .values()
             .filter_map(|identity| {
                 self.retained_nominal_carriers
-                    .get(identity)
-                    .cloned()
-                    .or_else(|| incan_semantics_core::body_ir::nominal_carrier_key(identity))
-                    .map(|key| (key, identity.clone()))
+                    .get(*identity)
+                    .map(|key| Cow::Borrowed(key.as_str()))
+                    .or_else(|| nominal_carrier_key(identity).map(Cow::Owned))
+                    .map(|key| (key, *identity))
             })
             .collect::<Vec<_>>();
         for (key, identity) in carriers.into_iter().chain(
             self.retained_nominal_carriers
                 .iter()
-                .map(|(identity, key)| (key.clone(), identity.clone())),
+                .map(|(identity, key)| (Cow::Borrowed(key.as_str()), identity)),
         ) {
             identities.entry(key).or_insert(identity);
         }
-        identities
+
+        // ---- Publication: share complete payloads and keep only module differences beside the base ----
+        let pool = self.nominal_name_pool.checked_identities();
+        let base = self.public_library_type_identities.nominal_base(pool);
+        let local = pool.collect(
+            identities
+                .iter()
+                .filter(|(name, identity)| base.get(name.as_ref()) != Some(*identity))
+                .map(|(name, identity)| (name.as_ref(), *identity)),
+        );
+        let removed = base
+            .keys()
+            .filter(|name| !identities.contains_key(name.as_str()))
+            .cloned()
+            .collect();
+        IdentityScope::overlay(base, local, removed)
     }
 
     /// Collect current lexical and public nominal owners, preserving public precedence and ambiguous alias removal.
     /// The symbol owner already indexes active bindings; historical rejected and dependency rows are never scanned.
+    #[cfg(test)]
     pub(super) fn checked_nominal_bindings(&self) -> std::collections::BTreeMap<String, CanonicalSymbolId> {
         let mut identities = self
             .public_library_type_identities
@@ -517,9 +567,7 @@ impl TypeChecker {
     }
 
     /// Reuse the current scope only while all owning revisions match, including in-place alias target mutations.
-    pub(super) fn checked_body_nominal_scope(
-        &self,
-    ) -> Option<Arc<std::collections::BTreeMap<String, CanonicalSymbolId>>> {
+    pub(super) fn checked_body_nominal_scope(&self) -> Option<Arc<incan_semantics_core::body_ir::IdentityScope>> {
         let scope = self.checking_nominal_scope.borrow();
         let scope = scope.as_ref()?;
         (scope.inputs == self.nominal_scope_inputs()).then(|| Arc::clone(&scope.identities))

@@ -219,21 +219,19 @@ impl Clone for BodyIrIdentityBases {
 
 impl BodyIrIdentityBases {
     /// The retained bindings ordinary callable bodies start from, built by `build` on first use.
-    pub(crate) fn retained(
+    pub(crate) fn retained<T: Into<incan_semantics_core::body_ir::IdentityScope>>(
         &self,
-        build: impl FnOnce() -> BTreeMap<String, CanonicalSymbolId>,
+        build: impl FnOnce() -> T,
     ) -> &incan_semantics_core::body_ir::SharedIdentities {
-        self.retained
-            .get_or_init(|| incan_semantics_core::body_ir::IdentityScope::share(build()))
+        self.retained.get_or_init(|| std::sync::Arc::new(build().into()))
     }
 
     /// The declared bindings property, partial and default bodies start from, built by `build` on first use.
-    pub(crate) fn declared(
+    pub(crate) fn declared<T: Into<incan_semantics_core::body_ir::IdentityScope>>(
         &self,
-        build: impl FnOnce() -> BTreeMap<String, CanonicalSymbolId>,
+        build: impl FnOnce() -> T,
     ) -> &incan_semantics_core::body_ir::SharedIdentities {
-        self.declared
-            .get_or_init(|| incan_semantics_core::body_ir::IdentityScope::share(build()))
+        self.declared.get_or_init(|| std::sync::Arc::new(build().into()))
     }
 }
 
