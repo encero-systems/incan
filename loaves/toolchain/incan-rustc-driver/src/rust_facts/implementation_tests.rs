@@ -251,3 +251,53 @@ fn a_blanket_impl_whose_bound_fails_deep_in_a_chain_is_not_listed() -> TestResul
     }
     Ok(())
 }
+
+/// A closed associated output whose normalized type implements a trait of its own crate.
+const CLOSED_PROJECTION: &str = r#"
+pub struct Token;
+pub trait Speak {
+    fn speak(&self) -> i64;
+}
+impl Speak for Token {
+    fn speak(&self) -> i64 {
+        8
+    }
+}
+pub struct Seed;
+pub trait Pick<'a> {
+    type Out;
+}
+impl<'a> Pick<'a> for Seed {
+    type Out = Token;
+}
+pub type Picked = <Seed as Pick<'static>>::Out;
+pub fn picked() -> Picked {
+    Token
+}
+"#;
+
+/// A value whose native type is a closed projection keeps the trait implementations of the type it normalizes to.
+#[test]
+fn a_closed_projection_keeps_the_trait_implementations_of_its_type() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let sysroot = crate::identity::loaded_test_sysroot()?;
+    let provider = compile(&sysroot, root.path(), "closed_native", CLOSED_PROJECTION, &[])?;
+    let facts = extract(RustFactsRequest {
+        sysroot: &sysroot,
+        target: None,
+        externs: &[("closed_native".to_owned(), provider)],
+        search: &[],
+        scope: RustFactsScope::Crates(BTreeSet::from(["closed_native".to_owned()])),
+    })?;
+    let source = "from rust::closed_native import Speak, picked\n\ndef main() -> None:\n    value = picked()\n    assert value.speak() == 8\n";
+    let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+    let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let mut loaves = LoafIndex::default();
+    loaves.add_rust_abi_cache(Arc::new(RustAbiCache::decode_owned(encode_native_facts(&facts)?)?));
+    let mut checker = TypeChecker::new();
+    checker.set_loaves(Arc::new(loaves));
+    checker
+        .check_program(&program)
+        .map_err(|errors| format!("{errors:?}"))?;
+    Ok(())
+}
