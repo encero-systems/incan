@@ -3,7 +3,9 @@
 from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily, CheckedRecord, encode_record
 
 from pub::internal_models import NamespaceAtom, NamespaceField
+from pub::internal_models.crumb_rows import ModelField
 from pub::internal_models.executable_body_wire import encode_executable_namespace_frame, encode_executable_owner_frame
+from pub::internal_models.executable_graph_schema import executable_namespace_fields, executable_owner_fields
 
 const EMPTY_SEMANTIC_ROOT: str = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 
@@ -18,20 +20,17 @@ pub def empty_checker_record(owner: str, family: CheckedFamily) -> Result[bytes,
 pub def executable_owner(source: str, name: str, identity: str) -> Result[bytes, str]:
     """Encode an empty executable body with the exact provenance the sidecar test supplies."""
     owner = node(b"\x76\x09\x34\x2d\xc4\x66", name)
-    module = node(b"\xf1\x48\x22\x4a\xe4\x4f", source)
-    return encode_executable_owner_frame(NamespaceAtom.Fields([
-        field(b"bodyir", empty_body(name, owner)),
-        field(b"calls_", NamespaceAtom.Missing),
-        field(b"canon_", NamespaceAtom.Text("")),
-        field(b"coords", NamespaceAtom.Items([])),
-        field(b"ident_", NamespaceAtom.Text(identity)),
-        field(b"module", module),
-        field(b"name__", NamespaceAtom.Text(name)),
-        field(b"physic", NamespaceAtom.Missing),
-        field(b"reader", NamespaceAtom.Text(name)),
-        field(b"scope_", NamespaceAtom.Missing),
-        field(b"source", NamespaceAtom.Text(source)),
-    ]))
+    supplied = {
+        "source_body": empty_body(name, owner),
+        "symbol": NamespaceAtom.Text(""),
+        "coordinates": NamespaceAtom.Items([]),
+        "owner": NamespaceAtom.Text(identity),
+        "module": node(b"\xf1\x48\x22\x4a\xe4\x4f", source),
+        "name": NamespaceAtom.Text(name),
+        "reader": NamespaceAtom.Text(name),
+        "source": NamespaceAtom.Text(source),
+    }
+    return encode_executable_owner_frame(described(executable_owner_fields(), supplied)?)
 
 
 pub def executable_namespace(source: str) -> Result[bytes, str]:
@@ -55,12 +54,27 @@ pub def executable_namespace(source: str) -> Result[bytes, str]:
         field(b"\xfa\xa7\xa4\xa5\x77\xc9", empty),
         field(b"\x29\xa7\x11\x63\xaa\x38", empty),
     ])
-    return encode_executable_namespace_frame(NamespaceAtom.Fields([
-        field(b"bodyir", module),
-        field(b"scopes", empty),
-        field(b"slots_", empty),
-        field(b"source", NamespaceAtom.Text(source)),
-    ]))
+    supplied = {"module": module, "scope_digests": empty, "scope_slots": empty, "source": NamespaceAtom.Text(source)}
+    return encode_executable_namespace_frame(described(executable_namespace_fields(), supplied)?)
+
+
+def described(declared: list[ModelField], supplied: Dict[str, NamespaceAtom]) -> Result[NamespaceAtom, str]:
+    """
+    Lay out a root's fields as its schema declares them: each supplied value by name, an optional field the fixture
+    leaves out as absent, and a refusal naming a required field the fixture does not supply.
+    """
+    mut fields: list[NamespaceField] = []
+    for field_shape in declared:
+        if field_shape.name in supplied:
+            fields.append(field(field_shape.identity, supplied[field_shape.name]))
+        elif field_shape.storage.startswith("option<"):
+            fields.append(field(field_shape.identity, NamespaceAtom.Missing))
+        else:
+            return Err(f"the fixture supplies no value for required field `{field_shape.name}`")
+    for name in supplied.keys():
+        if name not in [field_shape.name for field_shape in declared]:
+            return Err(f"the fixture supplies `{name}`, which the schema does not declare")
+    return Ok(NamespaceAtom.Fields(fields))
 
 
 def empty_body(name: str, owner: NamespaceAtom) -> NamespaceAtom:
