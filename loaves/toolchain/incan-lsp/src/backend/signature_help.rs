@@ -184,7 +184,7 @@ pub(super) fn local_signature_in_statement(
             .or_else(|| local_signature_in_statements(&if_stmt.then_body, ast, source, offset))
             .or_else(|| {
                 if_stmt.elif_branches.iter().find_map(|(condition, body)| {
-                    local_signature_in_expr(condition, ast, source, offset)
+                    local_signature_in_condition(condition, ast, source, offset)
                         .or_else(|| local_signature_in_statements(body, ast, source, offset))
                 })
             })

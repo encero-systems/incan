@@ -1,0 +1,56 @@
+# behavior: Boolean and let tests short-circuit in source order, with independent branch bindings (#1243)
+# expect-stdout:
+#   first
+#   primary: 4
+#   first
+#   second
+#   backup: ready
+#   first
+#   second
+#   boolean
+#   first
+#   second
+#   fallback
+#   early
+#   first
+#   late: 8
+
+def primary(value: Option[int]) -> Option[int]:
+    println("first")
+    return value
+
+
+def backup(available: bool) -> Result[str, str]:
+    println("second")
+    if available:
+        return Ok("ready")
+    return Err("unavailable")
+
+
+def decide(value: Option[int], ready: bool, allowed: bool) -> None:
+    if let Some(choice) = primary(value):
+        println(f"primary: {choice}")
+    elif let Ok(choice) = backup(ready):
+        println(f"backup: {choice}")
+    elif allowed:
+        println("boolean")
+    else:
+        println("fallback")
+
+
+def boolean_first(early: bool, value: Option[int]) -> None:
+    if early:
+        println("early")
+    elif let Some(choice) = primary(value):
+        println(f"late: {choice}")
+    else:
+        println("fallback")
+
+
+def main() -> None:
+    decide(Some(4), true, true)
+    decide(None, true, true)
+    decide(None, false, true)
+    decide(None, false, false)
+    boolean_first(true, Some(8))
+    boolean_first(false, Some(8))

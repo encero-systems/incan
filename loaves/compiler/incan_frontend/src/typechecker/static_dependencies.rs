@@ -438,7 +438,7 @@ impl TypeChecker {
                     self.collect_static_dependencies_from_statement(&stmt.node, deps, visiting_functions);
                 }
                 for (condition, body) in &if_stmt.elif_branches {
-                    self.collect_static_dependencies_from_expr(&condition.node, deps, visiting_functions);
+                    self.collect_static_dependencies_from_condition(condition, deps, visiting_functions);
                     for stmt in body {
                         self.collect_static_dependencies_from_statement(&stmt.node, deps, visiting_functions);
                     }

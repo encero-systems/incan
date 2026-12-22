@@ -255,7 +255,7 @@ where
             }
 
             for (condition, body) in &s.elif_branches {
-                if spanned_expr_has(&condition, pred) || any_expr_in_body_impl(body, pred) {
+                if condition_has_expr(condition, pred) || any_expr_in_body_impl(body, pred) {
                     return true;
                 }
             }
