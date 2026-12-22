@@ -38,8 +38,13 @@ fn constructor_unpacks_are_refused_at_the_operand() -> Result<(), Box<dyn std::e
 /// lexical lookup.
 #[test]
 fn qualified_generic_constructor_retains_selected_owner_and_field_slots() -> Result<(), Box<dyn std::error::Error>> {
-    let provider_source =
-        "pub model Holder[T]:\n    pub first: T\n    pub middle: int = 9\n    pub last: str = \"default\"\n";
+    let provider_source = "pub model Order:\n    pub index: int = 9\n\npub model Holder[T]:\n    pub first: T\n    pub middle: Order = Order()\n    pub last: str = \"default\"\n";
+    for (route, checker) in crate::typechecker::ownership_contracts::tests::one_type::consumer_checkers(
+        provider_source,
+        "from views import Holder\n\ndef main() -> None:\n    value = Holder[int](last=\"tail\", first=7)\n",
+    )? {
+        assert!(checker.errors.is_empty(), "{route}: {:?}", checker.errors);
+    }
     let provider = parse_module(provider_source)?;
     let mut provider_checker = TypeChecker::new();
     provider_checker.set_current_module_path(Some(vec!["shapes".to_owned()]));

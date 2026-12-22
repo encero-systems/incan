@@ -327,6 +327,22 @@ impl TypeChecker {
         let DeriveSupport::Missing(holder) = support else {
             return false;
         };
+        if let Some(parameter) = self.generic_placeholder_name(&holder) {
+            self.errors.push(
+                crate::diagnostics::CompileError::type_error(
+                    format!(
+                        "Type parameter '{parameter}' does not support '{op}': no bound supplies {}",
+                        derives::as_str(derive)
+                    ),
+                    span,
+                )
+                .with_hint(format!(
+                    "Bound '{parameter}' by {} or a trait that defines the comparison",
+                    derives::as_str(derive)
+                )),
+            );
+            return true;
+        }
         let providing_derive = match op {
             BinaryOp::In | BinaryOp::NotIn => DeriveId::PartialEq,
             _ if derive == DeriveId::PartialEq => DeriveId::Eq,

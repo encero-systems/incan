@@ -1,6 +1,6 @@
 //! Module seed construction: source storage, body contracts, published declarations, and source body lowering.
 
-use std::{borrow::Cow, sync::Arc};
+use std::sync::Arc;
 
 use super::declaration_index::{ContextIndex, DeclarationIndex};
 use super::visible_declarations::VisibleDeclarations;

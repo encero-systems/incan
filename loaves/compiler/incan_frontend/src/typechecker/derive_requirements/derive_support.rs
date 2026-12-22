@@ -55,6 +55,12 @@ impl TypeChecker {
         assumed: &[String],
         visiting: &mut Vec<String>,
     ) -> DeriveSupport {
+        if matches!(derive, DeriveId::PartialEq | DeriveId::PartialOrd)
+            && let Some(parameter) = self.generic_placeholder_name(ty)
+            && !assumed.iter().any(|name| name == parameter)
+        {
+            return self.generic_comparison_support(ty, parameter, derive);
+        }
         match ty {
             ResolvedType::Int | ResolvedType::Bool | ResolvedType::Unit => DeriveSupport::Supported,
             // `String` and `Vec<u8>` own their contents, so they are not `Copy`.
@@ -167,6 +173,33 @@ impl TypeChecker {
             | ResolvedType::TypeToken(_)
             | ResolvedType::Trait(_)
             | ResolvedType::SelfType => DeriveSupport::Unknown,
+        }
+    }
+
+    /// An active binder supplies a comparison only through its declared or inferred body contract. An opaque native
+    /// bound can still supply an unknown implementation, but an empty or fully visible bound set cannot.
+    fn generic_comparison_support(&self, ty: &ResolvedType, parameter: &str, derive: DeriveId) -> DeriveSupport {
+        use incan_lang::lang::traits::TraitId;
+        let required = if derive == DeriveId::PartialEq {
+            TraitId::PartialEq
+        } else {
+            TraitId::PartialOrd
+        };
+        if self.active_type_param_satisfies_builtin_bound(parameter, required)
+            || self.innermost_type_param_bounds(parameter).is_some_and(|bounds| {
+                bounds
+                    .iter()
+                    .filter_map(crate::typechecker::hash_key_inference::inferred_operator)
+                    .any(|operator| {
+                        crate::typechecker::hash_key_inference::comparison_requirement(operator) == Some(derive)
+                    })
+            })
+        {
+            DeriveSupport::Supported
+        } else if self.active_type_param_bounds_are_visible(parameter) {
+            DeriveSupport::Missing(ty.clone())
+        } else {
+            DeriveSupport::Unknown
         }
     }
 

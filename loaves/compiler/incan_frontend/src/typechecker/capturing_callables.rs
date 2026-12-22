@@ -48,8 +48,6 @@ pub(super) struct CapturingCallables {
     admitting_params: HashMap<CanonicalSymbolId, HashSet<usize>>,
     /// Functions and methods of this module whose one returned value is a capturing closure.
     closure_returning: HashSet<CanonicalSymbolId>,
-    /// Function annotations whose return paths converge on a shared callable view.
-    view_returning: HashSet<CanonicalSymbolId>,
     /// Functions and methods whose result is written with the canonical Callable annotation.
     callable_annotation_returns: HashSet<CanonicalSymbolId>,
     /// Closure expressions that capture a local of an enclosing callable, by span.
@@ -305,12 +303,6 @@ impl TypeChecker {
                 .closure_returning_callables
                 .insert(candidate.return_type.span);
         }
-    }
-
-    /// Whether this callable's return paths were assigned shared view storage at declaration checking.
-    pub(super) fn returns_stored_callable(&self) -> bool {
-        self.current_body_identity()
-            .is_some_and(|identity| self.capturing_callables.view_returning.contains(identity))
     }
 
     /// Only a checked Callable annotation can return a nominal adopter through its signature.

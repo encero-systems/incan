@@ -26,7 +26,7 @@ use incan_semantics_core::CanonicalSymbolId;
 
 /// The compiled libraries whose recorded declarations are all in the checker's identity, layout and alias tables.
 /// Whatever clears or rolls back one of those tables forgets them, so the next lookup registers the library again.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(in crate::typechecker) struct RegisteredLibraries {
     names: HashSet<String>,
     /// The state of the identity table after each library's canonical type rows were last installed in it.

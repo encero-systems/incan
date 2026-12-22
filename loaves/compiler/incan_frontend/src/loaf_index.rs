@@ -406,17 +406,6 @@ impl LoafIndex {
         Ok(Some(entry))
     }
 
-    /// Read only the package facts executable-resolution admission consults and locate its governed bodies sidecar.
-    pub(crate) fn execution_artifact(
-        &self,
-        key: &str,
-    ) -> Result<Option<(Arc<LibraryManifest>, PathBuf)>, LoafIndexError> {
-        let Some(indexed) = self.entries.get(key) else {
-            return Ok(None);
-        };
-        Ok(Some((indexed.execution_manifest()?, indexed.bodies_path())))
-    }
-
     /// Select the installed range head bound to this inventory or the original whole-surface reader for older
     /// publications.
     pub(crate) fn executable_surface_artifact(

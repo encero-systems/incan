@@ -6,10 +6,9 @@ use crate::numeric_conversions::{nearest_f32, nearest_f64};
 
 use super::baked_constants::evaluated_float;
 use super::{
-    BodyIrLoweringFacts, CanonicalSymbolId, CollectionTypeId, IncanPrimitiveType, IncanType, LocalReceiverMethod,
-    ResolvedType, TypeCheckInfo, ast, baked_constants, bir, lower_constant_initializer_body,
-    lower_static_initializer_body, parameter_types, primitives, registry_descriptions, registry_effects,
-    semantic_type_from_resolved,
+    BodyIrLoweringFacts, CollectionTypeId, IncanPrimitiveType, IncanType, LocalReceiverMethod, ResolvedType,
+    TypeCheckInfo, ast, baked_constants, bir, lower_constant_initializer_body, lower_static_initializer_body,
+    parameter_types, primitives, registry_descriptions, registry_effects, semantic_type_from_resolved,
 };
 
 /// Retain physical immutable instance methods with their checked owning declaration, once per source module.

@@ -188,15 +188,6 @@ impl crate::typechecker::TypeCheckInfo {
                 .and_then(|call| call.parameters.first())
                 .is_some_and(|parameter| !matches!(parameter.ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_)))
     }
-
-    /// Whether the call at `span` is a native associated function written on its type, as in `HashMap.new()`: its
-    /// method syntax names the type, not a receiver value, so it is called like a free function.
-    pub(in crate::typechecker) fn native_associated_call(&self, span: Span) -> bool {
-        self.protocols
-            .explicit_input_calls
-            .get(&span)
-            .is_some_and(|call| call.kind == InputCallKind::Native && call.receiver.is_none())
-    }
 }
 
 impl crate::typechecker::TypeChecker {

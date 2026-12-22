@@ -268,7 +268,7 @@ impl TypeChecker {
         }
         let mut appending_types = HashMap::new();
         let mut preserving_types = HashMap::new();
-        for (name, types) in std::mem::take(&mut *builder.transitive_pub_types) {
+        for (name, types) in std::mem::take(&mut builder.transitive_pub_types).into_entries() {
             if preserving_type_keys.contains(&name) {
                 preserving_types.insert(name, types);
             } else {

@@ -1,13 +1,12 @@
 //! The retained inputs ordered by the native planner, apart from independently selected executable scopes.
 
 use std::collections::BTreeMap;
-use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use incan_semantics_core::body_ir::{
     Body, BodyIrModule, CallableParamDefault, DefaultComputation, SharedIdentities, StaticInitializer,
 };
-use incan_semantics_core::executable_representation::{decode_module, executable_owner_scopes};
+use incan_semantics_core::executable_representation::executable_owner_scopes;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolNamespace};
 use internal_models::MappedView;
 use internal_models_native::namespace_nominal_records::{FrameCarrierRead, FrameMemberReceiver, NominalFrameFacts};
@@ -21,14 +20,6 @@ mod typed;
 use typed::{TypedRoster, encode_defaults, encode_roster};
 mod positioned;
 pub use positioned::PositionedDeclarations;
-
-const SCOPE_DIRECTORY_VERSION: u32 = 1;
-const LAYOUT_BINDINGS_VERSION: u32 = 2;
-const COMPACT_SCOPE_VERSION: u32 = 3;
-const DECORATED_SCOPE_VERSION: u32 = 4;
-const STATIC_ROLE_VERSION: u32 = 5;
-const DECORATED_EXECUTION_VERSION: u32 = 6;
-const TYPED_ROSTER_VERSION: u32 = 8;
 
 /// Publish the planner's frame order and layout tables under the kernel's versioned
 /// checked-module codec. Keep executable statements and full nominal environments with their own graph records.
@@ -145,32 +136,6 @@ pub(super) fn decorated_bodies(module: &mut BodyIrModule) -> impl Iterator<Item 
 /// Prove a declaration projection has no attached executable fields.
 pub(super) fn is_projected(body: &Body) -> bool {
     body.block.stmts.is_empty() && body.panic_facts.is_empty() && body.scopes.is_empty()
-}
-
-/// Split the versioned roster field into its checked inventory and the independently read default rows.
-fn plan_roster_payload(bytes: &[u8]) -> Result<(u32, &[u8], &[u8]), NamespacePlanningError> {
-    let ((version, roster_bytes), data): ((u32, usize), _) =
-        postcard::take_from_bytes(bytes).map_err(|error| NamespacePlanningError::Admission(error.to_string()))?;
-    if !matches!(
-        version,
-        SCOPE_DIRECTORY_VERSION
-            | LAYOUT_BINDINGS_VERSION
-            | COMPACT_SCOPE_VERSION
-            | DECORATED_SCOPE_VERSION
-            | STATIC_ROLE_VERSION
-            | DECORATED_EXECUTION_VERSION
-    ) {
-        return Err(NamespacePlanningError::Version(format!(
-            "unsupported namespace planning roster version {version}"
-        )));
-    }
-    if roster_bytes > data.len() {
-        return Err(NamespacePlanningError::Admission(
-            "invalid namespace planning roster field length".into(),
-        ));
-    }
-    let (roster, defaults) = data.split_at(roster_bytes);
-    Ok((version, roster, defaults))
 }
 
 /// Bind exactly the callable storage and statement-derived types the planner can read before executable demand.
@@ -337,18 +302,11 @@ fn ordinary_defaults_mut(module: &mut BodyIrModule) -> impl Iterator<Item = &mut
         })
 }
 
-/// Location of a default in either the old byte extent or the typed list.
-enum DefaultAddress {
-    Legacy(Range<usize>),
-    Typed(usize),
-}
-
-type DefaultRow = (DefaultAddress, OnceLock<Result<DefaultComputation, String>>);
+type DefaultRow = (usize, OnceLock<Result<DefaultComputation, String>>);
 
 /// Directory of defaults in one authenticated planning companion. Each payload is decoded at its first use.
 pub struct NamespaceDefaultRows {
-    offset: usize,
-    typed: Option<Arc<TypedRoster>>,
+    typed: Arc<TypedRoster>,
     rows: BTreeMap<String, BTreeMap<usize, DefaultRow>>,
 }
 
@@ -356,64 +314,22 @@ impl NamespaceDefaultRows {
     /// Validate a freshly written roster's default directory for its codec round trip.
     #[cfg(test)]
     pub fn open(bytes: &[u8]) -> Result<Self, String> {
-        if TypedRoster::is_typed(bytes) {
-            Self::open_typed(Arc::new(TypedRoster::open_bytes(bytes)?))
-        } else {
-            Self::open_legacy(bytes)
-        }
+        Self::open_typed(Arc::new(TypedRoster::open_bytes(bytes)?))
     }
 
     /// Keep a typed default at its indexed position without restoring any computation.
     fn open_typed(typed: Arc<TypedRoster>) -> Result<Self, String> {
         let mut rows = BTreeMap::<_, BTreeMap<_, _>>::new();
         for (position, (owner, slot)) in typed.default_parameters()?.into_iter().enumerate() {
-            rows.entry(owner)
-                .or_default()
-                .insert(slot, (DefaultAddress::Typed(position), OnceLock::new()));
+            rows.entry(owner).or_default().insert(slot, (position, OnceLock::new()));
         }
-        Ok(Self {
-            offset: 0,
-            typed: Some(typed),
-            rows,
-        })
-    }
-
-    /// Validate the legacy byte directory without opening any computation.
-    fn open_legacy(bytes: &[u8]) -> Result<Self, String> {
-        let (_, _, defaults) = plan_roster_payload(bytes)?;
-        let (directory, data): (Vec<(String, usize, usize)>, _) =
-            postcard::take_from_bytes(defaults).map_err(|error| error.to_string())?;
-        if directory
-            .windows(2)
-            .any(|pair| (&pair[0].0, pair[0].1) >= (&pair[1].0, pair[1].1))
-        {
-            return Err("unordered or duplicate namespace default records".into());
-        }
-        let mut start = 0;
-        let mut rows = BTreeMap::<_, BTreeMap<_, _>>::new();
-        for (owner, slot, end) in directory {
-            if owner.is_empty() || end <= start || end > data.len() {
-                return Err("invalid namespace default declaration range".into());
-            }
-            rows.entry(owner)
-                .or_default()
-                .insert(slot, (DefaultAddress::Legacy(start..end), OnceLock::new()));
-            start = end;
-        }
-        if start != data.len() {
-            return Err("unindexed namespace default payload".into());
-        }
-        Ok(Self {
-            offset: bytes.len() - data.len(),
-            typed: None,
-            rows,
-        })
+        Ok(Self { typed, rows })
     }
 
     /// Decode exactly the default owned by the selected frame and omitted parameter.
     pub fn read(
         &self,
-        bytes: &[u8],
+        _bytes: &[u8],
         frame: &Body,
         slot: usize,
         source: &str,
@@ -432,14 +348,7 @@ impl NamespaceDefaultRows {
                     module = source, reason = "resolved omitted parameter", owner, slot,
                 )
                 .entered();
-                let mut default = match address {
-                    DefaultAddress::Typed(position) => self
-                        .typed
-                        .as_ref()
-                        .ok_or("missing typed default roster")?
-                        .default_computation(*position)?,
-                    DefaultAddress::Legacy(range) => self.read_legacy(bytes, range.clone())?,
-                };
+                let mut default = self.typed.default_computation(*address)?;
                 apply_default_call_rebindings(&mut default, rebindings);
                 Ok(default)
             })
@@ -448,46 +357,32 @@ impl NamespaceDefaultRows {
     }
 }
 
-impl NamespaceDefaultRows {
-    /// Read the legacy computation from its authenticated selected range.
-    fn read_legacy(&self, bytes: &[u8], range: Range<usize>) -> Result<DefaultComputation, String> {
-        let payload = bytes
-            .get(self.offset..)
-            .and_then(|data| data.get(range))
-            .ok_or("namespace default payload differs from its selected directory")?;
-        let (default, rest) = postcard::take_from_bytes(payload).map_err(|error| error.to_string())?;
-        if !rest.is_empty() {
-            return Err("invalid namespace default declaration trailer".into());
-        }
-        Ok(default)
-    }
-}
-
 /// One roster selected from a namespace layout. All typed readers share one mapped admission.
 pub struct NamespacePlanRoster {
     view: MappedView,
     source: String,
-    typed: bool,
     typed_rows: OnceLock<Result<Arc<TypedRoster>, NamespacePlanningError>>,
     directory: OnceLock<Result<RosterDirectory, NamespacePlanningError>>,
 }
 
 type ScopeDirectory = (Vec<Option<String>>, Vec<usize>);
 
-/// Scope keys and, for an old roster, the selected module range following their positional directory.
+/// Scope keys authenticated by the typed roster.
 struct RosterDirectory {
     scopes: ScopeDirectory,
-    legacy_module: Option<(u32, Range<usize>)>,
 }
 
 impl NamespacePlanRoster {
-    /// Select the typed model or the exact legacy format while leaving declarations and defaults unopened.
+    /// Admit the current typed format while leaving declarations and defaults unopened.
     pub fn open(view: MappedView, source: &str) -> Result<Self, NamespacePlanningError> {
-        let typed = TypedRoster::is_typed(view.0.as_bytes());
+        if !TypedRoster::is_typed(view.0.as_bytes()) {
+            return Err(NamespacePlanningError::Version(
+                "unsupported namespace planning roster format".into(),
+            ));
+        }
         Ok(Self {
             view,
             source: source.to_owned(),
-            typed,
             typed_rows: OnceLock::new(),
             directory: OnceLock::new(),
         })
@@ -505,7 +400,7 @@ impl NamespacePlanRoster {
             .map_err(Clone::clone)
     }
 
-    /// Lend the mapped bytes for a selected legacy default extent.
+    /// Lend the admitted roster bytes to callers retaining the mapped backing.
     pub fn bytes(&self) -> &[u8] {
         self.view.0.as_bytes()
     }
@@ -513,21 +408,10 @@ impl NamespacePlanRoster {
     /// Lend the scope directory, remembering the authenticated source it was validated against.
     fn directory(&self) -> Result<&RosterDirectory, NamespacePlanningError> {
         self.directory
-            .get_or_init(|| match self.typed {
-                true => Ok(RosterDirectory {
+            .get_or_init(|| {
+                Ok(RosterDirectory {
                     scopes: self.typed_rows()?.scope_directory(&self.source)?,
-                    legacy_module: None,
-                }),
-                false => {
-                    let bytes = self.bytes();
-                    let (version, roster, defaults) = plan_roster_payload(bytes)?;
-                    let (scopes, module) = legacy_directory(roster, &self.source)?;
-                    let end = bytes.len() - defaults.len();
-                    Ok(RosterDirectory {
-                        scopes,
-                        legacy_module: Some((version, end - module.len()..end)),
-                    })
-                }
+                })
             })
             .as_ref()
             .map_err(Clone::clone)
@@ -540,11 +424,7 @@ impl NamespacePlanRoster {
 
     /// Open the default directory without reading any individual computation.
     pub fn defaults(&self) -> Result<NamespaceDefaultRows, NamespacePlanningError> {
-        if self.typed {
-            NamespaceDefaultRows::open_typed(Arc::clone(self.typed_rows()?)).map_err(NamespacePlanningError::Projection)
-        } else {
-            NamespaceDefaultRows::open_legacy(self.bytes()).map_err(NamespacePlanningError::Projection)
-        }
+        NamespaceDefaultRows::open_typed(Arc::clone(self.typed_rows()?)).map_err(NamespacePlanningError::Projection)
     }
 
     /// Restore the selected declarations and resolve only the scopes required by this consumer.
@@ -554,30 +434,15 @@ impl NamespacePlanRoster {
         resolve: impl FnMut(&str, &str, &str) -> Result<SharedIdentities, NamespacePlanningError>,
     ) -> Result<BodyIrModule, NamespacePlanningError> {
         let directory = self.directory()?;
-        let (version, module) = if let Some((version, range)) = &directory.legacy_module {
-            let module = self
-                .bytes()
-                .get(range.clone())
-                .ok_or_else(|| NamespacePlanningError::Admission("legacy planning module exceeds its roster".into()))?;
-            (*version, decode_module(module)?)
-        } else {
-            (
-                TYPED_ROSTER_VERSION,
-                self.typed_rows()?
-                    .module()
-                    .map_err(NamespacePlanningError::Projection)?,
-            )
-        };
-        restore_roster(module, version, &directory.scopes, demand, resolve)
+        let module = self
+            .typed_rows()?
+            .module()
+            .map_err(NamespacePlanningError::Projection)?;
+        restore_roster(module, &directory.scopes, demand, resolve)
     }
 
     /// Share a typed roster's immutable backing with a request's positioned declaration selection.
-    ///
-    /// A positional roster has no addressable rows, so its consumer restores the whole module instead.
     pub fn positioned(&self) -> Result<Option<PositionedDeclarations>, NamespacePlanningError> {
-        if !self.typed {
-            return Ok(None);
-        }
         PositionedDeclarations::open(&self.view, &self.source).map(Some)
     }
 
@@ -596,35 +461,17 @@ impl NamespacePlanRoster {
             .get_or_init(|| {
                 Ok(RosterDirectory {
                     scopes: rows.scope_directory().map_err(NamespacePlanningError::Projection)?,
-                    legacy_module: None,
                 })
             })
             .as_ref()
             .map_err(Clone::clone)?;
         restore_roster(
             rows.finish().map_err(NamespacePlanningError::Projection)?,
-            TYPED_ROSTER_VERSION,
             &directory.scopes,
             demand,
             resolve,
         )
     }
-}
-
-/// Read the legacy directory and leave the checked declaration extent borrowed from the original backing.
-fn legacy_directory<'a>(
-    bytes: &'a [u8],
-    expected_source: &str,
-) -> Result<(ScopeDirectory, &'a [u8]), NamespacePlanningError> {
-    let ((source, scopes, slots), module): ((&str, Vec<Option<String>>, Vec<usize>), _) =
-        postcard::take_from_bytes(bytes).map_err(|error| NamespacePlanningError::Admission(error.to_string()))?;
-    if source != expected_source || source.is_empty() {
-        return Err(NamespacePlanningError::Owner(
-            "planning roster belongs to another namespace".into(),
-        ));
-    }
-    validate_scope_slots(&scopes, &slots).map_err(NamespacePlanningError::Projection)?;
-    Ok(((scopes, slots), module))
 }
 
 /// Reopen the compact planning inputs. Ordinary free frames need just their recorded placement and layout facts.
@@ -636,54 +483,35 @@ pub fn open_namespace_plan_roster(
     demand: NamespaceDeclarationUse<'_>,
     resolve: impl FnMut(&str, &str, &str) -> Result<SharedIdentities, NamespacePlanningError>,
 ) -> Result<BodyIrModule, NamespacePlanningError> {
-    if TypedRoster::is_typed(bytes) {
-        let typed = TypedRoster::open_bytes(bytes).map_err(NamespacePlanningError::Admission)?;
-        let directory = typed.scope_directory(expected_source)?;
-        return restore_roster(
-            typed.module().map_err(NamespacePlanningError::Projection)?,
-            TYPED_ROSTER_VERSION,
-            &directory,
-            demand,
-            resolve,
-        );
+    if !TypedRoster::is_typed(bytes) {
+        return Err(NamespacePlanningError::Version(
+            "unsupported namespace planning roster format".into(),
+        ));
     }
-    let (version, bytes, _) = plan_roster_payload(bytes)?;
-    let (directory, module) = legacy_directory(bytes, expected_source)?;
-    let module = decode_module(module)?;
-    restore_roster(module, version, &directory, demand, resolve)
+    let typed = TypedRoster::open_bytes(bytes).map_err(NamespacePlanningError::Admission)?;
+    let directory = typed.scope_directory(expected_source)?;
+    restore_roster(
+        typed.module().map_err(NamespacePlanningError::Projection)?,
+        &directory,
+        demand,
+        resolve,
+    )
 }
 
 /// Bind the independently admitted nominal scopes to the exact owners of the checked declaration projection.
 fn restore_roster(
     mut module: BodyIrModule,
-    version: u32,
     (scopes, slots): &ScopeDirectory,
     demand: NamespaceDeclarationUse<'_>,
     mut resolve: impl FnMut(&str, &str, &str) -> Result<SharedIdentities, NamespacePlanningError>,
 ) -> Result<BodyIrModule, NamespacePlanningError> {
-    let separate_scopes = match version {
-        SCOPE_DIRECTORY_VERSION => slots.len(),
-        LAYOUT_BINDINGS_VERSION => module.bodies.len(),
-        _ => 0,
-    };
-    let inline_originals = if version < DECORATED_SCOPE_VERSION {
-        module.decorated_bindings.len()
-    } else {
-        0
-    };
-    let owner_count = executable_owner_scopes(&mut module)
-        .count()
-        .checked_sub(inline_originals)
-        .ok_or_else(|| NamespacePlanningError::Projection("invalid planning scope owners".into()))?;
+    let owner_count = executable_owner_scopes(&mut module).count();
     let complete_count = owner_count + computed_static_bodies(&mut module).count();
-    let valid_count = slots.len() == owner_count || (version == TYPED_ROSTER_VERSION && slots.len() == complete_count);
+    let valid_count = slots.len() == owner_count || slots.len() == complete_count;
     if !valid_count
-        || executable_owner_scopes(&mut module)
-            .take(separate_scopes)
-            .any(|scope| !scope.is_empty())
         || module.bodies.iter().any(|body| !is_projected(body))
-        || (version >= STATIC_ROLE_VERSION && computed_static_bodies(&mut module).any(|body| !is_projected(body)))
-        || (version >= DECORATED_EXECUTION_VERSION && decorated_bodies(&mut module).any(|body| !is_projected(body)))
+        || computed_static_bodies(&mut module).any(|body| !is_projected(body))
+        || decorated_bodies(&mut module).any(|body| !is_projected(body))
     {
         return Err(NamespacePlanningError::Projection(
             "planning roster has conflicting executable scope ownership".into(),
@@ -710,30 +538,25 @@ fn restore_roster(
             {
                 Some("checked source member")
             }
-            _ if version < COMPACT_SCOPE_VERSION && !has_deferred_declaration(body) => {
-                Some("generic or member planning")
-            }
             _ => None,
         };
         if let Some(reason) = reason {
             body.named_type_identities = scope(slot, reason, body.direct_call_id.path())?;
         }
     }
-    restore_layout_scopes(&mut module, layout_slots, version, demand, scope)?;
+    restore_layout_scopes(&mut module, layout_slots, demand, scope)?;
     Ok(module)
 }
 
 /// Join a selected layout's full bindings in published scope-directory order, including field and variant owners.
-/// The first legacy format keeps layout bindings only in the directory.
 fn restore_layout_scopes(
     module: &mut BodyIrModule,
     slots: &[usize],
-    version: u32,
     demand: NamespaceDeclarationUse<'_>,
     mut scope: impl FnMut(usize, &str, &str) -> Result<SharedIdentities, NamespacePlanningError>,
 ) -> Result<(), NamespacePlanningError> {
     let selected = match demand {
-        NamespaceDeclarationUse::NativePreparation(selected) if version != SCOPE_DIRECTORY_VERSION => Some(selected),
+        NamespaceDeclarationUse::NativePreparation(selected) => Some(selected),
         _ => None,
     };
     if selected.is_some_and(|selection| selection.is_empty()) {
