@@ -11,6 +11,9 @@ use super::{ResolvedType, SymbolKind, TypeChecker, TypeInfo, rust_record_reads::
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
 use quote::ToTokens;
 
+#[cfg(test)]
+mod determinism;
+
 type Query = (ResolvedType, &'static str);
 
 /// Completed native queries contain no assumptions about an in-progress recursive proof.
@@ -308,7 +311,8 @@ impl<'a> ThreadSafety<'a> {
         self.prove(&ty, marker)
     }
 
-    /// Source nominals use their checked fields. Native owners use the independently indexed Rust storage record.
+    /// Visit source fields and variants in declaration order. A rejecting component ends the proof, so its native
+    /// observations must not depend on hash-table iteration. Native owners use their indexed Rust storage record.
     fn prove_nominal(
         &mut self,
         ty: &ResolvedType,
@@ -318,9 +322,30 @@ impl<'a> ThreadSafety<'a> {
     ) -> Option<bool> {
         let info = self.checker.lookup_semantic_type_info(name);
         let (parameters, fields): (&[String], Vec<&ResolvedType>) = match info {
-            Some(TypeInfo::Class(info)) => (&info.type_params, info.fields.values().map(|field| &field.ty).collect()),
-            Some(TypeInfo::Model(info)) => (&info.type_params, info.fields.values().map(|field| &field.ty).collect()),
-            Some(TypeInfo::Enum(info)) => (&info.type_params, info.variant_fields.values().flatten().collect()),
+            Some(TypeInfo::Class(info)) => (
+                &info.type_params,
+                info.field_order
+                    .iter()
+                    .filter_map(|name| info.fields.get(name))
+                    .map(|field| &field.ty)
+                    .collect(),
+            ),
+            Some(TypeInfo::Model(info)) => (
+                &info.type_params,
+                info.field_order
+                    .iter()
+                    .filter_map(|name| info.fields.get(name))
+                    .map(|field| &field.ty)
+                    .collect(),
+            ),
+            Some(TypeInfo::Enum(info)) => (
+                &info.type_params,
+                info.variants
+                    .iter()
+                    .filter_map(|name| info.variant_fields.get(name))
+                    .flatten()
+                    .collect(),
+            ),
             Some(TypeInfo::Newtype(info)) if !info.is_rusttype => (&info.type_params, vec![&info.underlying]),
             Some(TypeInfo::Newtype(info))
                 if info
