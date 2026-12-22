@@ -162,7 +162,8 @@ pub fn encode_rows_within(
 /// Admit one complete envelope and materialize only its bounded logical rows.
 pub fn decode_rows(encoded: &[u8], descriptions: &Vec<Description>, maximum: i64) -> Result<Vec<RowRecord>, String> {
     let mut budget = operation_budget(maximum * 4)?;
-    let rows = admit_rows(encoded, descriptions, maximum, &mut budget)?;
+    // The admitted row set keeps its own descriptions.
+    let rows = admit_rows(encoded, descriptions.clone(), maximum, &mut budget)?;
     materialize_rows(&rows, &mut budget)
 }
 
@@ -190,10 +191,11 @@ pub(crate) fn description_field_with_absence(field: &ModelField, absent: &str) -
     ])
 }
 
-/// Retain the validated logical row view so callers may read a field without decoding its siblings.
+/// Retain the validated logical row view so callers may read a field without decoding its siblings. The row set keeps
+/// `descriptions`.
 pub fn admit_rows(
     encoded: &[u8],
-    descriptions: &Vec<Description>,
+    descriptions: Vec<Description>,
     maximum: i64,
     budget: &mut Budget,
 ) -> Result<RowSet, String> {
@@ -210,10 +212,11 @@ pub fn admit_rows(
     admit_rows_view(&view, descriptions, maximum, budget)
 }
 
-/// Admit a borrowed store range with the same envelope and budget checks as owned input.
+/// Admit a borrowed store range with the same envelope and budget checks as owned input. The row set keeps
+/// `descriptions`.
 pub fn admit_rows_view(
     view: &MappedView,
-    descriptions: &Vec<Description>,
+    descriptions: Vec<Description>,
     maximum: i64,
     budget: &mut Budget,
 ) -> Result<RowSet, String> {

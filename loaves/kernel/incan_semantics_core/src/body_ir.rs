@@ -88,7 +88,7 @@ pub use callees::{
     CallableTarget, Callee, CheckedBridgeCall, CheckedBridgeOperation, CheckedForeignCall, ConstructorTarget,
     LoafTraitCall, LocalCallableTarget, MethodTarget, NamedCallableTarget, ProviderActivation, ProviderActivationState,
     ProviderOperationInput, ProviderOperationPlan, RaceArm, ReflectionOperation, TypeMetadataOperation,
-    TypeMetadataTarget, callable_slot_owner, is_callable_trait_identity,
+    TypeMetadataTarget, callable_slot_owner, is_callable_trait_identity, is_local_standard_clone_slot,
 };
 pub use enum_declarations::{
     CallableRepresentation, ClassMethodImplementation, EnumDeclaration, EnumVariantDeclaration,
@@ -96,7 +96,9 @@ pub use enum_declarations::{
     NewtypeStringConversion, ValueEnumBacking, ValueEnumDeclaration, ValueEnumVariantDeclaration,
     native_enum_declaration, native_enum_variant,
 };
-pub use identity_scopes::{IdentityBindings, IdentityScope, NominalLookup, SharedIdentities};
+pub use identity_scopes::{
+    IdentityBase, IdentityBindings, IdentityScope, NominalBindingPool, NominalLookup, PooledBindings, SharedIdentities,
+};
 pub use locals_and_places::{
     GlobalPlace, GlobalWritePolicy, LocalDecl, LocalId, LocalOrigin, Operand, Place, PlaceElem, PlaceOperand,
     PlaceRoot, ScopeId, ScopeInfo,

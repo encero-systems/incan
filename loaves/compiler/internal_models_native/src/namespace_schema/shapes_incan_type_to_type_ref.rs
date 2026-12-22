@@ -929,9 +929,9 @@ fn shape_symbol_origin() -> Description {
         "checked_namespace.SymbolOrigin",
         vec![
             variant_schema(
-                b"\xf1\x48\x22\x4a\xe4\x4f",
+                MODULE_ORIGIN,
                 "Module",
-                &[ModelField::new(b"\xcc\x1d\x0d\xe5\xa7\x73", "arg0", "list<string>")],
+                &[ModelField::new(MODULE_ORIGIN_PATH, "arg0", "list<string>")],
             ),
             variant_schema(
                 b"\x59\xde\x12\x1d\xb1\xb8",

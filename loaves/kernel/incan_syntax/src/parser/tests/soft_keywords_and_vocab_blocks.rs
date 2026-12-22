@@ -307,7 +307,7 @@ fn check_shared_clause_owners(
 const IMPORTED_VOCAB_CASES: &[VocabCase] = &[
     VocabCase {
         name: "test_parse_imported_vocab_block_statement",
-        source: "import pub::routes\n\ndef configure() -> None:\n  route \"/health\":\n    pass\n",
+        source: "import pub::routes\n\ndef configure() -> None:\n  route statement_path():\n    pass\n\n@cached(expiry())\nroute declaration_path():\n  pass\n",
         registrations: || {
             let mut map = std::collections::HashMap::new();
             map.insert(
@@ -327,13 +327,21 @@ const IMPORTED_VOCAB_CASES: &[VocabCase] = &[
             );
             (map, None)
         },
-        check: |_source, parsed| {
+        check: |source, parsed| {
             let program = parsed.map_err(|errs| format!("parse errors: {errs:?}"))?;
             let function = match &program.declarations[1].node {
                 crate::ast::Declaration::Function(function) => function,
                 other => return Err(format!("expected function declaration, got {other:?}").into()),
             };
             assert!(matches!(function.body[0].node, crate::ast::Statement::VocabBlock(_)));
+            let mut visits = Vec::new();
+            crate::ast_walk::any_spanned_expr_in_program(&program, |expr, span| {
+                if matches!(expr, Expr::Call(_, _, _)) {
+                    visits.extend(source.get(span.start..span.end));
+                }
+                false
+            });
+            assert_eq!(visits, ["statement_path()", "expiry()", "declaration_path()"]);
             Ok(())
         },
     },
@@ -607,7 +615,7 @@ const IMPORTED_VOCAB_CASES: &[VocabCase] = &[
     },
     VocabCase {
         name: "nested_declaration_vocab_preserves_signature_and_keyword_heads",
-        source: "from std.interop import c\n\nbinding Fixture:\n    header = \"fixture.h\"\n    link = c.system_library(\"fixture\")\n\n    symbol version() -> c.i32:\n        native = \"fixture_version\"\n\n    enum Status:\n        OK: c.i32 = fixture_status.OK\n\n    struct Pair:\n        native = \"fixture_pair\"\n        left: c.i32 = left\n",
+        source: "from std.interop import c\n\nbinding Fixture:\n    header = \"fixture.h\"\n    link = c.system_library(\"fixture\")\n\n    symbol version(n: int = default_version()) -> c.i32:\n        native = \"fixture_version\"\n\n    enum Status:\n        OK: c.i32 = fixture_status.OK\n\n    struct Pair:\n        native = \"fixture_pair\"\n        left: c.i32 = left\n",
         registrations: || {
             let metadata = incan_vocab::VocabRegistration::new()
                 .with_surface(
@@ -630,7 +638,7 @@ const IMPORTED_VOCAB_CASES: &[VocabCase] = &[
             surface_map.insert("std.interop".to_string(), metadata.dsl_surfaces);
             (keyword_map, Some(surface_map))
         },
-        check: |_source, parsed| {
+        check: |source, parsed| {
             let program = parsed.map_err(|errs| format!("parse errors: {errs:?}"))?;
             let crate::ast::Declaration::VocabBlock(binding) = &program.declarations[1].node else {
                 return Err(format!("expected binding declaration, got {:?}", program.declarations[1].node).into());
@@ -642,6 +650,9 @@ const IMPORTED_VOCAB_CASES: &[VocabCase] = &[
                 &symbol.signature_head,
                 Some(head) if head.name == "version" && head.return_type.is_some()
             ));
+            assert!(crate::ast_walk::any_spanned_expr_in_program(&program, |expr, span| {
+                matches!(expr, Expr::Call(_, _, _)) && source.get(span.start..span.end) == Some("default_version()")
+            }));
             assert!(matches!(
                 &binding.body[3].node,
                 crate::ast::Statement::VocabBlock(block) if block.keyword == "enum"

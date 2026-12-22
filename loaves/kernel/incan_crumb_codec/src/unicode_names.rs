@@ -15,6 +15,10 @@ pub fn is_xid_name(value: &str) -> bool {
 
 /// Return the first scalar index that differs from NFC, or `-1` when the input is already NFC.
 pub fn first_nfc_difference(value: &str) -> i64 {
+    // Every ASCII string is its own NFC, and nearly every name is ASCII.
+    if value.is_ascii() {
+        return -1;
+    }
     let normalizer = icu_normalizer::ComposingNormalizer::new_nfc();
     if normalizer.is_normalized(value) {
         return -1;

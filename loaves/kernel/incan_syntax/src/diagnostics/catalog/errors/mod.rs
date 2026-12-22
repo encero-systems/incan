@@ -71,15 +71,15 @@ pub use modules::{
     python_import_unsupported, qualified_name_head_not_namespace, qualified_type_names_surface_type,
     qualified_type_not_declared, qualified_type_root_not_a_module, rust_crate_not_declared,
     rust_crate_root_used_as_type, rust_item_not_in_crate, rust_item_not_public, rust_item_without_admitted_facts,
-    sdk_component_disabled, sdk_component_unavailable, soft_keyword_requires_import, source_module_not_found,
-    std_root_member_not_exported, stdlib_import_not_exported, unknown_pub_library, unknown_stdlib_module,
-    unsupported_rust_core_alloc,
+    soft_keyword_requires_import, source_module_not_found, std_root_member_not_exported, stdlib_import_not_exported,
+    unknown_pub_library, unknown_stdlib_module, unsupported_rust_core_alloc,
 };
 pub use patterns_and_bounds::{
     comprehension_element_copy_missing_clone_bound, list_method_argument_count, nominal_type_argument_missing_bound,
     pattern_arity_mismatch, pattern_literal_not_matchable, pattern_literal_type_mismatch,
 };
 pub use rust_module::{retired_rust_allow, retired_rust_extern, retired_rust_module};
+pub(crate) use syntax::applies_in_embedded_fragments;
 pub use syntax::{
     BidirectionalControlContext, PubImportForm, RustImportForm, annotated_chained_assignment,
     bidirectional_control_in_source, closure_params_must_be_identifiers, declaration_without_value,
@@ -133,13 +133,13 @@ pub use types::{
     element_has_no_printed_form, empty_alias, empty_field_rename, field_rename_claimed_twice,
     field_rename_still_declared, field_type_mismatch, fixture_timeout_config_not_supported,
     for_pattern_expects_tuple_item, for_pattern_rust_shape_unverified, generator_requires_yield,
-    generator_return_value_not_supported, generator_yield_requires_value, generic_bound_not_satisfied,
-    generic_function_reference, generic_literal_argument_leaves_type_param_open, hash_method_through_hash_bound,
-    immutable_argument_to_mut_parameter, immutable_builtin_redefinition, implicit_newtype_coercion_disabled,
-    imported_static_reassignment_not_allowed, incomparable_integer_types, incompatible_error_type, index_type_mismatch,
-    index_value_type_mismatch, interop_adapter_arity_mismatch, interop_adapter_input_mismatch,
-    interop_adapter_output_mismatch, interop_adapter_ref_must_be_name_or_member, interop_adapter_wrong_owner,
-    interop_block_requires_rusttype, interop_from_adapter_requires_associated_callable,
+    generator_return_value_not_supported, generator_yield_requires_value, generic_bound_names_another_declaration,
+    generic_bound_not_satisfied, generic_function_reference, generic_literal_argument_leaves_type_param_open,
+    hash_method_through_hash_bound, immutable_argument_to_mut_parameter, immutable_builtin_redefinition,
+    implicit_newtype_coercion_disabled, imported_static_reassignment_not_allowed, incomparable_integer_types,
+    incompatible_error_type, index_type_mismatch, index_value_type_mismatch, interop_adapter_arity_mismatch,
+    interop_adapter_input_mismatch, interop_adapter_output_mismatch, interop_adapter_ref_must_be_name_or_member,
+    interop_adapter_wrong_owner, interop_block_requires_rusttype, interop_from_adapter_requires_associated_callable,
     interop_try_adapter_requires_result_or_option, interop_via_adapter_must_be_infallible, invalid_earlier_field_name,
     invalid_made_private_annotation, invalid_newtype_validation_hook, invalid_rest_parameter_order,
     invalid_testing_marker_annotation, iterator_method_on_an_iterable, json_value_index_type_mismatch,

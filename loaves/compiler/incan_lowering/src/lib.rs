@@ -188,6 +188,7 @@ mod record_positions;
 mod redo_counts;
 mod reflection;
 mod reflection_carriers;
+mod resident_executables;
 pub mod resident_products;
 mod resize;
 mod result_carriers;
@@ -270,14 +271,14 @@ pub use lowering::{
 };
 pub use method_refusals::{LoafDiagnosticSite, LoafLoweringRefusal, LoafProducerSite};
 pub use namespace_executable::{
-    BodyExecution, CheckedExecutableIdentity, NamespaceBodyDemand, NamespaceExecutableSource, SpooledExecutables,
-    UnitBodySpool, UnitBodySpoolInputs,
+    BodyExecution, BodyReaders, CheckedExecutableIdentity, NamespaceBodyDemand, NamespaceExecutableSource,
 };
 pub use nominal_frames::namespace_nominal_frames;
 pub use nominal_records::{PlanDependencySource, PlanFrameSource, RecordedLayouts};
 pub use plan_modules::{AuthenticatedWholeAdmission, PlanAdmissions, PlanModuleSelection};
 pub use plan_product_inputs::namespace_plan_frames;
-pub use record_plan_outputs::{PublicationBodies, PublishedPlanAdmissions, read_native_definition_event};
+pub use record_plan_outputs::{PublicationBodies, PublishedPlanAdmissions, read_native_definition_events};
+pub use resident_executables::{AuthoredFrameMeanings, AuthoredModule, BodyCustody, ResidentExecutables};
 pub use runtime_calls::runtime_package;
 pub use runtime_requirements::{RefusalPlanning, RuntimeRequirement};
 pub use trace_channel::emit as emit_engine_trace;

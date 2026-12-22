@@ -1,13 +1,13 @@
 //! Restore checked Rust owners from independently admitted Crumb metadata values.
 
-use internal_models_bindings::{Metadata, MetadataEntry};
+use incan_crumb_codec::crumb::rows::Meta;
 use serde::de::value::{MapDeserializer, SeqDeserializer, StringDeserializer};
 use serde::de::{DeserializeSeed, EnumAccess, IntoDeserializer, VariantAccess, Visitor};
 
 use super::ProjectionError;
 
 /// The selected, owned field projection of one checked record.
-pub(super) struct Restore(pub(super) Metadata);
+pub(super) struct Restore(pub(super) Meta);
 
 impl<'de> IntoDeserializer<'de, ProjectionError> for Restore {
     type Deserializer = Self;
@@ -22,7 +22,7 @@ macro_rules! integer_reader {
     ($($method:ident => $visit:ident: $type:ty),+ $(,)?) => {$(
         /// Range-check the admitted metadata integer at its destination width.
         fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, ProjectionError> {
-            let Metadata::Integer(value) = self.0 else { return Err(invalid("integer")); };
+            let Meta::Integer(value) = self.0 else { return Err(invalid("integer")); };
             visitor.$visit(<$type>::try_from(value).map_err(|_| invalid("integer width"))?)
         }
     )+};
@@ -34,9 +34,9 @@ impl<'de> serde::Deserializer<'de> for Restore {
     /// Project primitives and named metadata fields for serde's dynamically selected receivers.
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, ProjectionError> {
         match self.0 {
-            Metadata::Null => visitor.visit_unit(),
-            Metadata::Boolean(value) => visitor.visit_bool(value),
-            Metadata::Integer(value) => {
+            Meta::Null => visitor.visit_unit(),
+            Meta::Boolean(value) => visitor.visit_bool(value),
+            Meta::Integer(value) => {
                 if let Ok(value) = i64::try_from(value) {
                     visitor.visit_i64(value)
                 } else if let Ok(value) = u64::try_from(value) {
@@ -45,11 +45,11 @@ impl<'de> serde::Deserializer<'de> for Restore {
                     visitor.visit_i128(value)
                 }
             }
-            Metadata::Text(value) => visitor.visit_string(value),
-            Metadata::Binary(value) => visitor.visit_byte_buf(value),
-            Metadata::Symbol(_) => Err(invalid("value, found metadata symbol")),
-            Metadata::List(values) => visitor.visit_seq(SeqDeserializer::new(values.into_iter().map(Restore))),
-            Metadata::Map(fields) => named(fields, visitor),
+            Meta::Text(value) => visitor.visit_string(value),
+            Meta::Binary(value) => visitor.visit_byte_buf(value),
+            Meta::Symbol(_) => Err(invalid("value, found metadata symbol")),
+            Meta::List(values) => visitor.visit_seq(SeqDeserializer::new(values.into_iter().map(Restore))),
+            Meta::Map(fields) => named(fields, visitor),
         }
     }
 
@@ -63,10 +63,8 @@ impl<'de> serde::Deserializer<'de> for Restore {
     /// The wide unsigned carrier retains its entire domain, independently of JSON number limits.
     fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, ProjectionError> {
         match self.0 {
-            Metadata::Integer(value) => {
-                visitor.visit_u128(u128::try_from(value).map_err(|_| invalid("unsigned integer"))?)
-            }
-            Metadata::Binary(value) => {
+            Meta::Integer(value) => visitor.visit_u128(u128::try_from(value).map_err(|_| invalid("unsigned integer"))?),
+            Meta::Binary(value) => {
                 let bytes = <[u8; 16]>::try_from(value).map_err(|_| invalid("wide unsigned integer"))?;
                 let number = u128::from_le_bytes(bytes);
                 if i128::try_from(number).is_ok() {
@@ -80,7 +78,7 @@ impl<'de> serde::Deserializer<'de> for Restore {
 
     /// Reconstruct the compiler's exact 32-bit floating-point value.
     fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, ProjectionError> {
-        let Metadata::Binary(value) = self.0 else {
+        let Meta::Binary(value) = self.0 else {
             return Err(invalid("f32 bits"));
         };
         let bits = <[u8; 4]>::try_from(value).map_err(|_| invalid("f32 width"))?;
@@ -89,7 +87,7 @@ impl<'de> serde::Deserializer<'de> for Restore {
 
     /// Reconstruct the compiler's exact 64-bit floating-point value.
     fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, ProjectionError> {
-        let Metadata::Binary(value) = self.0 else {
+        let Meta::Binary(value) = self.0 else {
             return Err(invalid("f64 bits"));
         };
         let bits = <[u8; 8]>::try_from(value).map_err(|_| invalid("f64 width"))?;
@@ -99,9 +97,9 @@ impl<'de> serde::Deserializer<'de> for Restore {
     /// Preserve the distinction between absent and a present value with an empty child.
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, ProjectionError> {
         match self.0 {
-            Metadata::Null => visitor.visit_none(),
-            Metadata::List(values) => {
-                let Ok([value]) = <[Metadata; 1]>::try_from(values) else {
+            Meta::Null => visitor.visit_none(),
+            Meta::List(values) => {
+                let Ok([value]) = <[Meta; 1]>::try_from(values) else {
                     return Err(invalid("optional value"));
                 };
                 visitor.visit_some(Restore(value))
@@ -121,7 +119,7 @@ impl<'de> serde::Deserializer<'de> for Restore {
 
     /// Restore the checked ordering of field lists and executable statements.
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, ProjectionError> {
-        let Metadata::List(values) = self.0 else {
+        let Meta::List(values) = self.0 else {
             return Err(invalid("sequence"));
         };
         visitor.visit_seq(SeqDeserializer::new(values.into_iter().map(Restore)))
@@ -129,7 +127,7 @@ impl<'de> serde::Deserializer<'de> for Restore {
 
     /// Validate anonymous fixed-size field products before handing them to the destination.
     fn deserialize_tuple<V: Visitor<'de>>(self, length: usize, visitor: V) -> Result<V::Value, ProjectionError> {
-        let Metadata::List(values) = self.0 else {
+        let Meta::List(values) = self.0 else {
             return Err(invalid("tuple"));
         };
         if values.len() != length {
@@ -151,15 +149,15 @@ impl<'de> serde::Deserializer<'de> for Restore {
     /// Return structured keys intact, while allowing serde flattening to select an ordinary named map.
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, ProjectionError> {
         match self.0 {
-            Metadata::Map(fields) => named(fields, visitor),
-            Metadata::List(entries) => {
+            Meta::Map(fields) => named(fields, visitor),
+            Meta::List(entries) => {
                 let pairs = entries
                     .into_iter()
                     .map(|entry| {
-                        let Metadata::List(elements) = entry else {
+                        let Meta::List(elements) = entry else {
                             return Err(invalid("map entry"));
                         };
-                        let Ok([key, value]) = <[Metadata; 2]>::try_from(elements) else {
+                        let Ok([key, value]) = <[Meta; 2]>::try_from(elements) else {
                             return Err(invalid("map pair"));
                         };
                         Ok((Restore(key), Restore(value)))
@@ -178,7 +176,7 @@ impl<'de> serde::Deserializer<'de> for Restore {
         _fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, ProjectionError> {
-        let Metadata::Map(fields) = self.0 else {
+        let Meta::Map(fields) = self.0 else {
             return Err(invalid("named fields"));
         };
         named(fields, visitor)
@@ -191,10 +189,10 @@ impl<'de> serde::Deserializer<'de> for Restore {
         _variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, ProjectionError> {
-        let Metadata::List(values) = self.0 else {
+        let Meta::List(values) = self.0 else {
             return Err(invalid("variant"));
         };
-        let Ok([Metadata::Text(name), value]) = <[Metadata; 2]>::try_from(values) else {
+        let Ok([Meta::Text(name), value]) = <[Meta; 2]>::try_from(values) else {
             return Err(invalid("variant pair"));
         };
         visitor.visit_enum(Alternative { name, value })
@@ -209,15 +207,15 @@ impl<'de> serde::Deserializer<'de> for Restore {
 }
 
 /// Restore the fields of a checked named model through serde's ordinary map visitor.
-fn named<'de, V: Visitor<'de>>(fields: Vec<MetadataEntry>, visitor: V) -> Result<V::Value, ProjectionError> {
-    let fields = fields.into_iter().map(|field| (field.key, Restore(field.value)));
+fn named<'de, V: Visitor<'de>>(fields: Vec<(String, Meta)>, visitor: V) -> Result<V::Value, ProjectionError> {
+    let fields = fields.into_iter().map(|(name, value)| (name, Restore(value)));
     visitor.visit_map(MapDeserializer::new(fields))
 }
 
 /// The explicit name and payload of a checked enum alternative.
 struct Alternative {
     name: String,
-    value: Metadata,
+    value: Meta,
 }
 
 impl<'de> EnumAccess<'de> for Alternative {
@@ -236,7 +234,7 @@ impl<'de> VariantAccess<'de> for Restore {
 
     /// A unit alternative carries exactly the empty value.
     fn unit_variant(self) -> Result<(), ProjectionError> {
-        if !matches!(self.0, Metadata::Null) {
+        if !matches!(self.0, Meta::Null) {
             return Err(invalid("empty variant payload"));
         }
         Ok(())

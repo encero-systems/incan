@@ -659,15 +659,15 @@ fn shape_canonical_symbol_id() -> Description {
         "checked_namespace.CanonicalSymbolId",
         &[
             ModelField::new(b"\x93\x59\xf3\xbb\x2e\xfa", "namespace", "enum@b3ba1ed741db"),
-            ModelField::new(b"\x18\x1f\xdd\x46\xfc\x4a", "origin", "enum@ca6e161f17e2"),
-            ModelField::new(b"\xd6\x3b\xda\xbe\x07\xa6", "declaration_name", "string"),
+            ModelField::new(CANONICAL_ORIGIN, "origin", "enum@ca6e161f17e2"),
+            ModelField::new(CANONICAL_DECLARATION_NAME, "declaration_name", "string"),
             ModelField::new(b"\x0b\x27\xc1\x58\xfe\xb3", "kind", "enum@a9554703fa2e"),
             ModelField::new(
                 b"\xe4\x71\xce\x42\x54\x5e",
                 "scope_discriminant",
                 "option<record@8e43e8a12056>",
             ),
-            ModelField::new(b"\xbb\xf0\x73\xbf\x62\xdc", "declaration_span", "record@74a6fa8e9339"),
+            ModelField::new(CANONICAL_DECLARATION_SPAN, "declaration_span", "record@74a6fa8e9339"),
         ],
     )
 }
@@ -1019,7 +1019,7 @@ fn shape_hir_source_span() -> Description {
         b"\x74\xa6\xfa\x8e\x93\x39\x00",
         "checked_namespace.HirSourceSpan",
         &[
-            ModelField::non_canonical(b"\xa2\xf1\xbb\x14\xfa\xae", "start", "u64"),
+            ModelField::non_canonical(CANONICAL_SPAN_START, "start", "u64"),
             ModelField::non_canonical(b"\xe6\xb7\xae\xff\x05\xe2", "end", "u64"),
             ModelField::new(b"\x16\x7f\x44\x8f\x11\xf3", "expansion", "option<binary>"),
         ],

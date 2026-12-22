@@ -1,0 +1,26 @@
+"""Preserve typed record failures at the compiler bindings text boundary."""
+
+from std.primitives.crumb.text_types import TextError
+from std.primitives.crumb.encoding_errors import BinaryError
+from std.primitives.crumb.errors import CrumbError
+
+
+pub def crumb_result[T](result: Result[T, CrumbError]) -> Result[T, str]:
+    """Preserve the CrumbError boundary failure as its exact message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def binary_result[T](result: Result[T, BinaryError]) -> Result[T, str]:
+    """Preserve the BinaryError boundary failure as its exact message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def comic_text_result[T](result: Result[T, TextError]) -> Result[T, str]:
+    """Preserve the TextError boundary failure as its exact message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

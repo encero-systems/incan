@@ -94,6 +94,19 @@ fn origin_records() -> Result<Vec<CodegraphRecord>, serde_json::Error> {
     values.into_iter().map(serde_json::from_value).collect()
 }
 
+/// The graph header of a mixed-language project with a resolved standard Loaf.
+fn complete_header() -> Value {
+    json!({
+        "record": "header", "schema_version": CODEGRAPH_SCHEMA_VERSION, "compiler_version": "0.6.0",
+        "mode": "allow_errors", "root_path": ".", "languages": ["incan", "rust"],
+        "package": {"name": "demo", "version": "1.0.0", "root_path": "."},
+        "semantic_contexts": [{"project_root": ".", "loaves": [
+            {"key": "std", "name": "std", "version": "0.6.0", "digest": "sha256:00", "standard": true}
+        ]}],
+        "degraded": true
+    })
+}
+
 /// One record of every kind, with every optional field present somewhere, nested stable owners, embedded digests in
 /// identities, an owner-typed registry and checked C binding values.
 fn every_kind() -> Result<Vec<CodegraphRecord>, serde_json::Error> {
@@ -113,15 +126,7 @@ fn every_kind() -> Result<Vec<CodegraphRecord>, serde_json::Error> {
     });
     let c_type = json!({"kind": "pointer", "mutable": true, "pointee": {"kind": "scalar", "spelling": "c.i32"}});
     let values = [
-        json!({
-            "record": "header", "schema_version": CODEGRAPH_SCHEMA_VERSION, "compiler_version": "0.6.0",
-            "mode": "allow_errors", "root_path": ".", "languages": ["incan", "rust"],
-            "package": {"name": "demo", "version": "1.0.0", "root_path": "."},
-            "semantic_contexts": [{"project_root": ".", "loaves": [
-                {"key": "std", "name": "std", "version": "0.6.0", "digest": "sha256:00", "standard": true}
-            ]}],
-            "degraded": true
-        }),
+        complete_header(),
         json!({"record": "file", "id": format!("graph:{digest}"), "language": "rust", "path": "src/lib.rs",
             "size_bytes": 12345, "provenance": "source", "degraded": false}),
         json!({"record": "namespace", "id": "namespace:demo", "language": "incan", "namespace_path": ["demo"],
@@ -757,5 +762,35 @@ fn a_cached_stable_owner_obeys_the_same_depth_limit() -> Result<(), Box<dyn std:
         return Err("an overdeep chain was accepted through its cached owner".into());
     };
     assert!(refusal.to_string().contains("nest too deeply"), "{refusal}");
+    Ok(())
+}
+
+/// One Incan function declaration whose stable identity carries no signature.
+fn unsigned_function(id: &str, name: &str) -> Value {
+    json!({"record": "declaration", "id": id, "language": "incan", "module_id": "module:main", "kind": "function",
+        "name": name, "visibility": "private", "type_params": [], "signature": null, "canonical_identity": null,
+        "stable_identity": stable(json!({"kind": "module", "path": ["main"]}), name),
+        "span": span("src/main.incn", 0), "provenance": "checked", "degraded": false})
+}
+
+/// Overloads whose source signature cannot be projected share one stable identity, yet each gets its own graph ID; a
+/// declaration whose identity is its own keeps the ID that identity alone gives it (F52).
+#[test]
+fn overloads_sharing_a_stable_identity_get_distinct_graph_ids() -> Result<(), Box<dyn std::error::Error>> {
+    let records = [
+        header(),
+        unsigned_function("decl:span:1", "span"),
+        unsigned_function("decl:span:2", "span"),
+        unsigned_function("decl:main", "main"),
+    ]
+    .into_iter()
+    .map(serde_json::from_value)
+    .collect::<Result<Vec<CodegraphRecord>, _>>()?;
+    let ids = super::graph_identities(&records, Path::new("/loaf"))?;
+    let first = ids.get("decl:span:1").ok_or("missing first overload")?;
+    let second = ids.get("decl:span:2").ok_or("missing second overload")?;
+    assert_ne!(first, second, "two overloads share one graph ID");
+    let alone = super::graph_identities(&[records[0].clone(), records[3].clone()], Path::new("/loaf"))?;
+    assert_eq!(ids.get("decl:main"), alone.get("decl:main"));
     Ok(())
 }

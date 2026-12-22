@@ -17,7 +17,7 @@ from graph_incan import (
     prepared_unit,
     publish_prepared_graph,
 )
-from graph_queries import nested, text
+from graph_queries import text
 from bakery import bakery, bind_selected_library, find, library_fact, reached
 from bakery_records import Fact
 from view_directory import repair_view, restore_recorded_view
@@ -663,7 +663,10 @@ def verify_compiled_loaf(directory: Path, package: str, version: str, features: 
         if not directory.joinpath(name).is_file():
             return Err(f"{package}: incomplete compiled Loaf")
     # 2. The selected package names the same declaration set for its Incan and native facets.
-    manifest = read_library_header(directory.joinpath(f"{artifact_stem(package)}.incnlib"))?
+    manifest = read_library_header(
+        directory.joinpath(f"{artifact_stem(package)}.incnlib"),
+        ["name", "version", "contract_metadata.provider.active_features"],
+    )?
     if text(manifest, "name") != package or text(manifest, "version") != version:
         return Err(f"{package}: compiled Loaf identity differs from the selected dependency")
     if not directory.joinpath(f"{artifact_stem(package)}.incnrecords").is_file():
@@ -676,9 +679,8 @@ def verify_compiled_loaf(directory: Path, package: str, version: str, features: 
 
 def active_features(manifest: JsonValue) -> Result[list[str], str]:
     """The features a compiled Loaf's manifest records as active in its provider metadata."""
-    provider = nested(nested(manifest, "contract_metadata"), "provider")
     mut active: list[str] = []
-    if let Some(value) = provider.get("active_features"):
+    if let Some(value) = manifest.get("contract_metadata.provider.active_features"):
         for item in array_value(value)?:
             active.append(string_value(item)?)
     return Ok(active)

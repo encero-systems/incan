@@ -239,8 +239,16 @@ pub(crate) fn source_identity_key(path: &str) -> String {
     canonical_source_identity(path).unwrap_or_else(|| path.to_owned())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Exact physical observations by this test thread, independent of tracing's process-wide callsite interest.
+    static SOURCE_IDENTITY_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Make one physical observation. Callers can preserve the authored spelling when no canonical path is available.
 fn canonical_source_identity(path: &str) -> Option<String> {
+    #[cfg(test)]
+    SOURCE_IDENTITY_QUERIES.with(|queries| queries.set(queries.get() + 1));
     let _invocation =
         tracing::trace_span!(target: "incan::invocation", "incan_driver::source_identity_key", input = path).entered();
     fs::canonicalize(path)
@@ -470,6 +478,7 @@ fn collect_file(
             file_path: PathBuf::from(file_path),
             physical_import_path: None,
             source_positions,
+            document_tokens,
             native_trivia,
             source,
             ast,

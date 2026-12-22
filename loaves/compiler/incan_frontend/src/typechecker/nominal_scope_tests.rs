@@ -138,7 +138,10 @@ fn nominal_scope_inventory_matches_fresh_inputs() -> Result<(), Box<dyn std::err
     checker.prepare_program_body_facts();
     assert!(checker.errors.is_empty(), "{:?}", checker.errors);
     assert_eq!(
-        checker.checked_body_nominal_scope().as_deref(),
+        checker
+            .checked_body_nominal_scope()
+            .map(|scope| scope.to_owned_bindings())
+            .as_ref(),
         Some(&fresh_scope(&checker))
     );
     assert_alias_target_revision(&mut checker)?;
@@ -160,7 +163,10 @@ fn nominal_scope_inventory_matches_fresh_inputs() -> Result<(), Box<dyn std::err
     checker.symbols.exit_scope();
     assert_current_inventory(&checker);
     assert_eq!(
-        checker.checked_body_nominal_scope().as_deref(),
+        checker
+            .checked_body_nominal_scope()
+            .map(|scope| scope.to_owned_bindings())
+            .as_ref(),
         Some(&fresh_scope(&checker))
     );
 

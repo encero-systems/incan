@@ -328,3 +328,124 @@ fn retained_manifest_evidence() -> Result<(), String> {
     assert!(decode_manifest_cache("facts", &guard, &damaged).is_err());
     Ok(())
 }
+
+/// Each structured call-artifact row validates whole; a row cut short or extended is refused.
+#[test]
+fn structured_call_artifacts_admit_only_complete_rows() {
+    let dispatch = ["trait", "Describe", "some", "1", "helpers", "1", "str", "0", "false"];
+    let display = [
+        &["1", "Failure", "some", "method:main::message", "some"],
+        &dispatch[..],
+        &["true", "1", "Failure"],
+    ];
+    let rows: [(&str, &[&str]); 9] = [
+        ("resolved_method_calls", &[&["describe"], &dispatch[..]].concat()),
+        (
+            "body_ir_reexport_calls",
+            &[
+                "function:lib::run",
+                "1",
+                "named",
+                "value",
+                "normal",
+                "false",
+                "false",
+                "false",
+                "int",
+            ],
+        ),
+        (
+            "body_ir_native_constructor_bindings",
+            &["class:lib::Point", "3", "2", "2", "0", "1", "1"],
+        ),
+        (
+            "body_ir_module_constructor_bindings",
+            &["class:lib::Point", "2", "0", "2", "0", "1"],
+        ),
+        (
+            "isinstance_targets",
+            &[
+                "node/Function/body/0/target",
+                "some",
+                "class:main::Item",
+                "named",
+                "Item",
+            ],
+        ),
+        ("fixed_unpack_plans", &["positional", "2", "int", "str"]),
+        ("fixed_unpack_plans", &["keyword", "2", "left", "right"]),
+        (
+            "compiler_generated_member_identities",
+            &[
+                "2",
+                "method:main::A::__fields__",
+                "class:main::A",
+                "method",
+                "__fields__",
+                "method:main::B::__fields__",
+                "class:main::B",
+                "method",
+                "__fields__",
+            ],
+        ),
+        ("error_message_display_types", &display.concat()),
+    ];
+    for (selector, values) in rows {
+        assert_eq!(refused("artifact-call", selector, values), "", "{selector}: {values:?}");
+        for end in 0..values.len() {
+            let cut = refused("artifact-call", selector, &values[..end]);
+            assert_eq!(cut, "malformed", "{selector}: {:?}", &values[..end]);
+        }
+        let extended = [values, &["extra"]].concat();
+        assert_eq!(
+            refused("artifact-call", selector, &extended),
+            "malformed",
+            "{selector}: {extended:?}"
+        );
+    }
+    assert_eq!(
+        refused("artifact-call", "resolved_collection_constructors", &["Set"]),
+        ""
+    );
+}
+
+/// A structured call-artifact row keeps its order and its coverage: nothing repeats, and no field is left unbound.
+#[test]
+fn structured_call_artifacts_refuse_repeated_and_missing_entries() {
+    let member = ["method:main::A::__fields__", "class:main::A", "method", "__fields__"];
+    let rows: [(&str, &[&str]); 8] = [
+        ("compiler_generated_member_identities", &["0"]),
+        (
+            "compiler_generated_member_identities",
+            &[&["2"], &member[..], &member[..]].concat(),
+        ),
+        (
+            "compiler_generated_member_identities",
+            &["1", "function:main::a", "class:main::A", "function", "a"],
+        ),
+        (
+            "error_message_display_types",
+            &["1", "Failure", "none", "none", "true", "2", "Late", "Early"],
+        ),
+        (
+            "body_ir_native_constructor_bindings",
+            &["class:lib::Point", "2", "1", "0", "1", "0"],
+        ),
+        (
+            "body_ir_native_constructor_bindings",
+            &["class:lib::Point", "2", "1", "0", "0"],
+        ),
+        (
+            "body_ir_native_constructor_bindings",
+            &["class:lib::Point", "2", "0", "2", "1", "0"],
+        ),
+        ("resolved_collection_constructors", &["Basket"]),
+    ];
+    for (selector, values) in rows {
+        assert_eq!(
+            refused("artifact-call", selector, values),
+            "malformed",
+            "{selector}: {values:?}"
+        );
+    }
+}

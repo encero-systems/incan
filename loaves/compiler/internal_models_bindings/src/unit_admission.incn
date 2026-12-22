@@ -1,11 +1,14 @@
 """Store the path-bound proof of an imported artifact's producer and verified bytes."""
 
+from error_text import crumb_result
+from rust::incan_std_primitives::crumb import RowRequest
 from std.primitives.crumb import Budget
 from std.primitives.crumb.descriptions import Description, DescriptionMode
 from std.primitives.crumb.metadata_values import encode
 from std.primitives.crumb.records import RowRecord
 from std.primitives.crumb.registrations import KindRegistry
-from std.primitives.crumb.row_reader import read_rows
+from std.primitives.crumb.row_reader import RowSet
+from std.primitives.crumb.row_values import refusal
 from std.primitives.crumb.row_writer import write_encoded_rows
 from std.primitives.crumb.types import AbsentPolicy
 from std.primitives.crumb.values import Metadata, MetadataEntry, Value, ValueField
@@ -56,10 +59,10 @@ pub def encode_unit_admission(location: str, proof: Borrowed[PayloadAdmission]) 
 
     # 2. Reuse the wire description and bound the output size.
     mut budget = admission_budget()?
-    registry = KindRegistry.create([], budget).map_err((error) => error.message())?
-    encoded = write_encoded_rows(
+    registry = crumb_result(KindRegistry.create([], budget))?
+    encoded = crumb_result(write_encoded_rows(
         [(description_bytes()?, false)], [row], registry, false, budget,
-    ).map_err((error) => error.message())?
+    ))?
     if len(encoded) > MAX_RECORD_BYTES:
         return Err(f"encoded Crumb rows need {len(encoded)} bytes, limit {MAX_RECORD_BYTES}")
     return Ok(encoded)
@@ -72,28 +75,50 @@ pub def decode_unit_admission(data: bytes, location: str) -> Result[PayloadAdmis
     1. Admit one bounded row under the referenced unit-admission description.
     2. Compare the stored path and project the proof.
     """
-    # 1. Admit the row and its single reference to our description.
-    if len(data) > MAX_RECORD_BYTES:
-        return Err("encoded Crumb rows exceed their byte boundary")
-    owner = MappedFile.owned(data)?
-    view = match owner.view(0, owner.len()):
-        Some(complete) => complete
-        None => return Err("Crumb row envelope has no complete view")
-    mut budget = admission_budget()?
-    registry = KindRegistry.create([], budget).map_err((error) => error.message())?
-    rows = read_rows(view, [description()], registry, false, budget).map_err((error) => error.message())?
-    dictionary = rows.descriptions(budget).map_err((error) => error.message())?
-    if rows.len() != 1 or len(dictionary) != 1 or dictionary[0].mode != DescriptionMode.Reference:
-        return Err("invalid unit admission row description")
-    selector: bytes = SELECTOR
-    if rows.key(0) != selector or rows.record_field_count(0) != 7:
-        return Err("invalid unit admission row")
+    # 1. Admit the exact reference row in the shared native Crumb codec.
+    value = admission_value(data).map_err((error) => f"{location}: {error}")?
 
     # 2. Read the bound path before returning the producer's evidence.
-    row = rows.read_record(0, budget).map_err((error) => error.message())?
-    match row.value:
-        Value.Record(fields) => return proof_at(fields, location)
-        _ => return Err("expected a unit admission record")
+    match value:
+        Value.Record(fields) => return proof_at(fields, location).map_err((error) => f"{location}: {error}")
+        _ => return Err(f"{location}: expected a unit admission record")
+
+
+def admission_value(data: bytes) -> Result[Value, str]:
+    """
+    Recover the single unit-admission row using the writer's encoded description.
+
+    1. Admit the bounded envelope with that one supplied model.
+    2. Require the exact reference slot and restore the row once.
+    """
+    # 1. Lend the prepared description and settle the native reader's allowance.
+    if len(data) > MAX_RECORD_BYTES:
+        return Err("open envelope: encoded Crumb rows exceed their byte boundary")
+    owner = MappedFile.owned(data).map_err((error) => f"anchor bytes: {error}")?
+    view = match owner.view(0, owner.len()):
+        Some(complete) => complete
+        None => return Err("open envelope: missing complete view")
+    mut budget = admission_budget().map_err((error) => f"prepare budget: {error}")?
+    mut request = RowRequest.from_view(view.0, false, true)
+    request.supply(description_bytes()?)
+    bytes_left, elements_left = budget.codec_allowance()
+    request.allow(bytes_left, elements_left, budget.depth_allowance())
+    admitted = request.admit()
+    budget.charge_bytes(admitted.bytes_charged).map_err((error) => f"admit bytes: {error.message()}")?
+    budget.charge_elements(admitted.elements_charged).map_err((error) => f"admit elements: {error.message()}")?
+    if not admitted.admitted():
+        error = refusal(admitted.category, admitted.offset, admitted.field, admitted.variant, admitted.cause)
+        return Err(f"admit envelope: {error.message()}")
+
+    # 2. Validate the admitted model by mode and slot, without copying its description tree.
+    if admitted.records != 1 or admitted.description_count() != 1 or admitted.reference_index(0) != 0:
+        return Err("invalid unit admission row description")
+    selector: bytes = SELECTOR
+    if admitted.key(0) != selector or admitted.record_field_count(0) != 7:
+        return Err("invalid unit admission row")
+    rows = RowSet.create(admitted, [], view)
+    row = rows.read_record(0, budget).map_err((error) => f"read admission record: {error.message()}")?
+    return Ok(row.value)
 
 
 def required(identity: bytes, value: Value) -> ValueField:
@@ -103,7 +128,7 @@ def required(identity: bytes, value: Value) -> ValueField:
 
 def admission_budget() -> Result[Budget, str]:
     """Bound the combined work of the row and its dictionary."""
-    return Budget.create(MAX_RECORD_BYTES * 4, 4194304, 128).map_err((error) => error.message())
+    return crumb_result(Budget.create(MAX_RECORD_BYTES * 4, 4194304, 128))
 
 
 def description_bytes() -> Result[bytes, str]:
@@ -111,7 +136,7 @@ def description_bytes() -> Result[bytes, str]:
     if let Some(known) = encoded_description:
         return Ok(known)
     mut budget = admission_budget()?
-    encoded = encode(description().metadata, budget).map_err((error) => error.message())?
+    encoded = crumb_result(encode(description().metadata, budget))?
     encoded_description = Some(encoded)
     return Ok(encoded)
 
@@ -150,19 +175,27 @@ def field_description(identity: bytes, name: str, storage: str) -> Metadata:
 
 def proof_at(fields: list[ValueField], location: str) -> Result[PayloadAdmission, str]:
     """Project the admitted fields in selector order after checking the exact path."""
-    if text(fields[1].value)? != location:
-        return Err(f"{location}: unit admission belongs to a different artifact path")
-    match fields[3].value:
+    let bound_location = field_value(fields[1], LOCATION)?
+    if text(bound_location)? != location:
+        return Err("unit admission belongs to a different artifact path")
+    match field_value(fields[3], PROVENANCE)?:
         Value.List(sources) =>
             return Ok(PayloadAdmission(
-                identity=text(fields[6].value)?,
-                payload=text(fields[4].value)?,
-                observation=text(fields[2].value)?,
+                identity=text(field_value(fields[6], IDENTITY)?)?,
+                payload=text(field_value(fields[4], PAYLOAD)?)?,
+                observation=text(field_value(fields[2], OBSERVATION)?)?,
                 provenance=[text(source)? for source in sources],
-                facts=text(fields[0].value)?,
-                refusal=text(fields[5].value)?,
+                facts=text(field_value(fields[0], FACTS)?)?,
+                refusal=text(field_value(fields[5], REFUSAL)?)?,
             ))
         _ => return Err("expected unit admission provenance")
+
+
+def field_value(field: ValueField, expected: bytes) -> Result[Value, str]:
+    """Bind the physical row slot to the stable field identity before reading its value."""
+    if field.identity != expected:
+        return Err("unit admission field differs from its declared identity")
+    return Ok(field.value)
 
 
 def text(value: Value) -> Result[str, str]:

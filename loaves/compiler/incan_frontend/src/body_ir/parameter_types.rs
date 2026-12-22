@@ -334,11 +334,11 @@ pub(super) fn shared_declared_type_identities(facts: &TypeCheckInfo) -> &bir::Sh
         .declared(|| facts.declarations.named_type_identities.clone())
 }
 
-/// Copy checked carrier bindings and preserve unambiguous short names selected by standard storage projection.
+/// Share checked carrier bindings and preserve unambiguous short names selected by standard storage projection.
 /// A projected name carries its original canonical owner; conflicting owners never grant a short binding.
 /// Qualified source references and native paths from structural storage add their declaration identities without
 /// replacing a source binding.
-fn retained_type_identities(facts: &TypeCheckInfo) -> std::collections::BTreeMap<String, super::CanonicalSymbolId> {
+fn retained_type_identities(facts: &TypeCheckInfo) -> bir::IdentityScope {
     let mut identities = facts.declarations.named_type_identities.clone();
     // A re-exporting module can resolve a qualified source spelling to a public route different from the provider's
     // own retained aliases. Keep that exact checked route so Body IR projects parameters, locals and match subjects
@@ -349,9 +349,7 @@ fn retained_type_identities(facts: &TypeCheckInfo) -> std::collections::BTreeMap
             _ => continue,
         };
         if crate::typechecker::split_canonical_public_library_type_name(route).is_some() {
-            identities
-                .entry(route.clone())
-                .or_insert_with(|| reference.identity.clone());
+            retain_missing_binding(&mut identities, route, &reference.identity);
         }
     }
     // Generated SDK results need no source import. Retain their checked provider binding for publication without
@@ -363,9 +361,9 @@ fn retained_type_identities(facts: &TypeCheckInfo) -> std::collections::BTreeMap
         ) {
             continue;
         }
-        identities.entry(name.clone()).or_insert_with(|| identity.clone());
+        retain_missing_binding(&mut identities, name, identity);
         if let Some(key) = bir::nominal_carrier_key(identity) {
-            identities.entry(key).or_insert_with(|| identity.clone());
+            retain_missing_binding(&mut identities, &key, identity);
         }
     }
     // Standard carrier projection uses the declaration's short native name. Preserve the checked binding of that
@@ -383,7 +381,7 @@ fn retained_type_identities(facts: &TypeCheckInfo) -> std::collections::BTreeMap
             && matches!(&identity.origin, incan_semantics_core::SymbolOrigin::Package { library, .. }
                 if library.split_once('/').is_some_and(|(scope, _)| scope == STDLIB_ROOT))
         {
-            identities.entry(name).or_insert(identity);
+            retain_missing_binding(&mut identities, &name, &identity);
         }
     }
     // Structural Rust storage includes the actual arguments selected for a native owner, including omitted
@@ -395,7 +393,7 @@ fn retained_type_identities(facts: &TypeCheckInfo) -> std::collections::BTreeMap
     }
     for name in native_types.into_keys() {
         if let Some(identity) = bir::rust_item_identity(&name) {
-            identities.entry(name).or_insert(identity);
+            retain_missing_binding(&mut identities, &name, &identity);
         }
     }
     for call in facts.rust.checked_calls.values().chain(
@@ -407,11 +405,20 @@ fn retained_type_identities(facts: &TypeCheckInfo) -> std::collections::BTreeMap
     ) {
         for call in call.receiver_adjustments.iter().chain(std::iter::once(call)) {
             if let Some(storage) = &call.storage {
-                identities.extend(storage.identities.clone());
+                for (name, identity) in &storage.identities {
+                    identities.insert(name.clone(), identity.clone());
+                }
             }
         }
     }
     identities
+}
+
+/// Add one projected binding only when the checked source scope does not already select that spelling.
+fn retain_missing_binding(scope: &mut bir::IdentityScope, name: &str, identity: &super::CanonicalSymbolId) {
+    if !scope.contains_key(name) {
+        scope.insert(name.to_owned(), identity.clone());
+    }
 }
 
 /// Read the checker-retained owner of a source binding or carrier key without decoding or rebuilding a name.

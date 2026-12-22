@@ -7,6 +7,82 @@ use sha2::{Digest, Sha256};
 use super::{CompilerRecord, INDEX_LENGTH_BYTES, RecordFamily, decode_directory, encode};
 use crate::library_documentation::{LibraryDocumentation, encode_library_documentation};
 use crate::library_metadata::{LibraryMetadata, encode_library_metadata};
+use crate::shared_signature_extents::SIGNATURE_EXTENTS_FILE;
+
+/// The atlas locator that the receipt of an archive with inline signatures admits: a sealed Loaf's empty one.
+const INLINE_ATLAS: Option<&str> = Some("");
+
+/// Retain the reader's directory roster beginning with CRMBfact version 5, including the typed contract flags.
+#[test]
+fn directory_profiles_keep_their_own_schema_roster() -> Result<(), String> {
+    use super::{
+        CONTRACT_DIRECTORY_VERSION, DirectoryProfile, IMPLEMENTATION_DIRECTORY_VERSION, INSTALL_DIRECTORY_VERSION,
+        INSTALL_IMPLEMENTATION_DIRECTORY_VERSION, LEGACY_DIRECTORY_VERSION, POSITIONS_DIRECTORY_VERSION,
+        RUNTIME_DIRECTORY_VERSION, RUNTIME_IMPLEMENTATION_DIRECTORY_VERSION, SCOPE_IMPLEMENTATION_DIRECTORY_VERSION,
+        SURFACE_DIRECTORY_VERSION, TYPE_SCOPE_DIRECTORY_VERSION, VOCABULARY_DIRECTORY_VERSION,
+        VOCABULARY_IMPLEMENTATION_DIRECTORY_VERSION, encode_directory,
+    };
+
+    let profiles = [
+        (LEGACY_DIRECTORY_VERSION, DirectoryProfile::Legacy),
+        (POSITIONS_DIRECTORY_VERSION, DirectoryProfile::Positions),
+        (SURFACE_DIRECTORY_VERSION, DirectoryProfile::TypedSurface),
+        (
+            IMPLEMENTATION_DIRECTORY_VERSION,
+            DirectoryProfile::SharedImplementations,
+        ),
+        (RUNTIME_DIRECTORY_VERSION, DirectoryProfile::TypedRuntime),
+        (
+            RUNTIME_IMPLEMENTATION_DIRECTORY_VERSION,
+            DirectoryProfile::SharedRuntimeImplementations,
+        ),
+        (TYPE_SCOPE_DIRECTORY_VERSION, DirectoryProfile::TypedScopes),
+        (
+            SCOPE_IMPLEMENTATION_DIRECTORY_VERSION,
+            DirectoryProfile::SharedScopeImplementations,
+        ),
+        (VOCABULARY_DIRECTORY_VERSION, DirectoryProfile::TypedVocabulary),
+        (
+            VOCABULARY_IMPLEMENTATION_DIRECTORY_VERSION,
+            DirectoryProfile::SharedVocabularyImplementations,
+        ),
+        (INSTALL_DIRECTORY_VERSION, DirectoryProfile::TypedInstall),
+        (
+            INSTALL_IMPLEMENTATION_DIRECTORY_VERSION,
+            DirectoryProfile::SharedInstallImplementations,
+        ),
+    ];
+    let check = |version: &[u8], profile: DirectoryProfile| -> Result<(), String> {
+        let kinds = vec![RecordFamily::TraitImplementation, RecordFamily::TypeScope];
+        let ranges = vec![(0, 0, [0; 32], [1; 32], 1), (1, 0, [0; 32], [1; 32], 1)];
+        let signatures = [(&b"decl"[..], 0)].into();
+        let mut bytes = encode_directory(kinds, ranges, Vec::new(), signatures, &[], profile)?;
+        bytes[..version.len()].copy_from_slice(version);
+        let archive = Path::new("test.incnrecords");
+        let directory = decode_directory(&bytes, 2, archive, INLINE_ATLAS)?;
+        assert_eq!(directory.entries.len(), 2);
+        assert!(directory.documentation.is_empty());
+        assert!(decode_directory(&bytes, 2, archive, Some(SIGNATURE_EXTENTS_FILE)).is_err());
+        bytes[version.len() - 1] = 4;
+        assert!(decode_directory(&bytes, 2, archive, INLINE_ATLAS).is_err());
+        Ok(())
+    };
+    for (header, profile) in profiles {
+        check(header, profile)?;
+    }
+    for install in [false, true] {
+        for implementations in [false, true] {
+            check(
+                CONTRACT_DIRECTORY_VERSION,
+                DirectoryProfile::Contract {
+                    install,
+                    implementations,
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
 
 /// Documentation slots reflect only their admitted family and retain ambiguous anchor evidence.
 #[test]
@@ -53,6 +129,7 @@ fn documentation_slots_follow_the_admitted_directory() -> Result<(), String> {
         &bytes[start..end],
         start.try_into().map_err(|_| "bad index offset")?,
         Path::new("test.incnrecords"),
+        INLINE_ATLAS,
     )?;
     let digest = |anchor: &[u8]| <[u8; 32]>::from(Sha256::digest(anchor));
     let slot = directory

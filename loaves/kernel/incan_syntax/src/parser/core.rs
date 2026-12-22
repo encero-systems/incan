@@ -446,11 +446,8 @@ impl<'a> Parser<'a> {
     /// expected noise. Errors elsewhere must reach the user exactly as if the strict lexer had emitted them.
     fn retain_unclaimed_lex_errors(&mut self, claims: &ClaimedFragments) {
         for lex_error in self.pending_lex_errors.drain(..) {
-            let is_expected_fragment_noise = lex_error.stable_code() != Some("INCAN-P0101")
-                && self
-                    .claimed_embedded_fragment_spans
-                    .iter()
-                    .any(|fragment_span| span_contains(*fragment_span, lex_error.span));
+            let is_expected_fragment_noise =
+                !errors::applies_in_embedded_fragments(&lex_error) && claims.contains(lex_error.span);
             if !is_expected_fragment_noise {
                 self.errors.push(lex_error);
             }
@@ -629,10 +626,17 @@ impl<'a> Parser<'a> {
                     }
                     _ => surface.activation == registration.activation,
                 })
-                .flat_map(|surface| &surface.declarations)
-                .collect::<Vec<_>>();
+                .flat_map(|surface| &surface.declarations);
+            let mut owners = std::collections::HashMap::new();
             let mut owned_keywords = std::collections::HashSet::new();
-            for declaration in &declarations {
+            for declaration in declarations {
+                owners
+                    .entry((
+                        declaration.keyword.as_str(),
+                        declaration.compound_tokens.as_slice(),
+                        &declaration.placement,
+                    ))
+                    .or_insert(declaration);
                 collect_owned_vocab_keywords(declaration, &mut owned_keywords);
             }
 
@@ -642,11 +646,13 @@ impl<'a> Parser<'a> {
                 {
                     self.active_soft_keywords.insert(id);
                 }
-                let declaration = declarations.iter().copied().find(|declaration| {
-                    declaration.keyword == keyword.name
-                        && declaration.compound_tokens == keyword.compound_tokens
-                        && declaration.placement == keyword.placement
-                });
+                let declaration = owners
+                    .get(&(
+                        keyword.name.as_str(),
+                        keyword.compound_tokens.as_slice(),
+                        &keyword.placement,
+                    ))
+                    .copied();
                 if declaration.is_none() && owned_keywords.contains(keyword) {
                     continue;
                 }

@@ -282,7 +282,12 @@ def consumer_of(root: Path, variant: str, registration: str) -> Result[Path, str
 
 def vocabulary_of(manifest: Path) -> Result[JsonValue, str]:
     """The vocabulary section of a library publication's header, read through the typed publication reader."""
-    return read_library_header(manifest)?.require("vocab").map_err((error) => f"{manifest.0}: {error.message()}")
+    header = read_library_header(manifest, ["vocab.metadata_version", "vocab.desugarer_artifact"])?
+    mut fields: Dict[str, JsonValue] = {}
+    for key in ["metadata_version", "desugarer_artifact"]:
+        if let Some(value) = header.get("vocab." + key):
+            fields[key] = value
+    return Ok(JsonValue.object(fields))
 
 
 def exported_interface(directory: Path, name: str) -> Result[Path, str]:

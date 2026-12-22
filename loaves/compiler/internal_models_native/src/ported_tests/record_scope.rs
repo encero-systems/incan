@@ -2,8 +2,9 @@
 //! without publishing a partial result.
 
 use crate::record_scope::{
-    AbsentFact, MemberSelection, PayloadSelection, PreparationEvidence, ReadFault, ReadReceipt, ReadScope, ReadWitness,
-    RecordKey, RecordRead, RecordReads, RecordRequest, RecordSelection, RecordSource, RevisionEvidence, SelectedFact,
+    AbsentFact, MemberFact, MemberSelection, PayloadSelection, PreparationEvidence, ReadFault, ReadReceipt, ReadScope,
+    ReadWitness, RecordKey, RecordRead, RecordReads, RecordRequest, RecordSelection, RecordSource, RevisionEvidence,
+    SelectedFact,
 };
 use crate::record_service::{
     CompilerFaultKind, InputSnapshot, PreparedInputs, ProducerProfile, ProducerRank, ProducerStage, RankCertificate,
@@ -243,11 +244,25 @@ fn empty_invalid_and_selector_controls() -> Result<(), String> {
         selection: members,
         byte_limit: 65_536,
     };
-    let empty_members = fact(&scope, &member_request, "revision", b"", "empty-members");
+    let substituted = fact(&scope, &member_request, "revision", b"", "value-instead-of-members");
     let mut reads = RecordReads::start(&scope, &preparation(), std::slice::from_ref(&member_request));
     assert_eq!(
-        read(&mut reads, RecordRead::Found(empty_members.clone()), &member_request),
-        RecordRead::Found(empty_members)
+        read(&mut reads, RecordRead::Found(substituted), &member_request),
+        RecordRead::Failed(ReadFault::SelectionMismatch)
+    );
+    assert!(refused(reads.finish(), ReadFault::SelectionMismatch));
+
+    let empty_members = MemberFact {
+        scope: scope.clone(),
+        request: member_request.clone(),
+        value: Vec::new(),
+        membership_digest: "empty-members".into(),
+        continuation: "end".into(),
+    };
+    let mut reads = RecordReads::start(&scope, &preparation(), std::slice::from_ref(&member_request));
+    assert_eq!(
+        read(&mut reads, RecordRead::Members(empty_members.clone()), &member_request),
+        RecordRead::Members(empty_members)
     );
     let Ok(receipt) = reads.finish() else {
         return Err("member read refused".to_string());
@@ -324,6 +339,14 @@ fn empty_invalid_and_selector_controls() -> Result<(), String> {
 fn field_and_preparation_controls() -> Result<(), String> {
     let scope = scope();
     let field = request(RecordSelection::Field("return".into()), 2);
+    assert_eq!(crate::selected_record_bytes(b"ok", &field), None);
+    let whole = request(
+        RecordSelection::Field(crate::record_scope::WHOLE_RECORD_FIELD.into()),
+        2,
+    );
+    assert_eq!(crate::selected_record_bytes(b"ok", &whole).as_deref(), Some(&b"ok"[..]));
+    let slice = request(payload("payload", 1, 1), 2);
+    assert_eq!(crate::selected_record_bytes(b"ok", &slice).as_deref(), Some(&b"k"[..]));
     let found = fact(&scope, &field, "revision", b"ok", "field");
     let mut reads = RecordReads::start(&scope, &preparation(), std::slice::from_ref(&field));
     assert_eq!(

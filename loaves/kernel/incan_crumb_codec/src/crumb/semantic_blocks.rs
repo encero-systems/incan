@@ -306,7 +306,17 @@ fn stored_values(
             Ok(Some(values))
         }
         1 | 2 => numeric_values(node, encoding, present, cursor, dictionary, budget),
-        3 | 5 => read_runs(node, encoding, present, cursor, keys, dictionary, budget).map(Some),
+        3 => read_typed_runs(node, present, cursor, dictionary, budget).map(Some),
+        5 => {
+            let keys = keys.ok_or("missing_dictionary")?;
+            let mut values = Vec::with_capacity(present);
+            visit_code_runs(present, cursor, keys.len(), budget, |code, length, budget| {
+                budget.bytes(16 * length)?;
+                values.resize(values.len() + length, keys[code].clone());
+                Ok(())
+            })?;
+            Ok(Some(values))
+        }
         _ => {
             let keys = keys.ok_or("missing_dictionary")?;
             let width = cursor.length(budget)?;
@@ -398,57 +408,78 @@ fn numeric_values(
     Ok(Some(values))
 }
 
-/// Read typed or dictionary-code runs with positive lengths and no equal adjacent runs.
-fn read_runs(
-    node: &CellType,
-    encoding: u8,
+/// Visit exactly the positive runs covering the stored rows. Each caller admits its own run value.
+fn visit_runs<'a>(
     present: usize,
-    cursor: &mut Cursor,
-    keys: Option<&[Value]>,
-    dictionary: &[Stored],
+    cursor: &mut Cursor<'a>,
     budget: &mut Budget,
-) -> Result<Vec<Value>, Refused> {
+    mut visit: impl FnMut(usize, &mut Cursor<'a>, &mut Budget) -> Result<(), Refused>,
+) -> Result<(), Refused> {
     let count = cursor.length(budget)?;
     if count < 1 || count > present {
         return Err("run_length");
     }
-    let (mut total, mut previous_raw, mut previous_code) = (0usize, &[][..], None);
-    let mut result = Vec::with_capacity(present);
-    for index in 0..count {
+    let mut remaining = present;
+    for _ in 0..count {
         let length = cursor.length(budget)?;
-        if length < 1 || length > present - total {
+        if length == 0 || length > remaining {
             return Err("run_length");
         }
-        let value = if encoding == 3 {
-            let raw = cursor.frame(budget)?;
-            if index > 0 && raw == previous_raw {
-                return Err("adjacent_runs");
-            }
-            previous_raw = raw;
-            cell(node, raw, dictionary, budget)?
-        } else {
-            let code = cursor.length(budget)?;
-            if previous_code == Some(code) {
-                return Err("adjacent_runs");
-            }
-            previous_code = Some(code);
-            keys.ok_or("missing_dictionary")?
-                .get(code)
-                .ok_or("dictionary_code")?
-                .clone()
-        };
-        budget.elements(length)?;
-        for _ in 0..length {
-            budget.bytes(16)?;
-            result.push(value.clone());
-        }
-        total += length;
+        visit(length, cursor, budget)?;
+        remaining -= length;
     }
-    if total != present {
+    if remaining != 0 {
         return Err("run_length");
     }
-    cursor.finished()?;
-    Ok(result)
+    cursor.finished()
+}
+
+/// Admit the code runs without reading dictionary keys. Adjacent runs must have distinct, in-range codes.
+pub(super) fn visit_code_runs(
+    present: usize,
+    cursor: &mut Cursor,
+    keys: usize,
+    budget: &mut Budget,
+    mut visit: impl FnMut(usize, usize, &mut Budget) -> Result<(), Refused>,
+) -> Result<(), Refused> {
+    let mut previous = None;
+    visit_runs(present, cursor, budget, |length, cursor, budget| {
+        let code = cursor.length(budget)?;
+        if previous == Some(code) {
+            return Err("adjacent_runs");
+        }
+        if code >= keys {
+            return Err("dictionary_code");
+        }
+        budget.elements(length)?;
+        previous = Some(code);
+        visit(code, length, budget)
+    })
+}
+
+/// Decode one typed cell per run before expanding it into the scan's logical rows.
+fn read_typed_runs(
+    node: &CellType,
+    present: usize,
+    cursor: &mut Cursor,
+    dictionary: &[Stored],
+    budget: &mut Budget,
+) -> Result<Vec<Value>, Refused> {
+    let mut previous = None;
+    let mut values = Vec::with_capacity(present);
+    visit_runs(present, cursor, budget, |length, cursor, budget| {
+        let raw = cursor.frame(budget)?;
+        if previous == Some(raw) {
+            return Err("adjacent_runs");
+        }
+        let value = cell(node, raw, dictionary, budget)?;
+        budget.elements(length)?;
+        budget.bytes(16 * length)?;
+        values.resize(values.len() + length, value);
+        previous = Some(raw);
+        Ok(())
+    })?;
+    Ok(values)
 }
 
 /// Check the exact packed length and zero final padding before any packed value is read.
