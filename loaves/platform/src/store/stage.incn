@@ -4,7 +4,8 @@ from rust::std::rc import Rc
 from loaf.store import Lookup, Snapshot, install_segment, read_frame
 from loaf.store.codec import KIND_REMOVE, KIND_VALUE, Write, encoded_frames, frame_digest, leaf_entries
 from loaf.store.files import StoreError, begin_work, failure, index_failure, publication_boundary, record_work
-from loaf.store.index import Entry, Location, PageWriter, insert
+from loaf.store.index import Entry, Location, insert
+from loaf.store.index_packs import PageWriter
 from std.primitives.hex import hexlify
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.pending import PendingWrites, matches_payload

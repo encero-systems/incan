@@ -6,9 +6,9 @@ from loaf.store.collection_names import CollectionNames
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, ensure_directory, failure, index_failure, io_failure, read_text
 from loaf.store.index import (
-    Entry, Page, PageWriter, encode_page, install_pack, installed_reference, pack_path, packed_page,
-    page_working_bytes, read_transient_page,
+    Entry, Page, encode_page, installed_reference, pack_path, packed_page, page_working_bytes, read_transient_page,
 )
+from loaf.store.index_packs import PageWriter, install_pack
 from loaf.store.path import StorePath as Path
 from loaf.store.work_budget import WorkBudget
 
