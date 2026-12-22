@@ -88,4 +88,4 @@ See:
 
 ## crate
 
-A crate is a Rust compilation unit: a library or a binary. In an Incan import path, `crate` names the project's source root (see [Module paths](imports_and_modules.md#module-paths)).
+A crate is a Rust compilation unit, such as a library or a binary. An Incan import starting with `loaf.` resolves from the Loaf's [source root](imports_and_modules.md#module-paths).

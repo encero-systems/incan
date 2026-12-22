@@ -308,21 +308,7 @@ impl Formatter {
 
     /// Write a decorator path with the namespace separators accepted for decorator lookup.
     pub(super) fn format_decorator_path(&mut self, path: &ImportPath) {
-        let mut parts: Vec<&str> = Vec::new();
-        if path.is_absolute {
-            parts.push("crate");
-        } else {
-            parts.extend(std::iter::repeat_n("super", path.parent_levels));
-        }
-        for segment in &path.segments {
-            parts.push(segment);
-        }
-        for (i, part) in parts.iter().enumerate() {
-            if i > 0 {
-                self.writer.write(".");
-            }
-            self.writer.write(part);
-        }
+        self.format_module_path(path, "crate");
     }
 
     // ---- Fields and params ----
@@ -486,7 +472,7 @@ impl Formatter {
                 self.writer.write(", ");
             }
             self.writer.write("replacement=");
-            self.format_import_path(&replacement.node);
+            self.format_module_path(&replacement.node, "crate");
         }
         self.writer.write(" }");
     }

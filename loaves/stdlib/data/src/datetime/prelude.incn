@@ -16,9 +16,9 @@ println(started.elapsed().whole_seconds())
 ```
 """
 
-pub from crate.datetime.error import DateTimeError
-pub from crate.datetime.runtime import Duration, Instant, SystemTime
-pub from crate.datetime.civil import (
+pub from loaf.datetime.error import DateTimeError
+pub from loaf.datetime.runtime import Duration, Instant, SystemTime
+pub from loaf.datetime.civil import (
     TimeDelta,
     YearMonthInterval,
     DateTimeInterval,

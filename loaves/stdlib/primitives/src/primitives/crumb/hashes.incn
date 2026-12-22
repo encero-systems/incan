@@ -1,13 +1,13 @@
 """Shared crumb1 digest domains over admitted logical inputs, never over encoded row bytes."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.hash_stream import HashOutput, OutputMode
-from crate.primitives.crumb.values import Metadata, Projection, Value
-from crate.primitives.crumb.types import TypeNode
-from crate.primitives.crumb.spelling import shape_spelling
-from crate.primitives.crumb.value_admission import validate
-from crate.primitives.crumb.metadata import emit_metadata
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.hash_stream import HashOutput, OutputMode
+from loaf.primitives.crumb.values import Metadata, Projection, Value
+from loaf.primitives.crumb.types import TypeNode
+from loaf.primitives.crumb.spelling import shape_spelling
+from loaf.primitives.crumb.value_admission import validate
+from loaf.primitives.crumb.metadata import emit_metadata
 
 
 pub model HashResult:

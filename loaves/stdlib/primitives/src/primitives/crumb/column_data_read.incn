@@ -1,20 +1,20 @@
 """Complete-column admission retains bounded blocks and exact shared dictionary membership."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.column_block_data import BlockData
-from crate.primitives.crumb.column_block_read import read_block, block_at
-from crate.primitives.crumb.column_data_write import block_count
-from crate.primitives.crumb.column_value_dictionary import key_id
-from crate.primitives.crumb.column_errors import ColumnError, ColumnFailure, failure, shared, primitive
-from crate.primitives.crumb.column_key_read import ColumnKeys, read_keys, key_at
-from crate.primitives.crumb.column_presence import cell_type, present
-from crate.primitives.crumb.encoding_cursor import EncodingCursor
-from crate.primitives.crumb.description_dictionary import Dictionary
-from crate.primitives.crumb.encoding_errors import BinaryFailure, failure as binary_failure
-from crate.primitives.crumb.encoding_index import read_index, selected
-from crate.primitives.crumb.types import TypeNode, AbsentPolicy
-from crate.primitives.crumb.values import Value
-from crate.primitives.views import MappedView
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.column_block_data import BlockData
+from loaf.primitives.crumb.column_block_read import read_block, block_at
+from loaf.primitives.crumb.column_data_write import block_count
+from loaf.primitives.crumb.column_value_dictionary import key_id
+from loaf.primitives.crumb.column_errors import ColumnError, ColumnFailure, failure, shared, primitive
+from loaf.primitives.crumb.column_key_read import ColumnKeys, read_keys, key_at
+from loaf.primitives.crumb.column_presence import cell_type, present
+from loaf.primitives.crumb.encoding_cursor import EncodingCursor
+from loaf.primitives.crumb.description_dictionary import Dictionary
+from loaf.primitives.crumb.encoding_errors import BinaryFailure, failure as binary_failure
+from loaf.primitives.crumb.encoding_index import read_index, selected
+from loaf.primitives.crumb.types import TypeNode, AbsentPolicy
+from loaf.primitives.crumb.values import Value
+from loaf.primitives.views import MappedView
 
 
 pub model ColumnData:

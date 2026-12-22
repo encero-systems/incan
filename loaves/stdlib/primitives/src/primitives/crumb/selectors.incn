@@ -1,12 +1,12 @@
 """Read canonical closed N/K selectors without resolving display names or loading code."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.framing import Reader
-from crate.primitives.crumb.identity import closed_selector
-from crate.primitives.crumb.spelling import selector_spelling
-from crate.primitives.crumb.types import ContainerKind, NominalKind, ScalarKind, TypeConstructorKind, TypeNode
-from crate.primitives.text import decode_utf8
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.framing import Reader
+from loaf.primitives.crumb.identity import closed_selector
+from loaf.primitives.crumb.spelling import selector_spelling
+from loaf.primitives.crumb.types import ContainerKind, NominalKind, ScalarKind, TypeConstructorKind, TypeNode
+from loaf.primitives.text import decode_utf8
 
 
 const SELECTOR_DELIMITERS: FrozenSet[str] = {"<", ">", ","}

@@ -1,19 +1,19 @@
 """Write typed cells and presence-indexed records using one admitted local dictionary."""
 
 from rust::incan_std_primitives::crumb import encode_scalar_records
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.identity import closed_selector
-from crate.primitives.crumb.ordering import compare, order_values, order_entries, compare_selectors
-from crate.primitives.crumb.encoding_buffer import EncodingBuffer, indexed
-from crate.primitives.crumb.descriptions import StoredDescription, StoredField
-from crate.primitives.crumb.description_dictionary import Dictionary, slot
-from crate.primitives.crumb.records import RowRecord
-from crate.primitives.crumb.scalar_cells import scalar_cell, decimal_cell
-from crate.primitives.crumb.spelling import selector_spelling
-from crate.primitives.crumb.types import AbsentPolicy, ContainerKind, NominalKind, ScalarKind, TypeNode
-from crate.primitives.crumb.values import IntegerValue, Value, ValueField, Projection
-from crate.primitives.hex import hexlify
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.identity import closed_selector
+from loaf.primitives.crumb.ordering import compare, order_values, order_entries, compare_selectors
+from loaf.primitives.crumb.encoding_buffer import EncodingBuffer, indexed
+from loaf.primitives.crumb.descriptions import StoredDescription, StoredField
+from loaf.primitives.crumb.description_dictionary import Dictionary, slot
+from loaf.primitives.crumb.records import RowRecord
+from loaf.primitives.crumb.scalar_cells import scalar_cell, decimal_cell
+from loaf.primitives.crumb.spelling import selector_spelling
+from loaf.primitives.crumb.types import AbsentPolicy, ContainerKind, NominalKind, ScalarKind, TypeNode
+from loaf.primitives.crumb.values import IntegerValue, Value, ValueField, Projection
+from loaf.primitives.hex import hexlify
 
 
 pub def scalar_record_batch(

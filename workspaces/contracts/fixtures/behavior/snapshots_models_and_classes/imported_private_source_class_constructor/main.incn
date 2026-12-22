@@ -3,7 +3,7 @@
 #   visible
 #   sealed 9
 
-from crate.public_api import create_exported_vault
+from loaf.public_api import create_exported_vault
 
 
 def main() -> None:

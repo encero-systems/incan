@@ -1,6 +1,6 @@
 """A provider with a helper reference checked during its build."""
 
-import crate.lib as api
+import loaf.lib as api
 from std.vocab import (
     DeclarationSurface,
     DesugarError,

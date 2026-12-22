@@ -6,8 +6,8 @@ with the converter for its failure type, instead of rendering the message inline
 """
 
 from std.primitives.io import IoError
-from crate.store.files import StoreError
-from crate.store.path import StoreIoError
+from loaf.store.files import StoreError
+from loaf.store.path import StoreIoError
 
 
 pub def io_result[T](result: Result[T, IoError]) -> Result[T, str]:

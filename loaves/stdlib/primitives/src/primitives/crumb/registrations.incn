@@ -2,10 +2,10 @@
 
 from rust::std::cell import RefCell
 from rust::std::rc import Rc
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.types import FieldShape, NominalKind, TypeNode
-from crate.primitives.crumb.values import Metadata
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.types import FieldShape, NominalKind, TypeNode
+from loaf.primitives.crumb.values import Metadata
 
 
 pub model PropertyGroupOrder:

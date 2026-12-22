@@ -4,7 +4,7 @@ from rust::std::cell import RefCell
 from rust::std::rc import Rc
 from std.primitives.locking import LockGuard
 from std.primitives.views import MappedFile
-from crate.store.segment_data import SegmentData
+from loaf.store.segment_data import SegmentData
 
 
 @derive(Clone)

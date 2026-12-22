@@ -1,8 +1,8 @@
 """The field accumulator `strptime` fills while parsing civil date and time text."""
 
 from std.datetime.error import DateTimeError
-from crate.datetime.civil.naive._calendar import _DAYS_PER_WEEK
-from crate.datetime.civil.naive._format_text import (
+from loaf.datetime.civil.naive._calendar import _DAYS_PER_WEEK
+from loaf.datetime.civil.naive._format_text import (
     _is_calendar_field,
     _parse_calendar_number,
     _expanded_short_year,
@@ -13,7 +13,7 @@ from crate.datetime.civil.naive._format_text import (
     _is_time_directive,
     _is_timezone_directive,
 )
-from crate.datetime.civil.naive._fixed_offset import FixedOffset, _parse_offset
+from loaf.datetime.civil.naive._fixed_offset import FixedOffset, _parse_offset
 
 
 pub model _StrptimeFields:

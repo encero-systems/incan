@@ -874,3 +874,5 @@ project/refusals/write_refuses_a_live_field_alias
 interop/rust_types/native_result_identity_collisions
 interop/ownership/native_ownership_identity_collisions
 interop/calls/native_callable_identity_collisions
+project/cli/loaf_imports_from_root_and_nested_modules
+project/cli/test_loaf_imports_from_a_nested_module

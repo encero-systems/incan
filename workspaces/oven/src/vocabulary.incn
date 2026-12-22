@@ -166,8 +166,8 @@ def vocabulary_import_module(unit: UnitDescription, entry: str) -> str:
     relative = entry.replace(".", "/")
     path = Path(unit.project_root).joinpath(relative).0
     if path.startswith(unit.source_root + "/"):
-        return "crate." + path[len(unit.source_root) + 1:].replace("/", ".")
-    return "crate." + entry
+        return "loaf." + path[len(unit.source_root) + 1:].replace("/", ".")
+    return "loaf." + entry
 
 
 def host_registration(described: UnitDescription) -> Result[UnitDescription, str]:

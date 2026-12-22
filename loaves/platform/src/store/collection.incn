@@ -5,7 +5,7 @@ pages of mostly-dead index packs are rewritten into one new pack.
 
 from rust::std::process import id
 from rust::std::sync import Arc
-from crate.store import (
+from loaf.store import (
     HOME_VIEW,
     Lookup,
     Snapshot,
@@ -21,7 +21,7 @@ from crate.store import (
     switch,
     sync_durable,
 )
-from crate.store.files import StoreError, ensure_directory, failure, index_failure, io_failure, natural, place_synced
+from loaf.store.files import StoreError, ensure_directory, failure, index_failure, io_failure, natural, place_synced
 from crate.store.files import publication_boundary, remove_tree, sync_directory, unreadable_failure
 from crate.store.failure_kind import StoreFailure
 from crate.store.index import PageWriter, install_pack, installed_reference, pack_path, pack_usage, page_directory

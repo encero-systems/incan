@@ -1,18 +1,18 @@
 """Shared column dictionaries with exact stored ordering and sixteen-key restart groups."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.column_bits import magnitude_bytes
-from crate.primitives.crumb.column_numbers import coefficient, numeric_type
-from crate.primitives.crumb.errors import CrumbError
-from crate.primitives.crumb.ordering import order_values
-from crate.primitives.crumb.encoding_buffer import EncodingBuffer, indexed
-from crate.primitives.crumb.cells import cell
-from crate.primitives.crumb.description_dictionary import Dictionary
-from crate.primitives.crumb.wide_integer import WideInteger
-from crate.primitives.crumb.types import ScalarKind, TypeNode
-from crate.primitives.crumb.values import Value, Projection
-from crate.primitives.hex import hexlify
-from crate.primitives.text import encode_utf8
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.column_bits import magnitude_bytes
+from loaf.primitives.crumb.column_numbers import coefficient, numeric_type
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.ordering import order_values
+from loaf.primitives.crumb.encoding_buffer import EncodingBuffer, indexed
+from loaf.primitives.crumb.cells import cell
+from loaf.primitives.crumb.description_dictionary import Dictionary
+from loaf.primitives.crumb.wide_integer import WideInteger
+from loaf.primitives.crumb.types import ScalarKind, TypeNode
+from loaf.primitives.crumb.values import Value, Projection
+from loaf.primitives.hex import hexlify
+from loaf.primitives.text import encode_utf8
 
 
 pub model ColumnDictionary:

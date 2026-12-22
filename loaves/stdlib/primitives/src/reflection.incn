@@ -1,6 +1,6 @@
 """Convenient imports of the primitive-owned typed-value protocols and carriers."""
 
-pub from crate.primitives.reflection import (
+pub from loaf.primitives.reflection import (
     DecimalValue,
     DecimalValueError,
     DecimalValueErrorKind,

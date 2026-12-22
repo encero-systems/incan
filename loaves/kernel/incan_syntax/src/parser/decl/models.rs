@@ -529,7 +529,7 @@ impl<'a> Parser<'a> {
                     return Err(errors::duplicate_field_metadata_key("replacement", key.span));
                 }
                 let start = self.current_span().start;
-                let path = self.import_path()?;
+                let path = self.module_path(false)?;
                 let end = self.tokens[self.pos.saturating_sub(1)].span.end;
                 metadata.replacement = Some(Spanned::new(path, Span::new(start, end)));
             } else {

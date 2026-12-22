@@ -44,14 +44,14 @@ from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.locking import LockGuard
 from std.primitives.views import MappedFile, MappedView
-from crate.trace.schema import Clock, Operation
-from crate.ipc import session_id
-from crate.store.files import file_digest
-from crate.store.index import Location, entries as index_entries, insert
-from crate.store.index import read_page as index_page, search as index_search
-from crate.store.index import copied_index_bytes, page_directory, page_path, page_checked_bytes, page_reads, pages_checked, view_digest
-from crate.store.index import PageWriter, install_pack, installed_reference
-from crate.store.files import (
+from loaf.trace.schema import Clock, Operation
+from loaf.ipc import session_id
+from loaf.store.files import file_digest
+from loaf.store.index import Location, entries as index_entries, insert
+from loaf.store.index import read_page as index_page, search as index_search
+from loaf.store.index import copied_index_bytes, page_directory, page_path, page_checked_bytes, page_reads, pages_checked, view_digest
+from loaf.store.index import PageWriter, install_pack, installed_reference
+from loaf.store.files import (
     StoreError,
     begin_work,
     decode_text,
@@ -86,10 +86,10 @@ from crate.store.view_layers import (
     first_visible_key, inherited_index, revision, validate_layer_writes, visible_entries, visible_location,
     visible_prefix_entries,
 )
-pub from crate.store.request_reads import (
+pub from loaf.store.request_reads import (
     FrameRead, Lookup, begin_request_reads, end_request_reads, measure_frame_reads, finish_frame_reads,
 )
-from crate.store.segment_data import SegmentData
+from loaf.store.segment_data import SegmentData
 
 const FORMAT: str = "incan.segment-store/4"
 # A store written before index packs; this version reads its page files, and its first commit marks it with `FORMAT`.
