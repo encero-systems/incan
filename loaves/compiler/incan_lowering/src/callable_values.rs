@@ -809,8 +809,8 @@ fn boxed_callable_adopter(
     unsize_callable(builder, read_place(owner, true, span), boxed, view, span)
 }
 
-/// Move the box into a view, retaining its one environment allocation.
-fn unsize_callable(
+/// Move the box into another callable object, retaining its one environment allocation.
+pub(crate) fn unsize_callable(
     builder: &mut Builder,
     operand: Operand,
     source: PlanType,

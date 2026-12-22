@@ -444,6 +444,9 @@ fn inferred_argument_operand(
         PlanType::ClosureRef(signature) => {
             return callable_argument(builder, value, signature, span, CallableArgumentMode::Shared);
         }
+        PlanType::NativeClosure(..) => {
+            return crate::native_callables::boxed_callback_argument(builder, value, ty, span);
+        }
         PlanType::ExclusiveClosure(signature) => {
             return callable_argument(builder, value, signature, span, CallableArgumentMode::Exclusive);
         }
