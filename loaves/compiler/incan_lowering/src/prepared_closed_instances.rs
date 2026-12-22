@@ -1,6 +1,7 @@
 //! Close the generic applications a unit's products request, and identify each one's exact template.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use incan_mir_plan_native::EnumDeclaration;
@@ -88,6 +89,8 @@ impl From<Instance> for InstanceApplication {
 impl InstanceApplication {
     /// Require the declared concrete types and callable storage together.
     fn matches(&self, arguments: &[IncanType], slots: &[i64], defaults: &[GenericCallableDefault]) -> bool {
+        #[cfg(test)]
+        APPLICATION_COMPARISONS.with(|count| count.set(count.get() + 1));
         self.arguments.as_ref() == arguments
             && self.owned_callable_slots.as_ref() == slots
             && demanded(&self.callable_defaults).eq(demanded(defaults))
@@ -100,11 +103,25 @@ impl InstanceApplication {
 }
 
 /// Lend the keys of the callable defaults an application really invokes.
-fn demanded(defaults: &[GenericCallableDefault]) -> impl Iterator<Item = impl PartialEq + serde::Serialize + '_> {
+fn demanded(
+    defaults: &[GenericCallableDefault],
+) -> impl Iterator<Item = impl PartialEq + Hash + serde::Serialize + '_> {
     defaults
         .iter()
         .filter(|binding| binding.demanded())
         .map(GenericCallableDefault::recipe_key)
+}
+
+/// Select a request-local collision bucket without copying its arguments. Full equality still decides membership;
+/// the standard hasher's format never crosses a storage or process boundary.
+fn application_bucket(arguments: &[IncanType], slots: &[i64], defaults: &[GenericCallableDefault]) -> u64 {
+    let mut bucket = DefaultHasher::new();
+    arguments.hash(&mut bucket);
+    slots.hash(&mut bucket);
+    for key in demanded(defaults) {
+        key.hash(&mut bucket);
+    }
+    bucket.finish()
 }
 
 /// Whether a request names its body as declared, with no argument, owned callable or default to close it for.
@@ -114,10 +131,16 @@ pub(super) fn closes_nothing(request: &Instance) -> bool {
         && demanded(&request.callable_defaults).next().is_none()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Complete application comparisons made by this test thread.
+    static APPLICATION_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Every application the unit declares, by the template it closes.
 #[derive(Default)]
 pub(super) struct DeclaredInstances {
-    applications: BTreeMap<usize, Vec<InstanceApplication>>,
+    applications: BTreeMap<usize, HashMap<u64, Vec<InstanceApplication>>>,
     /// Ordinary callables that another product also requests as they stand.
     callables: BTreeSet<usize>,
 }
@@ -125,7 +148,12 @@ pub(super) struct DeclaredInstances {
 impl DeclaredInstances {
     /// Record an application once. A repeated request declares nothing new.
     pub(super) fn admit(&mut self, template: usize, application: &InstanceApplication) -> bool {
-        let applications = self.applications.entry(template).or_default();
+        let key = application_bucket(
+            &application.arguments,
+            &application.owned_callable_slots,
+            &application.callable_defaults,
+        );
+        let applications = self.applications.entry(template).or_default().entry(key).or_default();
         let declared = applications.iter().any(|admitted| {
             admitted.matches(
                 &application.arguments,
@@ -168,16 +196,31 @@ impl DeclaredInstances {
         let Some(template) = Self::template(module, program, request).filter(|_| !request.original_callable) else {
             return false;
         };
-        let declared = self.applications.get(&template).is_some_and(|applications| {
-            applications.iter().any(|entry| {
-                entry.matches(
-                    &request.arguments,
-                    &request.owned_callable_slots,
-                    &request.callable_defaults,
-                )
-            })
-        });
+        let declared = self.contains_application(
+            template,
+            &request.arguments,
+            &request.owned_callable_slots,
+            &request.callable_defaults,
+        );
         declared || (closes_nothing(request) && self.callables.contains(&template))
+    }
+
+    /// Check the exact application without materializing another copy of its arguments.
+    fn contains_application(
+        &self,
+        template: usize,
+        arguments: &[IncanType],
+        slots: &[i64],
+        defaults: &[GenericCallableDefault],
+    ) -> bool {
+        self.applications
+            .get(&template)
+            .and_then(|applications| applications.get(&application_bucket(arguments, slots, defaults)))
+            .is_some_and(|applications| {
+                applications
+                    .iter()
+                    .any(|entry| entry.matches(arguments, slots, defaults))
+            })
     }
 }
 
@@ -344,5 +387,44 @@ impl ClosedInstanceFrame {
         .open(NamespaceBodyDemand::GenericInstance)?
         .lower_with_defaults(defaults, intrinsics)
         .map_err(|refusal| refusal.in_frame(&self.body.name, file))
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::{APPLICATION_COMPARISONS, DeclaredInstances, InstanceApplication};
+    use incan_semantics_core::IncanType;
+
+    /// Distinct applications of one template do not scan each other; repeats retain exactly one application.
+    #[test]
+    fn closed_applications_are_indexed_without_copying_lookup_arguments() {
+        let applications = (0..64)
+            .map(|index| InstanceApplication {
+                arguments: vec![IncanType::TypeVar(format!("T{index}"))].into(),
+                owned_callable_slots: vec![index].into(),
+                callable_defaults: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        let mut declared = DeclaredInstances::default();
+        APPLICATION_COMPARISONS.with(|count| count.set(0));
+        for application in &applications {
+            assert!(declared.admit(0, application));
+        }
+        for application in &applications {
+            assert!(declared.contains_application(
+                0,
+                &application.arguments,
+                &application.owned_callable_slots,
+                &application.callable_defaults,
+            ));
+            assert!(!declared.admit(0, application));
+        }
+        assert!(!declared.contains_application(0, &applications[0].arguments, &[99], &[]));
+        let checks = APPLICATION_COMPARISONS.with(std::cell::Cell::get);
+        assert!(
+            checks <= 3 * applications.len(),
+            "{checks} comparisons for {} applications",
+            applications.len()
+        );
     }
 }
