@@ -590,17 +590,13 @@ pub def plan_record_counts(
     mut counts = PlanRecordCounts()
     if not report.is_dir():
         return Ok((counts, None))
-    entries = report.iterdir().map_err((error) => f"plan record report: cannot {error.message()}")?
-    mut positions: Dict[str, int] = {}
-    mut slots: list[Option[LoweringEvent]] = []
+    mut entries = report.iterdir().map_err((error) => f"plan record report: cannot {error.message()}")?
+    mut events: list[LoweringEvent] = []
     read_refusals = retain and report_lowering
     mut refusals = PlanRefusalReport()
+    # Only retained products need publication order; a count-only pass keeps its existing traversal.
     if retain:
-        # Keep the census read order. Popping the slots gives publication its existing sorted path order.
-        names = sorted([entry.0 for entry in entries])
-        for index in range(len(names)):
-            positions[names[index]] = len(names) - 1 - index
-            slots.append(None)
+        entries = [Path(path) for path in sorted([entry.0 for entry in entries])]
     for entry in entries:
         if not entry.is_file():
             continue
@@ -633,7 +629,7 @@ pub def plan_record_counts(
         else:
             counts.plan_evaluations += 1
         if retain:
-            slots[positions[entry.0]] = Some(event)
+            events.append(event)
     interface = report.joinpath(INTERFACE_REPORT)
     if interface.is_file():
         _ = decode_native_interface(read_bytes(interface)?)?
@@ -646,10 +642,6 @@ pub def plan_record_counts(
             counts.native_interface_parts_written = required_int(observed, "parts")?
     if not retain:
         return Ok((counts, None))
-    mut events: list[LoweringEvent] = []
-    while len(slots) > 0:
-        if let Some(event) = slots.pop():
-            events.append(event)
     retained_refusals = match read_refusals:
         true => Some(refusals)
         false => None
@@ -657,11 +649,10 @@ pub def plan_record_counts(
 
 
 pub def take_completed_plan_events(
-    completed: CompletedPlanEvents, report: Path,
+    mut completed: CompletedPlanEvents, report: Path,
 ) -> Result[tuple[list[LoweringEvent], Option[PlanRefusalReport]], str]:
     """Move the validated event vector into publication for the same request-owned report."""
-    mut selected = completed.clone()
-    return selected.take_for_report(report)
+    return completed.take_for_report(report)
 
 
 pub def plan_record_report_path(unit: UnitDescription, key: Key, typed: bool) -> Path:

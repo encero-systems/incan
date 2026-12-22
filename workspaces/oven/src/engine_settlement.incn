@@ -173,23 +173,24 @@ pub class Settlement:
                 return send_request_refusal(self.channel, self.store, request, transport(reason), "request")
             Ok(found) =>
                 # 2. The action selects the final capture before replying and stages it with the native result.
+                mut pending = Pending(
+                    request=request,
+                    token=hexlify(request),
+                    capture=found,
+                    producer=self.producer,
+                    view=submit.view,
+                    proofs=submit.observation_policy == "proofs",
+                    command=submit.command,
+                    format=submit.options,
+                    directory=submit.directory,
+                    unit_options=submit.unit_options,
+                    records=self.records,
+                    origin=self.origin,
+                )
                 finished = finish_request(
                     self.store,
                     admission,
-                    Pending(
-                        request=request,
-                        token=hexlify(request),
-                        capture=found,
-                        producer=self.producer,
-                        view=submit.view,
-                        proofs=submit.observation_policy == "proofs",
-                        command=submit.command,
-                        format=submit.options,
-                        directory=submit.directory,
-                        unit_options=submit.unit_options,
-                        records=self.records,
-                        origin=self.origin,
-                    ),
+                    pending,
                     self.channel,
                     self.receipt_projections,
                 )
