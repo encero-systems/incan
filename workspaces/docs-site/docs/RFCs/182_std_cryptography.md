@@ -1,4 +1,4 @@
-# RFC 182: `std.cryptography` — post-quantum signatures and key establishment
+# RFC 182: `std.cryptography` — post-quantum signatures and encryption
 
 - **Status:** Draft
 - **Created:** 2026-12-22
@@ -16,14 +16,14 @@
 
 ## Summary
 
-This RFC proposes `std.cryptography`, the standard library's home for public-key cryptography: digital signatures and key establishment. Its recommended algorithms are hybrids that pair an established elliptic-curve algorithm with a NIST post-quantum one, so that a break in either alone does not break the result. Every key, signature and ciphertext names its algorithm, private keys never appear as plain `bytes`, and an algorithm can be retired without changing the API.
+This RFC proposes `std.cryptography`, the standard library's home for public-key cryptography: digital signatures, and encryption for a recipient. Its recommended algorithms are hybrids that pair an established elliptic-curve algorithm with a NIST post-quantum one, so that a break in either alone does not break the result. Every key, signature and sealed message names its algorithm, private keys never appear as plain `bytes`, and an algorithm can be retired without changing the API.
 
 ## Core model
 
-1. **Hashing stays where it is.** `std.hash` already provides SHA-2, SHA-3, SHAKE, BLAKE and HMAC-SHA256. This RFC adds what a hash cannot do: prove who signed something, and agree on a secret with someone.
-2. **Hybrid by recommendation.** Verification of a hybrid signature succeeds only when both component signatures verify. A hybrid shared secret depends on both component secrets.
-3. **The key decides the algorithm.** Verification uses the algorithm of the trusted key, never one chosen by the incoming message.
-4. **Secrets are typed.** Private keys are opaque, and shared secrets are `SecretBytes`.
+1. **Hashing stays where it is.** `std.hash` already provides SHA-2, SHA-3, SHAKE, BLAKE and HMAC-SHA256. This RFC adds what a hash cannot do: prove who signed something, and send something only one recipient can read.
+2. **Hybrid by recommendation.** Verification of a hybrid signature succeeds only when both component signatures verify. Reading a sealed message without its key requires breaking both components.
+3. **The key decides the algorithm.** Verification and opening use the algorithm of the key the program holds, never one chosen by the incoming message.
+4. **Secrets are typed.** Private keys are opaque, and an opened message is `SecretBytes`.
 5. **Implementations are adopted, not authored.** Operations on secrets use an established cryptographic library through Rust interop.
 
 ## Motivation
@@ -39,11 +39,12 @@ The new algorithms are also younger than the ones they replace, and their safety
 ## Goals
 
 - Provide `std.cryptography.signatures` for signing and verification.
-- Provide `std.cryptography.key_establishment` for agreeing on a shared secret.
+- Provide `std.cryptography.encryption` for sealing a message to a recipient's public key.
 - Recommend one hybrid algorithm for each job.
 - Provide a hash-based signature algorithm for long-lived, rarely used keys.
-- Encode the algorithm with every key, signature and ciphertext.
-- Keep private keys and shared secrets inside secret types.
+- Verify existing Ed25519 signatures, without creating new ones.
+- Encode the algorithm with every key, signature and sealed message.
+- Keep private keys and opened messages inside secret types.
 - Let algorithms be added and retired without changing the API.
 
 ## Non-Goals
@@ -53,7 +54,8 @@ The new algorithms are also younger than the ones they replace, and their safety
 - This RFC does not define TLS, certificates or a public-key infrastructure. The TLS stack that `std.http` uses decides its own key exchange.
 - This RFC does not define quantum key distribution or any protocol that needs quantum hardware.
 - This RFC does not define key storage, rotation schedules or hardware-backed keys.
-- This RFC does not define authenticated encryption, subject to the first unresolved question.
+- This RFC does not expose raw key encapsulation or shared secrets. A protocol library that needs them can justify a later addition.
+- This RFC does not define encryption under a key both sides already share, or streaming encryption of large files.
 - This RFC does not claim FIPS validation, or that any algorithm is unbreakable.
 - This RFC does not change how Oven verifies registries or toolchain releases.
 
@@ -64,10 +66,10 @@ The new algorithms are also younger than the ones they replace, and their safety
 The sender creates a key pair once, keeps the signing key and publishes the verifying key:
 
 ```incan
-from std.cryptography.signatures import CryptographyError, SignatureAlgorithm, SigningKey
+from std.cryptography.signatures import CryptographyError, SigningAlgorithm, SigningKey
 
 def sign_report(report: bytes) -> Result[None, CryptographyError]:
-    key = SigningKey.generate(SignatureAlgorithm.MlDsa65Ed25519)?
+    key = SigningKey.generate(SigningAlgorithm.MlDsa65Ed25519)?
     signature = key.sign(report, context="acme-report-v1")?
 
     publish(key.verifying_key().encode(), signature.encode())
@@ -89,28 +91,30 @@ def accept_report(trusted: VerifyingKey, report: bytes, received: bytes) -> Resu
 
 `verify` returns `Result[None, CryptographyError]` rather than a `bool`, so a failed check is an error to handle and not a value that is easy to ignore.
 
-### Agreeing on a secret
+### Encrypting for a recipient
 
-The receiver publishes an encapsulation key. The sender uses it to produce a shared secret and a ciphertext, and sends only the ciphertext:
+The recipient creates a key pair and publishes the encryption key. Anyone with that key can seal a message, and only the recipient can open it:
 
 ```incan
-from std.cryptography.key_establishment import DecapsulationKey, KemAlgorithm
+from std.cryptography.encryption import CryptographyError, DecryptionKey, EncryptionAlgorithm
+from std.secrets import SecretBytes
 
-receiver = DecapsulationKey.generate(KemAlgorithm.XWing)?
-sent = receiver.encapsulation_key().encapsulate()?
-shared = receiver.decapsulate(sent.ciphertext)?
+def round_trip(message: bytes) -> Result[SecretBytes, CryptographyError]:
+    recipient = DecryptionKey.generate(EncryptionAlgorithm.HpkeMlKem768X25519)?
+    sealed = recipient.encryption_key().seal(message, context="acme-invoice-v1")?
+    return recipient.open(sealed, context="acme-invoice-v1")
 ```
 
-`sent.shared_secret` and `shared` hold the same `SecretBytes`. This exchange does not prove who the sender is; a program that needs to know must also authenticate it.
+Opening fails if the message was altered, was sealed for someone else, or was sealed with another `context`. It does not prove who sent the message, because the encryption key is public. A program that needs to know signs the message as well.
 
 ### Choosing an algorithm
 
 | Situation | Algorithm |
 | --- | --- |
-| Signing in general | `SignatureAlgorithm.MlDsa65Ed25519` |
-| A root key that signs rarely and must last for years | `SignatureAlgorithm.SlhDsaSha2_192s` |
-| Agreeing on a secret | `KemAlgorithm.XWing` |
-| Checking or producing existing Ed25519 signatures | `SignatureAlgorithm.Ed25519` |
+| Signing in general | `SigningAlgorithm.MlDsa65Ed25519` |
+| A root key that signs rarely and must last for years | `SigningAlgorithm.SlhDsaSha2_192s` |
+| Encrypting for a recipient | `EncryptionAlgorithm.HpkeMlKem768X25519` |
+| Checking existing Ed25519 signatures | `SignatureAlgorithm.Ed25519` |
 
 SLH-DSA relies only on the strength of a hash function, not on lattice problems. Its price is size: about 16 KB for each signature at this level, against about 3.4 KB for the hybrid and 64 bytes for Ed25519.
 
@@ -121,6 +125,11 @@ The code blocks in this section are normative signature sketches for a prospecti
 ### Algorithms
 
 ```incan
+pub enum SigningAlgorithm(str):
+    MlDsa65Ed25519 = "ml-dsa-65+ed25519"
+    SlhDsaSha2_192s = "slh-dsa-sha2-192s"
+
+
 pub enum SignatureAlgorithm(str):
     MlDsa65Ed25519 = "ml-dsa-65+ed25519"
     SlhDsaSha2_192s = "slh-dsa-sha2-192s"
@@ -129,14 +138,16 @@ pub enum SignatureAlgorithm(str):
     def quantum_resistant(self) -> bool: ...
 
 
-pub enum KemAlgorithm(str):
-    XWing = "x-wing"
+pub enum EncryptionAlgorithm(str):
+    HpkeMlKem768X25519 = "hpke-ml-kem-768+x25519"
 ```
+
+`SigningAlgorithm` lists what a program may sign with, and `SignatureAlgorithm` what it may verify. A variant in both must have the same value.
 
 - `MlDsa65Ed25519` must combine ML-DSA-65 and Ed25519 as one composite algorithm. Its construction must follow a published composite ML-DSA specification and must not be an Incan-specific one.
 - `SlhDsaSha2_192s` must implement the FIPS 205 parameter set of that name.
-- `XWing` must implement the published X-Wing combination of ML-KEM-768 and X25519.
-- `Ed25519` must implement IETF RFC 8032 and exists for interoperability. `quantum_resistant()` must return `false` for it and `true` for the other two.
+- `HpkeMlKem768X25519` must be HPKE (IETF RFC 9180) in base mode with a published hybrid of ML-KEM-768 and X25519, one fixed key derivation function and one fixed 256-bit authenticated cipher. It must not ship before the hybrid HPKE suite it implements is a published standard.
+- `Ed25519` must implement IETF RFC 8032 and exists only to verify existing signatures. There must be no API that creates an Ed25519 key or signature on its own. `quantum_resistant()` must return `false` for it and `true` for the other two.
 
 Every operation that creates a key must take its algorithm explicitly. The module must not provide a default algorithm, matching the rule RFC 065 sets for `std.hash`.
 
@@ -145,11 +156,11 @@ Every operation that creates a key must take its algorithm explicitly. The modul
 ```incan
 pub class SigningKey:
     @staticmethod
-    def generate(algorithm: SignatureAlgorithm) -> Result[Self, CryptographyError]: ...
+    def generate(algorithm: SigningAlgorithm) -> Result[Self, CryptographyError]: ...
     @staticmethod
     def decode(encoded: SecretBytes) -> Result[Self, CryptographyError]: ...
 
-    def algorithm(self) -> SignatureAlgorithm: ...
+    def algorithm(self) -> SigningAlgorithm: ...
     def verifying_key(self) -> VerifyingKey: ...
     def sign(self, message: bytes, context: str) -> Result[Signature, CryptographyError]: ...
     def encode(self) -> Result[SecretBytes, CryptographyError]: ...
@@ -158,6 +169,8 @@ pub class SigningKey:
 pub class VerifyingKey:
     @staticmethod
     def decode(encoded: bytes) -> Result[Self, CryptographyError]: ...
+    @staticmethod
+    def from_raw(algorithm: SignatureAlgorithm, raw: bytes) -> Result[Self, CryptographyError]: ...
 
     def algorithm(self) -> SignatureAlgorithm: ...
     def verify(self, message: bytes, signature: Signature, context: str) -> Result[None, CryptographyError]: ...
@@ -167,6 +180,8 @@ pub class VerifyingKey:
 pub class Signature:
     @staticmethod
     def decode(encoded: bytes) -> Result[Self, CryptographyError]: ...
+    @staticmethod
+    def from_raw(algorithm: SignatureAlgorithm, raw: bytes) -> Result[Self, CryptographyError]: ...
 
     def algorithm(self) -> SignatureAlgorithm: ...
     def encode(self) -> bytes: ...
@@ -174,47 +189,46 @@ pub class Signature:
 
 - `verify` must use the verifying key's algorithm. A signature naming another algorithm must be refused with `AlgorithmMismatch` before any cryptographic operation runs.
 - Verification of a composite signature must succeed only when both components verify. The error must not say which component failed, and a component must not be offered as a separately verifiable signature.
+- `from_raw` accepts the bare byte encoding the algorithm's specification defines, so that keys and signatures made by other software can be verified. The caller names the algorithm, and `from_raw` must apply the same checks as `decode`.
 - `context` is required, and its UTF-8 encoding must be at most 255 bytes. An empty context is permitted for ML-DSA and SLH-DSA interoperability.
-- Pure Ed25519 has no context parameter. `sign` and `verify` with an `Ed25519` key must refuse a non-empty context with `UnsupportedContext` rather than ignore it.
+- Pure Ed25519 has no context parameter. `verify` with an `Ed25519` key must refuse a non-empty context with `UnsupportedContext` rather than ignore it.
 
-### Key establishment
+### Encryption
 
 ```incan
-pub class DecapsulationKey:
+pub class DecryptionKey:
     @staticmethod
-    def generate(algorithm: KemAlgorithm) -> Result[Self, CryptographyError]: ...
+    def generate(algorithm: EncryptionAlgorithm) -> Result[Self, CryptographyError]: ...
     @staticmethod
     def decode(encoded: SecretBytes) -> Result[Self, CryptographyError]: ...
 
-    def algorithm(self) -> KemAlgorithm: ...
-    def encapsulation_key(self) -> EncapsulationKey: ...
-    def decapsulate(self, ciphertext: KemCiphertext) -> Result[SecretBytes, CryptographyError]: ...
+    def algorithm(self) -> EncryptionAlgorithm: ...
+    def encryption_key(self) -> EncryptionKey: ...
+    def open(self, sealed: SealedMessage, context: str) -> Result[SecretBytes, CryptographyError]: ...
     def encode(self) -> Result[SecretBytes, CryptographyError]: ...
 
 
-pub class EncapsulationKey:
+pub class EncryptionKey:
     @staticmethod
     def decode(encoded: bytes) -> Result[Self, CryptographyError]: ...
 
-    def algorithm(self) -> KemAlgorithm: ...
-    def encapsulate(self) -> Result[Encapsulated, CryptographyError]: ...
+    def algorithm(self) -> EncryptionAlgorithm: ...
+    def seal(self, message: bytes | SecretBytes, context: str) -> Result[SealedMessage, CryptographyError]: ...
     def encode(self) -> bytes: ...
 
 
-pub class KemCiphertext:
+pub class SealedMessage:
     @staticmethod
     def decode(encoded: bytes) -> Result[Self, CryptographyError]: ...
 
-    def algorithm(self) -> KemAlgorithm: ...
+    def algorithm(self) -> EncryptionAlgorithm: ...
     def encode(self) -> bytes: ...
-
-
-pub class Encapsulated:
-    pub ciphertext: KemCiphertext
-    pub shared_secret: SecretBytes
 ```
 
-ML-KEM decapsulation of an altered but well-formed ciphertext yields an unrelated secret instead of an error. `decapsulate` must keep that behavior and must not report the difference, because reporting it would help an attacker. Documentation must state that a successful `decapsulate` does not prove that both sides agree.
+- Every `seal` must use a fresh encapsulation, so sealing the same message twice gives different results. The API must not expose nonces, encapsulated keys or shared secrets.
+- `context` is required, must be bound into the encryption, and has the same 255-byte limit as for signatures.
+- `open` must refuse a message sealed under another algorithm with `AlgorithmMismatch`. Every other failure to open must return `DecryptionFailed` without saying why, and must not return any part of the message.
+- Documentation must state that sealing hides the content but not its length or the time it was sent, does not identify the sender, and does not protect past messages once the decryption key leaks.
 
 ### Encoding
 
@@ -224,8 +238,8 @@ The encoding is Incan's own envelope. Importing and exporting standard key forma
 
 ### Secrets and randomness
 
-- `SigningKey` and `DecapsulationKey` must follow the display, debug, serialization, equality and cloning rules RFC 103 sets for `SecretBytes`, and must not expose key material as plain `bytes`.
-- Operations on private keys and shared secrets must not branch on, or index memory by, secret values.
+- `SigningKey` and `DecryptionKey` must follow the display, debug, serialization, equality and cloning rules RFC 103 sets for `SecretBytes`, and must not expose key material as plain `bytes`.
+- Operations on private keys and the secrets derived from them must not branch on, or index memory by, secret values.
 - Randomness must come from the operating system's secure generator and requires RFC 104's `host.random`. There must be no caller-supplied seed or generator in the public API.
 - Failure to obtain randomness must return `RandomnessUnavailable`. There must be no fallback generator.
 
@@ -238,6 +252,7 @@ pub enum CryptographyErrorKind(str):
     AlgorithmMismatch = "algorithm_mismatch"
     UnsupportedContext = "unsupported_context"
     VerificationFailed = "verification_failed"
+    DecryptionFailed = "decryption_failed"
     RandomnessUnavailable = "randomness_unavailable"
     SecretUnavailable = "secret_unavailable"
 
@@ -248,13 +263,13 @@ pub model CryptographyError with Error:
     def message(self) -> str: ...
 ```
 
-`message()` must be chosen from `kind` alone and must not contain key material, message content or the reason a verification failed. `SecretUnavailable` reports a `SecretError` from RFC 103 storage. Both submodules must export these two types.
+`message()` must be chosen from `kind` alone and must not contain key material, message content or the reason a verification or decryption failed. `SecretUnavailable` reports a `SecretError` from RFC 103 storage. Both submodules must export these two types.
 
 ## Design details
 
 ### Retiring an algorithm
 
-An algorithm is retired in stages: creating keys with it becomes deprecated, then refused, while verification and decapsulation continue for existing data. Removing those is a breaking change that needs its own RFC, except when the algorithm is broken in practice; then a release may refuse it at once and must say so in its release notes.
+An algorithm is retired in stages: creating keys with it becomes deprecated, then refused, while verifying and opening existing data continues. Removing those is a breaking change that needs its own RFC, except when the algorithm is broken in practice; then a release may refuse it at once and must say so in its release notes.
 
 ### Interaction with existing features
 
@@ -272,6 +287,8 @@ This is a new module and breaks nothing.
 - **Call it `std.crypto`.** Shorter, and familiar from Go and Node.js. Rejected because it also reads as cryptocurrency, and the standard library spells out names such as `std.compression` and `std.encoding`.
 - **Add signatures to `std.hash`.** Rejected: signatures involve keys, secrets and randomness, and hashing involves none of them.
 - **Post-quantum algorithms only.** Rejected: a flaw in a young algorithm or its implementation would then have nothing behind it.
+- **Expose key encapsulation and its shared secret.** Rejected: no planned library needs it, and a caller holding a raw shared secret would have to design the encryption around it.
+- **Allow new Ed25519 signing keys.** Rejected: nothing planned needs them, and adding them later is compatible while withdrawing them is not.
 - **Expose the component algorithms and let callers combine them.** Rejected: combining them safely is the hard part.
 - **Leave it to third-party Loaves.** Rejected: each program would again make the choices this RFC exists to settle.
 - **Write the algorithms in Incan.** Rejected for operations on secrets, because the compiler does not promise constant-time code. Verification handles only public values and could be written in Incan.
@@ -287,30 +304,30 @@ This is a new module and breaks nothing.
 
 *This section is non-normative.*
 
-`aws-lc-rs` is the first candidate for the backing library. Before choosing it, a prototype should confirm that it builds as an adopted Loaf on every supported target, and that it covers the composite signature, X-Wing and SLH-DSA. Published test vectors for each algorithm should run as contract cases, including vectors that must be refused.
+`aws-lc-rs` is the first candidate for the backing library. Before choosing it, a prototype should confirm that it builds as an adopted Loaf on every supported target, and that it covers the composite signature, the hybrid HPKE suite and SLH-DSA. Published test vectors for each algorithm should run as contract cases, including vectors that must be refused.
 
 ## Layers affected
 
 - **Stdlib / Runtime**: must provide the two modules, their secret-key handling and the backing library binding.
 - **Typechecker / Symbol resolution**: must treat private key types as sensitive wherever RFC 103 requires it for `SecretBytes`. No new syntax is needed.
-- **Tooling**: capability inspection must report `host.random` for key generation, signing where the algorithm uses randomness, and encapsulation.
+- **Tooling**: capability inspection must report `host.random` for key generation, signing where the algorithm uses randomness, and sealing.
 - **Documentation**: must provide a reference page and a guide for choosing an algorithm.
 
 ## Inspectability and tooling surface
 
 - **Artifact or metadata:** checked API metadata exposes the modules and algorithm enums, as for any standard module.
-- **Inspection command:** `incan inspect codegraph` finds uses of each algorithm variant, which lets a project locate its remaining `Ed25519` uses.
+- **Inspection command:** `incan inspect codegraph` finds uses of each algorithm variant, which lets a project locate where it still accepts `Ed25519`.
 - **Diagnostics:** runtime failures use `CryptographyErrorKind`. Deprecated algorithms produce the ordinary deprecation diagnostic at the use site.
 - **Provenance:** the source span of the algorithm variant at key creation.
 - **Not implicit:** the module never selects an algorithm, falls back to a weaker one or accepts one half of a hybrid.
 
 ## Unresolved questions
 
-- Should this RFC include authenticated encryption, such as a `seal` and `open` pair built on key establishment? Without it, a caller who has a shared secret has no standard way to encrypt with it.
-- Do the published composite ML-DSA and X-Wing specifications fit as they stand, and which exact versions should be referenced?
+- Which exact specifications should be referenced for composite ML-DSA and for hybrid HPKE, and which key derivation function and cipher does the HPKE suite fix? The hybrid HPKE suite was still an IETF draft when this RFC was written.
+- If hybrid HPKE is not published in time, should signatures ship first?
+- Should `open` return `SecretBytes`, as drafted, or plain `bytes`? `SecretBytes` prevents accidental logging, but every use of an ordinary document then goes through a scoped reveal.
 - Which backing library meets the target, build and algorithm requirements? If none covers a listed algorithm, should that algorithm wait?
 - Is `slh-dsa-sha2-192s` the right balance of margin and size, or should the smaller 128-bit level be offered instead?
 - Should keys be importable and exportable in standard formats such as PKCS #8 and SubjectPublicKeyInfo from the start?
-- Should creating a new `Ed25519` signing key be allowed at all, or should Ed25519 be limited to verification?
 
 <!-- Rename this section to "Design Decisions" once all questions have been resolved. An RFC cannot move from Draft to Planned until no unresolved questions remain. -->
