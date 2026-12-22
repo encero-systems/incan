@@ -14,7 +14,7 @@ use crate::formatting::{debug_operand, display_operand, display_value_operand};
 use crate::frame::{
     Builder, dereferenced_place, drop_owned, forget_owned, literal, place_type, read_place, temporary, text_literal,
 };
-use crate::operand_borrows::{borrow_str_operand, string_reference_slice};
+use crate::operand_borrows::{borrow_str_operand, frozen_text_slice, static_text_slice, string_reference_slice};
 use crate::sequence_builtins::source_operand_type;
 use crate::static_observations::StaticObservation;
 use crate::text_plan::owned_literal;
@@ -148,7 +148,7 @@ fn append_lent(
     }
     let slice = if let Some(selected) = SharedDisplayPath::local(builder, &read.place, span)? {
         storage_slice(builder, selected, span)?
-    } else if ty == PlanType::StringMutRef {
+    } else if matches!(ty, PlanType::StringMutRef | PlanType::StaticText | PlanType::FrozenStr) {
         let selected = scalar_place(builder, &read.place, span)?;
         storage_slice(builder, selected, span)?
     } else {
@@ -162,19 +162,28 @@ fn append_lent(
     Ok(true)
 }
 
-/// Text carriers that can be viewed without constructing another string owner.
+/// Text carriers that can be viewed without constructing another string owner, including baked static text and a
+/// frozen text wrapper such as an element of a const collection.
 fn lent_text_type(ty: &PlanType) -> bool {
     matches!(
         ty,
-        PlanType::String | PlanType::StringRef | PlanType::StringMutRef | PlanType::StrRef
+        PlanType::String
+            | PlanType::StringRef
+            | PlanType::StringMutRef
+            | PlanType::StrRef
+            | PlanType::StaticText
+            | PlanType::FrozenStr
     )
 }
 
-/// Expose selected String storage as a slice for a call that completes before the storage loan ends.
+/// Expose selected text storage as a slice for a call that completes before the storage loan ends. Baked static text
+/// and a frozen wrapper lend their text in place.
 fn storage_slice(builder: &mut Builder, mut source: Place, span: &SourceSpan) -> Result<Operand, String> {
     match place_type(&builder.locals, &source) {
         PlanType::StrRef => return Ok(read_place(source, false, span)),
+        PlanType::StaticText => return static_text_slice(builder, read_place(source, false, span), span),
         PlanType::StringRef => return string_reference_slice(builder, read_place(source, false, span), span),
+        PlanType::FrozenStr => return frozen_text_slice(builder, source, span),
         PlanType::StringMutRef => source = dereferenced_place(&source, PlanType::String, span)?,
         PlanType::String => {}
         _ => return Err("unsupported interpolation text storage".into()),

@@ -64,14 +64,8 @@ pub fn borrow_str_operand(builder: &mut Builder, value: &SourceOperand, span: &S
             let place = scalar_place(builder, &read.place, span)?;
             match place_type(&builder.locals, &place) {
                 PlanType::StrRef => return Ok(read_place(place, false, span)),
-                PlanType::FrozenStr => {
-                    let reference = crate::static_observations::borrow_observed_place(builder, place, span)?;
-                    let output = temporary(builder, PlanType::StrRef, span);
-                    builder
-                        .claim_declared(frozen_string_slice_declaration(span), span)?
-                        .emit(builder, vec![reference], output.clone(), span)?;
-                    return Ok(read_place(output, false, span));
-                }
+                PlanType::StaticText => return static_text_slice(builder, read_place(place, false, span), span),
+                PlanType::FrozenStr => return frozen_text_slice(builder, place, span),
                 _ => {}
             }
         }
@@ -102,6 +96,32 @@ pub(crate) fn string_slice_declaration(span: &SourceSpan) -> ExternalFunction {
         return_type: PlanType::StrRef,
         span: span.clone(),
     }
+}
+
+/// View baked static text as an ordinary string slice without copying it; only the loan's lifetime narrows.
+pub(crate) fn static_text_slice(builder: &mut Builder, text: Operand, span: &SourceSpan) -> Result<Operand, String> {
+    let declaration = ExternalFunction {
+        path: "core::convert::AsRef::as_ref".into(),
+        type_arguments: vec![PlanType::NativeStr, PlanType::NativeStr],
+        parameters: vec![PlanType::StaticText],
+        return_type: PlanType::StrRef,
+        span: span.clone(),
+    };
+    let output = temporary(builder, PlanType::StrRef, span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit(builder, vec![text], output.clone(), span)?;
+    Ok(read_place(output, false, span))
+}
+
+/// Borrow a frozen text wrapper in place and narrow it to its native slice.
+pub(crate) fn frozen_text_slice(builder: &mut Builder, place: Place, span: &SourceSpan) -> Result<Operand, String> {
+    let reference = crate::static_observations::borrow_observed_place(builder, place, span)?;
+    let output = temporary(builder, PlanType::StrRef, span);
+    builder
+        .claim_declared(frozen_string_slice_declaration(span), span)?
+        .emit(builder, vec![reference], output.clone(), span)?;
+    Ok(read_place(output, false, span))
 }
 
 /// Declare the native slice that borrows a frozen text wrapper in place.

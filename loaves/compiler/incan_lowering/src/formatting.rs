@@ -101,6 +101,8 @@ pub(crate) fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: 
                 | PlanType::String
                 | PlanType::StringRef
                 | PlanType::StrRef
+                | PlanType::StaticText
+                | PlanType::FrozenStr
         )
         || structural_debug_type(&ty)
     {
