@@ -6,6 +6,8 @@ from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, failure
 
 pub const COLLECTION_WORK_BYTES: int = 268435456
+# The index pack backings one collection or inspection keeps admitted across its page reads, charged to its budget.
+pub const PAGE_BACKING_BYTES: int = 4194304
 
 
 model Use:

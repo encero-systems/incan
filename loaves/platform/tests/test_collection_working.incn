@@ -1,16 +1,18 @@
 """Collection bounds manifest, physical-name and backing ownership during mark traversal."""
 
+from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from loaf.error_text import io_result, store_io_result, store_result
 from loaf.store import (
     admit_manifest, begin, commit, commit_group, get, lease, manifest_path, put, snapshot, view_snapshot,
 )
-from loaf.store.collection import collect_records, registered_readers
+from loaf.store.collection import collect_layouts, collect_records, registered_readers
 from loaf.store.collection_manifests import CollectionManifests
 from loaf.store.collection_names import CollectionNames
 from loaf.store.disk import root as disk_root
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, failure, observe_work
+from loaf.store.index import page_mappings, page_reads
 from loaf.store.path import StorePath
 from loaf.store.payloads import PayloadInput, payload_path, prepare_payloads
 from loaf.store.retention_roots import retention_marker
@@ -62,6 +64,7 @@ pub def test_collection_bounds_retained_manifests_in_one_mark_page() -> Result[N
     missing_manifest_stays_an_integrity_failure(store)?
     physical_marks_stay_bounded(store)?
     repacking_releases_the_collectors_starting_pin(store.joinpath("repacking"))?
+    collection_opens_each_pack_once(store.joinpath("pack-build"), store.joinpath("pack-admission"))?
     return resource_failures_name_the_phase()
 
 def retained_payload_fixture(store: StorePath) -> Result[tuple[int, str, list[str], list[str], str], str]:
@@ -176,6 +179,38 @@ def repacking_fixture(store: StorePath) -> Result[tuple[int, str], str]:
         edits = put(edits, f"key-{100000 + number}", b"after")
     selected = store_result(commit(edits))?
     return Ok((selected.generation, selected.digest))
+
+def collection_opens_each_pack_once(build: StorePath, store: StorePath) -> Result[None, str]:
+    """
+    One collection maps each index pack once for all the pages it marks in it, within its reserved bytes. The store
+    moves after it is written, so this process has checked none of its pages, as for a collector in its own process.
+    """
+    store_io_result(build.store_mkdir(true, true))?
+    for batch in range(3):
+        mut writes = begin(store_result(snapshot(build))?)
+        for number in range(800):
+            writes = put(writes, f"key-{batch}-{10000 + number}", f"value {batch} {number}".encode("utf-8"))
+        _ = store_result(commit(writes))?
+    _ = io_result(Path(build.value).rename(store.value))?
+    before = pack_names(store)?
+    opened = page_mappings()
+    read = page_reads()
+    collected = store_result(collect_layouts(store))?
+    opens = page_mappings() - opened
+    packs = len(set(before + pack_names(store)?))
+    println(f"collection pack mappings={opens}; packs={packs}; pages read={page_reads() - read}")
+    assert opens <= packs, f"collection mapped its {packs} packs {opens} times"
+    assert collected.mark_peak_bytes <= COLLECTION_WORK_BYTES
+    return Ok(None)
+
+
+def pack_names(store: StorePath) -> Result[list[str], str]:
+    """The index pack files the store holds."""
+    return Ok([
+        path.name() for path in store_io_result(store.joinpath("indexes").store_children())?
+        if path.name().endswith(".pack")
+    ])
+
 
 def resource_failures_name_the_phase() -> Result[None, str]:
     """A refused reservation preserves its accounting and gives a phase, byte counts and next action."""
