@@ -58,7 +58,7 @@ from rust_registry import (
 from store_path_conversion import ClientStoreAdmission
 from target_selection import cross_target
 from rust_target import target_configuration
-from toolchain import load_toolchain, rust_compiler
+from toolchain import Toolchain, load_toolchain, rust_compiler
 from unit import discovered_project
 from unit_freshness import compiler_fingerprint
 from error_text import intake_result
@@ -219,7 +219,8 @@ pub def ensure_project_lock_with_admission(
     locked execution still requires the recorded compiler.
 
     1. A lock last reconciled to no change, under the same question, is not resolved again while it and the one
-       manifest that reconciliation read keep the identities they had.
+       manifest that reconciliation read keep the identities they had. A settled lock from another build of this
+       version still selects its closure sealed for the active build, as its reconciliation did.
     2. Otherwise reconcile without publishing, and retain a no-change result for the next command.
     3. A changed resolution is selected in memory; a lock file it differs from is stale.
     """
@@ -227,14 +228,16 @@ pub def ensure_project_lock_with_admission(
         None => return Ok(None)
         Some(root) =>
             # 1. An edit to a source changes nothing a lock is resolved from.
-            mut question = settled_question(profile, request, substitutes, locked)?
+            toolchain = load_toolchain()?
+            identity = compiler_fingerprint(toolchain)?
+            mut question = settled_question(toolchain, identity, profile, request, substitutes, locked)?
             mut lock = ""
             if lock_path(root).is_file():
                 lock = content_identity(lock_path(root))?
                 if standard_source_root(root)?:
                     question += "\ninstalled-standard-registry"
             if settled(root, question, lock)?:
-                return Ok(None)
+                return select_active_build(root, identity, reader)
             # 2. Only a no-change result is retained, for the lock bytes it compared against.
             result = reconcile(root, profile, request, substitutes, reader, "", locked, false, admission)?
             if not result.changed and result.interop == 0:
@@ -254,18 +257,19 @@ pub def ensure_project_lock_with_admission(
 
 
 def settled_question(
+    toolchain: Toolchain,
+    identity: str,
     profile: str,
     request: FeatureRequest,
     substitutes: Dict[str, str],
     locked: bool,
 ) -> Result[str, str]:
     """
-    Everything a root's lock is resolved from besides its own manifest and lock: the request, the toolchain and the
-    registry closure it ships, as one selection.
+    Everything a root's lock is resolved from besides its own manifest and lock: the request, the toolchain with its
+    compiler build `identity` and the registry closure it ships, as one selection.
     """
-    toolchain = load_toolchain()?
     closure = observe(Path(toolchain.registry_units))?
-    mut parts = [SETTLED_LOCK, TOOLCHAIN, compiler_fingerprint(toolchain)?, toolchain.registry_units_identity]
+    mut parts = [SETTLED_LOCK, TOOLCHAIN, identity, toolchain.registry_units_identity]
     parts.append(closure.stamp)
     parts.append(profile)
     target = cross_target()
@@ -281,6 +285,26 @@ def settled_question(
 def content_identity(path: Path) -> Result[str, str]:
     """A file's identity by its bytes alone; a restored modification time or an unchanged size hides no edit."""
     return Ok(f"sha256:{file_digest(path)?}")
+
+
+def select_active_build(root: Path, identity: str, reader: ManifestReader) -> Result[Option[str], str]:
+    """
+    Select a settled lock's closure for this command. A lock of the active compiler build is selected from its file;
+    one from another build of this version selects the same producers sealed for the active build.
+    """
+    path = lock_path(root)
+    mut known = read_lock(path)?
+    if known.toolchain.identity != identity:
+        _ = seal_for_build(known, identity)?
+        remember_resolved_lock(reader, path.0, lock_text(known)?)
+    return Ok(None)
+
+
+def seal_for_build(mut lock: BorrowedMut[OvenLock], identity: str) -> Result[str, str]:
+    """Seal the lock's producer graph for the compiler build `identity` and return that seal."""
+    lock.toolchain.identity = identity
+    lock.graph = graph_identity(lock)?
+    return Ok(lock.graph.clone())
 
 
 def settled(root: Path, question: str, lock: str) -> Result[bool, str]:
@@ -848,10 +872,8 @@ def compare_resolution(
     Read-only ordinary commands select a compiler-only change in memory without reporting a stale dependency graph.
     Explicit refresh, source resolution and check mode also surface the compiler change to their callers.
     """
-    generated.toolchain.identity = identity
-    active_graph = graph_identity(generated)?
     # Keep the short active seal while comparing a different compiler's selected producer graph.
-    generated.graph = active_graph.clone()
+    active_graph = seal_for_build(generated, identity)?
     mut change = "the missing lock"
     mut build_only = false
     if let Some(known) = existing:

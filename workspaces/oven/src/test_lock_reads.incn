@@ -144,6 +144,17 @@ pub def test_a_lock_from_another_compiler_build_keeps_its_bytes_and_still_select
     current = read_lock_text(resolved_lock_text(reader, lock_path(physical(root)?).0).unwrap_or(""), path.0)?
     assert current.toolchain.identity != lock.toolchain.identity, "the old identity entered the in-memory lock"
     assert read(path)? == before, "a command rewrote a lock from another compiler build"
+    # The next command finds the lock settled under the same question and still selects the active build.
+    settled = ManifestReader()
+    if let Some(notice) = ensure_project_lock(root, "debug", FeatureRequest(), {}, settled, false)?:
+        return Err(f"a settled lock from another compiler build was reported: {notice}")
+    match resolved_lock_text(settled, lock_path(physical(root)?).0):
+        None => return Err("a settled command selected the lock of another compiler build")
+        Some(text) =>
+            again = read_lock_text(text, path.0)?
+            assert again.toolchain.identity == current.toolchain.identity, "a settled command left the active build"
+            assert again.graph == current.graph, "a settled command sealed another producer graph"
+    assert read(path)? == before, "a settled command rewrote a lock from another compiler build"
     match lock_project(LockCommand(path=root.0, check=true)):
         Ok(_) => return Err("lock check accepted a different compiler build")
         Err(reason) => assert f"is stale ({build_change})" in reason, reason
