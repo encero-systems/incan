@@ -3,7 +3,10 @@
 //! storage. List spreads capture their source contents before subsequent entries can mutate them; ordinary collection
 //! handles retain their borrowing rules.
 
+use incan_lang::lang::builtins::BuiltinMethodId;
+use incan_lang::lang::surface::list_methods::ListMethodId;
 use incan_lang::lang::surface::scoped_dsl;
+use incan_lang::lang::surface::set_methods::SetMethodId;
 
 use super::args::fixed_elements;
 use super::primitives::{RANGE_UNIT_STEP, result_error_type, result_type_parts};
@@ -155,6 +158,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
+        if self.native_iteration_item_type(source.span).is_some() {
+            return self.lower_collecting_constructor(CollectionTypeId::Set, source, span, scope, out);
+        }
         let element = self.lower_spread_element(source, bir::SpreadKind::Sequence, scope, out);
         let checked = self.resolve_ty(span);
         let ty = self.retain_set_constructor_type(checked, &element, span);
@@ -181,28 +187,68 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
+        self.lower_collecting_constructor(CollectionTypeId::List, source, span, scope, out)
+    }
+
+    /// Lower `list(source)` or a native-source `set(source)` as an empty collection that receives each polled item.
+    ///
+    /// A native iterator may lend its items (a map's `keys()` yields `Borrowed[str]`), while the checked collection
+    /// owns its elements. The loop item keeps the type the checked poll produces, and the append or insert takes its
+    /// owned element from it as any owned argument does.
+    fn lower_collecting_constructor(
+        &mut self,
+        constructor: CollectionTypeId,
+        source: &ast::Spanned<ast::Expr>,
+        span: ast::Span,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Operand {
         let hir_span_value = hir_span(span);
         let ty = self.resolve_ty(span);
-        let Some([element_ty]) = ty.collection_arguments(CollectionTypeId::List) else {
+        let written = if constructor == CollectionTypeId::Set {
+            "set"
+        } else {
+            "list"
+        };
+        let Some([element_ty]) = ty.collection_arguments(constructor) else {
             return self.unsupported_operand(
-                "list constructor without a checked element type".to_string(),
+                format!("{written} constructor without a checked element type"),
                 scope,
                 hir_span_value,
                 out,
             );
         };
-        let element_ty = element_ty.clone();
-        let list_local = self.new_temp(ty.clone(), scope, hir_span_value);
+        let item_ty = self
+            .native_iteration_item_type(source.span)
+            .unwrap_or_else(|| element_ty.clone());
+        let (owner, aggregate, member, method, synthesized) = if constructor == CollectionTypeId::Set {
+            (
+                "Set",
+                bir::AggregateKind::Set,
+                "add",
+                BuiltinMethodId::Set(SetMethodId::Add),
+                "insert",
+            )
+        } else {
+            (
+                "List",
+                bir::AggregateKind::List,
+                "append",
+                BuiltinMethodId::List(ListMethodId::Append),
+                "push",
+            )
+        };
+        let collection_local = self.new_temp(ty.clone(), scope, hir_span_value);
         out.push(bir::Statement {
             kind: bir::StatementKind::Assign {
-                place: bir::Place::from_local(list_local),
-                rvalue: bir::Rvalue::Aggregate(bir::AggregateKind::List, Vec::new()),
+                place: bir::Place::from_local(collection_local),
+                rvalue: bir::Rvalue::Aggregate(aggregate, Vec::new()),
             },
             span: hir_span_value,
         });
         self.record_runtime_requirement(AbiV0RuntimeRequirement::Allocator);
         let loop_scope = self.new_scope(Some(scope), hir_span_value);
-        let item_local = self.new_temp(element_ty.clone(), loop_scope, hir_span_value);
+        let item_local = self.new_temp(item_ty.clone(), loop_scope, hir_span_value);
         self.lower_general_iteration(
             source,
             item_local,
@@ -211,23 +257,19 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             hir_span_value,
             out,
             move |builder, loop_scope, body_stmts| {
-                let item = builder.temp_operand(item_local, &element_ty);
+                let item = builder.temp_operand(item_local, &item_ty);
                 body_stmts.push(bir::Statement {
                     kind: bir::StatementKind::Call {
                         destination: None,
                         callee: bir::Callee::Method(bir::MethodTarget {
                             native_trait_delegation: None,
-                            canonical: Some(crate::symbols::canonical_builtin_member_identity("List", "append")),
-                            operation: Some(bir::ReflectionOperation::Builtin(
-                                incan_lang::lang::builtins::BuiltinMethodId::List(
-                                    incan_lang::lang::surface::list_methods::ListMethodId::Append,
-                                ),
-                            )),
-                            ..bir::MethodTarget::synthesized("push")
+                            canonical: Some(crate::symbols::canonical_builtin_member_identity(owner, member)),
+                            operation: Some(bir::ReflectionOperation::Builtin(method)),
+                            ..bir::MethodTarget::synthesized(synthesized)
                         }),
                         args: fixed_elements(vec![
                             bir::Operand::place(
-                                bir::Place::from_local(list_local),
+                                bir::Place::from_local(collection_local),
                                 bir::OwnershipFact::MutBorrow,
                                 false,
                             ),
@@ -240,7 +282,24 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 builder.insert_scope_drops(body_stmts, loop_scope);
             },
         );
-        self.temp_operand(list_local, &ty)
+        self.temp_operand(collection_local, &ty)
+    }
+
+    /// The item type a native source's checked poll produces, when the source iterates through native hooks.
+    fn native_iteration_item_type(&self, source: ast::Span) -> Option<IncanType> {
+        let returned = &self
+            .type_info
+            .rust
+            .iteration_hooks
+            .get(&source)?
+            .next
+            .storage
+            .as_ref()?
+            .return_type;
+        match returned.collection_arguments(CollectionTypeId::Option)? {
+            [item] => Some(item.clone()),
+            _ => None,
+        }
     }
 
     /// Retain a canonical `dict(source)` conversion of a dictionary as a dictionary literal holding one `**source`

@@ -1,0 +1,64 @@
+# behavior: a list, set, list comprehension or dict comprehension built from the keys or values a native map lends owns its elements, as its annotation says
+# expect-stdout:
+#   keys set: 2
+#   values set: 3
+#   keys list: ["a", "b"]
+#   values list: [1, 2]
+#   unannotated keys list: ["a", "b"]
+#   keys comprehension: ["a", "b"]
+#   keys dict comprehension: 2
+#   values comprehension: [10, 20]
+
+from rust::std::collections import HashMap
+
+
+def keys_set(groups: HashMap[str, int]) -> set[str]:
+    mut owners: set[str] = set(groups.keys())
+    owners.add("c")
+    return owners
+
+
+def values_set(groups: HashMap[str, int]) -> set[int]:
+    mut counts: set[int] = set(groups.values())
+    counts.add(3)
+    return counts
+
+
+def keys_list(groups: HashMap[str, int]) -> list[str]:
+    owners: list[str] = list(groups.keys())
+    return sorted(owners)
+
+
+def values_list(groups: HashMap[str, int]) -> list[int]:
+    return sorted(list(groups.values()))
+
+
+def unannotated_keys(groups: HashMap[str, int]) -> list[str]:
+    owners = list(groups.keys())
+    return sorted(owners)
+
+
+def keys_comprehension(groups: HashMap[str, int]) -> list[str]:
+    return sorted([key for key in groups.keys()])
+
+
+def keys_dict(groups: HashMap[str, int]) -> dict[str, int]:
+    return {key: len(key) for key in groups.keys()}
+
+
+def values_comprehension(groups: HashMap[str, int]) -> list[int]:
+    return sorted([value * 10 for value in groups.values()])
+
+
+def main() -> None:
+    mut groups: HashMap[str, int] = HashMap.new()
+    groups.insert("b", 2)
+    groups.insert("a", 1)
+    println(f"keys set: {len(keys_set(groups)) - 1}")
+    println(f"values set: {len(values_set(groups))}")
+    println(f"keys list: {keys_list(groups)}")
+    println(f"values list: {values_list(groups)}")
+    println(f"unannotated keys list: {unannotated_keys(groups)}")
+    println(f"keys comprehension: {keys_comprehension(groups)}")
+    println(f"keys dict comprehension: {len(keys_dict(groups))}")
+    println(f"values comprehension: {values_comprehension(groups)}")

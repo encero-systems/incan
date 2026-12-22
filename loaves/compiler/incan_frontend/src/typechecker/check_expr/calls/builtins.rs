@@ -908,7 +908,8 @@ impl TypeChecker {
             };
             // A Rust value iterates through its retained `IntoIterator` hooks, as in a loop header.
             let item_ty = match &arg_ty {
-                ResolvedType::RustPath(_) => Some(self.infer_iterator_element_type_from_expr(arg_expr, &arg_ty)),
+                ResolvedType::RustPath(_) => Some(self.infer_iterator_element_type_from_expr(arg_expr, &arg_ty))
+                    .filter(|item| *item != ResolvedType::Unknown),
                 _ => self.list_constructor_item_type(&arg_ty),
             };
             let Some(elem_ty) = item_ty else {
@@ -919,7 +920,7 @@ impl TypeChecker {
                 ));
                 return ResolvedType::Unknown;
             };
-            elem_ty
+            self.owned_collection_item(elem_ty, arg_expr.span)
         } else if let Some(type_args) = Self::matching_collection_constructor_args(expected_return_ty, cid, 1) {
             type_args[0].clone()
         } else {
@@ -957,6 +958,19 @@ impl TypeChecker {
                         && !type_args.is_empty() =>
                 {
                     type_args[0].clone()
+                }
+                // A Rust value iterates through its retained `IntoIterator` hooks, as for `list(source)`.
+                ResolvedType::RustPath(_) => {
+                    let item_ty = self.infer_iterator_element_type_from_expr(arg_expr, &arg_ty);
+                    if item_ty == ResolvedType::Unknown {
+                        self.errors.push(errors::builtin_expects_iterable(
+                            "set",
+                            &self.diagnostic_type(&arg_ty),
+                            call_span,
+                        ));
+                        return ResolvedType::Unknown;
+                    }
+                    self.owned_collection_item(item_ty, arg_expr.span)
                 }
                 _ => ResolvedType::Unknown,
             };
