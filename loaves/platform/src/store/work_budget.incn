@@ -6,7 +6,7 @@ from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, failure
 
 pub const COLLECTION_WORK_BYTES: int = 268435456
-# The index pack backings one collection or inspection keeps admitted across its page reads, charged to its budget.
+# The most index pack bytes one collection or inspection keeps admitted across its page reads.
 pub const PAGE_BACKING_BYTES: int = 4194304
 # The most one collection namespace keeps its physical marks in memory before it moves them to scratch storage.
 pub const MARK_MEMORY_BYTES: int = 16777216
@@ -74,6 +74,14 @@ pub model WorkBudget:
         seen.live -= bytes
         _ = self.usage.replace(seen)
         return Ok(None)
+
+
+pub def page_backing_bytes(working_bytes: int) -> int:
+    """
+    The pack bytes an operation with `working_bytes` keeps admitted: an eighth of its allowance, at most
+    `PAGE_BACKING_BYTES`, so a small allowance still leaves most of itself to marking.
+    """
+    return min([PAGE_BACKING_BYTES, max([working_bytes, 0]) // 8])
 
 
 pub def inventory_bytes(name: str) -> int:

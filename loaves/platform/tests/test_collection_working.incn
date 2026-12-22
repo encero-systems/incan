@@ -66,6 +66,7 @@ pub def test_collection_bounds_retained_manifests_in_one_mark_page() -> Result[N
     repacking_releases_the_collectors_starting_pin(store.joinpath("repacking"))?
     collection_opens_each_pack_once(store.joinpath("pack-build"), store.joinpath("pack-admission"))?
     observation_scratch_has_one_name(store.joinpath("scratch-name"))?
+    small_allowance_collects_a_small_store(store.joinpath("small-allowance"))?
     return resource_failures_name_the_phase()
 
 def retained_payload_fixture(store: StorePath) -> Result[tuple[int, str, list[str], list[str], str], str]:
@@ -205,6 +206,18 @@ def collection_opens_each_pack_once(build: StorePath, store: StorePath) -> Resul
     assert marks == 0, f"a small collection wrote {marks} mark files"
     assert opens <= packs, f"collection mapped its {packs} packs {opens} times"
     assert collected.mark_peak_bytes <= COLLECTION_WORK_BYTES
+    return Ok(None)
+
+
+def small_allowance_collects_a_small_store(store: StorePath) -> Result[None, str]:
+    """A one-mebibyte allowance collects a small store; the pack backings it keeps take only a share of it."""
+    store_io_result(store.store_mkdir(true, true))?
+    _ = store_result(commit(put(begin(store_result(snapshot(store))?), "key", b"value")))?
+    collected = store_result(collect_records(store, (_key, _value) => Ok([]), working_bytes=1048576))?
+    assert collected.mark_peak_bytes <= 1048576
+    match collect_records(store, (_key, _value) => Ok([]), working_bytes=4096):
+        Ok(_) => return Err("collection crossed a 4,096-byte working limit")
+        Err(error) => assert error.kind == StoreFailure.Resource, error.message()
     return Ok(None)
 
 
