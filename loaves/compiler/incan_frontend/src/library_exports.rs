@@ -3,7 +3,7 @@
 //! These types represent the public API surface extracted from typechecked symbols, so later stages (like `.incnlib`
 //! manifest writing) can consume a stable, semantic model.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::ast::{
@@ -28,6 +28,8 @@ pub(crate) mod declaration_exports;
 mod members;
 mod partials_and_defaults;
 mod public_exports;
+mod type_origins;
+pub use type_origins::{CheckedTypeOriginPool, CheckedTypeOrigins};
 
 pub(crate) use declaration_exports::checked_function_export;
 #[cfg(test)]
@@ -48,7 +50,9 @@ use partials_and_defaults::checked_preset_value;
 use partials_and_defaults::{checked_param_default, checked_partial_export};
 #[cfg(test)]
 use public_exports::checked_projected_function_export;
-pub use public_exports::{collect_checked_made_private_types, collect_checked_public_exports};
+pub use public_exports::{
+    collect_checked_made_private_types, collect_checked_public_exports, collect_checked_public_exports_with_origin_pool,
+};
 
 /// Retain feature requirements for public names before projection removes inactive declarations. These records
 /// explain an unavailable export; they grant no declaration identity or executable body to an inactive item.
@@ -346,8 +350,8 @@ pub struct CheckedExportIdentity {
     pub canonical: Option<CanonicalSymbolId>,
     /// The declaring checker's source signature for this exact callable.
     pub source_signature: Option<incan_semantics_core::stable_identity::DeclarationSignature>,
-    /// The checked module's shared foreign nominal bindings. Publication serializes only the leaves this export uses.
-    pub type_origins: Arc<BTreeMap<String, crate::library_manifest::NominalTypeOriginExport>>,
+    /// The checked module's accepted foreign origins, with immutable rows shared across its publication's modules.
+    pub type_origins: Arc<CheckedTypeOrigins>,
 }
 
 impl CheckedExportIdentity {

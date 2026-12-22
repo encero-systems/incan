@@ -257,19 +257,36 @@ pub fn with_checked_type_routes<T: VisitTypeRefs>(
     value
 }
 
+/// The exact accepted origin a public type leaf retains, independent of how its module stores import bindings.
+pub trait TypeOriginLookup {
+    /// Materialize only this spelling's origin; an absent or unadmitted binding contributes no origin.
+    fn type_origin(&self, name: &str) -> Option<NominalTypeOriginExport>;
+}
+
+impl TypeOriginLookup for BTreeMap<String, NominalTypeOriginExport> {
+    /// Copy an already decoded origin only when its public leaf needs an owned record.
+    fn type_origin(&self, name: &str) -> Option<NominalTypeOriginExport> {
+        self.get(name).cloned()
+    }
+}
+
+impl<T: TypeOriginLookup + ?Sized> TypeOriginLookup for std::sync::Arc<T> {
+    /// Read the immutable module view through its shared owner.
+    fn type_origin(&self, name: &str) -> Option<NominalTypeOriginExport> {
+        self.as_ref().type_origin(name)
+    }
+}
+
 /// Attach origins selected by the declaring checker to their exact named or generic type positions.
 ///
-/// The map contains accepted bindings from this declaration's module. It is never serialized or used to resolve a
+/// The view contains accepted bindings from this declaration's module. It is never serialized or used to resolve a
 /// consumer name: the resulting leaf carries the exact artifact and declaration identity through later projections.
-pub fn with_checked_type_origins<T: VisitTypeRefs>(
-    mut value: T,
-    origins: &BTreeMap<String, NominalTypeOriginExport>,
-) -> T {
+pub fn with_checked_type_origins<T: VisitTypeRefs>(mut value: T, origins: &(impl TypeOriginLookup + ?Sized)) -> T {
     value.visit_type_refs(&mut |ty| {
         if let TypeRef::Named { name, origin } | TypeRef::Applied { name, origin, .. } = ty
             && origin.is_none()
         {
-            *origin = origins.get(name).cloned();
+            *origin = origins.type_origin(name);
         }
     });
     value

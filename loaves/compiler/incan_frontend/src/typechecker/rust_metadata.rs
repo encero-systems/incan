@@ -448,26 +448,17 @@ impl TypeChecker {
     ) -> std::collections::BTreeMap<String, crate::library_manifest::NominalTypeOriginExport> {
         self.public_library_type_identities
             .iter()
-            .filter_map(|(name, identity)| {
-                let provider = identity.selected_provider.as_ref()?;
-                let canonical = identity.canonical.as_ref()?;
-                let incan_semantics_core::SymbolOrigin::Package { library, .. } = &canonical.origin else {
-                    return None;
-                };
-                if library != &provider.name {
-                    return None;
-                }
-                Some((
-                    name.clone(),
-                    crate::library_manifest::NominalTypeOriginExport {
-                        provider: provider.clone(),
-                        canonical: crate::library_manifest::CanonicalIdentityExport::from_canonical(
-                            library, canonical,
-                        )?,
-                    },
-                ))
-            })
+            .filter_map(|(name, identity)| Some((name.clone(), identity.nominal_origin()?)))
             .collect()
+    }
+
+    /// Share accepted origin rows across the checked modules of one publication. The pool compares complete
+    /// accepted provider/declaration values and retains no state beyond that publication.
+    pub(crate) fn checked_export_type_origins(
+        &self,
+        pool: &mut crate::library_exports::CheckedTypeOriginPool,
+    ) -> crate::library_exports::CheckedTypeOrigins {
+        pool.collect(self.public_library_type_identities.iter())
     }
 
     /// Return the canonical public-library identity and generic arguments carried by one named type or trait spelling.
