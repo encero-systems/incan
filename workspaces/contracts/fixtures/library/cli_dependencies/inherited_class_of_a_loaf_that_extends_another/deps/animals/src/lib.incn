@@ -1,1 +1,1 @@
-pub from kinds import Animal, Loud
+pub from kinds import Animal, Cage, Loud

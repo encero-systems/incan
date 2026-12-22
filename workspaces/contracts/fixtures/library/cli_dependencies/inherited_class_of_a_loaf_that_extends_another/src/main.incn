@@ -1,4 +1,4 @@
-# behavior: a class of a package that extends a class of another package, and a class of the program that extends it in turn, answer with the ancestor's fields, methods, trait methods and text form, each with the override that is nearest to it
+# behavior: a class of a package that extends a class of another package, and a class of the program that extends it in turn, answer with the ancestor's fields, methods, trait methods and text form, each with the override that is nearest to it, including a generic middle class
 # expect-stdout:
 #   1 says woof
 #   2
@@ -11,10 +11,15 @@
 #   2 Pip 3
 
 from pub::dogs import Dog
-from puppies import Puppy
+from puppies import Burrow, Den, Puppy
 
 
 def main() -> None:
+    """Check generic receiver dispatch, then the original inherited class outputs."""
+    den = Den(held="den", rooms=3, deep=True)
+    assert den.doubled() == 6 and den.read() == "den"
+    burrow = Burrow(held=7, rooms=1)
+    assert burrow.doubled() == 4 and burrow.read() == 7
     dog = Dog(id=1, name="Rex")
     println(dog.speak())
     println(dog.twice())

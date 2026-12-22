@@ -22,3 +22,17 @@ pub class Animal with Loud:
 
     pub def twice(self) -> int:
         return self.feed() * 2
+
+
+pub class Cage[T]:
+    """Keep a value whose concrete type an importing child selects."""
+
+    pub held: T
+
+    pub def size(self) -> int:
+        """Supply the ancestor's default count."""
+        return 1
+
+    pub def doubled(self) -> int:
+        """Dispatch through the nearest child's size override."""
+        return self.size() * 2
