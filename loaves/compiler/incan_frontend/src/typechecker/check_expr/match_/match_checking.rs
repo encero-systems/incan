@@ -123,13 +123,15 @@ impl TypeChecker {
     /// a type mismatch. Each arm is written to the expected type directly when that type is numeric or an `Option`
     /// that holds no union, the adaptations lowering makes in an arm; otherwise the arms unify among themselves and
     /// the whole match is written to the place, since an arm is not made a union member or any other type in place.
+    /// The joined type settles the open carrier of each contributing arm, including the expressions that construct
+    /// it. If the result still has holes, final checking gives the surrounding destination a chance to fill them.
     /// Pattern checking retains native layouts before coverage reads them, so exhaustiveness never depends on an
     /// earlier match having selected the same native enum.
     pub(in crate::typechecker::check_expr) fn check_match(
         &mut self,
         subject: &Spanned<Expr>,
         arms: &[Spanned<MatchArm>],
-        _span: Span,
+        span: Span,
         expected: Option<&ResolvedType>,
     ) -> ResolvedType {
         let subject_ty = self.check_expr(subject);
@@ -156,6 +158,7 @@ impl TypeChecker {
         let view_param = self.pattern_view_param(subject);
 
         let mut arm_values = Vec::new();
+        let mut open_arm_values = Vec::new();
 
         for arm in arms {
             let narrowed_subject_ty = remaining_union_members
@@ -193,6 +196,9 @@ impl TypeChecker {
                         Some(expected) => self.check_expr_with_expected(e, Some(expected)),
                         None => self.check_expr(e),
                     };
+                    if arm_ty.has_inference_hole() {
+                        open_arm_values.push(e);
+                    }
                     arm_values.push((arm_ty, e.span));
                 }
                 MatchBody::Block(stmts) => {
@@ -212,7 +218,7 @@ impl TypeChecker {
                 self.remove_covered_union_members(remaining, &arm.node.pattern, &subject_ty, true);
             }
         }
-        self.check_match_exhaustiveness(&subject_ty, arms, _span);
+        self.check_match_exhaustiveness(&subject_ty, arms, span);
         self.note_dictionary_pattern_lookup(subject);
         if let Some(never) = Self::never_after_operands([&subject_ty]) {
             return never;
@@ -224,19 +230,16 @@ impl TypeChecker {
                     && !Self::type_holds_union(expected)
             });
         self.refine_match_list_seed(arms, &mut arm_values);
-        let unified = self.unify_branch_value_types(&arm_values, arm_destination.as_ref());
-        if let Some(result) = &unified
-            && Self::list_element_type(result).is_some()
-        {
-            for arm in arms {
-                if let MatchBody::Expr(value) = &arm.node.body
-                    && self.type_info.expr_type(value.span) != Some(result)
-                {
-                    self.retain_literal_carrier_types(value, result);
-                }
+        let result = self.unify_branch_value_types(&arm_values, arm_destination.as_ref());
+        if let Some(result) = &result {
+            for value in open_arm_values {
+                self.record_settled_branch_values(value, result);
+            }
+            if !matches!(result, ResolvedType::Unknown) && result.has_inference_hole() {
+                self.open_match_values.insert(span);
             }
         }
-        unified
+        result
             .or_else(|| arm_values.first().map(|(ty, _)| ty.clone()))
             .unwrap_or(ResolvedType::Unit)
     }

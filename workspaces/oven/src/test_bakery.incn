@@ -40,6 +40,10 @@ from request_environment import (
 from store_selection_records import read_binding
 from bakery_roots import collect, collection_preview, lease_unit, leased_units, project_roots, register_root
 from bakery_registration import Registration
+from bakery_selection_roots import missing_project_views
+from engine_capture import BuildEpoch, CapturedInput, InputRole, InputSelection
+from engine_epoch_records import encode_epoch, encode_head
+from engine_program_records import NativeUnit, SELECTION_KEY, STANDALONE_PROGRAM_PREFIX, encode_selection, program_key
 from pub::incan_platform.process_lease import ProcessLease
 from pub::incan_platform.store import Snapshot, begin, commit, delete, fork, get, keys, put, segments
 from store_path_conversion import payload_path, put_payload, readmit_payload, snapshot
@@ -532,6 +536,8 @@ pub def test_superseded_and_orphaned_registrations_expire() -> Result[None, str]
     register_root(store, project.0, "program\tapp", [old])?
     register_root(store, removed.0, "program\ttool", [gone])?
     register_root(store, removed.0, "program\tlinked", [linked])?
+    removed_view = retain_removed_selection(store, removed, gone)?
+    gone_payload = stored_payload(store, gone, "payload")?
     old_payload = stored_payload(store, old, "payload")?
     # Starting an incomplete replacement and committing an unrelated variant leave the current result live.
     stalled = Registration.start(store, project.0, "program\tapp", [recent])?
@@ -547,17 +553,34 @@ pub def test_superseded_and_orphaned_registrations_expire() -> Result[None, str]
         if root.project == project.0:
             assert root.registrations["program\tapp"] == [recent]
             assert root.registrations["program\tapp\tdifferent-variant"] == [shared]
+    # Keep the selection while its project directory exists, even after its captured manifest disappears.
+    removed.joinpath("loaf.toml").unlink().map_err((error) => error.message())?
+    assert removed_view not in missing_project_views(store_result(snapshot(store))?)?
     # Removing a project orphans its own registrations.
     remove_dir_all(removed.0).map_err((error) => str(error))?
     linked_fact = match find(store, linked)?:
         Some(fact) => fact
         None => return Err("the linked unit was not baked")
     installed = [store.joinpath("libraries").joinpath(layout_identity(linked_fact, false)?).joinpath("payload")]
+    preview = collection_preview(store, installed)?
+    assert gone in preview.expiring and linked not in preview.expiring
+    before = len(read_bytes(gone_payload)?)
     collected = collect(store, -1, installed)?
+    remaining = match gone_payload.exists():
+        true => len(read_bytes(gone_payload)?)
+        false => 0
+    println(
+        f"Removed project payload bytes kept {before} -> {remaining}. "
+        + f"Total collection bytes released {collected.payload_bytes_reclaimed}.",
+    )
     assert collected.removed == 2 and collected.roots_dropped == 1, "expiry removed the wrong records or projects"
     assert found(find(store, linked)?), "a record whose library the installation links expired with its project"
     assert not found(find(store, old)?), "a record only a superseded registration used was kept"
     assert not found(find(store, gone)?), "a record only an orphaned project used was kept"
+    assert store_result(snapshot(store, removed_view))?.index == "", "the removed project's view survived"
+    home = store_result(snapshot(store))?
+    assert store_result(get(home, STANDALONE_PROGRAM_PREFIX + "gone"))? is None
+    assert not gone_payload.exists()
     assert not old_payload.exists(), "an expired record's payload was kept"
     assert not named(lookup(store, "app-old")?) and not named(lookup(store, "tool")?), "an expired name was kept"
     assert found(find(store, recent)?) and named(lookup(store, "app")?), "the current result expired"
@@ -566,6 +589,70 @@ pub def test_superseded_and_orphaned_registrations_expire() -> Result[None, str]
     again = collect(store, -1, installed)?
     assert again.removed == 0 and again.roots_dropped == 0, "a second collection expired more"
     return Ok(None)
+
+
+pub def test_a_standalone_index_stays_while_its_unit_is_registered() -> Result[None, str]:
+    """
+    Collection keeps a standalone index while its unit is registered, though the warning unit it names, which a later
+    request looks for, was never stored. Once the unit expires, its index leaves with it.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    identity = digest_of("e1")
+    warnings = digest_of("e2")
+    assert bake(store, identity, "indexed program", [], "app")?
+    project = scratch.path().joinpath("project")
+    make_directory(project)?
+    label = "unit-v2\tprogram\tapp\tvariant"
+    register_root(store, project.0, label, [identity, warnings])?
+    key = STANDALONE_PROGRAM_PREFIX + digest_of("e3")
+    unit = NativeUnit(identity=identity, payload="", binary="", warnings=warnings)
+    match index_program(store, Some(key), unit, None, false)?:
+        Some(transaction) => _ = store_result(commit(transaction))?
+        None => return Err("a standalone index staged nothing")
+    _ = collect(store, 0)?
+    kept = store_result(keys_with_prefix(store_result(snapshot(store))?, STANDALONE_PROGRAM_PREFIX))?
+    assert kept == [key], "collection removed the index of a registered unit whose warnings were never stored"
+    register_root(store, project.0, label, [])?
+    _ = collect(store, 0)?
+    left = store_result(keys_with_prefix(store_result(snapshot(store))?, STANDALONE_PROGRAM_PREFIX))?
+    assert len(left) == 0 and not found(find(store, identity)?), "the index or its unit outlived its registration"
+    return Ok(None)
+
+
+def retain_removed_selection(store: Path, project: Path, identity: str) -> Result[str, str]:
+    """Publish a legacy capture, project selection and standalone cache entry for the same unit."""
+    view = "project-" + digest_of("deca")
+    handle = f"program:{identity}:{view}"
+    unit = NativeUnit(identity=identity, payload="", binary="")
+    entry = project.joinpath("main.incn")
+    write_file(entry, "def main() -> None:\n    pass\n")?
+    manifest = project.joinpath("loaf.toml")
+    body = '[project]\nname = "removed"\nversion = "0.1.0"\n'
+    write_file(manifest, body)?
+    observed = match file_metadata(manifest)?:
+        Some(value) => value
+        None => return Err("the removed-project fixture could not read its captured manifest")
+    input = CapturedInput(
+        path=manifest.0, role=InputRole.Manifest, metadata=observed,
+        digest=hexlify(sha256.digest(body.encode())), settled=true,
+    )
+    captured = BuildEpoch(
+        roots=[entry.0], inputs=[input], absent=[], selection=InputSelection(command="run", profile="release"),
+    )
+    epoch = encode_epoch(captured)?
+    revision = hexlify(sha256.digest(epoch))
+    mut selected = begin(store_result(snapshot(store, view))?)
+    selected = put(selected, "incan.engine.capture-head\tfixture", encode_head(revision, captured.identity()?)?)
+    selected = put(selected, "incan.engine.build-epoch\t" + revision, epoch)
+    selected = put(selected, SELECTION_KEY, encode_selection(view, handle)?)
+    key = program_key(handle)
+    selected = put(selected, key, unit.encoded(key)?)
+    _ = store_result(commit(selected))?
+    standalone = STANDALONE_PROGRAM_PREFIX + "gone"
+    home = begin(store_result(snapshot(store))?)
+    _ = store_result(commit(put(home, standalone, unit.encoded(standalone, entry_only=true)?)))?
+    return Ok(view)
 
 
 pub def test_prefixed_unit_identities_register_and_expire() -> Result[None, str]:

@@ -7,14 +7,15 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::body_ir::{Constant as SourceConstant, NominalPatternTarget, OwnershipFact, Pattern};
 
+use crate::calls::instantiated_external_call;
 use crate::enums::pattern_variant;
-use crate::frame::{Builder, appended_field, drop_owned, external_call, literal, place_type, read_place, temporary};
+use crate::frame::{Builder, appended_field, literal, place_type, read_place, temporary, text_literal};
 use crate::layout_types::{native_source_type, stored_field_type};
 use crate::models::stored_steps;
 use crate::numerics::numeric_constant;
+use crate::operand_borrows::string_reference_slice;
 use crate::options::{intrinsic_pattern, variant_condition};
 use crate::plan_indices::{plan_index, table_position};
-use crate::text_plan::owned_literal;
 use crate::tuples::{is_tuple_type, tuple_fields};
 use crate::unions::union_pattern_slot;
 
@@ -309,7 +310,7 @@ pub fn nominal_field(
     Err("invalid Body IR nominal pattern field".into())
 }
 
-/// Compare an exact primitive literal carrier, borrowing strings through the existing equality runtime.
+/// Compare an exact primitive literal carrier. Both owned strings and Rust string slices compare as borrowed text.
 fn literal_test(
     builder: &mut Builder,
     source: &Place,
@@ -318,10 +319,7 @@ fn literal_test(
 ) -> Result<Place, String> {
     let ty = place_type(&builder.locals, source);
     if let SourceConstant::Str(text) = value {
-        if ty != PlanType::String {
-            return Err("invalid Body IR string pattern carrier".into());
-        }
-        return Ok(text_literal_test(builder, source, text, span));
+        return text_literal_test(builder, source, ty, text, span);
     }
     let (constant, expected) = match value {
         SourceConstant::Int(number) => (Constant::Int(*number), PlanType::Int),
@@ -359,36 +357,34 @@ fn literal_test(
     Ok(result)
 }
 
-/// Borrow both strings for equality and keep the materialized literal in the frame's owner ledger.
-fn text_literal_test(builder: &mut Builder, source: &Place, text: &str, span: &SourceSpan) -> Place {
-    let value = owned_literal(builder, text, span);
-    builder.owned.push(value.local);
-    let source_reference = temporary(builder, PlanType::StringRef, span);
-    let value_reference = temporary(builder, PlanType::StringRef, span);
-    builder.emit(plan_assign(
-        source_reference.clone(),
-        RvalueKind::Borrow(source.clone()),
-        span,
-    ));
-    builder.emit(plan_assign(
-        value_reference.clone(),
-        RvalueKind::Borrow(value.clone()),
-        span,
-    ));
+/// Test literal text as slices, keeping the scrutinee in its original storage for subsequent arms and bindings.
+fn text_literal_test(
+    builder: &mut Builder,
+    source: &Place,
+    ty: PlanType,
+    text: &str,
+    span: &SourceSpan,
+) -> Result<Place, String> {
+    let slice = match ty {
+        PlanType::StrRef => read_place(source.clone(), false, span),
+        PlanType::String => {
+            let reference = temporary(builder, PlanType::StringRef, span);
+            builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(source.clone()), span));
+            string_reference_slice(builder, read_place(reference, false, span), span)
+        }
+        PlanType::StringRef => string_reference_slice(builder, read_place(source.clone(), false, span), span),
+        _ => return Err("invalid Body IR string pattern carrier".into()),
+    };
     let result = temporary(builder, PlanType::Bool, span);
-    external_call(
+    instantiated_external_call(
         builder,
-        "incan_native_runtime::equal_text",
-        vec![PlanType::StringRef, PlanType::StringRef],
+        "incan_std_primitives::strings::str_eq",
+        vec![PlanType::StrRef, PlanType::StrRef],
+        vec![PlanType::StrRef, PlanType::StrRef],
         PlanType::Bool,
-        vec![
-            read_place(source_reference, false, span),
-            read_place(value_reference, false, span),
-        ],
+        vec![slice, text_literal(text, span)],
         result.clone(),
         span,
-    );
-    // Release the literal before branching: a rejected earlier tuple field never initializes later literals.
-    drop_owned(builder, value.local, span);
-    result
+    )?;
+    Ok(result)
 }

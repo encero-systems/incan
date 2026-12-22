@@ -1,0 +1,6 @@
+from names import RECEIPT
+
+
+pub def formatted() -> str:
+    """Read the receipt filename through the import cycle."""
+    return RECEIPT

@@ -251,7 +251,7 @@ impl TypeChecker {
                 .push(errors::missing_trait_method(via_trait, method_name, adoption_span)),
             Some(found_group) => {
                 if !found_group.iter().any(|found| {
-                    Self::method_trait_target_matches(found, via_trait)
+                    self.method_trait_target_matches(found, via_trait)
                         && self.method_sigs_compatible(method_info, found)
                 }) {
                     let expected_sig = self.method_sig_string_named(method_name, method_info);
@@ -587,11 +587,11 @@ impl TypeChecker {
     }
 
     /// Return whether a collected method may satisfy the named trait target.
-    pub(super) fn method_trait_target_matches(method_info: &MethodInfo, trait_name: &str) -> bool {
+    pub(super) fn method_trait_target_matches(&self, method_info: &MethodInfo, trait_name: &str) -> bool {
         method_info
             .trait_target
             .as_ref()
-            .is_none_or(|target| target.name == trait_name)
+            .is_none_or(|target| self.trait_name_matches(&target.name, trait_name))
     }
 
     /// Group source spans by method name so overload diagnostics can point at the matching declaration.
