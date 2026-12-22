@@ -62,4 +62,6 @@ def flag(value: JsonValue, name: str) -> Result[bool, str]:
 
 def json[T](result: Result[T, JsonError]) -> Result[T, str]:
     """Preserve the exact JSON diagnostic without coupling the shared reader to Oven or scripts."""
-    return result.map_err((error) => error.message())
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
