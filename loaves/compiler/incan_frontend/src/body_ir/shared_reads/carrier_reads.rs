@@ -297,7 +297,7 @@ fn named_payload(statement: &bir::Statement, result: &ReadContext<'_>) -> Option
 
 /// Prove that a method's result is only read, following its checked rename into a named payload and exempting the one
 /// call that produces it and its own drop.
-fn result_proof(statements: &[bir::Statement], result: &ReadContext<'_>, checks: Checks<'_>) -> Proof {
+pub(super) fn result_proof(statements: &[bir::Statement], result: &ReadContext<'_>, checks: Checks<'_>) -> Proof {
     if !loops_keep_items(statements, result) {
         return false.into();
     }

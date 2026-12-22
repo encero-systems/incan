@@ -183,3 +183,5 @@ fn assert_union_layouts_match(seed: &bir::BodyIrModule) -> Result<(), Box<dyn st
     assert_eq!(independent.len(), 2);
     Ok(())
 }
+
+mod mixed_carriers;
