@@ -117,7 +117,7 @@ fn identity_less_overloads_publish_union_of_fallback_reads() -> Result<(), Box<d
     )?;
     let report = std::fs::read(super::checker_report_path(&path))?;
     assert_eq!(internal_models::decode_checker_counts(&report)?.all_declarations, 2);
-    let bytes = std::fs::read(super::compiled_row_path(&path, 0))?;
+    let bytes = std::fs::read(super::compiled_row_path(&path, 0, ".crumb"))?;
     let CompiledBodyOutput::Fallback(row) = decode_compiled_body_row(&bytes).map_err(|error| format!("{error:?}"))?
     else {
         return Err("the overloads did not publish their fallback".into());
@@ -130,7 +130,7 @@ fn identity_less_overloads_publish_union_of_fallback_reads() -> Result<(), Box<d
         .map(|read| read.name.as_str())
         .collect::<Vec<_>>();
     assert_eq!(reads, ["first", "second"]);
-    assert!(!super::compiled_row_path(&path, 1).exists());
+    assert!(!super::compiled_row_path(&path, 1, ".crumb").exists());
     Ok(())
 }
 
@@ -377,6 +377,7 @@ fn bodies_without_their_own_body_ir_row_are_fallback_owners() -> Result<(), Box<
     let output_path = scratch
         .canonicalize()?
         .join(format!("bodies{}", ranked_executable_suffix()));
+    let namespace_suffix = internal_models::compiled_namespace_row_suffix(&output.namespaces[0].module);
     output.publish(
         &incan_frontend::checker_records::GraphBodyRecords::default(),
         None,
@@ -385,6 +386,7 @@ fn bodies_without_their_own_body_ir_row_are_fallback_owners() -> Result<(), Box<
     let selected = internal_models_native::compiled_body_rows::published_namespace_view(&super::compiled_row_path(
         &output_path,
         0,
+        &namespace_suffix,
     ))?;
     let retained = internal_models_native::checker_records::published_namespace_body(&selected)
         .map_err(|error| format!("{error:?}"))?;
