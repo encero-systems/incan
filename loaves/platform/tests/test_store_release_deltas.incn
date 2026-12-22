@@ -137,7 +137,24 @@ pub def test_release_delta_leaves_unchanged_physical_roots_alone() -> Result[Non
         Ok(_) => return Err("a new lease bypassed a retirement already selected in CURRENT")
     assert store_result(get(held, "value"))? == Some(b"prior"), "an existing reader lost its old backing"
     verify_shared_parent(root)?
+    verify_unchanged_group_keeps_only_its_manifest(root.joinpath("unchanged-group").managed())?
     return verify_obsolete_manifest_reads(root.joinpath("manifest-proof").managed())
+
+
+def verify_unchanged_group_keeps_only_its_manifest(root: StorePath) -> Result[None, str]:
+    """A reader of an unchanged view keeps its own manifest, not every later one that shares its backing group."""
+    _ = write_view(root, "steady", b"steady")?
+    reader = store_result(snapshot(root, "steady"))?
+    for number in range(12):
+        _ = write_view(root, "moving", str(number).encode("utf-8"))?
+    manifests = [
+        path for path in store_io_result(root.joinpath("snapshots").store_children())?
+        if path.name().endswith(".manifest")
+    ]
+    assert len(manifests) < 6, f"a reader of an unchanged view kept {len(manifests)} manifests"
+    assert root.at(manifest_path(root, reader.generation, reader.digest).value).is_file(), "the reader lost its manifest"
+    assert store_result(get(reader, "value"))? == Some(b"steady")
+    return Ok(None)
 
 
 def verify_shared_parent(root: StorePath) -> Result[None, str]:

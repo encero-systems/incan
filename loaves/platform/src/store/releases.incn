@@ -354,7 +354,7 @@ def release_reader_path(root: Path, token: str, item: Borrowed[Reference]) -> Pa
 
 
 def manifest_in_use(root: Path, mut graph: ReleaseState, key: str, item: Reference) -> Result[bool, StoreError]:
-    """Probe recorded reader groups without reopening their immutable selection inventory on each retry."""
+    """Probe this manifest's exact reader leases in their recorded groups, without reopening its inventory."""
     fields = key[2:].split(".")
     if len(fields) != 2 or len(fields[1]) != 64:
         return Err(failure(StoreFailure.Integrity, key, "invalid manifest reference"))
@@ -372,8 +372,15 @@ def manifest_in_use(root: Path, mut graph: ReleaseState, key: str, item: Referen
         graph.set_reference(key, Some(Reference(count=item.count, edges=item.edges, readers=Some(admitted))))
         readers = Some(admitted)
     if let Some(groups) = readers:
-        for identity in set(groups.as_ref().groups):
-            if identity != "" and any_live_reader(backing_reader_directory(root, identity))?:
+        # A group outlives the manifests that share it; only this manifest's own leases in it can reach the manifest.
+        facts = groups.as_ref()
+        for index in range(len(facts.views)):
+            identity = facts.groups[index]
+            if identity == "":
+                continue
+            token = lease_coordinates(generation, fields[1], facts.views[index])
+            lease = backing_reader_directory(root, identity).joinpath(token)
+            if let ReaderStatus.Live = probe_reader(lease).map_err((error) => io_failure(lease, error))?:
                 return Ok(true)
     remove_ended_group(directory)?
     return Ok(false)
