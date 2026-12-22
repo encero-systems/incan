@@ -155,24 +155,60 @@ impl Builder<'_> {
         self.record_held_store(root, held, true, span, span, incoming)
     }
 
-    /// Each loop poll replaces its pattern values with the dependencies held by the evaluated iterable's elements.
+    /// Borrow an evaluated iterable's held dependencies once, when its loop starts, and return them with the holders
+    /// its elements read from. Every poll then stores these facts; a poll borrows nothing new.
+    pub(super) fn iterable_holdings(
+        &mut self,
+        iter: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<(BTreeSet<LoanId>, BTreeSet<CanonicalSymbolId>, Vec<usize>), Unavailable> {
+        let held = self.held_value(iter)?;
+        let (held, incoming) = self.borrow_held_value(held, iter.span, incoming)?;
+        Ok((held.loans, held.from, incoming))
+    }
+
+    /// Each loop poll replaces its pattern values with the dependencies of the iterable's elements: the loans the
+    /// loop holds for its iteration and the holdings of the values it iterates.
     pub(super) fn store_held_pattern(
         &mut self,
         pattern: &Spanned<crate::ast::Pattern>,
-        value: &Spanned<Expr>,
+        loans: &BTreeSet<LoanId>,
+        from: &BTreeSet<CanonicalSymbolId>,
         mut incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
         match &pattern.node {
             crate::ast::Pattern::Binding(name) | crate::ast::Pattern::MutBinding(name) => {
-                self.store_held_name(name, pattern.span, value, incoming)
+                if !self
+                    .checker
+                    .type_info
+                    .resolved_write_type(pattern.span, name)
+                    .is_some_and(|ty| self.value_holds_loan(ty))
+                {
+                    return Ok(incoming);
+                }
+                let root = self
+                    .checker
+                    .type_info
+                    .resolved_write_identity(pattern.span, name)
+                    .cloned()
+                    .ok_or(Unavailable {
+                        span: pattern.span,
+                        reason: "loop item lacks its checked identity".into(),
+                    })?;
+                let held = HeldValue {
+                    loans: loans.clone(),
+                    from: from.clone(),
+                    borrowed: BTreeMap::new(),
+                };
+                self.record_held_store(root, held, true, pattern.span, pattern.span, incoming)
             }
             crate::ast::Pattern::Tuple(items) => {
                 for item in items {
-                    incoming = self.store_held_pattern(item, value, incoming)?;
+                    incoming = self.store_held_pattern(item, loans, from, incoming)?;
                 }
                 Ok(incoming)
             }
-            crate::ast::Pattern::Group(inner) => self.store_held_pattern(inner, value, incoming),
+            crate::ast::Pattern::Group(inner) => self.store_held_pattern(inner, loans, from, incoming),
             _ => Ok(incoming),
         }
     }

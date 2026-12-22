@@ -192,6 +192,14 @@ fn held_values_keep_their_source_loans() -> Result<(), Box<dyn std::error::Error
             "dict[int, View]",
         ),
         ("kept = {0: selection}", "dict[int, View]"),
+        (
+            "views = [selection]\n    mut kept: list[View] = []\n    for view in views:\n        kept.append(view)",
+            "list[View]",
+        ),
+        (
+            "mut kept: list[View] = []\n    for view in [select(reader)]:\n        kept.append(view)",
+            "list[View]",
+        ),
     ];
     for borrowed in [true, false] {
         let provider = source(borrowed);

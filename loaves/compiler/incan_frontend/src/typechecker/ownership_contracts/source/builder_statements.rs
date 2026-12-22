@@ -808,6 +808,7 @@ impl Builder<'_> {
             None => self.expression(iter, incoming, takes_items)?,
         };
         let direct_read = evaluated.first().copied().filter(|_| evaluated.len() == 1);
+        let (mut item_loans, item_sources, mut evaluated) = self.iterable_holdings(iter, evaluated)?;
         let iteration = match iterable {
             Some(path) => {
                 let place = path.place.clone();
@@ -834,26 +835,8 @@ impl Builder<'_> {
             None => vec![header],
         };
         if let Some(result) = retained {
-            for loan in result.loans {
-                let source = self
-                    .graph
-                    .loans
-                    .get(loan.0)
-                    .map(|loan| loan.source.clone())
-                    .ok_or(Unavailable {
-                        span: iter.span,
-                        reason: "iterator loop has no retained source loan".into(),
-                    })?;
-                poll = self.event(
-                    poll,
-                    Event::Access {
-                        place: source,
-                        access: Access::Read,
-                        through: Some(loan),
-                    },
-                    iter.span,
-                );
-            }
+            item_loans.extend(result.loans.iter().copied());
+            poll = self.poll_retained_loans(&result.loans, iter.span, poll)?;
         }
         if let Some(candidate) = candidate {
             for item in &candidate.items {
@@ -898,8 +881,38 @@ impl Builder<'_> {
                 pattern.span,
             );
         }
-        let poll = self.store_held_pattern(pattern, iter, poll)?;
+        let poll = self.store_held_pattern(pattern, &item_loans, &item_sources, poll)?;
         Ok((header, poll))
+    }
+
+    /// Each poll of an iterator result reads its retained sources through the loans the iterator holds.
+    fn poll_retained_loans(
+        &mut self,
+        loans: &[LoanId],
+        span: Span,
+        mut poll: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        for &loan in loans {
+            let source = self
+                .graph
+                .loans
+                .get(loan.0)
+                .map(|loan| loan.source.clone())
+                .ok_or(Unavailable {
+                    span,
+                    reason: "iterator loop has no retained source loan".into(),
+                })?;
+            poll = self.event(
+                poll,
+                Event::Access {
+                    place: source,
+                    access: Access::Read,
+                    through: Some(loan),
+                },
+                span,
+            );
+        }
+        Ok(poll)
     }
 
     /// Register each canonical local a loop pattern binds as a fresh owner replaced on every poll, and return them in
