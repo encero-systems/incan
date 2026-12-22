@@ -520,12 +520,13 @@ def obtain_record_program(
     selected_bodies = take(selected.pages)
     checking = take(selected.ranked)
     recompile = projected.changes_plan_inputs(source_origin(ready))?
+    declarations_changed = projected.changes_declarations(source_origin(ready))
     drop(take(projected.moved))
     drop(take(projected.dependency_modules))
     mut produced = match library:
         true => recorded_library(
             request, binary, native_key, selected_bodies, checking, records, plan_report, recompile,
-            selected.body_selection.plan_reads, documents,
+            selected.body_selection.plan_reads, documents, declarations_changed,
         )?
         false => obtain_executable(
             ready, toolchain, binary, native_key, true, Some(request.store), true, Some(selected_bodies), checking,
