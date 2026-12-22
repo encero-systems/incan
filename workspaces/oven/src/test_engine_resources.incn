@@ -5,14 +5,17 @@ selects its budget from the host and charges, reports and settles each reservati
 
 from rust::std::os::fd import OwnedFd
 from rust::std::os::unix::net import UnixStream
-from rust::std::process import Child, Command, Stdio
+from rust::std::env::consts import OS
+from rust::std::process import Child, Command, Stdio, id
 from rust::std::str import from_utf8
 from rust::std::thread import sleep
 from rust::std::time import Duration
 from std.environ import get_or
 from pub::incan_platform.children import ChildGrant, ChildTerminal, OwnedChild
 from pub::incan_platform.ipc import Connection
-from pub::incan_platform.probes import DeploymentMemory, MemoryPressure, process_table, process_tree_usage
+from pub::incan_platform.probes import (
+    DeploymentMemory, MemoryPressure, process_table, process_tree_usage, process_tree_usages,
+)
 from core_process import Process
 from engine_channel import Channel
 from engine_slot import Slot
@@ -29,6 +32,7 @@ from engine_resources import (
     ReservationEnd,
     ResourceLimits,
     UsageReport,
+    USAGE_SAMPLE_MS,
     WaitReason,
 )
 
@@ -351,6 +355,59 @@ pub def test_reservations_report_use_and_waits_and_settle_once() -> Result[None,
     assert rebuilt.purpose == Purpose.Reconstruction and rebuilt.line().startswith("engine resources settled:")
     assert rebuilt.reserved.memory_bytes == frames.memory_bytes
     admitted?
+    return Ok(None)
+
+
+pub def test_due_reservations_share_one_process_observation() -> Result[None, str]:
+    """Measure two and five due process roots and check that an absent root leaves live results intact."""
+    mut children: list[OwnedChild] = []
+    started = start_probe_children(children)
+    measured = started.and_then((_) => measure_due_children(children))
+    mut cleanup: Result[None, str] = Ok(None)
+    while len(children) > 0:
+        mut owned = children.pop()
+        if let Err(reason) = owned.cancel():
+            cleanup = Err(reason)
+    cleanup?
+    return measured
+
+
+def start_probe_children(mut children: list[OwnedChild]) -> Result[None, str]:
+    """Start the test's own distinct, idle process roots with automatic timeout."""
+    for _index in range(5):
+        mut command = Command.new("/bin/sleep")
+        command.arg("15")
+        children.append(OwnedChild.start(command, ChildGrant())?)
+    return Ok(None)
+
+
+def measure_due_children(children: Borrowed[list[OwnedChild]]) -> Result[None, str]:
+    """Check independent root observations and count Linux status reads at actual coordinator turns."""
+    mut resources = CoordinatorResources.start(
+        host(8, 24 * GIB, DeploymentMemory.Unrestricted), Ok(BudgetSettings()), 0,
+    )
+    mut rows: list[int] = []
+    for count in [2, 5]:
+        for index in range(len(resources.active), count):
+            holder = f"sample-{index}"
+            if not granted(resources.reserve(holder, Purpose.Activation, Demand(cpu_tokens=1, memory_bytes=1), 0)?):
+                return Err("cannot admit the sample reservation")
+            resources.watch(holder, children[index].pid, 0)
+        now = count * USAGE_SAMPLE_MS
+        rows.append(resources.observe(now))
+        if resources.observe(now) != 0:
+            return Err("an unchanged turn read the process table again")
+    if OS == "linux" and (rows[0] == 0 or rows[1] == 0 or rows[1] >= 2 * rows[0]):
+        return Err(f"due reservations did not share one status inventory: {rows}")
+    println(f"status rows for 2 and 5 due reservations: {rows}")
+
+    sample = process_tree_usages([int(id()), children[0].pid, -1])
+    parent = sample.trees[0]?
+    child = sample.trees[1]?
+    if parent.processes < 6 or child.processes != 1 or not sample.trees[2].is_err():
+        return Err("the shared process observation lost root or descendant liveness")
+    if sample.usage_reads != parent.processes + 1:
+        return Err("an overlapping tree opened a second selected reading")
     return Ok(None)
 
 

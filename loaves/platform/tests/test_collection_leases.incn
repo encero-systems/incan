@@ -4,10 +4,11 @@ from rust::std::env import current_exe
 from rust::std::process import Command, exit
 from std.primitives.environ import read
 from std.tempfile import TemporaryDirectory
-from loaf.error_text import io_result, store_result
-from loaf.store import begin, commit_group, get, put, snapshot, Snapshot
+from loaf.error_text import io_result, store_io_result, store_result
+from loaf.store import Snapshot, begin, check_retained, commit_group, get, lease, put, snapshot, view_snapshot
 from loaf.store.collection import collect_layouts
 from loaf.store.disk import root as disk_root
+from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, observe_work
 from loaf.store.index import Location
 from loaf.store.memory import root as memory_root
@@ -197,7 +198,18 @@ pub def test_collection_reads_one_manifest_for_its_live_views() -> Result[None, 
     for name in names:
         leased.append(store_result(snapshot(root, name))?)
     replacements = [put(begin(view), "key", b"after") for view in leased]
-    _ = store_result(commit_group(replacements))?
+    current = store_result(commit_group(replacements))?
+
+    observe_work(WorkObserver(start=Some(start_observation), finish=Some(count_manifest)))
+    opened = view_snapshot(current, names[1])
+    observe_work(WorkObserver())
+    sibling = store_result(opened)?
+    assert len(reads) == 0, "an admitted sibling reopened its authenticated manifest"
+    mut unverified = sibling.clone()
+    unverified.index = "unverified"
+    match lease(unverified):
+        Ok(_) => return Err("a modified descriptor borrowed another view's manifest proof")
+        Err(error) => assert error.kind == StoreFailure.Integrity, error.message()
 
     observe_work(WorkObserver(start=Some(start_observation), finish=Some(count_manifest)))
     collected = collect_layouts(root)
@@ -206,7 +218,17 @@ pub def test_collection_reads_one_manifest_for_its_live_views() -> Result[None, 
     generations = sorted([count for count in reads.values()])
     assert generations == [1, 1], f"expected one current and one leased manifest read, got {generations}"
     for view in leased:
+        store_result(check_retained(view))?
         assert store_result(get(view, "key"))? == Some(b"before")
+    mut missing = leased[0].clone()
+    missing.view = "unregistered"
+    match check_retained(missing):
+        Ok(_) => return Err("collection admitted a token absent from its retained registry")
+        Err(error) => assert error.kind == StoreFailure.Expired, error.message()
+
+    # A newer selection needs only the generation boundary, even when obsolete token bytes are unusable.
+    store_io_result(root.joinpath("RETAINED").store_write_bytes(b"1\n\xff"))?
+    store_result(check_retained(current))?
     return Ok(None)
 
 

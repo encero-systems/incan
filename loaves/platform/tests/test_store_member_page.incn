@@ -1,0 +1,126 @@
+"""Verify bounded, gap-free member pages through a layered view."""
+
+from std.tempfile import TemporaryDirectory
+from loaf.error_text import io_result, store_io_result, store_result
+from loaf.store import (
+    HOME_VIEW, begin, begin_request_reads, commit, end_request_reads, lookup_members, read_counts,
+    snapshot, stage_delete, stage_put,
+)
+from loaf.store.disk import root as disk_root
+from loaf.store.files import index_failure
+from loaf.store.index import page_file, read_page
+from loaf.store.memory import root
+from loaf.store.page_request import observed_page_backings
+from loaf.store.path import StorePath
+from loaf.store.view_layers import layered_view, register_layer
+
+
+pub def test_member_pages_seek_the_range_and_resume_after_the_last_emitted_key() -> Result[None, str]:
+    """A layer shadows its base once, and a one-entry page copies only the addressed index paths."""
+    store = root()
+    initial = store_result(snapshot(store))?
+    mut base = begin(initial)
+    for number in range(512):
+        stage_put(base, f"unrelated\t{number}", b"outside the range")
+    for name in ["a", "b", "c", "e"]:
+        stage_put(base, "member\t" + name, b"base")
+    _ = store_result(commit(base))?
+    name = store_result(layered_view("local", HOME_VIEW))?
+    store_result(register_layer(store, name))?
+    mut edits = begin(store_result(snapshot(store, name))?)
+    stage_put(edits, "member\tb", b"local")
+    stage_delete(edits, "member\tc")
+    stage_put(edits, "member\td", b"new")
+    _ = store_result(commit(edits))?
+    selected = store_result(snapshot(store, name))?
+
+    before = read_counts()
+    page = store_result(lookup_members(selected, "member", "member\tb", "member\te", "", 1))?
+    copied = read_counts().copied - before.copied
+    assert [member.key for member in page.members] == ["member\tb"]
+    assert page.continuation == "member\tb", page.continuation
+    assert copied < 4096, f"the small range copied {copied} index bytes"
+    last = store_result(lookup_members(selected, "member", "member\tb", "member\te", page.continuation, 1))?
+    assert [member.key for member in last.members] == ["member\td"]
+    assert last.continuation == "end"
+    return Ok(None)
+
+
+pub def test_checked_page_admission_belongs_to_the_requested_backing() -> Result[None, str]:
+    """A warm page cannot admit an absent pack or a replacement first seen by another request."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    for store in [root(), disk_root(scratch.path().0)]:
+        check_replaced_backing(store)?
+    return Ok(None)
+
+
+pub def test_a_pack_replaced_after_its_observation_is_read_as_the_replacement() -> Result[None, str]:
+    """
+    A request whose first pages are all checked already only observes the pack. When an equal pack takes its place
+    before a further page is read, that page comes from the file that is there, under the identity of that file.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    store = disk_root(scratch.path().0)
+    mut writes = begin(store_result(snapshot(store))?)
+    for number in range(2048):
+        stage_put(writes, f"member\t{number}", b"value")
+    index = store_result(commit(writes))?.index
+    top = store_result(read_page(store, index).map_err(index_failure))?
+    assert top.level > 0
+    path = store_result(page_file(store, index).map_err(index_failure))?
+    replacement = path.at(path.value + ".replacement")
+    _ = store_io_result(path.store_copy(replacement, true, true))?
+
+    begin_request_reads()
+    children = pages_after_replacement(store, index, path, replacement)
+    end_request_reads()
+    assert children? > 0
+    return Ok(None)
+
+
+def pages_after_replacement(
+    store: StorePath, index: str, path: StorePath, replacement: StorePath,
+) -> Result[int, str]:
+    """Read the checked top page, replace its pack, then count the entries of a child that was not read before."""
+    top = store_result(read_page(store, index).map_err(index_failure))?
+    mut observed = store_io_result(path.store_open_backing())?
+    _ = store_io_result(replacement.store_replace(path))?
+    present = store_io_result(path.store_open_backing())?.generation
+    assert observed.generation != present
+    _ = observed.map()?
+    assert observed.generation == present, "the mapped bytes kept the identity of the replaced file"
+    child = store_result(read_page(store, top.entries[0].child).map_err(index_failure))?
+    return Ok(len(child.entries))
+
+
+def check_replaced_backing(store: StorePath) -> Result[None, str]:
+    """Exercise the replacement boundary against one placement implementation."""
+    mut writes = begin(store_result(snapshot(store))?)
+    stage_put(writes, "member", b"original")
+    selected = store_result(commit(writes))?
+    index = selected.index
+    initial = store_result(read_page(store, index).map_err(index_failure))?
+    assert len(initial.entries) == 1
+
+    other = root()
+    assert read_page(other, index).is_err(), "cached bytes admitted a different placement"
+    path = store_result(page_file(store, index).map_err(index_failure))?
+    replacement = path.at(path.value + ".replacement")
+    store_io_result(replacement.store_write_bytes(b"damaged replacement"))?
+
+    observed = observed_page_backings()
+    begin_request_reads()
+    still_admitted = replace_inside_request(store, index, path, replacement)
+    end_request_reads()
+    still_admitted?
+    assert observed_page_backings() - observed == 1, "warm hits reobserved the same backing"
+    assert read_page(store, index).is_err(), "a new request reused the replaced backing's cached layout"
+    return Ok(None)
+
+
+def replace_inside_request(store: StorePath, index: str, path: StorePath, replacement: StorePath) -> Result[None, str]:
+    """The admitted request survives an atomic replacement while another request must observe it."""
+    _ = store_result(read_page(store, index).map_err(index_failure))?
+    _ = store_io_result(replacement.store_replace(path))?
+    _ = store_result(read_page(store, index).map_err(index_failure))?
+    return Ok(None)

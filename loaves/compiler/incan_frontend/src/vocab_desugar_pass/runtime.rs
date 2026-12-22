@@ -8,8 +8,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
+use incan_platform_clock::PipeCancellation;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -578,15 +580,22 @@ fn native_error(provider: &Provider, message: String) -> VocabDesugarPassError {
 }
 
 /// A retained process with independent pipe pumps so blocked writes and reads share one invocation deadline.
+///
+/// The worker owns its child, the three pumps that move its input, output and error streams, and the channel ends that
+/// connect the pumps to the compiler. [`Worker::retire`] releases all of them.
 struct Worker {
     /// Child owned and reaped by this worker.
     child: Child,
     /// Executable path retained for process-operation diagnostics.
     executable: PathBuf,
-    /// Input pump; only one invocation is outstanding per worker.
-    input: Sender<Vec<u8>>,
-    /// Framed output or a pipe/protocol failure.
-    output: Receiver<Result<Value, PipeFailure>>,
+    /// Input pump; only one invocation is outstanding per worker. Retirement closes it.
+    input: Option<Sender<Vec<u8>>>,
+    /// Framed output or a pipe/protocol failure. Retirement closes it.
+    output: Option<Receiver<Result<Value, PipeFailure>>>,
+    /// Ends the pumps' pending pipe transfers once the child is reaped, even when a descendant holds a pipe open.
+    cancellation: PipeCancellation,
+    /// The input, output and error pumps, joined at retirement.
+    pumps: Vec<JoinHandle<()>>,
     /// The number the next batch carries; its reply echoes it, so a frame carrying another number, or none, is
     /// unsolicited however soon it arrives.
     next_batch: u64,
@@ -623,26 +632,50 @@ impl Worker {
             .stderr
             .take()
             .ok_or_else(|| "worker error pipe is missing".to_string())?;
+        let pipe_failure = |error| format!("cannot prepare native worker {} pipes: {error}", path.display());
+        let mut cancellation = PipeCancellation::new().map_err(pipe_failure)?;
+        let stdin = cancellation.attach(stdin).map_err(pipe_failure)?;
+        let stdout = cancellation.attach(stdout).map_err(pipe_failure)?;
+        let mut stderr = cancellation.attach(stderr).map_err(pipe_failure)?;
         let (input, pending) = mpsc::channel();
         let (completed, output) = mpsc::sync_channel(1);
         let write_failure = completed.clone();
-        std::thread::spawn(move || pump_input(stdin, pending, write_failure));
-        std::thread::spawn(move || pump_output(stdout, completed));
-        std::thread::spawn(move || {
-            let _ = std::io::copy(&mut BufReader::new(stderr), &mut std::io::sink());
-        });
+        let pumps = vec![
+            std::thread::spawn(move || pump_input(stdin, pending, write_failure)),
+            std::thread::spawn(move || pump_output(stdout, completed)),
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+            }),
+        ];
         Ok(Self {
             child,
             executable: path.to_path_buf(),
-            input,
-            output,
+            input: Some(input),
+            output: Some(output),
+            cancellation,
+            pumps,
             next_batch: 0,
         })
     }
 
+    /// Release everything the worker owns: close its channel ends, stop and reap its child, cancel the pumps' pending
+    /// pipe transfers and join every pump.
+    fn retire(&mut self) {
+        drop(self.input.take());
+        drop(self.output.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.cancellation.cancel();
+        for pump in self.pumps.drain(..) {
+            let _ = pump.join();
+        }
+    }
+
     /// Whether a frame or pipe failure arrived while no request was outstanding.
     fn has_unsolicited_frame(&self) -> bool {
-        !matches!(self.output.try_recv(), Err(TryRecvError::Empty))
+        self.output
+            .as_ref()
+            .is_none_or(|output| !matches!(output.try_recv(), Err(TryRecvError::Empty)))
     }
 
     /// Exchange one module batch within ten seconds, distinguishing signal crashes, exits and malformed frames.
@@ -659,10 +692,17 @@ impl Worker {
         let mut bytes = serde_json::to_vec(&tagged)
             .map_err(|error| format!("cannot encode vocab desugar request batch {batch}: {error}"))?;
         bytes.push(b'\n');
+        let exited = || "native worker exited before reading its request".to_string();
         self.input
+            .as_ref()
+            .ok_or_else(exited)?
             .send(bytes)
-            .map_err(|_| "native worker exited before reading its request".to_string())?;
-        match self.output.recv_timeout(INVOCATION_TIMEOUT) {
+            .map_err(|_| exited())?;
+        let output = self
+            .output
+            .as_ref()
+            .ok_or("native desugarer exited without a response")?;
+        match output.recv_timeout(INVOCATION_TIMEOUT) {
             Ok(Ok(value)) if value.get("batch").and_then(Value::as_u64) == Some(batch) => Ok(value),
             Ok(Ok(_)) => Err("unsolicited frame before its reply".into()),
             Ok(Err(PipeFailure::Malformed(message))) => Err(message),
@@ -700,10 +740,9 @@ impl Worker {
 }
 
 impl Drop for Worker {
-    /// Stop and reap exactly the process owned by this worker, including after a deadline or malformed response.
+    /// Retire the worker, including after a deadline or malformed response, so its process and pumps end with it.
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.retire();
     }
 }
 

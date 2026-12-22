@@ -2,7 +2,7 @@
 
 from std.encoding.hex import hexlify
 from std.hash import sha256
-from std.json import JsonValue
+from std.json import JsonError, JsonValue
 
 
 pub def relative_source_binding(path: str) -> str:
@@ -55,7 +55,7 @@ def dependency_paths(text: str) -> Result[list[str], str]:
 
 pub def fingerprint(inputs: list[str]) -> Result[str, str]:
     """Frame every input independently before hashing so paths and contents cannot alias each other."""
-    text = JsonValue.array([JsonValue.string(value) for value in inputs]).to_json().map_err((error) => error.message())?
+    text = json_result(JsonValue.array([JsonValue.string(value) for value in inputs]).to_json())?
     return Ok(hexlify(sha256.digest(text.encode("utf-8"))))
 
 
@@ -65,3 +65,10 @@ pub def recorded_sources_part(text: str) -> Option[str]:
         if line.startswith(SOURCES_PART):
             return Some(line[len(SOURCES_PART):])
     return None
+
+
+def json_result[T](result: Result[T, JsonError]) -> Result[T, str]:
+    """Keep the source fingerprint serializer's diagnostic at its existing structured-text boundary."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

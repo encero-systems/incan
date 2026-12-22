@@ -1,14 +1,17 @@
-//! Unix process and socket operations that require the unsafe OS interface forbidden by RFC 005.
+//! Unix process, pipe and socket operations that require the unsafe OS interface forbidden by RFC 005.
 
+use std::fs::File;
 use std::io;
-use std::io::{Read, Write};
+use std::io::{PipeReader, PipeWriter, Read, Write};
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
-#[cfg(target_os = "linux")]
-use std::{fs::File, os::unix::fs::FileExt, sync::Arc};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Start a command with an empty signal mask in the child, including when its parent is multithreaded.
 pub fn spawn_unmasked(command: &mut Command) -> io::Result<Child> {
@@ -25,6 +28,131 @@ pub fn spawn_unmasked(command: &mut Command) -> io::Result<Child> {
         });
     }
     command.spawn()
+}
+
+/// Pipe ends whose blocked transfers their owner can end from another thread.
+///
+/// A pump thread blocks in a read or a write on a child's pipe. After the owner reaps the child, a descendant that
+/// inherited the pipe can keep it open, and the pump would wait for that descendant. [`PipeCancellation::cancel`] ends
+/// every pending and later transfer through the attached pipe ends at once. It creates one wake pipe, which the
+/// cancellation and its attached ends release when the last of them is dropped.
+pub struct PipeCancellation {
+    /// Set before the wake pipe closes, so a transfer that finds its pipe ready still stops.
+    cancelled: Arc<AtomicBool>,
+    /// The wake pipe's reading end, which every attached end waits on beside its own descriptor.
+    woken: Arc<PipeReader>,
+    /// The wake pipe's writing end. Closing it makes `woken` readable for every waiting transfer.
+    wake: Option<PipeWriter>,
+}
+
+/// One attached, nonblocking pipe end. A transfer waits for its own descriptor or for cancellation.
+pub struct CancellablePipe {
+    /// The owned pipe end, switched to nonblocking transfers when attached.
+    file: File,
+    /// The shared cancellation state.
+    cancelled: Arc<AtomicBool>,
+    /// The shared wake pipe's reading end.
+    woken: Arc<PipeReader>,
+}
+
+impl PipeCancellation {
+    /// Open the wake pipe that every attached pipe end waits on.
+    pub fn new() -> io::Result<Self> {
+        let (woken, wake) = io::pipe()?;
+        Ok(Self {
+            cancelled: Arc::default(),
+            woken: Arc::new(woken),
+            wake: Some(wake),
+        })
+    }
+
+    /// Take ownership of a child's pipe end and make its transfers cancellable.
+    pub fn attach(&mut self, end: impl Into<OwnedFd>) -> io::Result<CancellablePipe> {
+        let file = File::from(end.into());
+        let descriptor = file.as_raw_fd();
+        // SAFETY: the descriptor is live and owned by `file`; F_GETFL reads its integer status flags.
+        let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
+        // SAFETY: F_SETFL takes the integer status flags read above with only O_NONBLOCK added.
+        if flags < 0 || unsafe { libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(CancellablePipe {
+            file,
+            cancelled: Arc::clone(&self.cancelled),
+            woken: Arc::clone(&self.woken),
+        })
+    }
+
+    /// End every pending and later transfer through the attached pipe ends. Repeated calls change nothing.
+    pub fn cancel(&mut self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        drop(self.wake.take());
+    }
+}
+
+impl CancellablePipe {
+    /// Run one nonblocking transfer, waiting for the pipe to be ready for `events` or for cancellation.
+    fn transfer(
+        &mut self,
+        events: libc::c_short,
+        mut operation: impl FnMut(&mut File) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        loop {
+            if self.cancelled.load(Ordering::SeqCst) {
+                return Err(io::Error::other("the owner cancelled this pipe transfer"));
+            }
+            match operation(&mut self.file) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.wait(events)?,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                result => return result,
+            }
+        }
+    }
+
+    /// Wait until the pipe is ready for `events`, or the wake pipe closes. A signal ends the wait early, and the
+    /// caller then checks for cancellation and retries the transfer.
+    fn wait(&self, events: libc::c_short) -> io::Result<()> {
+        let mut entries = [
+            libc::pollfd {
+                fd: self.file.as_raw_fd(),
+                events,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.woken.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: entries are two writable, initialized pollfd records whose descriptors stay owned by self.
+        if unsafe { libc::poll(entries.as_mut_ptr(), 2, -1) } >= 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            return Ok(());
+        }
+        Err(error)
+    }
+}
+
+impl Read for CancellablePipe {
+    /// Read what the pipe has, waiting for input, end of file or cancellation.
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.transfer(libc::POLLIN, |file| file.read(buffer))
+    }
+}
+
+impl Write for CancellablePipe {
+    /// Write what the pipe accepts, waiting for room, a closed reader or cancellation.
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.transfer(libc::POLLOUT, |file| file.write(buffer))
+    }
+
+    /// A pipe end holds no buffered bytes.
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Attempt one Unix socket dial without blocking when the listener's backlog is full.
@@ -282,4 +410,31 @@ fn process_stamp(_pid: i64) -> io::Result<Option<i64>> {
         io::ErrorKind::Unsupported,
         "no process start time probe",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    use super::PipeCancellation;
+
+    /// Cancellation ends a read and a write that wait on pipes whose other ends stay open and idle.
+    #[test]
+    fn cancellation_ends_waiting_pipe_transfers() -> Result<(), Box<dyn std::error::Error>> {
+        let (input, _held_writer) = std::io::pipe()?;
+        let (_held_reader, output) = std::io::pipe()?;
+        let mut cancellation = PipeCancellation::new()?;
+        let mut reader = cancellation.attach(input)?;
+        let mut writer = cancellation.attach(output)?;
+        let read = std::thread::spawn(move || reader.read(&mut [0; 16]).is_err());
+        let write = std::thread::spawn(move || writer.write_all(&vec![0; 1 << 20]).is_err());
+        std::thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        cancellation.cancel();
+        let ended = [read.join(), write.join()];
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(matches!(ended, [Ok(true), Ok(true)]));
+        Ok(())
+    }
 }

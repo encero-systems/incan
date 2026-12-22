@@ -278,7 +278,7 @@ def decode_legacy_change(mut redo: ReleaseRedo, line: str, journal: Path) -> Res
 def legacy_reference(fields: list[str], path: Path) -> Result[Reference, StoreError]:
     """Reconstruct a legacy count and its immutable edge list."""
     if let Some(count) = natural(fields[1]):
-        item = Reference(count=count, edges=fields[2:])
+        item = Reference(count=count, edges=fields[2:], readers=None)
         validate_reference(item, path)?
         return Ok(item)
     return Err(damaged(path))

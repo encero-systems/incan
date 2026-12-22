@@ -10,7 +10,7 @@ request on the new view.
 from rust::std::rc import Rc
 from pub::incan_platform.store import Lookup, Snapshot, Transaction, begin_compared, get, lookup
 from pub::incan_platform.store.codec import KIND_VALUE, Write
-from pub::internal_models import decode_read_receipt
+from pub::internal_models import decode_read_receipt_view
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.namespace_order import checking_basis_key
 from pub::internal_models.records import ReadReceipt, ReadWitness, RecordKey, RecordRequest, encode_record_key
@@ -201,7 +201,10 @@ def staged_receipt(write: Borrowed[Write]) -> Result[Option[ReadReceipt], str]:
     """Decode only newly staged receipts, which already own their complete publication writes."""
     if write.kind != KIND_VALUE or not write.key.startswith(RECEIPT_PREFIX):
         return Ok(None)
-    return Ok(Some(decode_read_receipt(write.value)?))
+    view = match write.payload_view()?:
+        Some(value) => value
+        None => return Err("Crumb row envelope has no complete view")
+    return Ok(Some(decode_read_receipt_view(view)?))
 
 
 def fresh_evaluations(transaction: Borrowed[Transaction]) -> Result[list[FreshEvaluation], str]:
@@ -272,7 +275,7 @@ def compare_sources(
         now = store_result(get(current, write.key))?
         mut mine: Option[bytes] = None
         if write.kind == KIND_VALUE:
-            mine = Some(write.value)
+            mine = Some(write.copy_payload())
         if same(now, mine):
             compared.already_current.add(write.key)
         elif not same(now, store_result(get(base, write.key))?):

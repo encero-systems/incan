@@ -34,7 +34,7 @@ pub def record_work(operation: Operation, key: str, clock: Option[Clock]) -> Non
 
 
 pub model StoreError:
-    """A named store failure: integrity, format, conflict, I/O, an expired snapshot, or deferred busy collection."""
+    """A named store failure of integrity, format, conflict, I/O, retention, contention or working resources."""
 
     pub kind: StoreFailure
     pub object: str
@@ -94,6 +94,11 @@ pub def natural(text: str) -> Option[int]:
         if character not in "0123456789":
             return None
     return Some(int(text))
+
+
+pub def publication_staging(root: Path) -> Path:
+    """The scratch namespace used only while holding this store's publication lock."""
+    return root.joinpath("publication-staging")
 
 
 pub def remove_tree(path: Path) -> None:

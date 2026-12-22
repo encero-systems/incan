@@ -361,7 +361,7 @@ pub def ranked_build_pages(store: Path, inputs: Borrowed[RankedBuildInputs], too
     for staged in inputs.projected.writes:
         let write: Borrowed[Write] = staged.as_ref()
         if write.kind == KIND_VALUE:
-            captured[write.key] = write.value
+            captured[write.key] = write.copy_payload()
     slots = OutputSlots(origin=origin, identity_profile=IDENTITY_PROFILE, included=Some(inputs.invalid))
     mut owners: Dict[str, BuildOwner] = {}
     mut ranks: set[int] = set()

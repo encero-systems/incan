@@ -37,7 +37,7 @@ from jec import begin as begin_work, record as record_work
 from json_fields import required_text
 from observation import file_metadata, query_status, trace, verify_watched_payload
 from publication import publish_binary
-from unit_publication import PUBLICATION_SCHEMA, record_path, record_verified_payload
+from unit_publication import PUBLICATION_SCHEMA, packing_payload, record_path, record_verified_payload
 from storage_admission import extend, release, reserve, tree_bytes
 from pub::incan_platform.store import (
     EXPECT_REPAIR,
@@ -55,7 +55,9 @@ from pub::incan_platform.store import (
     verify_segments,
 )
 from pub::incan_platform.store.failure_kind import StoreFailure
+from pub::incan_platform.store.backing import disk_generation_stamp
 from pub::incan_platform.store.files import failure
+from pub::incan_platform.store.payloads import PayloadGeneration, PayloadInput
 from pub::incan_platform.store.repair import quarantine_record
 from pub::incan_platform.path_components import names_no_entry
 from store_path_conversion import (
@@ -66,6 +68,7 @@ from store_path_conversion import (
     quarantine_payload,
     readmit_payload,
     snapshot,
+    store_path,
 )
 from unit import UnitDescription
 from unit_freshness import Key
@@ -459,7 +462,8 @@ pub def prepare_seal(
             _ = staged.remove_tree()
             release(store, staged.name())
             return Err(reason)
-    digests = prepare_payloads(store, [staged.joinpath(relative) for relative in relatives]).map_err(store_failure)?
+    sources = [staged_payload(staged.joinpath(relative))? for relative in relatives]
+    digests = prepare_payloads(store, sources).map_err(store_failure)?
     mut files: list[FactFile] = []
     for index in range(len(relatives)):
         file = stored_file(staged, relatives[index], digests[index].digest)?
@@ -480,6 +484,25 @@ pub def prepare_seal(
     _ = staged.remove_tree()
     release(store, staged.name())
     return Ok(PreparedFact(fact=fact, transaction=transaction))
+
+
+def staged_payload(path: Path) -> Result[PayloadInput, str]:
+    """Pass an already authenticated producer receipt only when it names this exact staged generation."""
+    source = store_path(path)
+    if record_path(path).is_file():
+        if let Some(found) = query_status(path, required=true)?:
+            nanos = 1000000000
+            if found.is_file() and found.advances() and found.changed_ns % nanos != 0 and found.settled_for_capture(0):
+                if let Ok(proof) = packing_payload(path, found.stamp()):
+                    stamp = disk_generation_stamp(
+                        found.device, found.inode, found.size, found.mode,
+                        found.modified_ns // nanos, found.modified_ns % nanos,
+                        found.changed_ns // nanos, found.changed_ns % nanos,
+                    )
+                    return Ok(PayloadInput(path=source, prior=Some(PayloadGeneration(
+                        generation=stamp, digest=proof.payload,
+                    ))))
+    return Ok(PayloadInput(path=source))
 
 
 def remember_sealed_payload(store: Path, file: Borrowed[FactFile]) -> None:

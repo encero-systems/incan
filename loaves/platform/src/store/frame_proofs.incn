@@ -1,0 +1,216 @@
+"""Bounded authentication receipts that live only as long as their exact immutable segment owner."""
+
+from rust::std::collections import BTreeMap, HashMap
+from rust::std::str import from_utf8
+from std.primitives.hex import hexlify
+from loaf.store.files import StoreError, failure
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.index import Location, view_digest
+from loaf.store.path import StorePath as Path
+from rust::std::sync import Arc, Weak
+from std.primitives.views import MappedFile, MappedView
+from loaf.store.request_reads import Lookup, frame_address, observed_frame, requested_frame, retain_frame
+from loaf.store.relocated_frames import open_frame
+from loaf.store.segment_reads import SegmentValue
+
+pub const FRAME_PROOF_BYTES: int = 8388608
+
+
+model FrameExtent:
+    """The value range or deletion already authenticated within one exact indexed frame."""
+
+    pub offset: int
+    pub length: int
+    pub deleted: bool
+
+
+model FrameProof:
+    """A bounded receipt borrowing the immutable mapping's lifetime without keeping any payload alive."""
+
+    owner: Weak[MappedFile]
+    extent: FrameExtent
+    charge: int
+    touched: int
+
+
+pub model FrameProofUsage:
+    """The fixed-budget receipt metadata retained by this process; payload bytes are never retained here."""
+
+    pub bytes: int = 0
+    pub entries: int = 0
+
+
+class FrameProofs:
+    """Reuse a verified extent only for the identical live mapping owner and complete frame coordinate."""
+
+    proofs: Dict[str, FrameProof] = {}
+    recency: BTreeMap[int, str] = BTreeMap.new()
+    clock: int = 0
+    pub usage: FrameProofUsage = FrameProofUsage()
+
+    pub def find(mut self, key: str, owner: Arc[MappedFile]) -> Option[FrameExtent]:
+        """A pathname or equal bytes cannot substitute for the original authenticated mapping's owner."""
+        if let Some(proof) = self.proofs.get(key):
+            if let Some(previous) = proof.owner.upgrade():
+                if Arc.ptr_eq(previous, owner):
+                    if proof.touched != self.clock:
+                        _ = self.recency.remove(proof.touched)
+                        self.touch(key, proof)
+                    return Some(proof.extent)
+            self.remove(key, proof)
+        return None
+
+    pub def keep(mut self, key: str, owner: Arc[MappedFile], extent: FrameExtent) -> None:
+        """Publish a successful admission, evicting only receipt metadata when the fixed budget is full."""
+        if self.find(key, owner) is not None:
+            return
+        # Both indexes own a key; each Unicode scalar can occupy four UTF-8 bytes.
+        charge = 256 + len(key) * 8
+        if charge > FRAME_PROOF_BYTES:
+            return
+        while charge > FRAME_PROOF_BYTES - self.usage.bytes:
+            match self.recency.pop_first():
+                Some((_, oldest)) =>
+                    if let Some(retired) = HashMap.remove(self.proofs, oldest):
+                        self.usage.bytes -= retired.charge
+                        self.usage.entries -= 1
+                None => return
+        self.usage.bytes += charge
+        self.usage.entries += 1
+        self.touch(key, FrameProof(owner=Arc.downgrade(owner), extent=extent, charge=charge, touched=0))
+
+    def touch(mut self, key: str, proof: FrameProof) -> None:
+        """Keep one recency position per live receipt, without growing a history of hits."""
+        self.clock += 1
+        self.proofs[key] = FrameProof(
+            owner=proof.owner, extent=proof.extent, charge=proof.charge, touched=self.clock,
+        )
+        _ = self.recency.insert(self.clock, key)
+
+    def remove(mut self, key: str, proof: FrameProof) -> None:
+        """Retire a stale owner's receipt and its sole ordered position together."""
+        _ = self.recency.remove(proof.touched)
+        _ = HashMap.remove(self.proofs, key)
+        self.usage.bytes -= proof.charge
+        self.usage.entries -= 1
+
+
+static PROOFS: FrameProofs = FrameProofs()
+
+
+def proven_frame(address: Option[str], frame: MappedView, owner: Arc[MappedFile]) -> Option[Lookup]:
+    """Recreate a bounded checked value only from the same live immutable frame owner."""
+    if let Some(key) = address:
+        if let Some(extent) = PROOFS.find(key, owner):
+            if extent.deleted:
+                retain_frame(address, Lookup.Deleted)
+                return Some(Lookup.Deleted)
+            if let Some(value) = frame.slice(extent.offset, extent.length):
+                selected = Lookup.Found(SegmentValue.anchored(value, owner))
+                retain_frame(address, selected)
+                return Some(selected)
+    return None
+
+
+def retain_verified_frame(
+    address: Option[str], frame_length: int, owner: Arc[MappedFile], selected: Lookup,
+) -> None:
+    """Record only successfully authenticated extents, retaining no view or strong mapping handle."""
+    if let Some(key) = address:
+        match selected:
+            Lookup.Found(value) => PROOFS.keep(
+                key, owner, FrameExtent(offset=frame_length - value.len(), length=value.len(), deleted=false),
+            )
+            Lookup.Deleted => PROOFS.keep(key, owner, FrameExtent(offset=0, length=0, deleted=true))
+            Lookup.Absent => pass
+
+
+pub def frame_proof_usage() -> FrameProofUsage:
+    """Report current receipt metadata against the process's fixed working ceiling."""
+    return PROOFS.usage
+
+
+pub model FrameReadWork:
+    """The physical frame admissions and bytes checked by this process, including refused frames."""
+
+    pub records: int = 0
+    pub bytes: int = 0
+
+
+static WORK: FrameReadWork = FrameReadWork()
+
+
+pub def frame_read_work() -> FrameReadWork:
+    """Return the physical admission census used by the store's existing read counts."""
+    return WORK
+
+
+def read_placed_frame(
+    path: Path, frame: MappedView, key: str, location: Location, mapped: Arc[MappedFile], address: Option[str],
+) -> Result[Lookup, StoreError]:
+    """Reuse a live exact-owner proof, or authenticate all framing and digest invariants before publishing one."""
+    if let Some(selected) = proven_frame(address, frame, mapped):
+        return Ok(selected)
+    selected = authenticate_frame(path, frame, key, location, mapped)?
+    retain_verified_frame(address, frame.len(), mapped, selected)
+    return Ok(selected)
+
+
+def authenticate_frame(
+    path: Path, frame: MappedView, key: str, location: Location, mapped: Arc[MappedFile],
+) -> Result[Lookup, StoreError]:
+    """Verify an indexed frame from its established immutable backing and retain only the bounded value view."""
+    WORK.records += 1
+    WORK.bytes += location.length
+    if (location.is_shared() or not location.inline_value) and view_digest(frame) != location.digest:
+        return Err(failure(StoreFailure.Integrity, path.value, "frame does not match its digest"))
+    if location.is_shared():
+        if frame.len() != mapped.as_ref().len() or hexlify(location.digest) != location.segment:
+            return Err(failure(StoreFailure.Integrity, path.value, "shared value does not match its stored extent"))
+        observed_frame(key, location, frame.len())
+        return Ok(Lookup.Found(SegmentValue.anchored(frame, mapped)))
+    size = match frame.read_u64_le(0):
+        Some(width) => int(width)
+        None => return Err(failure(StoreFailure.Integrity, path.value, "malformed frame"))
+
+    stored = part(path, frame.slice(8, size), "frame key runs past the frame")?
+    match from_utf8(stored.0.as_bytes()):
+        Err(_) => return Err(failure(StoreFailure.Integrity, path.value, "frame key is not text"))
+        Ok(found) =>
+            if found != key:
+                return Err(failure(StoreFailure.Integrity, path.value, "frame holds another key"))
+    if location.tombstone:
+        if location.inline_value:
+            return Err(failure(StoreFailure.Integrity, path.value, "a tombstone has no value digest"))
+        observed_frame(key, location, 0)
+        return Ok(Lookup.Deleted)
+    value = part(path, frame.slice(8 + size, frame.len() - 8 - size), "frame key runs past the frame")?
+    if location.inline_value and view_digest(value) != location.digest:
+        return Err(failure(StoreFailure.Integrity, path.value, "value does not match its digest"))
+    observed_frame(key, location, value.len())
+    return Ok(Lookup.Found(SegmentValue.anchored(value, mapped)))
+
+
+def part(path: Path, found: Option[MappedView], detail: str) -> Result[MappedView, StoreError]:
+    """Require a bounded frame range before examining or retaining it."""
+    match found:
+        Some(view) => return Ok(view)
+        None => return Err(failure(StoreFailure.Integrity, path.value, detail))
+
+
+pub def read_frame(root: Path, key: str, location: Location) -> Result[Lookup, StoreError]:
+    """
+    Check the indexed digest and full key once per exact live immutable mapping owner, retaining only a bounded view.
+    A fresh mapping authenticates independently. Receipts retain neither the bytes nor their mapping, and reuse
+    requires the complete frame coordinate and the original owner. The mapped inode must remain immutable while
+    any view lives, as required by MappedFile.
+    """
+    path = root.joinpath("segments").joinpath(f"{location.segment}.seg")
+    address = frame_address(path, key, location)
+    if let Some(selected) = requested_frame(address):
+        return Ok(selected)
+    mapped, offset = open_frame(root, path, location)?
+    frame = part(path, mapped.as_ref().view(offset, location.length), "frame runs past its segment")?
+    selected = read_placed_frame(path, frame, key, location, mapped, address)?
+    retain_frame(address, selected)
+    return Ok(selected)

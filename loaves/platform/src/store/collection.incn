@@ -29,15 +29,20 @@ from loaf.store.codec import frame_identity
 from loaf.store.files import StoreError, ensure_directory, failure, index_failure, io_failure, natural
 from loaf.store.files import read_text
 from std.primitives.hex import hexlify
-from loaf.store.files import place_barriered, publication_boundary, remove_tree, sync_directory, unreadable_failure
+from loaf.store.files import (
+    place_barriered, publication_boundary, publication_staging, remove_tree, sync_directory, unreadable_failure,
+)
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.history import HistorySelection, current_revision, settle_all, settle_history
 from loaf.store.history_policy import HistoryPolicy, ViewHistory
 from loaf.store.history_index import RetainedGenerations, historical_revision
 from loaf.store.index import IndexCursor, Location, page_directory, page_file, page_working_bytes, read_transient_page
+from loaf.store.payloads import lock_payload_registrations, payload_lease_directory
+from loaf.store.payload_groups import retain_payload_groups
 from loaf.store.repacking import Repacking
+from loaf.store.page_request import begin_page_request, end_page_request
 from loaf.store.path import StoreDirectory, StorePath as Path, directory_entry_bytes
-from loaf.store.reader_leases import ReaderStatus, probe_reader
+from loaf.store.reader_leases import ReaderStatus, lock_entry, probe_reader
 from loaf.store.releases import recover_releases
 from loaf.store.release_readers import exact_reader_path
 from loaf.store.relocated_frames import fragment_path, frame_key
@@ -244,7 +249,12 @@ pub def collect_selected_records(
     root: Path, marking: PayloadMarking, working_bytes: int = COLLECTION_WORK_BYTES,
 ) -> Result[Reclaimed, StoreError]:
     """Collect layouts and reclaim payloads using only the supplied owning prefixes and checked witnesses."""
-    return collect_scoped(root, references, payloads, WorkBudget.open(working_bytes)?)
+    work = WorkBudget.open(working_bytes)?
+    work.reserve(marking.known.bytes, "checked payload ownership")?
+    begin_page_request()
+    collected = collect_scoped(root, marking, work)
+    end_page_request()
+    return collected
 
 
 def collect_scoped(
@@ -257,6 +267,9 @@ def collect_scoped(
     reserve_current_manifest(root, work)?
     initial = snapshot(root)?
     recover_releases(initial)?
+    abandoned = publication_staging(root)
+    if abandoned.is_dir():
+        abandoned.store_remove_tree().map_err((error) => io_failure(abandoned, error))?
     mut latest = settle_all(initial)?
     compacted = compacted_packs(root, latest, work.remaining())?
     if compacted.generation != latest.generation:
@@ -306,7 +319,7 @@ def compacted_packs(root: Path, latest: Snapshot, working_bytes: int) -> Result[
     before the switch, the store's one visibility boundary: a process stopped before `CURRENT` names the compacted
     generation leaves the previous one, whose packs are all still present. The caller holds publication's lock.
     """
-    staged = root.joinpath("staging").joinpath(f"repack-{id()}")
+    staged = publication_staging(root).joinpath(f"repack-{id()}")
     remove_tree(staged)
     ensure_directory(staged)?
     result = repack_views(root, latest, staged, working_bytes)
@@ -875,11 +888,10 @@ def physical_payloads(root: Path, retained: dict[str, str], work: WorkBudget) ->
 
 def preparation_held(root: Path, path: Path, digest: str) -> Result[bool, StoreError]:
     """Observe an existing preparation guard without creating a lock file for an unpublished name."""
-    leases = root.joinpath("payload-leases")
-    if not leases.joinpath(f".{digest}.incan.lock").exists():
-        return Ok(false)
-    free = leases.joinpath(digest).store_try_lock_exclusive().map_err((error) => io_failure(path, error))?
-    return Ok(free is None)
+    lease = payload_lease_directory(root).joinpath(digest)
+    match probe_reader(lease).map_err((error) => io_failure(path, error))?:
+        ReaderStatus.Live => return Ok(true)
+        _ => return Ok(false)
 
 
 def payload_size(path: Path) -> Result[int, StoreError]:
@@ -939,27 +951,55 @@ def payload_placement(path: Path, prefix: str) -> Option[PayloadPlacement]:
     return Some(PayloadPlacement(path=path, digest=digest, temporary=temporary))
 
 
-def sweep_payloads(root: Path, marked: set[str], work: WorkBudget) -> Result[Reclaimed, StoreError]:
-    """Unlink unreferenced content only while holding its exclusive preparation lock; live producers win the race."""
+def sweep_payloads(root: Path, mut marked: set[str], work: WorkBudget) -> Result[Reclaimed, StoreError]:
+    """Mark live groups once and sweep while the gate excludes new enrollment; producer leases are never waited on."""
     mut result = Reclaimed()
     mut touched: set[str] = set()
+    directory = payload_lease_directory(root)
+    ensure_directory(directory)?
+    gate = lock_payload_registrations(directory)?
+    retain_payload_groups(directory, marked, work)?
     mut files = PayloadDirectory.open(root, work)?
     while let Some(file) = files.next()?:
         if not file.temporary and file.digest in marked:
             continue
-        leases = root.joinpath("payload-leases")
-        ensure_directory(leases)?
-        path = file.path
-        free = leases.joinpath(file.digest).store_try_lock_exclusive().map_err((error) => io_failure(path, error))?
-        if free is None:
-            continue
-        if file.temporary and not path.exists():
-            continue
-        size = payload_size(path)?
-        path.store_unlink().map_err((error) => io_failure(path, error))?
-        result.files += 1
-        result.bytes += size
-        retain_name(work, touched, path.parent().value)?
+        if let Some(size) = reclaim_payload(directory, file)?:
+            result.files += 1
+            result.bytes += size
+            retain_name(work, touched, file.path.parent().value)?
+    retire_payload_registrations(directory, work)?
     for prefix in touched:
         sync_directory(root.at(prefix))?
     return Ok(result)
+
+
+def reclaim_payload(directory: Path, file: PayloadPlacement) -> Result[Option[int], StoreError]:
+    """Unlink under the caller's registration gate, preserving both legacy leases and private capture leases."""
+    path = file.path
+    lease = directory.joinpath(file.digest)
+    status = probe_reader(lease).map_err((error) => io_failure(path, error))?
+    if let ReaderStatus.Live = status:
+        return Ok(None)
+    if file.temporary and not path.exists():
+        return Ok(None)
+    size = payload_size(path)?
+    path.store_unlink().map_err((error) => io_failure(path, error))?
+    if let ReaderStatus.Ended(held) = status:
+        entry = lock_entry(lease)
+        entry.store_unlink().map_err((error) => io_failure(entry, error))?
+    return Ok(Some(size))
+
+
+def retire_payload_registrations(directory: Path, work: WorkBudget) -> Result[None, StoreError]:
+    """Retire ended preparations that may never have installed any payload bytes."""
+    if not directory.is_dir():
+        return Ok(None)
+    mut entries = CollectionDirectory.open(directory, work)?
+    while let Some(entry) = entries.next()?:
+        name = entry.name()
+        if len(name) != 76 or not name.startswith(".") or not name.endswith(".incan.lock"):
+            continue
+        lease = directory.joinpath(name[1:65])
+        if let ReaderStatus.Ended(held) = probe_reader(lease).map_err((error) => io_failure(entry, error))?:
+            entry.store_unlink().map_err((error) => io_failure(entry, error))?
+    return Ok(None)

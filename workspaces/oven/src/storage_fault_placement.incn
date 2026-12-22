@@ -4,6 +4,7 @@ from rust::std::mem import take
 from rust::std::process import exit, id
 from std.primitives.fs import MappedFile
 from std.primitives.locking import LockGuard
+from pub::incan_platform.store.backing import CapturedPayload, StoreBacking
 from pub::incan_platform.store.disk import root as disk_root
 from pub::incan_platform.store.path import StoreContextRef, StorePath, StorePathOps, store_context
 from pub::incan_platform.store.segment_data import SegmentData
@@ -122,6 +123,7 @@ pub def traced_root(base: str, stop: str = "", occurrence: int = 0, selection: s
         children=children,
         length=length,
         copy=copy,
+        capture_payload=capture_payload,
         set_readonly=set_readonly,
         remove=remove,
         remove_tree=remove_tree,
@@ -131,6 +133,7 @@ pub def traced_root(base: str, stop: str = "", occurrence: int = 0, selection: s
         barrier=barrier,
         map_read=map_read,
         file_generation=file_generation,
+        open_backing=open_backing,
         lock_shared=lock_shared,
         lock_exclusive=lock_exclusive,
         try_lock_exclusive=try_lock_exclusive,
@@ -241,6 +244,17 @@ def copy(_context: StoreContextRef, source: str, target: str) -> Result[None, st
     return written(target)
 
 
+def capture_payload(
+    _context: StoreContextRef, source: str, target: str, length: Option[int], consumed: bool,
+) -> Result[CapturedPayload, str]:
+    """Capture through the disk placement and trace its completed staged write."""
+    captured = disk_root(source).store_capture_payload(disk_root(target), length, consumed).map_err(
+        (error) => error.detail,
+    )?
+    written(target)?
+    return Ok(captured)
+
+
 def set_readonly(_context: StoreContextRef, path: str, readonly: bool) -> Result[None, str]:
     """Apply the actual disk mode change without treating it as a traced content write."""
     return disk_root(path).store_chmod(readonly).map_err((error) => error.detail)
@@ -297,6 +311,11 @@ def map_read(_context: StoreContextRef, path: str) -> Result[MappedFile, str]:
 def file_generation(_context: StoreContextRef, path: str) -> Result[Option[str], str]:
     """Return the disk provider's generation witness, preserving an absent file."""
     return disk_root(path).store_file_generation().map_err((error) => error.detail)
+
+
+def open_backing(_context: StoreContextRef, path: str) -> Result[StoreBacking, str]:
+    """Admit the actual disk generation without writing to the crash image."""
+    return disk_root(path).store_open_backing().map_err((error) => error.detail)
 
 
 def lock_shared(_context: StoreContextRef, path: str) -> Result[LockGuard, str]:
