@@ -103,9 +103,19 @@ impl NativeMacroReach {
         rustc_span::create_session_if_not_set_then(rustc_span::edition::Edition::Edition2024, |_| reader.walk(roots))
     }
 
+    /// The reach one unit's compile is governed by. A unit that expands a macro keeps every macro library governed,
+    /// the toolchain's own included: the expansion is the unit's compile-time code. Otherwise registration decides.
+    pub(crate) fn for_unit(self, expands_macros: bool, toolchain: Option<&Path>) -> Self {
+        if expands_macros {
+            return self;
+        }
+        self.for_registration(toolchain)
+    }
+
     /// A unit that expands no macro still has rustc load the macro libraries of the crates it registers. When the
     /// installed toolchain ships every one of them, they are the toolchain's own code, as the pinned sysroot is, and
-    /// the unit needs no governed compiler. One macro library from anywhere else keeps the whole reach governed.
+    /// the unit needs no governed compiler. One macro library from anywhere else keeps the whole reach governed. Both
+    /// sides are compared physically, so a link under the toolchain to a library elsewhere is not the toolchain's own.
     pub(crate) fn for_registration(mut self, toolchain: Option<&Path>) -> Self {
         let toolchain = toolchain.and_then(|root| root.canonicalize().ok());
         let shipped = |artifact: &PathBuf| {
@@ -275,6 +285,7 @@ fn parse_dependency(line: &str) -> Result<Dependency, String> {
 #[cfg(test)]
 mod tests {
     use super::{Metadata, SUMMARIES};
+    use std::collections::BTreeSet;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -333,6 +344,44 @@ mod tests {
         let mixed = reach(&[&shipped, &authored]).for_registration(Some(&toolchain));
         assert_eq!(mixed.macros.len(), 2);
         assert_eq!(reach(&[&shipped]).for_registration(None).macros.len(), 1);
+        Ok(())
+    }
+
+    /// The toolchain's own library is the one that physically lies in it: a link under the toolchain to a library
+    /// elsewhere stays governed, a link to the toolchain itself does not change what is shipped, and a unit that
+    /// expands a macro is governed even when every library is the toolchain's.
+    #[test]
+    fn only_a_physical_toolchain_library_is_exempt() -> Result<(), String> {
+        let failed = |error: std::io::Error| error.to_string();
+        let scratch = tempfile::tempdir().map_err(failed)?;
+        let toolchain = scratch.path().join("toolchain");
+        let elsewhere = scratch.path().join("elsewhere");
+        for directory in [&toolchain, &elsewhere] {
+            std::fs::create_dir_all(directory).map_err(failed)?;
+        }
+        let shipped = toolchain.join("libshipped_macros.dylib");
+        let outside = elsewhere.join("libauthored_macros.dylib");
+        for library in [&shipped, &outside] {
+            std::fs::write(library, b"").map_err(failed)?;
+        }
+        let planted = toolchain.join("libplanted_macros.dylib");
+        std::os::unix::fs::symlink(&outside, &planted).map_err(failed)?;
+        let linked_root = scratch.path().join("selected");
+        std::os::unix::fs::symlink(&toolchain, &linked_root).map_err(failed)?;
+        let reach = |macro_library: &PathBuf| super::NativeMacroReach {
+            artifacts: BTreeSet::from([macro_library.clone()]),
+            macros: BTreeSet::from([macro_library.clone()]),
+        };
+        assert_eq!(reach(&planted).for_unit(false, Some(&toolchain)).macros.len(), 1);
+        assert_eq!(reach(&planted).for_unit(false, Some(&linked_root)).macros.len(), 1);
+        assert!(reach(&shipped).for_unit(false, Some(&linked_root)).macros.is_empty());
+        assert!(
+            reach(&linked_root.join("libshipped_macros.dylib"))
+                .for_unit(false, Some(&toolchain))
+                .macros
+                .is_empty()
+        );
+        assert_eq!(reach(&shipped).for_unit(true, Some(&toolchain)).macros.len(), 1);
         Ok(())
     }
 }

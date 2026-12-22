@@ -6,12 +6,13 @@ from std.environ import get_or
 from std.fs import Path
 from engine_client_fixtures import traced
 from files import make_directory, read, write
+from governed_macro_fixtures import REGISTERED, governed_project
 from lowering_record_fixtures import stop_example_engine
 from pub::incan_platform.error_text import io_result
 from scratch import scratch_directory
 
 const PROGRAM: str = """def steady() -> int:
-    return 9
+    return 9 + offset()
 
 
 def greeting() -> str:
@@ -121,16 +122,17 @@ def started(root: Path) -> Result[Edits, str]:
 
 def program(greeting: str) -> str:
     """A program of three functions, of which an edit to `greeting` changes one."""
-    return PROGRAM.replace("hello", greeting)
+    return REGISTERED + "\n\n" + PROGRAM.replace("hello", greeting)
 
 
 pub def test_an_edit_in_a_new_engine_compiles_only_the_edited_body() -> Result[None, str]:
     """
-    1. Compile a program that prints, so its compiler can load macros, and end its engine and that compiler.
+    1. Compile a program that registers its project's macro library, and end its engine and that compiler.
     2. Edit one body. A new compiler continues from the state on disk: only that body is compiled again.
     """
     scratch = scratch_directory()?
     edits = started(io_result(scratch.path().resolve())?)?
+    _ = governed_project(edits.root)?
     outcome = continue_across_engines(edits)
     edits.stop()?
     return outcome
@@ -154,6 +156,7 @@ pub def test_a_damaged_session_builds_the_right_program_from_nothing() -> Result
     """
     scratch = scratch_directory()?
     edits = started(io_result(scratch.path().resolve())?)?
+    _ = governed_project(edits.root)?
     outcome = compile_over_damage(edits)
     edits.stop()?
     return outcome
@@ -233,6 +236,7 @@ pub def test_a_compiler_over_its_ceiling_is_replaced_before_it_goes_idle() -> Re
     """
     scratch = scratch_directory()?
     edits = started(io_result(scratch.path().resolve())?)?
+    _ = governed_project(edits.root)?
     outcome = replace_large_compilers(edits)
     edits.stop()?
     return outcome
