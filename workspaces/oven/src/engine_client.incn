@@ -156,6 +156,14 @@ pub def engine_channel(store: Path) -> Result[Channel, str]:
     return connect(store, identity).map_err(detail)
 
 
+pub def test_collection_interest() -> Result[Channel, str]:
+    """Keep the selected engine available across a test collection without extending its launch idle policy."""
+    store = bakery()?
+    store.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
+    identity = identity_for(store, installed_compiler()?)?
+    return connect(store, identity, idle_seconds("test")).map_err(detail)
+
+
 pub def project_view_name(
     scope: str,
     source: str,
