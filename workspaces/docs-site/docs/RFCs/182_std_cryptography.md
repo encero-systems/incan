@@ -28,7 +28,22 @@ This RFC proposes `std.cryptography`, the standard library's home for public-key
 
 ## Motivation
 
-RSA, ECDSA, EdDSA and elliptic-curve Diffie-Hellman all rest on problems that a large quantum computer would solve. NIST has standardized replacements: ML-KEM (FIPS 203) for key establishment, and ML-DSA (FIPS 204) and SLH-DSA (FIPS 205) for signatures. NIST IR 8547 deprecates the quantum-vulnerable public-key algorithms after 2030 and disallows them after 2035.
+### Background
+
+Public-key cryptography gives each party two related keys: a private key to keep and a public key to share. It does two jobs in this RFC:
+
+- **Signatures** prove who made something and that it has not changed since. The private key signs, and anyone with the public key can check. A signature does not hide the content.
+- **Encryption for a recipient** hides the content. Anyone with the public key can seal a message, and only the private key opens it.
+
+Ed25519 is one of the most widely used signature algorithms today. Many SSH keys use it, and so does Oven when it checks registry data. It is fast, its keys and signatures are small, and it is not known to be broken. X25519 is its counterpart for agreeing on an encryption key.
+
+Both are safe only as long as nobody can work out the private key from the public one. Ordinary computers cannot do that in any useful time, but a large enough quantum computer could, and its owner could then sign as someone else or read their messages. The same holds for RSA and the other elliptic-curve algorithms. No such computer is publicly known to exist. Post-quantum algorithms run on ordinary computers and rest on different problems that a quantum computer is not known to solve efficiently.
+
+Hash functions such as SHA-256 are not affected in the same way, which is why this RFC leaves `std.hash` alone.
+
+### Why now
+
+NIST has standardized replacements: ML-KEM (FIPS 203) for key establishment, and ML-DSA (FIPS 204) and SLH-DSA (FIPS 205) for signatures. NIST IR 8547 deprecates the quantum-vulnerable public-key algorithms after 2030 and disallows them after 2035.
 
 Two kinds of data cannot wait for that schedule. Traffic recorded today can be decrypted later if its key exchange is broken, and a public key pinned into shipped software stays trusted for as long as that software runs.
 
