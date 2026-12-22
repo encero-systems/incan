@@ -183,14 +183,7 @@ Arguments bind to normal parameters in this order:
 5. A named argument that names no parameter is error `INCAN-T0001`, unless the callee declares `**kwargs`.
 6. A positional argument beyond the positional parameters is error `INCAN-T0001`, unless the callee declares `*args`.
 7. A defaulted parameter that remains unbound takes its declared default. A default whose type is incompatible with its parameter's type is a type mismatch reported at the default. A default cannot read `self`, its fields or another parameter of the callable: those names are unknown in a default. A name in a default resolves in the module that declares the callable, whichever module the call is written in: a name that module declares resolves to that declaration, private or public, and a name it imports resolves to the declaration the import names. The same holds for the presets of a method partial.
-8. In a package other than the callable's, a call may leave a defaulted parameter unbound only when the default is one of the following, and is not a preset of a method partial:
-    - a literal, or a negated number literal;
-    - a list or dict whose elements are such defaults;
-    - the name or path of a const, a static or a function, or an enum variant without a payload, such as `LIMIT` or `Mode.Fast`;
-    - a call of a function the package declares, named directly, through a public symbol alias of it or through its module, whose arguments are such defaults;
-    - a construction of a newtype the package declares, or of a model or class the package exports, whose arguments are such defaults.
-
-    Otherwise the parameter is required in that package, and a call there that leaves it unbound is error `INCAN-T0001`. A call through a public alias of a callable may leave unbound the same defaulted parameters as a call that names the callable.
+8. A call in another package may leave a parameter unbound when the public callable declares that parameter defaulted. Its retained declaration frame supplies the default, with names resolved in the provider's module as in rule 7. The same applies through a public alias or partial. A default may construct a private provider type, call a builtin, read a provider static or contain another checked computation; the consumer does not resolve those names in its own module. A package-private member-partial preset does not supply a public parameter default. A call through its method alias must supply a parameter that the target declares required (`INCAN-T0001`); the diagnostic names the parameter and explains that no public default can be used from another Loaf.
 
 ```incan
 def connect(host: str, port: int) -> str:

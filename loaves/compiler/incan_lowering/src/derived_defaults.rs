@@ -2,7 +2,8 @@
 //!
 //! Legacy implements a derived Default by building the value: each field takes its declared default, and a field that
 //! declares none takes its type's own default. The direct route builds that same value at the call, so no native
-//! struct derives Default and no field default is ever replaced by a zero value.
+//! struct derives Default and no field default is ever replaced by a zero value. Native memory take uses the same
+//! construction before replacing source-owned storage.
 
 use crate::decls::has_derive;
 use incan_lang::lang::derives::DeriveId;
@@ -25,6 +26,22 @@ use crate::options::none_operand;
 use crate::plan_indices::table_position;
 use crate::text_plan::owned_literal;
 use crate::type_parameters::substitute;
+
+/// Whether Rust's memory take needs the source default rather than a native Rust Default implementation.
+/// Collections default to empty independently of their contents; tuples retain each element's default contract.
+pub(crate) fn requires_source_default(builder: &Builder, ty: &PlanType) -> bool {
+    match ty {
+        PlanType::Model(owner, _) => {
+            let declaration = &builder.nominals()[table_position(*owner)];
+            !matches!(declaration.canonical.origin, SymbolOrigin::RustCrate(_))
+                && has_derive(&declaration.derives, DeriveId::Default)
+        }
+        PlanType::Tuple(elements) => elements
+            .iter()
+            .any(|element| requires_source_default(builder, &incan_mir_plan_native::tuple_element_type(element))),
+        _ => false,
+    }
+}
 
 /// Recognize the std `Default` trait's `default` in source and compiled SDK identities, never a same-name method.
 pub fn is_derived_default(target: &NamedCallableTarget) -> bool {
@@ -177,7 +194,7 @@ fn default_fields(
 }
 
 /// The value a field type's own Default gives: zero, empty text or collection, None, or a nested derived default.
-fn type_default(
+pub(crate) fn type_default(
     module: &BodyIrModule,
     builder: &mut Builder,
     ty: &PlanType,
@@ -188,6 +205,7 @@ fn type_default(
     }
     match ty {
         PlanType::Bool => return Ok(literal(Constant::Bool(false), span)),
+        PlanType::Unit => return Ok(literal(Constant::Unit, span)),
         PlanType::String => return Ok(read_place(owned_literal(builder, "", span)?, true, span)),
         PlanType::List(leaf, depth) => {
             let output = temporary(builder, ty.clone(), span);
@@ -206,6 +224,23 @@ fn type_default(
         }
         PlanType::Model(..) => return default_value(module, builder, ty, span),
         PlanType::Enum(..) => return none_operand(builder, ty, span),
+        PlanType::Tuple(elements) => {
+            let mut values = Vec::with_capacity(elements.len());
+            for element in elements {
+                values.push(type_default(
+                    module,
+                    builder,
+                    &incan_mir_plan_native::tuple_element_type(element),
+                    span,
+                )?);
+            }
+            let output = temporary(builder, ty.clone(), span);
+            let value = RvalueKind::Tuple(values);
+            track_rvalue_moves(builder, &value);
+            builder.emit(plan_assign(output.clone(), value, span));
+            builder.owned.push(output.local);
+            return Ok(read_place(output, true, span));
+        }
         _ => {}
     }
     if is_collection(ty) {

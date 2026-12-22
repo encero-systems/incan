@@ -48,6 +48,8 @@ pub(super) struct CallParameterSlots<'params> {
     rest_positional: Option<&'params CallableParam>,
     rest_keyword: Option<&'params CallableParam>,
     named: OnceCell<HashMap<&'params str, usize>>,
+    /// An external method alias may use only defaults its dependency publishes, never package-private presets.
+    dependency_alias: bool,
 }
 
 impl<'params> CallParameterSlots<'params> {
@@ -60,6 +62,7 @@ impl<'params> CallParameterSlots<'params> {
             rest_positional: None,
             rest_keyword: None,
             named: OnceCell::new(),
+            dependency_alias: false,
         };
         for (index, param) in params.iter().enumerate() {
             if param.kind.is_fixed() {
@@ -74,6 +77,12 @@ impl<'params> CallParameterSlots<'params> {
             }
         }
         slots
+    }
+
+    /// Keep a dependency alias's omission refusal distinct from ordinary missing arguments.
+    pub(super) fn with_dependency_alias(mut self, dependency_alias: bool) -> Self {
+        self.dependency_alias = dependency_alias;
+        self
     }
 
     /// Build the keyword index on the first named demand. If a checked recovery signature repeats a name,
@@ -388,11 +397,12 @@ impl<'params, 'args, 'call> CallArgumentBindings<'params, 'args, 'call> {
                         &position
                     }
                 };
-                checker.errors.push(errors::missing_required_argument(
-                    self.context.callee,
-                    name,
-                    self.context.call_span,
-                ));
+                let error = if self.slots.dependency_alias {
+                    errors::dependency_default_unavailable(self.context.callee, name, self.context.call_span)
+                } else {
+                    errors::missing_required_argument(self.context.callee, name, self.context.call_span)
+                };
+                checker.errors.push(error);
             }
         }
     }

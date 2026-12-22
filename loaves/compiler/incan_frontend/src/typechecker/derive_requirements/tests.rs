@@ -249,6 +249,32 @@ fn an_unclassified_native_derive_leaves_an_absent_derive_undecided() -> Result<(
     for (route, checker) in consumer_checkers(provider, consumer)? {
         assert_eq!(messages(&checker), Vec::<&str>::new(), "{route}");
     }
+    for source in [
+        "def item() -> int:\n    return 1\ndef main() -> None:\n    values = {item}\n",
+        "def item() -> int:\n    return 1\ndef main() -> None:\n    values = {item: 1}\n",
+    ] {
+        let checker = checked(source)?;
+        assert!(
+            checker
+                .errors
+                .iter()
+                .any(|error| error.message.contains("does not implement Hash")),
+            "{source}: {:?}",
+            messages(&checker)
+        );
+    }
+    // The bare test checker has no standard manifests. Exercise its retained storage relation directly.
+    let signature = crate::symbols::ResolvedType::Function(Vec::new(), Box::new(crate::symbols::ResolvedType::Int));
+    for storage in [
+        incan_semantics_core::OWNED_CALLABLE_STORAGE,
+        incan_semantics_core::MUTABLE_CALLABLE_STORAGE,
+    ] {
+        let ty = crate::symbols::ResolvedType::Generic(storage.into(), vec![signature.clone()]);
+        assert_eq!(
+            TypeChecker::new().derive_support(&ty, incan_lang::lang::derives::DeriveId::Hash),
+            super::DeriveSupport::Missing(ty)
+        );
+    }
     Ok(())
 }
 

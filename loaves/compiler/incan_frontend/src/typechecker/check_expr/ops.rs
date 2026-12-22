@@ -37,15 +37,6 @@ use crate::typechecker::helpers::{collection_type_id, decimal_shape, is_str_like
 use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_lang::lang::types::numerics::{self, NumericFamily, NumericTypeId};
 
-/// Whether an expression is an empty list literal, looking through parentheses.
-fn is_empty_list_literal(expr: &Expr) -> bool {
-    match expr {
-        Expr::List(entries) => entries.is_empty(),
-        Expr::Paren(inner) => is_empty_list_literal(&inner.node),
-        _ => false,
-    }
-}
-
 /// Return whether a resolved type is one of the exact-width integer types (`i8`, `u16`, `i64`, ...).
 ///
 /// `int` is not one of them: it is the ordinary spelling an unsuffixed integer literal already has.

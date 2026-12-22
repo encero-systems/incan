@@ -217,6 +217,7 @@ mod static_guards;
 mod static_link_exports;
 mod static_matches;
 mod static_methods;
+mod static_native_calls;
 mod static_observations;
 mod static_projection_forwarder;
 mod static_projections;

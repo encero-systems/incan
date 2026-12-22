@@ -1,5 +1,7 @@
-# behavior: another package's call that omits a parameter whose default is no value, here an expression reading the dependency's static, is refused for the missing argument; only a unit of the dependency's own package may omit it
-# expect-diagnostic: INCAN-T0001
+# behavior: Dependency defaults read provider statics in their declaration frame when a consumer omits the parameters
+# expect-stdout:
+#   true
+#   2
 
 from pub::helpers import has, size
 

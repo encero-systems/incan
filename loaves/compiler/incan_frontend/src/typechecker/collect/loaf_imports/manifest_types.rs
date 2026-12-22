@@ -674,7 +674,8 @@ impl TypeChecker {
         }
     }
 
-    /// Convert manifest parameters into checked callable parameters.
+    /// Preserve authored omission flags when importing callable parameters. The provider's executable default frame,
+    /// rather than the metadata expression subset, supplies an omitted value.
     pub(in crate::typechecker::collect) fn params_from_manifest(&self, params: &[ParamExport]) -> Vec<CallableParam> {
         params
             .iter()
@@ -683,10 +684,7 @@ impl TypeChecker {
                     param.name.clone(),
                     resolved_type_from_manifest_type_ref(&param.ty),
                     param_kind_from_manifest(param.kind),
-                    param
-                        .default
-                        .as_ref()
-                        .map_or(param.has_default, ParamDefaultExport::is_materializable),
+                    param.has_default,
                 )
                 .with_mut(param.is_mut)
                 .with_surface_type_name(param.surface_type_name.clone())

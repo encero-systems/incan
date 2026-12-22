@@ -61,6 +61,12 @@ impl TypeChecker {
         {
             return self.generic_comparison_support(ty, parameter, derive);
         }
+        // A callable signature grants invocation only; Hash requires an independently declared implementation.
+        if derive == DeriveId::Hash
+            && (matches!(ty, ResolvedType::Function(_, _)) || ty.stored_callable_signature().is_some())
+        {
+            return DeriveSupport::Missing(ty.clone());
+        }
         match ty {
             ResolvedType::Int | ResolvedType::Bool | ResolvedType::Unit => DeriveSupport::Supported,
             // `String` and `Vec<u8>` own their contents, so they are not `Copy`.

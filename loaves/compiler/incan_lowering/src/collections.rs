@@ -18,7 +18,8 @@ use crate::plan_indices::table_position;
 use crate::types::primitive_type;
 
 /// Select the canonical collection leaf for an admitted primitive carrier. Hash keys include exact-width integers
-/// and frozen bytes, and exclude floating-point carriers that lack Eq and Hash. Generators keep their current subset.
+/// and frozen bytes, and exclude floating-point carriers that lack Eq and Hash. Generators admit every primitive list
+/// leaf.
 pub fn primitive_leaf(ty: &IncanType, hashed: bool) -> Result<ListLeaf, String> {
     if let Some(PlanType::Decimal) = runtime_storage_marker(ty) {
         return Ok(ListLeaf::Decimal);
@@ -31,14 +32,7 @@ pub fn primitive_leaf(ty: &IncanType, hashed: bool) -> Result<ListLeaf, String> 
         IncanType::Never => return Ok(ListLeaf::Never),
         IncanType::Primitive(primitive) => {
             let carrier = primitive_type(primitive)?;
-            let admitted = if hashed {
-                !matches!(carrier, PlanType::Float | PlanType::F32 | PlanType::F64)
-            } else {
-                !matches!(
-                    primitive,
-                    IncanPrimitiveType::FrozenBytes | IncanPrimitiveType::Numeric(_)
-                )
-            };
+            let admitted = !hashed || !matches!(carrier, PlanType::Float | PlanType::F32 | PlanType::F64);
             if admitted {
                 return collection_leaf(&carrier);
             }

@@ -12,7 +12,7 @@ use incan_semantics_core::{IncanPrimitiveType, IncanType, SemanticSourceTargetKi
 use crate::computed_statics::{declared_static_guard, has_native_static_cell, initialize_module_statics, static_owner};
 use crate::decls::static_slot;
 use crate::frame::{Builder, place_type, read_place, temporary, terminate_call, track_rvalue_moves};
-use crate::layout_types::shared_receiver_type;
+use crate::layout_types::{mutable_receiver_type, shared_receiver_type};
 use crate::models::field_path;
 use crate::plan_indices::plan_index;
 use crate::statements::finish_return;
@@ -81,6 +81,7 @@ pub(crate) struct StaticObservation {
     receiver: PlanType,
     place: Place,
     pub(crate) selected: PlanType,
+    initialized: bool,
 }
 
 impl StaticObservation {
@@ -116,6 +117,30 @@ impl StaticObservation {
             return Ok(None);
         }
         Self::for_fields(builder, value, &[], span)
+    }
+
+    /// Select an exclusive root for a native invocation; its projections are evaluated through ordinary element loans.
+    pub(crate) fn for_mut_root(
+        builder: &Builder,
+        value: &SourcePlace,
+        span: &SourceSpan,
+    ) -> Result<Option<Self>, String> {
+        let Some(mut observation) = Self::for_root(builder, value, span)? else {
+            return Ok(None);
+        };
+        observation.receiver = mutable_receiver_type(observation.selected.clone())?;
+        Ok(Some(observation))
+    }
+
+    /// Initialize this root before an invocation computes defaults or acquires any of its static guards.
+    /// The observation remembers that emitted initialization, so its later guard does not emit it a second time.
+    pub(crate) fn initialize(&mut self, builder: &mut Builder, span: &SourceSpan) -> Result<(), String> {
+        if !self.initialized {
+            let owner = static_owner(&builder.program.statics[self.slot]);
+            initialize_module_statics(builder, &owner, span)?;
+            self.initialized = true;
+        }
+        Ok(())
     }
 
     /// Resolve only structural fields of a checked native static cell into its observer frame.
@@ -161,6 +186,7 @@ impl StaticObservation {
                 span: span.clone(),
             },
             selected,
+            initialized: false,
         })
     }
 
@@ -171,6 +197,31 @@ impl StaticObservation {
         builder: &mut Builder,
         result: PlanType,
         inputs: Vec<(PlanType, Operand)>,
+        span: &SourceSpan,
+        observe: impl FnOnce(&mut Builder, Place) -> Result<Operand, String>,
+    ) -> Result<Place, String> {
+        self.emit_access(builder, result, inputs, false, span, observe)
+    }
+
+    /// Keep the root's exclusive guard for the complete invocation and release it before the owned result escapes.
+    pub(crate) fn emit_mut(
+        self,
+        builder: &mut Builder,
+        result: PlanType,
+        inputs: Vec<(PlanType, Operand)>,
+        span: &SourceSpan,
+        observe: impl FnOnce(&mut Builder, Place) -> Result<Operand, String>,
+    ) -> Result<Place, String> {
+        self.emit_access(builder, result, inputs, true, span, observe)
+    }
+
+    /// Declare one shared or exclusive producer guard with the observer's already selected root carrier.
+    fn emit_access(
+        self,
+        builder: &mut Builder,
+        result: PlanType,
+        inputs: Vec<(PlanType, Operand)>,
+        mutable: bool,
         span: &SourceSpan,
         observe: impl FnOnce(&mut Builder, Place) -> Result<Operand, String>,
     ) -> Result<Place, String> {
@@ -186,7 +237,7 @@ impl StaticObservation {
             &builder.program.statics[self.slot],
             self.slot,
             signature.name.clone(),
-            false,
+            mutable,
         )?;
         self.emit_declared(
             builder,
@@ -200,7 +251,7 @@ impl StaticObservation {
 
     /// Call an observer through the ABI its declaration selected, under the static's guard.
     pub(crate) fn emit_declared(
-        self,
+        mut self,
         builder: &mut Builder,
         signature: &GuardedReadSignature,
         callee: incan_mir_plan_native::CalleeKind,
@@ -208,6 +259,7 @@ impl StaticObservation {
         span: &SourceSpan,
         observe: impl FnOnce(&mut Builder, Place) -> Result<Operand, String>,
     ) -> Result<Place, String> {
+        self.initialize(builder, span)?;
         let GuardedReadSignature {
             name,
             parameters,
@@ -252,8 +304,6 @@ impl StaticObservation {
             observer.blocks,
             span.clone(),
         ));
-        let owner = static_owner(&builder.program.statics[self.slot]);
-        initialize_module_statics(builder, &owner, span)?;
         let output = temporary(builder, result.clone(), span);
         terminate_call(builder, callee, inputs, output.clone(), span);
         if snapshot_owns(result) {

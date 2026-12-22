@@ -135,6 +135,27 @@ fn a_consumed_collection_input_is_taken_owned() -> Result<(), Box<dyn std::error
     let (planned, blocks) = plan_of(&plan, "stored_twice")?;
     assert_eq!(planned, "List(Int, 1)", "{blocks}");
     assert_eq!(blocks.matches("clone_list").count(), 1, "{blocks}");
+    // Every empty collection keeps the concrete storage its argument, return or comparison context supplies.
+    for (annotation, populated, empty) in [
+        ("list[str]", "[\"present\"]", "[]"),
+        ("dict[str, int]", "{\"present\": 1}", "{}"),
+        ("set[str]", "{\"present\"}", "set()"),
+    ] {
+        for expression in [
+            format!("count({empty})"),
+            format!("{empty} == values"),
+            format!("values != ({empty})"),
+        ] {
+            let source = format!(
+                "def count(items: {annotation}) -> bool:\n    return len(items) == 0\n\ndef total() -> bool:\n    values: {annotation} = {populated}\n    return {expression}\n"
+            );
+            let plan = super::borrowed_plans::lowered(&source)
+                .map_err(|error| format!("{annotation}: {expression}: {error}"))?;
+            assert!(!plan.functions.is_empty());
+        }
+        let source = format!("def fresh() -> {annotation}:\n    return {empty}\n");
+        super::borrowed_plans::lowered(&source).map_err(|error| format!("{annotation} return: {error}"))?;
+    }
     Ok(())
 }
 

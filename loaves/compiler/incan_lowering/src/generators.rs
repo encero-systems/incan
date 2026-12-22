@@ -576,7 +576,7 @@ mod tests {
         Ok(())
     }
 
-    /// A generator whose item has no list layout is refused with the item's own refusal, which names the leaf.
+    /// Generators retain every numeric list leaf and its nesting; an item without a layout names its own refusal.
     #[test]
     fn a_generator_of_an_unsupported_item_names_the_item_s_refusal() -> Result<(), String> {
         let ty = IncanType::Generic {
@@ -591,6 +591,65 @@ mod tests {
             refusal.starts_with("unsupported Body IR type ")
                 && refusal.contains(": unsupported Body IR collection leaf"),
             "{refusal}"
+        );
+        for numeric in incan_lang::lang::types::numerics::NUMERIC_TYPES {
+            let primitive = if numeric.id == incan_lang::lang::types::numerics::NumericTypeId::Bool {
+                incan_semantics_core::IncanPrimitiveType::Bool
+            } else {
+                incan_semantics_core::IncanPrimitiveType::Numeric(numeric.id)
+            };
+            let item = IncanType::Primitive(primitive.clone());
+            let expected = crate::types::primitive_type(&primitive)?;
+            let leaf = crate::layout_types::collection_leaf(&expected)?;
+            for depth in 0..=2 {
+                let mut nested = item.clone();
+                for _ in 0..depth {
+                    nested = IncanType::Generic {
+                        base: "List".into(),
+                        args: vec![nested],
+                    };
+                }
+                let generator = IncanType::Generic {
+                    base: "Generator".into(),
+                    args: vec![nested],
+                };
+                assert_eq!(
+                    super::generator_type(&generator),
+                    Some(Ok(PlanType::Generator(leaf.clone(), depth)))
+                );
+                let result = PlanType::Generator(leaf.clone(), depth);
+                let item = super::generator_element(&leaf, depth);
+                for captures in [false, true] {
+                    let chain = crate::generator_expressions::chain_declaration(
+                        item.clone(),
+                        captures,
+                        result.clone(),
+                        result.clone(),
+                        &plan_span("numeric-generator.incn", 1, 1),
+                    )?;
+                    let signature = vec![item.clone(), result.clone()];
+                    let callable = if captures {
+                        PlanType::Closure(signature)
+                    } else {
+                        PlanType::FunctionPointer(signature)
+                    };
+                    assert_eq!(chain.parameters, vec![result.clone(), callable]);
+                    assert_eq!(chain.return_type, result);
+                }
+            }
+        }
+        let result = PlanType::Generator(ListLeaf::Decimal, 0);
+        assert!(crate::generator_expressions::step_capture_type(&PlanType::Decimal));
+        let chain = crate::generator_expressions::chain_declaration(
+            PlanType::Decimal,
+            true,
+            result.clone(),
+            result.clone(),
+            &plan_span("decimal-generator.incn", 1, 1),
+        )?;
+        assert_eq!(
+            chain.parameters,
+            vec![result.clone(), PlanType::Closure(vec![PlanType::Decimal, result])]
         );
         Ok(())
     }

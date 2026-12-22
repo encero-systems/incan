@@ -720,7 +720,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
     /// Lower an expression used where a place is needed: a method receiver, or the base of a field or index projection.
     /// Names, fields and indexing lower to places; constants, property reads, enum variants and other values are
-    /// materialized into a fresh temporary.
+    /// materialized into a fresh temporary. A slice produces an independent collection, so its value is stored before
+    /// a subsequent projection or loan; it must not become a path that mutates the original collection.
     pub(super) fn lower_expr_to_place(
         &mut self,
         expr: &ast::Spanned<ast::Expr>,
@@ -826,6 +827,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 place
             }
             ast::Expr::Paren(inner) => self.lower_expr_to_place(inner, scope, out),
+            ast::Expr::Slice(..) => {
+                let operand = self.lower_expr_to_operand(expr, scope, out);
+                let operand =
+                    self.push_assign_temp(bir::Rvalue::Use(operand), ty.clone(), scope, hir_span(expr.span), out);
+                self.materialize_operand_to_place(operand, ty, scope, hir_span(expr.span), out)
+            }
             _ => {
                 let ty = self.resolve_ty(expr.span);
                 let operand = self.lower_expr_to_operand(expr, scope, out);

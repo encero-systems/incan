@@ -13,10 +13,13 @@ use crate::array_views::borrow_array_slice;
 use crate::builtin_calls::assign_text_result;
 use crate::bytes_plan::bytes_literal;
 use crate::checked_values::{reference_value_read, scalar_operand, scalar_place};
-use crate::element_borrows::shared_element_place;
+use crate::element_borrows::{mutable_element_place, shared_element_place};
 use crate::element_places::is_element_place;
+use crate::explicit_arguments::reference_contract;
 use crate::formatting::{display_operand, display_plan_operand};
-use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, text_literal, value_type};
+use crate::frame::{
+    Builder, dereferenced_place, drop_owned, forget_owned, place_type, read_place, temporary, text_literal, value_type,
+};
 use crate::frame_runtime::ScalarFormatter;
 use crate::layout_types::{mutable_receiver_type, shared_receiver_type};
 use crate::list_values::value_operand;
@@ -595,7 +598,9 @@ fn borrow_as_trait_object(
 }
 
 /// Retain a checked shared reference as the borrowed value when the native parameter expects that reference.
-/// A computed const of the exact copyable carrier lends its existing static load result.
+/// A computed const of the exact copyable carrier lends its existing static load result. Indexed storage uses the
+/// existing checked accessors and reborrows their referent, so native generic loans reach the stored value without
+/// copying it or asking structural field projection to interpret a list index.
 fn scalar_borrow_owner(
     builder: &mut Builder,
     read: &PlaceOperand,
@@ -619,10 +624,21 @@ fn scalar_borrow_owner(
     if mutable && let Some(place) = crate::open_trait_fields::project(builder, &read.place, true, span)? {
         return Ok(place);
     }
-    if !mutable
-        && matches!(referent, PlanType::Parameter(..))
-        && let Some(place) = shared_element_place(builder, &read.place, span)?
-    {
+    if is_element_place(builder, &read.place)? {
+        let place = if mutable {
+            mutable_element_place(builder, &read.place, span)?
+        } else {
+            shared_element_place(builder, &read.place, span)?
+                .ok_or("unsupported Body IR scalar borrow without retained indexed storage")?
+        };
+        let actual = place_type(&builder.locals, &place);
+        if actual != *referent
+            && let Ok((held, writable)) = reference_contract(&actual)
+            && held == *referent
+            && (!mutable || writable)
+        {
+            return dereferenced_place(&place, held, span);
+        }
         return Ok(place);
     }
     if !mutable && let Some(value) = reference_value_read(builder, &read.place, read.fact, span)? {

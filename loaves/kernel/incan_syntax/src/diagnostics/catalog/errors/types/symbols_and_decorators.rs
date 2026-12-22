@@ -322,6 +322,15 @@ pub fn missing_required_argument(callee: &str, name: &str, span: Span) -> Compil
     )
 }
 
+/// Refuse omission through a dependency alias that publishes no default for the parameter.
+pub fn dependency_default_unavailable(callee: &str, name: &str, span: Span) -> CompileError {
+    CompileError::type_error(
+        format!("Cannot omit parameter '{name}' when calling '{callee}': its default cannot be used from another Loaf because the dependency publishes no public default for this parameter"),
+        span,
+    )
+    .with_hint(format!("Supply '{name}' explicitly; a package-private member-partial preset is usable only inside its own package"))
+}
+
 /// Report a top-level partial preset expression that would require runtime evaluation.
 pub fn unsafe_top_level_partial_preset(name: &str, span: Span) -> CompileError {
     CompileError::type_error(
