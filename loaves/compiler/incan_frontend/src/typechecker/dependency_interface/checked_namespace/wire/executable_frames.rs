@@ -40,6 +40,8 @@ pub struct ExecutableOwnerInputs<'a> {
     pub identity: &'a str,
     /// Exact physical-input evidence when this body qualifies for scalar placement.
     pub physical_inputs: Option<[u8; 32]>,
+    /// Checked implementation digest produced for these exact body bytes before call-read qualification.
+    pub meaning: Option<&'a str>,
     /// Stable syntax-path locations. The optional physical witness authenticates them.
     pub coordinates: &'a [(u32, u32)],
     /// The existing typed receipt for any checked executable calls made by this owner.
@@ -158,12 +160,13 @@ const fn field(name: &[u8; 6]) -> u64 {
     u64::from_be_bytes([0, 0, name[0], name[1], name[2], name[3], name[4], name[5]])
 }
 
-const OWNER_FIELDS: [u64; 11] = [
+const OWNER_FIELDS: [u64; 12] = [
     field(b"bodyir"),
     field(b"calls_"),
     field(b"canon_"),
     field(b"coords"),
     field(b"ident_"),
+    field(b"mean__"),
     field(b"module"),
     field(b"name__"),
     field(b"physic"),
@@ -242,6 +245,7 @@ pub(crate) fn encode_inline_executable_owner(
         source,
         identity,
         physical_inputs: None,
+        meaning: None,
         coordinates: &[],
         call_witness: None,
         scope_digest: None,
@@ -258,6 +262,7 @@ fn encode_owner_projection(input: ExecutableOwnerInputs<'_>, body: &Body, body_v
         Cell::Text(lowering_identity(body)),
         <(u32, u32)>::project_list(input.coordinates),
         Cell::Text(input.identity.to_owned()),
+        input.meaning.map(str::to_owned).project(),
         input.module.project(),
         body.name.project(),
         input.physical_inputs.project(),
@@ -305,6 +310,7 @@ fn decode_owner_projection(value: NamespaceAtom, placement: OwnerScope) -> Resul
         canonical,
         coordinates,
         identity,
+        meaning,
         module,
         name,
         physical,
@@ -320,6 +326,13 @@ fn decode_owner_projection(value: NamespaceAtom, placement: OwnerScope) -> Resul
     let scope_digest = Option::<String>::restore(scope)?;
     let coordinates = Vec::<(u32, u32)>::restore(coordinates)?;
     let physical_inputs = Option::<[u8; 32]>::restore(physical)?;
+    let meaning = Option::<String>::restore(meaning)?;
+    if meaning
+        .as_deref()
+        .is_some_and(|value| !value.strip_prefix("sha256:").is_some_and(valid_scope_digest))
+    {
+        return Err("checked executable owner has an invalid body meaning".into());
+    }
     if source.is_empty()
         || identity.is_empty()
         || String::restore(name)? != body.name
@@ -341,6 +354,7 @@ fn decode_owner_projection(value: NamespaceAtom, placement: OwnerScope) -> Resul
             if scope_digest.is_some()
                 || call_witness.is_some()
                 || physical_inputs.is_some()
+                || meaning.is_some()
                 || !coordinates.is_empty() =>
         {
             return Err("standalone callable owner contains graph attachments".into());
@@ -358,6 +372,7 @@ fn decode_owner_projection(value: NamespaceAtom, placement: OwnerScope) -> Resul
             source,
             identity,
             physical_inputs,
+            meaning,
             coordinates,
             call_witness,
             body,
@@ -708,6 +723,7 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
             source,
             identity,
             physical_inputs: Some([17; 32]),
+            meaning: None,
             coordinates: &coords,
             call_witness: Some(&witness),
             scope_digest: scope,

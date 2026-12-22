@@ -175,6 +175,9 @@ pub struct EncodedOwnerRepresentation {
     pub identity: String,
     /// Exact source coordinates and native binding handles from the producing activation, when authenticated.
     pub physical_inputs: Option<[u8; 32]>,
+    /// Producer-computed checked body meaning, authenticated with this graph owner and reused only after the current
+    /// checker accepts its physical inputs. Inline callable products carry their own fingerprints instead.
+    pub meaning: Option<String>,
     /// Previous coordinates in the frontend's stable syntax-path order. Graph-only and bounded independently of the
     /// body.
     pub coordinates: Vec<(u32, u32)>,

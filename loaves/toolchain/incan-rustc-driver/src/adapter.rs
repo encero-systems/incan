@@ -648,7 +648,7 @@ pub(crate) fn absolute_rpaths(linked: &[(String, PathBuf)], identity: &DriverIde
 
 #[cfg(test)]
 #[path = "adapter/fixture_prelude.rs"]
-mod fixture_prelude;
+pub(crate) mod fixture_prelude;
 
 #[cfg(test)]
 pub(crate) mod tests;

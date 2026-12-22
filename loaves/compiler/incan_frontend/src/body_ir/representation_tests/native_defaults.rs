@@ -289,6 +289,7 @@ fn default_graph_records(
                 source: "src/main.incn",
                 identity: &owner.identity,
                 physical_inputs: checker.graph_body_physical_inputs(program, body.span),
+                meaning: None,
                 coordinates: &[],
                 call_witness: None,
                 scope_digest: scopes.digests[scopes.slots[index]].as_deref(),

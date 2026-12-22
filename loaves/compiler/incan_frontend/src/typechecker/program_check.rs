@@ -479,7 +479,7 @@ impl TypeChecker {
         if let Some(body) = self.type_info.reused_callable_bodies.remove(&span) {
             self.type_info
                 .reused_callable_contexts
-                .retain(|(_, owner, _)| Some(owner) != body.canonical.as_ref());
+                .retain(|(_, owner, _)| Some(owner) != body.body.canonical.as_ref());
         }
     }
 

@@ -18,6 +18,7 @@ struct ModuleAttachment<'a> {
     owners: Option<&'a OwnersBySpan>,
     scopes: &'a ExecutableScopeRecords,
     capture_preparation: bool,
+    lowering: &'a LoweringWitnesses<'a>,
 }
 
 impl GraphBodyOutput {
@@ -77,6 +78,7 @@ impl GraphBodyOutput {
                 owners,
                 scopes: &scopes,
                 capture_preparation,
+                lowering: &lowering,
             };
             if let Some(namespace) = namespace.as_deref_mut() {
                 attach_namespace(namespace, &attachment, lowered, &lowering, access, &self.values, retain)?;
@@ -364,6 +366,15 @@ fn attach_owner_rows(
                 source: module_path,
                 identity: &pending.identity,
                 physical_inputs,
+                meaning: module
+                    .lowering
+                    .get(&body.direct_call_id)
+                    .and_then(|witness| witness.strip_prefix("namespace-body:"))
+                    .map(|meaning| {
+                        meaning
+                            .split_once("|incan.settled-calls/1:")
+                            .map_or(meaning, |(base, _)| base)
+                    }),
                 coordinates,
                 call_witness: witness.as_deref(),
                 scope_digest,

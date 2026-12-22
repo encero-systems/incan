@@ -23,6 +23,7 @@ fn selected_executable_owner(
     coordinates: &[(u32, u32)],
     call_witness: Option<&[u8]>,
 ) -> Result<EncodedOwnerRepresentation, Box<dyn std::error::Error>> {
+    let meaning = incan_semantics_core::semantic_digest::body_semantic_digest(&mut module.bodies[body_index].clone())?;
     let scopes = ExecutableScopeRecords::pack(source, module)?;
     let scope_digest = scopes.digests[scopes.slots[body_index]].as_deref();
     let encoded = encode_graph_executable_owner(
@@ -31,6 +32,7 @@ fn selected_executable_owner(
             source,
             identity,
             physical_inputs,
+            meaning: Some(&meaning),
             coordinates,
             call_witness,
             scope_digest,
@@ -506,12 +508,41 @@ fn selected_scalar_frames_rebind_comments_and_documentation() -> Result<(), Box<
                 "retained frame for {} in {changed}",
                 fresh_body.name
             );
+            let expected_meaning =
+                incan_semantics_core::semantic_digest::body_semantic_digest(&mut fresh_body.clone())?;
+            assert_eq!(
+                warm.type_info()
+                    .selected_callable_meanings()
+                    .find(|(owner, _)| **owner == fresh_body.direct_call_id)
+                    .map(|(_, meaning)| meaning),
+                Some(expected_meaning.as_str())
+            );
             assert_eq!(
                 warm.completed_graph_body_digest(decl.span),
                 warm.graph_body_physical_inputs(&after, decl.span)
             );
         }
         assert_eq!(lower_graph_test_module(&after, &warm).bodies, fresh_module.bodies);
+        let carried = warm
+            .type_info()
+            .selected_callable_meanings()
+            .map(|(owner, meaning)| (owner.clone(), meaning.to_owned()))
+            .collect::<Vec<_>>();
+        let mut retiring = warm.into_type_info();
+        retiring.release_body_ir_facts();
+        assert_eq!(retiring.selected_callable_meanings().count(), 0);
+        assert_eq!(carried.len(), fresh_module.bodies.len());
+        for (owner, meaning) in carried {
+            let body = fresh_module
+                .bodies
+                .iter()
+                .find(|body| body.direct_call_id == owner)
+                .ok_or("carried meaning has no fresh body")?;
+            assert_eq!(
+                meaning,
+                incan_semantics_core::semantic_digest::body_semantic_digest(&mut body.clone())?
+            );
+        }
         let mut corrupted = records.clone();
         for record in &mut corrupted {
             let frame = record.body_ir.as_mut().ok_or("no selected body")?;

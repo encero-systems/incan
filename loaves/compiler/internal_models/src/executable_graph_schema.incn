@@ -11,12 +11,13 @@ pub const EXECUTABLE_BODY_FIELD: bytes = b"bodyir"
 
 pub def executable_owner_description() -> Description:
     """Keep metadata addressable independently of executable statements or the shared nominal scope."""
-    return model_description(EXECUTABLE_OWNER, "incan.graph.checked-executable-owner/2", [
+    return model_description(EXECUTABLE_OWNER, "incan.graph.checked-executable-owner/3", [
         ModelField(identity=EXECUTABLE_BODY_FIELD, name="source_body", storage="record@02ff73c4b317"),
         ModelField(identity=b"calls_", name="settled_call_reads", storage="option<binary>"),
         ModelField(identity=b"canon_", name="symbol", storage="string"),
         ModelField(identity=b"coords", name="coordinates", storage="list<tuple<u32,u32>>"),
         ModelField(identity=b"ident_", name="owner", storage="string"),
+        ModelField(identity=b"mean__", name="body_meaning", storage="option<string>"),
         ModelField(identity=b"module", name="module", storage="record@18421a55ad93"),
         ModelField(identity=b"name__", name="name", storage="string"),
         ModelField(identity=b"physic", name="physical_inputs", storage="option<binary>"),

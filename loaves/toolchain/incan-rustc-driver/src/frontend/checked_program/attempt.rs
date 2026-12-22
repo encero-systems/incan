@@ -13,6 +13,10 @@ use super::{
     validate_module_declarations,
 };
 
+#[path = "lowering_inputs.rs"]
+mod input_witnesses;
+use input_witnesses::lowering_inputs;
+
 pub(super) enum CheckedAttempt {
     Complete(CheckedProgram),
     ReopenNamespaces(BTreeSet<String>, usize),
@@ -403,6 +407,7 @@ fn analyzed_attempt(
         publication,
         signature_documentation: SignatureDocumentation::new(),
         body_evaluations: 0,
+        retained_meanings: Vec::new(),
     };
     let imports = {
         let _invocation =
@@ -643,6 +648,8 @@ struct AttemptObservers {
     callable_products: callable_products::CallableProducts,
     graph_body_output: graph_body_output::GraphBodyOutput,
     publication: Option<PublicationFacts>,
+    /// Producer meanings captured before Body IR construction retires the selected source facts.
+    retained_meanings: Vec<(incan_semantics_core::CompilerNodeId, String)>,
     /// The concrete callable bodies checked in this attempt.
     body_evaluations: usize,
 }
@@ -683,6 +690,12 @@ impl AttemptObservers {
                             graph_body_records.count_contextual_statements(checked_bodies);
                         }
                         self.callable_products.observe(module, checker);
+                        self.retained_meanings.extend(
+                            checker
+                                .type_info()
+                                .selected_callable_meanings()
+                                .map(|(owner, meaning)| (owner.clone(), format!("namespace-body:{meaning}"))),
+                        );
                         super::super::signature_documentation::observe(
                             &mut self.signature_documentation,
                             &sources.unit.project_root,
@@ -790,8 +803,14 @@ impl AttemptObservers {
                 incan_platform_clock::release_free_heap();
             }
         }
-        let cacheable_bodies =
-            lowering_inputs(self.callable_products, modules, own_bodies, &analysis, &reads_by_module)?;
+        let cacheable_bodies = lowering_inputs(
+            self.callable_products,
+            modules,
+            own_bodies,
+            &analysis,
+            &reads_by_module,
+            self.retained_meanings,
+        )?;
         let mut graph_body_output = self.graph_body_output;
         graph_body_output.attach_body_ir(
             modules,
@@ -1161,43 +1180,6 @@ fn settle_call_reads(
     }
     let settled_inputs = graph_body_output.requests_contracts().then_some(access);
     Ok(SettledReads::Settled(reads_by_module, settled_inputs))
-}
-
-/// The lowering input witnesses: published callable products, namespace inputs, and every remaining own body, storage
-/// computation and decorated original.
-fn lowering_inputs(
-    callable_products: callable_products::CallableProducts,
-    modules: &[incan_frontend::ParsedModule],
-    own_bodies: &[BodyIrModule],
-    analysis: &CompilationAnalysis,
-    reads_by_module: &BTreeMap<String, Vec<incan_frontend::body_ir::SettledCallRead>>,
-) -> Result<Vec<(incan_semantics_core::CompilerNodeId, String)>, String> {
-    let _lowering_witnesses =
-        tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::prepare_lowering_input_witnesses")
-            .entered();
-    let mut cacheable_bodies = callable_products.publish(modules, own_bodies);
-    let mut witnessed = cacheable_bodies
-        .iter()
-        .chain(analysis.namespace_lowering_inputs())
-        .map(|(identity, _)| std::borrow::Cow::Borrowed(identity))
-        .collect::<std::collections::HashSet<_>>();
-    let mut additional = Vec::new();
-    for (body, role) in own_bodies.iter().flat_map(BodyIrModule::executable_roles) {
-        let owner = role.record_node(&body.direct_call_id);
-        if witnessed.insert(owner.clone()) {
-            let mut unwitnessed = body.clone();
-            let witness = incan_semantics_core::semantic_digest::body_semantic_digest(&mut unwitnessed)
-                .map_err(|error| format!("cannot witness namespace Body IR for lowering: {error}"))?;
-            additional.push((owner.into_owned(), format!("namespace-body:{witness}")));
-        }
-    }
-    cacheable_bodies.extend(additional);
-    let settled = settle_lowering_witnesses(&mut cacheable_bodies, reads_by_module.values().flatten())?;
-    let carried = cacheable_bodies.len();
-    cacheable_bodies.extend(analysis.namespace_lowering_inputs().cloned());
-    tracing::trace!(target: "incan::invocation", fresh_settled = settled, namespace_witnesses = cacheable_bodies.len() - carried,
-        "prepared lowering inputs");
-    canonical_lowering_inputs(cacheable_bodies)
 }
 
 /// Encode the admitted Incan declarations and bodies for a caller requesting a complete unit graph.
