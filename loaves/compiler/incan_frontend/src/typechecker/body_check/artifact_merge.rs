@@ -270,6 +270,7 @@ pub(super) fn append_protocols(target: &mut ProtocolArtifacts, local: ProtocolAr
 /// Consume all rust fields into the compatibility view; field additions require an explicit ownership choice.
 pub(super) fn append_rust(target: &mut RustInteropArtifacts, local: RustInteropArtifacts) {
     let RustInteropArtifacts {
+        layout_demands,
         storage_types,
         owner_parameters,
         copy_receivers,
@@ -305,6 +306,11 @@ pub(super) fn append_rust(target: &mut RustInteropArtifacts, local: RustInteropA
         await_conversions,
         type_aliases,
     } = local;
+    for (owner, kind) in layout_demands {
+        if target.layout_demands.get(&owner) != Some(&internal_models_native::NativeLayoutKind::Struct) {
+            target.layout_demands.insert(owner, kind);
+        }
+    }
     target.storage_types.extend(storage_types);
     target.owner_parameters.extend(owner_parameters);
     target.copy_receivers.extend(copy_receivers);

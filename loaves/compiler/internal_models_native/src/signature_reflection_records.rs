@@ -216,6 +216,8 @@ mod tests {
             root: format!("sha256:{}", "a1".repeat(32)),
             family: CheckedFamily::Local,
             fields: Vec::new(),
+            native_layouts: Vec::new(),
+            native_callbacks: Vec::new(),
             reflections: vec![CheckedReflection {
                 node: "node".into(),
                 record: reflection,
@@ -256,6 +258,41 @@ mod tests {
             decode_owned_record(&plain, CHECKER_PROFILE, "probe").map_err(|error| format!("{error:?}"))?,
             record
         );
+        // Native demands use their own typed Crumb field in both model variants.
+        record.native_layouts = vec![
+            crate::CheckedNativeLayout {
+                owner: "demo::Opaque".into(),
+                kind: crate::NativeLayoutKind::OpaqueCopy,
+            },
+            crate::CheckedNativeLayout {
+                owner: "demo::Record".into(),
+                kind: crate::NativeLayoutKind::Struct,
+            },
+            crate::CheckedNativeLayout {
+                owner: "demo::Variants".into(),
+                kind: crate::NativeLayoutKind::Enum,
+            },
+        ];
+        record.native_callbacks = vec![crate::CheckedNativeCallback {
+            owner: "demo::invoke".into(),
+            slots: vec![(0, 1), (2, 0)],
+        }];
+        for reflected in [false, true] {
+            if reflected {
+                record.reflections = reflections.clone();
+            }
+            let encoded = encode_record(&record).map_err(|error| format!("{error:?}"))?;
+            assert_eq!(
+                decode_owned_record(&encoded, CHECKER_PROFILE, "probe").map_err(|error| format!("{error:?}"))?,
+                record
+            );
+        }
+        record.native_layouts.reverse();
+        assert!(
+            encode_record(&record).is_err(),
+            "native demands must be uniquely ordered"
+        );
+        record.native_layouts.reverse();
         record.fields = vec![CanonicalField {
             family: "signature-reflection".into(),
             node: "node".into(),

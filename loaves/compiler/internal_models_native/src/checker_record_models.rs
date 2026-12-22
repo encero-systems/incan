@@ -44,7 +44,36 @@ pub struct CheckedReflection {
     pub node: String,
     pub record: Vec<u8>,
 }
+
+/// Native storage a checked owner requires from its currently admitted metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum NativeLayoutKind {
+    /// An inaccessible native Copy carrier whose fields are not exposed.
+    OpaqueCopy,
+    /// The complete ordered fields of a native struct.
+    Struct,
+    /// The complete variants and payloads of a native enum.
+    Enum,
+}
+
+/// One canonical native owner and the storage projection selected while checking this body.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct CheckedNativeLayout {
+    /// Complete public Rust item path, independent of the consumer's import spelling.
+    pub owner: String,
+    /// Storage evidence the original checker requested.
+    pub kind: NativeLayoutKind,
+}
 crate::incan_debug::incan_debug!(CheckedReflection { node, record });
+
+/// Native callback parameter slots selected against a callee's complete generic binder order.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct CheckedNativeCallback {
+    /// Complete native callable path, independent of the consumer's import spelling.
+    pub owner: String,
+    /// Each callable parameter slot and the corresponding native type-argument slot.
+    pub slots: Vec<(u32, u32)>,
+}
 
 /// One checked owner; owner is its checked stable source identity, root its position-free semantic syntax.
 ///
@@ -59,6 +88,10 @@ pub struct CheckedRecord {
     pub family: CheckedFamily,
     pub fields: Vec<CanonicalField>,
     pub reflections: Vec<CheckedReflection>,
+    /// Body-owned native storage requirements, ordered uniquely by canonical owner.
+    pub native_layouts: Vec<CheckedNativeLayout>,
+    /// Native callback slots required by the module callable catalog, ordered uniquely by callee.
+    pub native_callbacks: Vec<CheckedNativeCallback>,
 }
 crate::incan_debug::incan_debug!(CheckedRecord {
     profile,
@@ -66,7 +99,9 @@ crate::incan_debug::incan_debug!(CheckedRecord {
     root,
     family,
     fields,
-    reflections
+    reflections,
+    native_layouts,
+    native_callbacks
 });
 
 /// The transient native form of one checker record: positional rows for its field families, and its typed signature
@@ -75,8 +110,17 @@ crate::incan_debug::incan_debug!(CheckedRecord {
 pub struct CheckerFields {
     pub rows: Vec<Vec<String>>,
     pub reflections: Vec<CheckedReflection>,
+    /// Typed native storage requirements beside the legacy positional families.
+    pub native_layouts: Vec<CheckedNativeLayout>,
+    /// Native callback slots required by the module callable catalog, ordered uniquely by callee.
+    pub native_callbacks: Vec<CheckedNativeCallback>,
 }
-crate::incan_debug::incan_debug!(CheckerFields { rows, reflections });
+crate::incan_debug::incan_debug!(CheckerFields {
+    rows,
+    reflections,
+    native_layouts,
+    native_callbacks
+});
 
 /// One graph-selected owner's checker values and opaque kernel-owned executable frame.
 #[derive(Clone, PartialEq, Eq)]

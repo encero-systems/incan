@@ -617,5 +617,7 @@ pub(super) fn local_fields(positions: &Positions, local: &BodyLocal) -> Result<F
     Ok(Fields {
         rows: fields,
         reflections: project_reflections(positions, local)?,
+        native_layouts: super::native_demands::project(&local.rust.layout_demands),
+        native_callbacks: super::native_demands::project_callbacks(&local.rust.native_callable_parameters)?,
     })
 }

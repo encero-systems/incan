@@ -38,7 +38,6 @@ impl SharedInputTables<'_> {
         destination.rust.trait_imports = std::mem::take(&mut self.rust.trait_imports);
         destination.rust.rusttype_forwarded_trait_adoptions =
             std::mem::take(&mut self.rust.rusttype_forwarded_trait_adoptions);
-        destination.rust.native_callable_parameters = std::mem::take(&mut self.rust.native_callable_parameters);
         destination.rust.function_param_type_displays = std::mem::take(&mut self.rust.function_param_type_displays);
         destination.rust.type_aliases = std::mem::take(&mut self.rust.type_aliases);
         destination.traits.direct_supertraits = std::mem::take(&mut self.traits.direct_supertraits);

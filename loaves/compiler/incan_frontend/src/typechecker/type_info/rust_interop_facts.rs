@@ -8,6 +8,10 @@ use super::{
 /// Rust interop decisions that must be preserved exactly across lowering.
 #[derive(Debug, Default, Clone)]
 pub struct RustInteropArtifacts {
+    /// Native storage requested by this lexical owner, including hits in the module's shared layout tables.
+    /// Checker records transport these typed demands; replay uses the same admitted metadata projector.
+    pub(crate) layout_demands: HashMap<String, internal_models_native::NativeLayoutKind>,
+
     /// Structural native storage keyed by the original checked type. Diagnostic displays are opaque RustInteropPath
     /// keys; consumers never parse or complete them.
     pub storage_types: HashMap<IncanType, IncanType>,

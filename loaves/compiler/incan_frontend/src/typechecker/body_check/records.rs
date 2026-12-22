@@ -11,6 +11,7 @@ mod inputs;
 mod local_restore;
 pub(in crate::typechecker) mod module_members;
 mod mutation;
+mod native_demands;
 mod native_types;
 mod owner_records;
 mod ownership;
@@ -85,6 +86,8 @@ fn produce_local(
     let Fields {
         rows: mut fields,
         reflections,
+        native_layouts,
+        native_callbacks,
     } = local_fields(&positions, local)?;
     for (kind, slots, writer) in [
         ("error", &local.diagnostic_slots, &checker.errors),
@@ -109,6 +112,8 @@ fn produce_local(
     Ok(Fields {
         rows: fields,
         reflections,
+        native_layouts,
+        native_callbacks,
     })
 }
 
@@ -879,6 +884,7 @@ fn restore(
             .map_err(|error| name_unbound_row(error, row))?;
     }
     restore_reflections(positions, &mut rebound.local, &fields.reflections)?;
+    native_demands::restore_artifacts(checker, fields, &mut rebound.local.rust)?;
     if rebound.shadowed_modes != positions.nodes.shadowed_modes() {
         return Err(NodeBindingError::BaselineDifference("shadowed ownership modes".into()));
     }
@@ -964,6 +970,7 @@ fn restore_pending(
         return Err(NodeBindingError::InvalidField("missing pending status".into()));
     }
     restore_reflections(positions, &mut restored.local, &fields.reflections)?;
+    native_demands::restore_artifacts(positions.checker, fields, &mut restored.local.rust)?;
     restored
         .local
         .mutation

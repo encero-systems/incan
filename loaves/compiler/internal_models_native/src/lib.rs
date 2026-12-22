@@ -16,6 +16,8 @@ pub mod checker_field_grammar;
 pub mod checker_publication;
 pub mod checker_record_models;
 pub mod checker_record_rust_calls;
+/// Typed Crumb transport of checker fields inside existing serialized envelopes.
+pub mod checker_record_transport;
 pub mod checker_record_types;
 pub mod checker_records;
 pub mod compiled_body_rows;
@@ -139,9 +141,10 @@ pub use checker_publication::{
     CheckerRecordCounts, checker_report_suffix, decode_checker_counts, encode_checker_counts,
 };
 pub use checker_record_models::{
-    CanonicalField, CheckedFamily, CheckedRecord, CheckedReflection, CheckerFields, CodecFault,
-    CompiledBodyDependencyRead, CompiledBodyFallback, CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue,
-    GraphBodyFields, GraphBodyValue, GraphNamespaceValue, GraphNamespaceView, SettledCallContract, SettledCallRead,
+    CanonicalField, CheckedFamily, CheckedNativeCallback, CheckedNativeLayout, CheckedRecord, CheckedReflection,
+    CheckerFields, CodecFault, CompiledBodyDependencyRead, CompiledBodyFallback, CompiledBodyOutputs,
+    CompiledBodyValue, CompiledNamespaceValue, GraphBodyFields, GraphBodyValue, GraphNamespaceValue,
+    GraphNamespaceView, NativeLayoutKind, SettledCallContract, SettledCallRead,
 };
 pub use checker_record_rust_calls::rust_artifact_end;
 pub use checker_record_types::{canonical_decimal, checked_type_end, parameters_end};
