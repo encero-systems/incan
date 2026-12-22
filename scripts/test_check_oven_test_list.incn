@@ -1,0 +1,37 @@
+"""Verify that the Oven test list check reads top-level tests only and names each side's missing ids."""
+
+from check_oven_test_list import defined_tests, differences
+
+
+def test_a_test_source_written_in_a_string_defines_no_test() -> Result[None, str]:
+    """
+    A `def test_` at column 0 inside a triple-quoted string is a fixture's source, not a test. Quotes in one-line
+    strings and comments open no literal.
+    """
+    source = (
+        "pub def test_real() -> None:\n"
+        + "    assert 1 == 1\n\n\n"
+        + "const FIXTURE: str = \"\"\"from button import Button\n\n\n"
+        + "def test_written_at_run_time() -> None:\n"
+        + "    assert true\n"
+        + "\"\"\"\n\n\n"
+        + "const MARK: str = '\"\"\"'  # not a literal: \"\"\"\n\n\n"
+        + "async def test_after() -> None:\n"
+        + "    pass\n\n\n"
+        + "def test_plain() -> None:\n"
+        + "    pass\n"
+    )
+    assert defined_tests(source)? == ["test_real", "test_after", "test_plain"]
+    return Ok(None)
+
+
+def test_each_differing_id_names_the_side_that_lacks_it() -> Result[None, str]:
+    """An unlisted test and a listed id no source defines are both named, and agreeing ids are not."""
+    defined = set(["a.incn::test_new", "a.incn::test_kept"])
+    listed = set(["a.incn::test_kept", "b.incn::test_gone"])
+    findings = differences(defined, listed)
+    assert findings == [
+        "workspaces/contracts/oven-tests.txt lacks a.incn::test_new, which a test source defines",
+        "workspaces/contracts/oven-tests.txt names b.incn::test_gone, which no test source defines",
+    ], f"{findings}"
+    return Ok(None)

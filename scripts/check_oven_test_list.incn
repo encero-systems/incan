@@ -1,0 +1,128 @@
+"""
+Compare `workspaces/contracts/oven-tests.txt` with the Oven tests the committed sources define.
+
+The release gate requires exactly the listed ids to pass, so an id the list names that no source defines fails every
+gate, and a test the list lacks is never required. A test is a top-level `def test_NAME` of a tracked
+`workspaces/oven/src/test_*.incn` or `loaves/*/*/tests/test_*.incn` source, spelled `FILE::NAME`. A test source a test
+writes at run time sits in a triple-quoted string literal, so lines inside such a literal define nothing.
+
+Scripts cannot reach the compiler's parser, so this reads only what it needs: the triple quotes that open and close a
+string literal, skipping one-line strings and comments, and the `def` lines outside a literal. Run `incan run scripts/check_oven_test_list.incn [-- --root ROOT]`;
+it exits 1 and names each id that differs and the side that lacks it.
+"""
+
+from rust::std::env import args
+from rust::std::process import exit
+from std.fs import Path
+from check_support import git, read, repository_root, source_lines, write_stderr
+
+const LIST: str = "workspaces/contracts/oven-tests.txt"
+# Where the root sits in the command line `--root ROOT`, after the program.
+const ROOT_ARGUMENT: int = 2
+
+
+def main() -> None:
+    """Report each id the list and the sources disagree on, exiting 1 when there is one and 2 on a read failure."""
+    match options().and_then((root) => check(root)):
+        Ok(findings) =>
+            for finding in findings:
+                println(finding)
+            if len(findings) > 0:
+                exit(1)
+            exit(0)
+        Err(message) =>
+            write_stderr(f"Oven test list check: {message}\n")
+            exit(2)
+
+
+def options() -> Result[Path, str]:
+    """`--root ROOT`, or the repository this script belongs to."""
+    arguments = [argument for argument in args()]
+    if len(arguments) == 3 and arguments[1] == "--root":
+        return Ok(Path(arguments[ROOT_ARGUMENT]))
+    if len(arguments) != 1:
+        return Err("usage: check_oven_test_list.incn [--root ROOT]")
+    return repository_root()
+
+
+pub def check(root: Path) -> Result[list[str], str]:
+    """Each differing id, as one line naming the side that lacks it, in id order."""
+    mut defined: set[str] = set()
+    for path in source_lines(git(root, ["ls-files", "--", "workspaces/oven/src/test_*.incn", "loaves/*/*/tests/test_*.incn"])?)?:
+        name = Path(path).name()
+        for test in defined_tests(read(root.joinpath(path))?)?:
+            defined.add(f"{name}::{test}")
+    listed = set([line for line in source_lines(read(root.joinpath(LIST))?)? if line != ""])
+    return Ok(differences(defined, listed))
+
+
+pub def differences(defined: set[str], listed: set[str]) -> list[str]:
+    """Name each id that only one side has."""
+    mut findings: list[str] = []
+    for id in sorted([test for test in defined if test not in listed]):
+        findings.append(f"{LIST} lacks {id}, which a test source defines")
+    for id in sorted([test for test in listed if test not in defined]):
+        findings.append(f"{LIST} names {id}, which no test source defines")
+    return findings
+
+
+pub def defined_tests(source: str) -> Result[list[str], str]:
+    """The top-level `test_` functions of one source, outside its triple-quoted string literals."""
+    mut tests: list[str] = []
+    mut quote = ""
+    for line in source_lines(source)?:
+        if quote == "":
+            if let Some(name) = test_name(line):
+                tests.append(name)
+        quote = closing_quote(line, quote)
+    return Ok(tests)
+
+
+def test_name(line: str) -> Option[str]:
+    """The name a top-level `def test_NAME(` line defines, with an optional `pub` and `async`."""
+    mut rest = line.clone()
+    for prefix in ["pub ", "async "]:
+        if rest.startswith(prefix):
+            rest = rest[len(prefix):]
+    if not rest.startswith("def test_") or "(" not in rest:
+        return None
+    return Some(rest[len("def "):].split("(")[0])
+
+
+def closing_quote(line: str, open: str) -> str:
+    """The triple quote still open after `line`, given the one open before it, or "" when none is."""
+    mut quote = open.clone()
+    mut index = 0
+    while index < len(line):
+        if quote == "":
+            if line[index:index + 3] in ["\"\"\"", "'''"]:
+                quote = line[index:index + 3]
+                index += 3
+                continue
+            if line[index] == "#":
+                return ""
+            if line[index] in ["\"", "'"]:
+                index = after_short_string(line, index)
+                continue
+        elif line[index] == "\\":
+            index += 2
+            continue
+        elif line[index:index + 3] == quote:
+            quote = ""
+            index += 3
+            continue
+        index += 1
+    return quote
+
+
+def after_short_string(line: str, start: int) -> int:
+    """The index after the one-line string literal that opens at `start`, or the line's end when it does not close."""
+    mut index = start + 1
+    while index < len(line):
+        if line[index] == "\\":
+            index += 2
+        elif line[index] == line[start]:
+            return index + 1
+        else:
+            index += 1
+    return len(line)
