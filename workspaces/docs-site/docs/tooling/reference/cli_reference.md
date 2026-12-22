@@ -393,7 +393,7 @@ Re-admits an explicit replacement file only when its full SHA-256 digest matches
 
 ## `oven bakery rebind`
 
-Binds the home to the bakery its [storage policy](#storage-policy) selects, after the bakery its `bakery.view` names was replaced by another bakery at that place. A build refuses a home whose `bakery.view` names another bakery's identity and names this command. The home gets a new view of the selected bakery; the replaced bakery's records stay in that bakery. A home that already binds the selected bakery keeps its view. A bakery that `INCAN_BAKERY` selects is refused, because it serves one invocation and binds no view. Success exits `0` and names the bound view.
+Binds the home to the bakery its [storage policy](#storage-policy) selects when another bakery has taken the place of the bakery its `bakery.view` names. A build refuses a home whose `bakery.view` names another bakery's identity, and its refusal names this command. The home gets a new view of the selected bakery; the replaced bakery's records stay in that bakery. A home that already binds the selected bakery keeps its view. A bakery that `INCAN_BAKERY` selects is refused. Success exits `0` and names the bound view.
 
 ## `oven bakery status`
 
