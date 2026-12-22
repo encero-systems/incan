@@ -4,8 +4,9 @@ from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.store import begin, commit, get, put, snapshot
+from pub::incan_platform.error_text import store_result
 from pub::incan_platform.store.disk import root as disk_root
-from check_support import io_result, make_directory, read, store_result, write
+from check_support import io_result, make_directory, read, write
 from release_residents import ReleaseResidents
 from release_support import Step, require_step, tree_bytes
 from verification_bakery_storage import (
