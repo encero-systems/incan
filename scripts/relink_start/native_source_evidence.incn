@@ -1,9 +1,8 @@
 """The source inventory and digest format shared by native reuse and installed seed selection."""
 
-from bootstrap_io import json_result
 from std.encoding.hex import hexlify
 from std.hash import sha256
-from std.json import JsonValue
+from std.json import JsonError, JsonValue
 
 
 pub def relative_source_binding(path: str) -> str:
@@ -66,3 +65,10 @@ pub def recorded_sources_part(text: str) -> Option[str]:
         if line.startswith(SOURCES_PART):
             return Some(line[len(SOURCES_PART):])
     return None
+
+
+def json_result[T](result: Result[T, JsonError]) -> Result[T, str]:
+    """Keep the source fingerprint serializer's diagnostic at its existing structured-text boundary."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
