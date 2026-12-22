@@ -1,11 +1,27 @@
 //! The trait implementations extraction lists for a type: those that can apply to it or a borrow of it.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use incan_frontend::loaf_index::LoafIndex;
+use incan_frontend::rust_abi_cache::{RustAbiCache, encode_native_facts};
+use incan_frontend::typechecker::TypeChecker;
+use incan_frontend::{lexer, parser};
 
 use incan_lang::interop::{RustImplementedTrait, RustItemKind};
 
 use super::declaration_tests::{TestResult, compile};
 use super::{RustFactsRequest, RustFactsScope, extract};
+
+static QUESTIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// Count actual native applicability questions across the extractor's rustc worker thread.
+pub(super) fn note_question(tcx: super::TyCtxt<'_>, implementation: rustc_hir::def_id::DefId) {
+    if tcx.crate_name(implementation.krate).as_str() == "linear_native" {
+        QUESTIONS.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// A type with an impl of its own and one for a borrow of it, a generic type with an impl for one instantiation, and
 /// traits implemented for other references and for every borrow whose referent implements them.
@@ -94,5 +110,93 @@ fn a_type_lists_only_the_implementations_that_can_apply_to_it() -> TestResult {
         "the impl for one instantiation was dropped: {holder:#?}"
     );
     assert!(!lists(&holder, "Mark", "&usize"), "{holder:#?}");
+    Ok(())
+}
+
+/// Construct nested generic reference impls whose output aliases do not declare a nominal owner.
+fn type_level_source(count: usize) -> String {
+    let mut source = String::from("pub struct Nest<T>(pub T);\n");
+    for index in 0..count {
+        source.push_str(&format!(
+            "pub trait Project{index} {{ type Output; }}\n\
+             impl<T> Project{index} for &Nest<Nest<T>> {{ type Output = T; }}\n\
+             pub type Out{index}<'a, T> = <&'a Nest<Nest<T>> as Project{index}>::Output;\n"
+        ));
+    }
+    source.push_str(
+        "/// A value returned through a type-level output.\n\
+         pub struct Token;\n\
+         impl Token {\n\
+             /// Read the projected value.\n\
+             pub fn value(&self) -> i64 { 7 }\n\
+         }\n\
+         /// Return the selected type-level output.\n\
+         pub fn projected() -> Out0<'static, Token> { Token }\n",
+    );
+    source
+}
+
+/// Count this fixture's native applicability questions across the extractor's rustc worker thread.
+fn type_level_questions(count: usize) -> TestResult<usize> {
+    let root = tempfile::tempdir()?;
+    let sysroot = crate::identity::loaded_test_sysroot()?;
+    let provider = compile(&sysroot, root.path(), "linear_native", &type_level_source(count), &[])?;
+    QUESTIONS.store(0, Ordering::Relaxed);
+    let facts = extract(RustFactsRequest {
+        sysroot: &sysroot,
+        target: None,
+        externs: &[("linear_native".to_owned(), provider)],
+        search: &[],
+        scope: RustFactsScope::Crates(BTreeSet::from(["linear_native".to_owned()])),
+    })?;
+    let questions = QUESTIONS.load(Ordering::Relaxed);
+    assert_eq!(questions, count, "only the nominal owner asks about each fixture impl");
+    for index in 0..count {
+        let trait_path = format!("linear_native::Project{index}");
+        let item = facts.items.get(&trait_path).ok_or("missing projection trait")?;
+        let RustItemKind::Trait(info) = &item.kind else {
+            return Err("projection trait has the wrong fact kind".into());
+        };
+        assert_eq!(info.implementations.len(), 1);
+        let path = format!("linear_native::Out{index}");
+        let item = facts.items.get(&path).ok_or("missing projection alias")?;
+        let RustItemKind::Type(info) = &item.kind else {
+            return Err("projection alias has the wrong fact kind".into());
+        };
+        assert!(
+            info.alias_target
+                .as_ref()
+                .is_some_and(|target| target.contains("Project"))
+        );
+    }
+    check_projected_consumer(facts)?;
+    Ok(questions)
+}
+
+/// Check a method on a closed associated output using only the facts this extraction retained.
+fn check_projected_consumer(facts: super::NativeFacts) -> TestResult {
+    let source = "from rust::linear_native import projected\n\ndef main() -> None:\n    value = projected()\n    assert value.value() == 7\n";
+    let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+    let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let mut loaves = LoafIndex::default();
+    loaves.add_rust_abi_cache(Arc::new(RustAbiCache::decode_owned(encode_native_facts(&facts)?)?));
+    let mut checker = TypeChecker::new();
+    checker.set_loaves(Arc::new(loaves));
+    checker
+        .check_program(&program)
+        .map_err(|errors| format!("{errors:?}"))?;
+    Ok(())
+}
+
+/// Open output aliases preserve their defining trait census while native applicability work stays linear.
+#[test]
+fn type_level_output_aliases_do_not_multiply_applicability_questions() -> TestResult {
+    let small = type_level_questions(12)?;
+    let large = type_level_questions(36)?;
+    eprintln!("type-level applicability questions: 12 impls = {small}, 36 impls = {large}");
+    assert!(
+        large <= 3 * small,
+        "superlinear applicability questions: {small} -> {large}"
+    );
     Ok(())
 }
