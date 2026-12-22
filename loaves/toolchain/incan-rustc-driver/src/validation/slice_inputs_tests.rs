@@ -5,7 +5,8 @@ use incan_frontend::{lexer, parser, typechecker::TypeChecker};
 use incan_lowering::{PlanAdmissions, SourceInputs, UnitPlanning, unit_plan};
 
 /// One function per list construct a lent slice reaches, including the slice routes, the copies taken by constructs
-/// without one, closure captures and slices of tuples that own their fields.
+/// without one, closure captures, slices of tuples that own their fields, and a generic loop whose item each instance
+/// lends or takes by value.
 const SOURCE: &str = r#"
 model Shape:
     identity: bytes
@@ -132,6 +133,16 @@ pub def static_rendered() -> str:
 pub def entry_copied(entries: list[tuple[bytes, bool]]) -> int:
     entry = entries[0]
     return take(entry[0], entry[1])
+
+def occurrences[T with (Clone, Eq)](values: list[T], key: T) -> int:
+    mut total = 0
+    for value in values:
+        if value == key:
+            total += 1
+    return total
+
+pub def occurrences_closed(names: list[str], values: list[int]) -> int:
+    return occurrences(names, "a") + occurrences(values, 1)
 "#;
 
 /// Every function above plans, and the driver admits the whole plan.

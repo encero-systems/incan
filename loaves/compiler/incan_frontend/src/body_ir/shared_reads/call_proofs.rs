@@ -1,11 +1,117 @@
 //! Candidate-dependent parts of the shared-read rules. A fixed hypothesis evaluates the same rules as booleans.
 //! Fresh input settlement retains only the decisions that can change when a candidate loses shared access.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
-use incan_semantics_core::IncanInputAccess;
+use incan_semantics_core::{IncanInputAccess, substitute_type_parameters};
 
-use super::{Candidate, IncanType, SignatureParameter, Signatures, bir, call_argument_slot};
+use super::{Candidate, IncanType, Signature, SignatureParameter, Signatures, bir, call_argument_slot};
+
+/// The declared input one call argument reaches. A generic callable declares it in its own type parameters, so a type
+/// read from it is only comparable with the caller's after the call's checked type arguments close it.
+#[derive(Clone, Copy)]
+pub(super) struct CallInput<'a> {
+    pub(super) parameter: &'a SignatureParameter,
+    signature: &'a Signature,
+    callee: &'a bir::Callee,
+}
+
+impl<'a> CallInput<'a> {
+    /// The value type this input lends at the call, when the input takes shared access. `receiver` supplies the checked
+    /// type of the call's first argument.
+    pub(super) fn shared_owner(
+        self,
+        candidates: &HashSet<Candidate>,
+        receiver: impl FnOnce() -> Option<IncanType>,
+    ) -> Option<Cow<'a, IncanType>> {
+        self.parameter
+            .takes_loan(candidates)
+            .then(|| self.lent_type(receiver))
+            .flatten()
+    }
+
+    /// The declared value type closed by this call: a callable's own type parameters by the call's type arguments, and
+    /// its declaring owner's by the receiver. An inferred loan of a type parameter exists only where an instance lends
+    /// its argument ([`IncanType::lends_as_type_argument`]); a type the caller's own frame leaves open is decided by
+    /// each of its instances.
+    fn lent_type(self, receiver: impl FnOnce() -> Option<IncanType>) -> Option<Cow<'a, IncanType>> {
+        let (declared, written) = match &self.parameter.ty {
+            IncanType::Ref(owner) => (owner.as_ref(), true),
+            owner => (owner, false),
+        };
+        if !names_type_parameter(declared) {
+            return Some(Cow::Borrowed(declared));
+        }
+        let own = &self.signature.type_parameters;
+        let (arguments, owner) = match self.callee {
+            bir::Callee::Function(bir::CallableTarget::Named(target)) => (&target.type_args, &target.receiver_type),
+            bir::Callee::Method(target) => (&target.type_args, &None),
+            _ => return None,
+        };
+        let closed = match owner {
+            // An associated function's binders are its owner's followed by its own.
+            Some(IncanType::Generic { args, .. }) if own.len() == args.len() + arguments.len() => {
+                let arguments = args.iter().chain(arguments).cloned().collect::<Vec<_>>();
+                substitute_type_parameters(declared, own, &arguments).ok()
+            }
+            _ => substitute_type_parameters(declared, own, arguments).ok().or_else(|| {
+                let (mut names, mut values) = self.receiver_arguments(&receiver()?)?;
+                names.extend_from_slice(own);
+                values.extend_from_slice(arguments);
+                substitute_type_parameters(declared, &names, &values).ok()
+            }),
+        }?;
+        (written || names_type_parameter(&closed) || closed.lends_as_type_argument()).then_some(Cow::Owned(closed))
+    }
+
+    /// Pair the type parameters of the method's declaring owner with the arguments of the receiver the call passes.
+    fn receiver_arguments(self, receiver: &IncanType) -> Option<(Vec<String>, Vec<IncanType>)> {
+        let IncanType::Generic { base, args } = unreferenced(receiver) else {
+            return None;
+        };
+        let IncanType::Generic {
+            base: declared,
+            args: parameters,
+        } = unreferenced(&self.signature.parameters.first()?.ty)
+        else {
+            return None;
+        };
+        if base != declared || args.len() != parameters.len() {
+            return None;
+        }
+        let names = parameters
+            .iter()
+            .map(|parameter| match parameter {
+                IncanType::TypeVar(name) => Some(name.clone()),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        Some((names, args.clone()))
+    }
+}
+
+/// The value type behind any references.
+fn unreferenced(mut ty: &IncanType) -> &IncanType {
+    while let IncanType::Ref(inner) | IncanType::RefMut(inner) = ty {
+        ty = inner;
+    }
+    ty
+}
+
+/// Whether a type names a type parameter that a call or an instance still closes.
+pub(super) fn names_type_parameter(ty: &IncanType) -> bool {
+    match ty {
+        IncanType::TypeVar(_) => true,
+        IncanType::Generic { args, .. } | IncanType::Tuple(args) => args.iter().any(names_type_parameter),
+        IncanType::Ref(inner) | IncanType::RefMut(inner) | IncanType::TypeToken(inner) => names_type_parameter(inner),
+        IncanType::NativeArray { element, .. } => names_type_parameter(element),
+        IncanType::Function { params, return_type } => {
+            params.iter().any(|parameter| names_type_parameter(&parameter.ty)) || names_type_parameter(return_type)
+        }
+        _ => false,
+    }
+}
 
 /// A checked access mode that may revert to its declared mode.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -204,23 +310,24 @@ impl<'a> Checks<'a> {
 
     /// Resolve the canonical checked slot and the condition under which it is unambiguous. Exact records take
     /// precedence over generic templates even if the exact records disagree.
-    pub(super) fn slot<'signature>(
+    pub(super) fn slot<'call>(
         self,
-        signatures: &'signature Signatures,
-        callee: &bir::Callee,
+        signatures: &'call Signatures,
+        callee: &'call bir::Callee,
         index: usize,
-    ) -> Option<(&'signature SignatureParameter, Proof)> {
+    ) -> Option<(CallInput<'call>, Proof)> {
         let (identity, arguments, slot) = call_argument_slot(callee, index)?;
         let matching = signatures.by_identity.get(identity)?;
         let exact = matching
             .iter()
             .position(|signature| signature.arguments.as_slice() == arguments);
-        let first = exact.or_else(|| matching.iter().position(|signature| signature.generic))?;
+        let generic = |signature: &Signature| !signature.type_parameters.is_empty();
+        let first = exact.or_else(|| matching.iter().position(generic))?;
         let signature = &matching[first];
         let parameter = signature.parameters.get(slot)?;
         let duplicates = matching[first + 1..].iter().filter(|other| match exact {
             Some(_) => other.arguments.as_slice() == arguments,
-            None => other.generic,
+            None => generic(other),
         });
         let agreement = Proof::all(duplicates.map(|other| {
             if other.parameters.len() != signature.parameters.len() {
@@ -236,40 +343,60 @@ impl<'a> Checks<'a> {
                 self.access(left).agrees(self.access(right))
             }))
         }));
-        Some((parameter, agreement))
+        let input = CallInput {
+            parameter,
+            signature,
+            callee,
+        };
+        Some((input, agreement))
     }
 
-    /// Require the selected input to receive the exact owner by shared access.
+    /// Require the selected input to receive the exact owner by shared access, in place or through a loan of it.
+    /// `argument_type` reads the checked type of one of the call's arguments.
     pub(super) fn forwards(
         self,
         signatures: &Signatures,
         callee: &bir::Callee,
         index: usize,
-        owner: impl FnOnce() -> Option<IncanType>,
+        argument_type: impl Fn(usize) -> Option<IncanType>,
     ) -> Proof {
-        let Some((parameter, agreement)) = self.slot(signatures, callee, index) else {
+        let Some((input, agreement)) = self.slot(signatures, callee, index) else {
             return false.into();
         };
         agreement.and(|| {
-            let (expected, shared) = match &parameter.ty {
-                IncanType::Ref(expected) => (expected.as_ref(), true.into()),
-                expected => (expected, self.access(parameter).test(|access| access.is_shared())),
+            let shared = match &input.parameter.ty {
+                IncanType::Ref(_) => true.into(),
+                _ => self.access(input.parameter).test(|access| access.is_shared()),
             };
-            shared.and(|| (owner().as_ref() == Some(expected)).into())
+            shared.and(|| {
+                input
+                    .lent_type(|| argument_type(0))
+                    .zip(argument_type(index))
+                    .is_some_and(|(expected, argument)| {
+                        // A local that this pass already lent reads its owner through a reference.
+                        let owner = if let IncanType::Ref(owner) = &argument {
+                            owner.as_ref()
+                        } else {
+                            &argument
+                        };
+                        argument == *expected || owner == expected.as_ref()
+                    })
+                    .into()
+            })
         })
     }
 
     /// Require the selected callback slot to be concrete and nonescaping.
     pub(super) fn immediate(self, signatures: &Signatures, callee: &bir::Callee, index: usize) -> Proof {
         match self.slot(signatures, callee, index) {
-            Some((parameter, agreement)) if parameter.callback_does_not_escape => agreement,
+            Some((input, agreement)) if input.parameter.callback_does_not_escape => agreement,
             _ => false.into(),
         }
     }
 
     /// Reject a simultaneous exclusive input under exactly the same signature selection as the capture's call.
     pub(super) fn nonexclusive(self, signatures: &Signatures, callee: &bir::Callee, index: usize) -> Proof {
-        let Some((parameter, agreement)) = self.slot(signatures, callee, index) else {
+        let Some((CallInput { parameter, .. }, agreement)) = self.slot(signatures, callee, index) else {
             return true.into();
         };
         agreement.choose(
@@ -327,7 +454,7 @@ mod tests {
         let label = (0, 0, 1);
         let mut candidates = HashSet::from([value, label]);
         let kept = HashSet::from([value]);
-        let condition = Checks::recording(&candidates, &kept).forwards(&signatures, callee, 0, || {
+        let condition = Checks::recording(&candidates, &kept).forwards(&signatures, callee, 0, |_| {
             Some(IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Str))
         });
         assert!(condition.holds(&candidates));

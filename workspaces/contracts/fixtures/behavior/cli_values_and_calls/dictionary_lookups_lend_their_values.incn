@@ -1,0 +1,134 @@
+# behavior: a value that a dictionary lookup finds can be named, matched, asked for or opened, a value that is returned or read after the dictionary changes is one of its own, and a missing key can be added in the arm that finds none (RFC 164)
+# expect-stdout:
+#   5
+#   13
+#   11
+#   5
+#   true
+#   false
+#   2
+#   11
+#   4
+#   8
+#   valuenone
+#   value!changed
+#   4
+#   u 2
+#   2
+#   4
+
+model Held:
+    pub name: str
+    pub tags: list[str]
+
+
+class Shelf:
+    pub table: dict[str, Held]
+    pub names: dict[str, str]
+
+    pub def size(self, key: str) -> int:
+        match self.table.get(key):
+            Some(held) => return len(held.name) + len(held.tags)
+            None => return 0
+
+    pub def title(self, key: str) -> int:
+        return len(self.names.get(key).unwrap_or("untitled"))
+
+    pub def ensure(mut self, key: str) -> int:
+        match self.names.get(key):
+            Some(name) => return len(name)
+            None =>
+                self.names[key] = "new"
+                return len(self.names[key])
+
+
+def named(table: dict[str, str], key: str) -> int:
+    found = table.get(key)
+    match found:
+        Some(value) => return len(value)
+        None => return 0
+
+
+def tested(table: dict[str, list[str]], key: str) -> bool:
+    return table.get(key).is_some()
+
+
+def opened(table: dict[str, list[str]], key: str) -> int:
+    return len(table.get(key).unwrap())
+
+
+def looped(table: dict[str, list[str]], keys: list[str]) -> int:
+    mut total = 0
+    for key in keys:
+        if let Some(items) = table.get(key):
+            for item in items:
+                total += len(item)
+    return total
+
+
+def fallback(table: dict[str, list[str]], key: str, other: list[str]) -> int:
+    return len(table.get(key).unwrap_or(other))
+
+
+def numbered(table: dict[int, tuple[str, int]], key: int) -> int:
+    match table.get(key):
+        Some(pair) => return pair[1] + len(pair[0])
+        None => return -1
+
+
+def kept(table: dict[str, str], key: str) -> str:
+    match table.get(key):
+        Some(value) => return value
+        None => return "none"
+
+
+def changed(mut table: dict[str, str], key: str) -> str:
+    found = table.get(key)
+    table[key] = "changed"
+    match found:
+        Some(value) => return value + "!"
+        None => return "none"
+
+
+def rewritten(mut table: dict[str, list[str]], key: str) -> int:
+    match table.get(key):
+        Some(items) =>
+            table[key] = ["one"]
+            return len(items)
+        None => return 0
+
+
+def counted(words: list[str]) -> int:
+    mut groups: dict[str, list[str]] = {}
+    for word in words:
+        match groups.get(word):
+            Some(items) => println(f"{word} {len(items)}")
+            None => groups[word] = [word, word]
+    return len(groups)
+
+
+def closed(table: dict[str, str]) -> int:
+    size: Callable[(str) -> int] = (key) => len(table.get(key).unwrap_or(""))
+    return size("a") + size("zz")
+
+
+def main() -> None:
+    mut shelf = Shelf(table={"a": Held(name="held", tags=["x"])}, names={"a": "alpha"})
+    println(shelf.size("a") + shelf.size("b"))
+    println(shelf.title("a") + shelf.title("b"))
+    println(shelf.ensure("a") + shelf.ensure("n") + shelf.ensure("n"))
+    println(named({"k": "value"}, "k") + named({"k": "value"}, "z"))
+    lists = {"a": ["one", "two"], "b": ["three"]}
+    println(tested(lists, "a"))
+    println(tested(lists, "z"))
+    println(opened(lists, "a"))
+    println(looped(lists, ["a", "z", "b"]))
+    println(fallback(lists, "z", ["p", "q", "r"]) + fallback(lists, "b", []))
+    println(numbered({1: ("pair", 5)}, 1) + numbered({1: ("pair", 5)}, 2))
+    println(kept({"k": "value"}, "k") + kept({"k": "value"}, "z"))
+    mut table = {"k": "value"}
+    println(changed(table, "k") + table["k"])
+    mut rows = {"k": ["a", "b", "c"]}
+    println(rewritten(rows, "k") + len(rows["k"]))
+    println(counted(["u", "v", "u"]))
+    println(closed({"a": "four"}))

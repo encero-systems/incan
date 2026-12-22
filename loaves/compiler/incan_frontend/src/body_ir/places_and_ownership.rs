@@ -156,6 +156,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             name: Some(name.to_string()),
             identity: None,
             ty: IncanType::Unknown,
+            inferred_loan: false,
             origin: bir::LocalOrigin::External,
             scope: bir::ScopeId(0),
             span,

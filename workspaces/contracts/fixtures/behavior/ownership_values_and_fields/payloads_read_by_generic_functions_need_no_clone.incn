@@ -1,0 +1,76 @@
+# behavior: a generic function that only reads a payload or an item takes any type, also one that Rust cannot clone
+# expect-stdout:
+#   result late late
+#   result text text
+#   result held held
+#   option late
+#   option text
+#   option held
+#   tuple late 7
+#   tuple text 7
+#   tuple held 7
+#   list late later
+#   list text texts
+#   list held held
+
+"""Read a Rust error, which has no clone, a text and a model in place, wherever a generic function takes them apart."""
+
+from rust::std::io import Error
+from std.derives.string import Display
+
+
+@derive(Clone)
+model Held:
+    pub name: str
+
+    def __str__(self) -> str:
+        """Show the name."""
+        return self.name
+
+
+def failed[T, E with Display](result: Result[T, E]) -> str:
+    """Show the error of a result that the caller keeps."""
+    match result:
+        Ok(_) => return "fine"
+        Err(error) => return f"{error}"
+
+
+def filled[T with Display](slot: Option[T]) -> str:
+    """Show the value of an option."""
+    match slot:
+        Some(value) => return f"{value}"
+        None => return "none"
+
+
+def paired[E with Display](result: Result[int, tuple[E, int]]) -> str:
+    """Show both halves of a payload."""
+    match result:
+        Ok(_) => return "fine"
+        Err((error, code)) => return f"{error} {code}"
+
+
+def listed[E with Display](errors: list[E]) -> str:
+    """Show every item of a list."""
+    mut text = ""
+    for error in errors:
+        text += f" {error}"
+    return text
+
+
+def main() -> None:
+    """Read each payload, a result's twice."""
+    error: Result[int, Error] = Err(Error.other("late"))
+    text: Result[int, str] = Err("text")
+    held: Result[int, Held] = Err(Held(name="held"))
+    println(f"result {failed(error)} {failed(error)}")
+    println(f"result {failed(text)} {failed(text)}")
+    println(f"result {failed(held)} {failed(held)}")
+    println(f"option {filled(Some(Error.other("late")))}")
+    println(f"option {filled(Some("text"))}")
+    println(f"option {filled(Some(Held(name="held")))}")
+    println(f"tuple {paired(Err((Error.other("late"), 7)))}")
+    println(f"tuple {paired(Err(("text", 7)))}")
+    println(f"tuple {paired(Err((Held(name="held"), 7)))}")
+    println(f"list{listed([Error.other("late"), Error.other("later")])}")
+    println(f"list{listed(["text", "texts"])}")
+    println(f"list{listed([Held(name="held"), Held(name="held")])}")

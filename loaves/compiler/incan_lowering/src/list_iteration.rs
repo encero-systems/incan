@@ -25,6 +25,7 @@ use crate::frozen_key_probes::{
 use crate::frozen_plan::{frozen_collection_literal, frozen_read_type};
 use crate::generators::{generator_collect, generator_next, generator_shape};
 use crate::hashed_collections::{CollectionPoll, iterable_call};
+use crate::hashed_walks::{start_walk, walk_next};
 use crate::layout_types::{collection_leaf, shared_receiver_type};
 use crate::list_methods::frozen_length;
 use crate::list_methods::{argument_value, call_destination, materialized_receiver, shared_receiver_place};
@@ -355,13 +356,21 @@ fn initialize_cursor(builder: &mut Builder, iterator: &Place, span: &SourceSpan)
     builder.iterators.push((iterator.local, cursor.local));
 }
 
-/// Retain cursor storage for Body IR's borrowed builtin iterable materialization, shared or exclusive.
-fn initialize_list_iterator(builder: &mut Builder, iterator: &Place, source: &SourceOperand, span: &SourceSpan) {
+/// Retain cursor storage for Body IR's borrowed builtin iterable materialization, shared or exclusive: the native
+/// iterator of a hashed collection the loop leaves unchanged, or a position.
+pub(crate) fn initialize_list_iterator(
+    builder: &mut Builder,
+    iterator: &Place,
+    source: &SourceOperand,
+    span: &SourceSpan,
+) -> Result<(), String> {
     if let SourceOperand::Place(read) = source
         && (read.fact == OwnershipFact::Borrow || read.fact == OwnershipFact::MutBorrow)
+        && !start_walk(builder, iterator, span)?
     {
         initialize_cursor(builder, iterator, span);
     }
+    Ok(())
 }
 
 /// Poll a retained builtin collection cursor, branching to the loop exit on exhaustion.
@@ -409,6 +418,7 @@ pub fn list_next(
         (None, Some(element)) => element,
         (None, None) => match &ty {
             PlanType::FrozenCollection(_, arguments) => arguments.first().cloned(),
+            ty if crate::static_loop_slices::element(ty)?.is_some() => crate::static_loop_slices::element(ty)?,
             _ => collection_arguments(&ty).into_iter().next(),
         }
         .ok_or("unsupported Body IR noncollection IterNext")?,
@@ -422,6 +432,10 @@ pub fn list_next(
     let Some(cursor) = cursor else {
         return Err("unsupported Body IR list iterator without retained materialization".into());
     };
+    if matches!(builder.locals[table_position(cursor)].ty, PlanType::HashedIterator(_)) {
+        let target = list_root_place(builder, destination, span)?;
+        return walk_next(builder, &receiver, cursor, target, span);
+    }
     let position = read_place(plan_place(cursor, span), false, span);
     poll_cursor(builder, &receiver, &ty, &position, span)?;
     let target = list_root_place(builder, destination, span)?;
@@ -456,7 +470,9 @@ fn poll_cursor(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let length = temporary(builder, PlanType::Int, span);
-    if let Some((view, element)) = slice_view(builder, receiver, span) {
+    if crate::static_loop_slices::element(ty)?.is_some() {
+        crate::static_loop_slices::length(builder, receiver, length.clone(), span)?;
+    } else if let Some((view, element)) = slice_view(builder, receiver, span) {
         slice_length(builder, view, &element, length.clone(), span)?;
     } else if let PlanType::FrozenCollection(name, elements) = ty {
         let value = borrow_frozen_receiver(builder, receiver.clone(), span)?;
@@ -506,6 +522,9 @@ fn bind_item(
     position: Operand,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    if crate::static_loop_slices::element(ty)?.is_some() {
+        return crate::static_loop_slices::bind(builder, &receiver, target, position, span);
+    }
     if let PlanType::FrozenCollection(name, elements) = ty {
         return bind_frozen_item(builder, receiver, name, elements, target, element, position, span);
     }
@@ -683,13 +702,13 @@ fn slice_item(
     Ok(())
 }
 
-/// Report whether a loop item is a shared reference to its model, source enum or text element.
+/// Report whether a loop item is a shared reference to its element, whatever type the element has. An open template
+/// lends an instantiated model by the same rule its closed instances do.
 pub(crate) fn is_shared_item(item: &PlanType, element: &PlanType) -> bool {
     match (item, element) {
         (PlanType::ModelRef(owner, _), PlanType::Model(source, _)) => owner == source,
         (PlanType::EnumRef(owner, _), PlanType::Enum(source, _)) => owner == source,
-        (PlanType::StringRef, PlanType::String) => true,
-        _ => false,
+        _ => shared_receiver_type(element.clone()).is_ok_and(|reference| reference == *item),
     }
 }
 
@@ -791,8 +810,7 @@ pub fn iterator_assignment(
         }
         builder.locals[table_position(destination.local)].ty = value_type(builder, &view)?;
         builder.emit(plan_assign(destination.clone(), RvalueKind::Use(view), span));
-        initialize_list_iterator(builder, &destination, value, span);
-        return Ok(());
+        return initialize_list_iterator(builder, &destination, value, span);
     }
     if matches!(
         place_type(&builder.locals, &root),
@@ -817,8 +835,7 @@ pub fn iterator_assignment(
         builder.locals[table_position(destination.local)].ty = value_type(builder, &reference)?;
     }
     builder.emit(plan_assign(destination.clone(), RvalueKind::Use(reference), span));
-    initialize_list_iterator(builder, &destination, value, span);
-    Ok(())
+    initialize_list_iterator(builder, &destination, value, span)
 }
 
 /// Select the iterable storage. Changing items requires the container's checked reborrow. Ordinary reads of a list

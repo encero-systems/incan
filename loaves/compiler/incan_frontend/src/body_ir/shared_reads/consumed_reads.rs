@@ -1,13 +1,21 @@
 //! Keep the by-value input of a parameter its body consumes on any path. A caller that passes such a value at its
 //! last use moves it into the frame, so lending it would only turn that caller's free transfer into a copy inside the
-//! callee, on the paths that consume it. A published callable also keeps each input the base's read-only rule lends.
+//! callee, on the paths that consume it. A method that hands a payload on consumes its receiver, and the arm of an
+//! inferred frame that consumes a payload consumes the input it came from. A published callable also keeps each input
+//! the base's read-only rule lends.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
+
+use incan_lang::lang::types::collections::CollectionTypeId;
 
 use crate::typechecker::LendingSlot;
 
 use super::call_proofs::{Checks, Proof};
-use super::{Candidate, FieldTypes, ReadContext, Signatures, bir, closure_reads, pattern_is_read_only, walk_neighbors};
+use super::carrier_reads::{self, Callbacks};
+use super::closure_reads::{self, FrameClosures};
+use super::match_reads;
+use super::settlement::Settlement;
+use super::{Candidate, FieldTypes, ReadContext, Signatures, bir, pattern_is_read_only, walk_neighbors};
 
 /// A statement can transfer a whole value or consume the payload of a place.
 #[derive(Clone, Copy)]
@@ -18,31 +26,49 @@ enum Use<'a> {
 
 /// Direct consumption facts gathered once for an executable frame. Ordinary storage is indexed by root, and
 /// checked aliases keep their projected place for the checker's overlap test.
-#[derive(Default)]
 struct FrameMoves<'a> {
+    statements: &'a [bir::Statement],
     by_root: HashMap<LendingSlot<'a>, Vec<Use<'a>>>,
     aliases: HashMap<bir::LocalId, Vec<Use<'a>>>,
-    moved_temporaries: HashMap<bir::LocalId, HashSet<bir::LocalId>>,
+    /// The locals that take a local over: a temporary it moves into, or a non-Copy payload a match binds when nothing
+    /// reads the carrier afterward. What consumes one consumes its source, whether the payload is open or concrete.
+    successors: HashMap<bir::LocalId, HashSet<bir::LocalId>>,
+    callbacks: Callbacks<'a>,
 }
 
 impl<'a> FrameMoves<'a> {
     /// Walk lexical statements once, collecting only transfers and the temporary roots that can carry them.
-    fn collect(body: &'a bir::Body, field_types: &FieldTypes) -> Self {
-        let mut moves = Self::default();
+    fn collect(statements: &'a [bir::Statement], locals: &'a [bir::LocalDecl], field_types: &FieldTypes) -> Self {
+        let mut moves = Self {
+            statements,
+            by_root: HashMap::new(),
+            aliases: HashMap::new(),
+            successors: HashMap::new(),
+            callbacks: Callbacks::default(),
+        };
         let mut alias_roots = HashMap::new();
-        walk_neighbors(&body.block.stmts, &mut |statement, next| {
-            if let Some((source, temporary)) = moved_temporary(statement, &body.locals) {
-                moves.moved_temporaries.entry(source).or_default().insert(temporary);
+        walk_neighbors(statements, &mut |statement, next| {
+            moves.callbacks.record(statement);
+            if let Some((source, temporary)) = moved_temporary(statement, locals) {
+                moves.successors.entry(source).or_default().insert(temporary);
+            }
+            if let Some((source, payloads)) = match_reads::leaving_payloads(statement) {
+                let transferred = payloads.into_iter().filter(|payload| {
+                    locals
+                        .get(payload.index())
+                        .is_some_and(|payload| !payload.ty.abi_v0_facts().ownership.is_trivially_copy())
+                });
+                moves.successors.entry(source).or_default().extend(transferred);
             }
             if let Some(place) = bound_payload(statement) {
-                moves.add(place, Use::Payload, &body.locals, field_types, &mut alias_roots);
+                moves.add(place, Use::Payload, locals, field_types, &mut alias_roots);
             }
             statement.kind.visit_storage_accesses(|access| {
                 if let bir::StorageAccess::Operand(bir::Operand::Place(read), bir::OperandAccess::Move) = access {
                     moves.add(
                         &read.place,
                         Use::Move(statement, next),
-                        &body.locals,
+                        locals,
                         field_types,
                         &mut alias_roots,
                     );
@@ -79,19 +105,27 @@ impl<'a> FrameMoves<'a> {
         self.by_root.entry(key).or_default().push(usage);
     }
 
-    /// Prove only the recorded statements for this parameter and its direct temporary moves. The checker resolves
-    /// aliases before testing projected overlap. Aliases name lexical bindings, while the owners here are parameters
-    /// and compiler-created temporary storage.
+    /// A local and every local that takes it over, directly or through another.
+    fn owners(&self, local: bir::LocalId) -> Vec<bir::LocalId> {
+        let mut owners = vec![local];
+        let mut seen = HashSet::from([local]);
+        let mut position = 0;
+        while let Some(owner) = owners.get(position).copied() {
+            for successor in self.successors.get(&owner).into_iter().flatten().copied() {
+                if seen.insert(successor) {
+                    owners.push(successor);
+                }
+            }
+            position += 1;
+        }
+        owners
+    }
+
+    /// Prove only the recorded statements for this parameter and the locals that take it over. The checker resolves
+    /// aliases before testing projected overlap. Aliases name lexical bindings, while the owners here are parameters,
+    /// compiler-created temporary storage and match payloads.
     fn proofs(&self, context: &ReadContext<'_>, checks: Checks<'_>, mut record: impl FnMut(Proof) -> bool) {
-        let owners = std::iter::once(context.local).chain(
-            self.moved_temporaries
-                .get(&context.local)
-                .into_iter()
-                .flatten()
-                .copied()
-                .filter(|&temporary| temporary != context.local),
-        );
-        for owner in owners {
+        for owner in self.owners(context.local) {
             let read = ReadContext {
                 local: owner,
                 derived: owner != context.local,
@@ -116,7 +150,9 @@ impl<'a> FrameMoves<'a> {
                         if !seen.insert(std::ptr::from_ref(statement)) {
                             continue;
                         }
-                        closure_reads::statement_proof(statement, next, &read, checks)
+                        carrier_reads::handover_proof(statement, &read, &self.callbacks, checks)
+                            .or_else(|| carrier_reads::method_call_proof(self.statements, statement, &read, checks))
+                            .unwrap_or_else(|| closure_reads::statement_proof(statement, next, &read, checks))
                     }
                 };
                 if !record(proof) {
@@ -125,6 +161,42 @@ impl<'a> FrameMoves<'a> {
             }
         }
     }
+
+    /// Prove that no method which builds a new carrier takes a value out of this input
+    /// ([`carrier_reads::handover_proof`]).
+    fn carrier_proof(&self, context: &ReadContext<'_>, checks: Checks<'_>) -> Proof {
+        let owners = self.owners(context.local);
+        Proof::all(owners.into_iter().flat_map(|owner| {
+            let read = ReadContext {
+                local: owner,
+                derived: owner != context.local,
+                ..*context
+            };
+            let uses = self.by_root.get(&physical_slot(owner, context.locals));
+            uses.into_iter().flatten().filter_map(move |usage| match usage {
+                Use::Move(statement, _) => carrier_reads::handover_proof(statement, &read, &self.callbacks, checks),
+                Use::Payload => None,
+            })
+        }))
+    }
+}
+
+/// Whether a frame that only reads the Result `context` names also keeps every method from taking a value out of it.
+/// The read rules admit such a method because an input that something else still holds can only be copied from. An
+/// input that its caller may give up is better taken by value.
+pub(super) fn keeps_carrier_proof(
+    statements: &[bir::Statement],
+    context: &ReadContext<'_>,
+    checks: Checks<'_>,
+) -> Proof {
+    let carrier = context
+        .locals
+        .get(context.local.index())
+        .is_some_and(|local| matches!(local.ty.collection(), Some((CollectionTypeId::Result, _))));
+    if !carrier {
+        return true.into();
+    }
+    FrameMoves::collect(statements, context.locals, context.field_types).carrier_proof(context, checks)
 }
 
 /// A direct root uses the same canonical declaration as the checker's overlap rule.
@@ -135,62 +207,12 @@ fn physical_slot(local: bir::LocalId, locals: &[bir::LocalDecl]) -> LendingSlot<
         .map_or(LendingSlot::Compiler(local), LendingSlot::Source)
 }
 
-/// Reverse dependencies from a changing signature slot to the exact move proof it can invalidate.
-#[derive(Default)]
-struct Settlement {
-    dependents: HashMap<Candidate, Vec<(Candidate, usize)>>,
-    proofs: Vec<Proof>,
-    refused: VecDeque<Candidate>,
-    pending: HashSet<Candidate>,
-}
-
-impl Settlement {
-    /// Retain the checked move's logical alternatives, or enqueue its owner if they already fail.
-    fn record(&mut self, candidate: Candidate, proof: Proof, candidates: &HashSet<Candidate>) -> bool {
-        if !proof.holds(candidates) {
-            self.refuse(candidate);
-            return false;
-        }
-        if matches!(proof, Proof::Fixed(_)) {
-            return true;
-        }
-        let mut dependencies = HashSet::new();
-        proof.visit_candidates(&mut |dependency| {
-            dependencies.insert(dependency);
-        });
-        let index = self.proofs.len();
-        self.proofs.push(proof);
-        for dependency in dependencies {
-            self.dependents.entry(dependency).or_default().push((candidate, index));
-        }
-        true
-    }
-
-    /// Record a refusal once, even when several move proofs of the same candidate fail together.
-    fn refuse(&mut self, candidate: Candidate) {
-        if self.pending.insert(candidate) {
-            self.refused.push_back(candidate);
-        }
-    }
-
-    /// Evaluate only move proofs with a changed condition. Their static read evidence needs no further traversal.
-    fn settle(mut self, candidates: &mut HashSet<Candidate>) {
-        while let Some(refused) = self.refused.pop_front() {
-            candidates.remove(&refused);
-            for (candidate, index) in self.dependents.remove(&refused).into_iter().flatten() {
-                if !self.pending.contains(&candidate) && !self.proofs[index].holds(candidates) {
-                    self.refuse(candidate);
-                }
-            }
-        }
-    }
-}
-
 /// Settle the fresh never-consumed hypothesis. Published inputs retained by the base proof remain shared.
 pub(super) fn refuse_consumed_parameters(
     modules: &[bir::BodyIrModule],
     signatures: &Signatures,
     field_types: &FieldTypes,
+    closures: &FrameClosures,
     kept: &HashSet<Candidate>,
     candidates: &mut HashSet<Candidate>,
 ) {
@@ -204,7 +226,7 @@ pub(super) fn refuse_consumed_parameters(
         let Some(body) = modules.get(module).and_then(|module| module.bodies.get(frame)) else {
             continue;
         };
-        let moves = FrameMoves::collect(body, field_types);
+        let moves = FrameMoves::collect(&body.block.stmts, &body.locals, field_types);
         for candidate in inputs {
             let Some(parameter) = body.params.get(candidate.2) else {
                 continue;
@@ -214,6 +236,7 @@ pub(super) fn refuse_consumed_parameters(
                 signatures,
                 field_types,
                 candidates,
+                closures: closures.of(module, frame),
                 local: parameter.local,
                 cursor: false,
                 derived: false,
@@ -227,23 +250,27 @@ pub(super) fn refuse_consumed_parameters(
 }
 
 /// The inputs among `inputs` that the frame consumes on some path under the settled sharing decisions: a move that is
-/// not proven a loan into a lent slot, or a payload an owned pattern takes.
+/// not proven a loan into a lent slot, or a payload an owned pattern takes. `statements` is the body's own frame or
+/// that of one of its closures.
 pub(super) fn consumed_inputs(
-    body: &bir::Body,
+    statements: &[bir::Statement],
+    locals: &[bir::LocalDecl],
     signatures: &Signatures,
     field_types: &FieldTypes,
     candidates: &HashSet<Candidate>,
+    closures: &HashSet<bir::LocalId>,
     inputs: &[bir::LocalId],
 ) -> HashSet<bir::LocalId> {
-    let moves = FrameMoves::collect(body, field_types);
+    let moves = FrameMoves::collect(statements, locals, field_types);
     let checks = Checks::current(candidates);
     let mut consumed = HashSet::new();
     for &local in inputs {
         let context = ReadContext {
-            locals: &body.locals,
+            locals,
             signatures,
             field_types,
             candidates,
+            closures,
             local,
             cursor: false,
             derived: false,

@@ -2,8 +2,7 @@
 
 use incan_lang::lang::types::collections::{self as collection_types, CollectionTypeId};
 use incan_mir_plan_native::{
-    ExternalFunction, FieldProjection, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan,
-    assign as plan_assign, place as plan_place,
+    ExternalFunction, FieldProjection, Operand, OperandKind, Place, PlanType, SourceSpan, place as plan_place,
 };
 use incan_semantics_core::body_ir::{
     Constant as SourceConstant, Operand as SourceOperand, Place as SourcePlace, PlaceElem,
@@ -16,14 +15,14 @@ use crate::element_borrows::shared_list_element;
 use crate::explicit_arguments::reference_contract;
 use crate::frame::{Builder, appended_field, dereferenced_place, place_type, read_place, temporary, value_type};
 use crate::frozen_key_probes::{borrow_dictionary_value, borrow_frozen_receiver, needs_key_predicate};
+use crate::hashed_lookups::KeyProbe;
 use crate::layout_types::shared_receiver_type;
-use crate::list_values::value_operand;
 use crate::lists::{is_list, list_element, require_list_shape};
 use crate::models::field_steps;
 use crate::operand_borrows::{borrow_str_operand, borrow_text_operand, string_reference_slice};
 use crate::plan_indices::plan_index;
 use crate::slice_inputs::slice_element;
-use crate::static_observations::{StaticObservation, borrow_observed_place};
+use crate::static_observations::StaticObservation;
 
 /// One storage step, with its source index preserved until the caller evaluates the lookup arguments.
 enum SharedStep<'a> {
@@ -65,6 +64,31 @@ impl<'a> SharedDisplayPath<'a> {
         span: &SourceSpan,
         display: impl FnOnce(&mut Builder, Place) -> Result<Place, String>,
     ) -> Result<Option<Place>, String> {
+        Self::with_static_action(
+            builder,
+            source,
+            span,
+            PlanType::String,
+            Vec::new(),
+            structured_display_type,
+            |frame, selected, _| {
+                let text = display(frame, selected)?;
+                Ok(read_place(text, true, span))
+            },
+        )
+    }
+
+    /// Observe indexed static storage under its guard, passing caller-evaluated inputs to the action and returning
+    /// only its declared result. Input loans end with this call; a reference into the guarded storage cannot escape.
+    pub(crate) fn with_static_action(
+        builder: &mut Builder,
+        source: &'a SourcePlace,
+        span: &SourceSpan,
+        result: PlanType,
+        inputs: Vec<(PlanType, Operand)>,
+        accepts: impl FnOnce(&PlanType) -> bool,
+        action: impl FnOnce(&mut Builder, Place, Vec<Operand>) -> Result<Operand, String>,
+    ) -> Result<Option<Place>, String> {
         if source.global().is_none() || !source.projection.iter().any(|step| matches!(step, PlaceElem::Index(_))) {
             return Ok(None);
         }
@@ -74,7 +98,7 @@ impl<'a> SharedDisplayPath<'a> {
         let Some(path) = Self::select(builder, observation.selected.clone(), &source.projection)? else {
             return Ok(None);
         };
-        if !structured_display_type(&path.selected) {
+        if !accepts(&path.selected) {
             return Ok(None);
         }
         let mut parameters = Vec::new();
@@ -91,10 +115,18 @@ impl<'a> SharedDisplayPath<'a> {
                 parameters.push((ty, value));
             }
         }
-        let output = observation.emit(builder, PlanType::String, parameters, span, |frame, root| {
+        let mut action_inputs = Vec::with_capacity(inputs.len());
+        for (ty, value) in inputs {
+            action_inputs.push(read_place(
+                plan_place(plan_index(parameters.len()) + 2, span),
+                true,
+                span,
+            ));
+            parameters.push((ty, value));
+        }
+        let output = observation.emit(builder, result, parameters, span, |frame, root| {
             let selected = path.project(frame, root, arguments.into_iter(), span)?;
-            let text = display(frame, selected)?;
-            Ok(read_place(text, true, span))
+            action(frame, selected, action_inputs)
         })?;
         Ok(Some(output))
     }
@@ -258,21 +290,13 @@ fn dictionary_probe(
         }
         return Ok((PlanType::StrRef, borrow_str_operand(builder, index, span)?));
     }
-    let value = value_operand(builder, index, span)?;
-    let place = match value.kind {
-        OperandKind::Copy(place) | OperandKind::Move(place) => place,
-        _ => {
-            let place = temporary(builder, key.clone(), span);
-            builder.emit(plan_assign(place.clone(), RvalueKind::Use(value), span));
-            place
-        }
-    };
-    let operand = borrow_observed_place(builder, place, span)?;
-    Ok((value_type(builder, &operand)?, operand))
+    let probe = KeyProbe::stored(key)?;
+    let operand = probe.lend(builder, index, span)?;
+    Ok((probe.reference, operand))
 }
 
 /// Select a borrowed list element through the existing signed-index behavior, including baked lists.
-fn list_element_place(
+pub(crate) fn list_element_place(
     builder: &mut Builder,
     container: Place,
     index: Operand,
@@ -391,7 +415,7 @@ pub(crate) fn dictionary_element_declaration(
     } else if frozen {
         "incan_native_runtime::borrow_frozen_dict"
     } else {
-        "incan_std_primitives::collections::dict_get_with_key_text"
+        crate::hashed_lookups::DICTIONARY_ENTRY
     };
     let mut parameters = vec![receiver, probe.clone()];
     if !frozen {

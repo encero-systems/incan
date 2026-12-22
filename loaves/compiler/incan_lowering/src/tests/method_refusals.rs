@@ -103,6 +103,7 @@ fn a_method_without_a_receiver_frame_names_the_method() {
         name: Some("value".into()),
         identity: None,
         ty: IncanType::Primitive(IncanPrimitiveType::Int),
+        inferred_loan: false,
         origin: LocalOrigin::UserBinding,
         scope: ScopeId(0),
         span: HirSourceSpan::new(12, 14),

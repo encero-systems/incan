@@ -5,7 +5,8 @@
 //! a race, and iterates a `Loop` to a fixed point, so a value read once on each branch transfers where the textual
 //! countdown copied it. A loop's back edge and exits keep the values those paths need. The pass only turns
 //! candidates into transfers and leaves explicit transfers intact. A writable pattern loan can become a transfer
-//! when its arm has exclusive use of the carrier and no later path needs it.
+//! when its arm has exclusive use of the carrier and no later path needs it. A payload of an input is only marked here
+//! as read for the last time: it leaves the input when the shared-read settlement finds that the frame owns it.
 //!
 //! The pass is the one source of last-use facts for fields read out of a local model, by a read or by a nominal
 //! pattern's field binding. The builder records which owner and field may part ([`BodyBuilder::source_place_operand`])
@@ -44,6 +45,8 @@ struct Liveness<'a> {
     fields: &'a HashSet<(bir::LocalId, CanonicalSymbolId)>,
     /// Unguarded carrier payloads that may transfer at the carrier's last use on the successful arm.
     patterns: &'a HashSet<bir::LocalId>,
+    /// The payloads among `patterns` whose carrier is an input, which the frame may turn out to borrow.
+    input_payloads: &'a HashSet<bir::LocalId>,
     /// Explicit derived Clone calls that may become moves when their owners are dead.
     unobservable_clones: &'a HashSet<super::HirSourceSpan>,
     /// List payloads an owned cursor can take its final selection from without observing their contents again.
@@ -93,6 +96,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             owners: &owners,
             fields: &self.field_transfer_candidates,
             patterns: &self.pattern_transfer_candidates,
+            input_payloads: &self.input_payload_candidates,
             unobservable_clones: &self.unobservable_clone_calls,
             cursor_payloads: &cursor_payloads,
             indexed_alias_sources: &self.indexed_alias_sources,
@@ -234,6 +238,7 @@ impl Liveness<'_> {
             owners: self.owners,
             fields: self.fields,
             patterns: self.patterns,
+            input_payloads: self.input_payloads,
             unobservable_clones: self.unobservable_clones,
             cursor_payloads: self.cursor_payloads,
             indexed_alias_sources: self.indexed_alias_sources,
@@ -310,7 +315,9 @@ impl Liveness<'_> {
                     !selected.contains(&owner)
                 };
                 if can_transfer {
-                    binding.fact = bir::OwnershipFact::Move;
+                    if !self.input_payloads.contains(&binding.local) {
+                        binding.fact = bir::OwnershipFact::Move;
+                    }
                     binding.last_use = true;
                 }
             }
