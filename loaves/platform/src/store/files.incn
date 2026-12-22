@@ -34,7 +34,7 @@ pub def record_work(operation: Operation, key: str, clock: Option[Clock]) -> Non
 
 
 pub model StoreError:
-    """A named store failure: integrity, format, conflict, I/O, an expired snapshot, or deferred busy collection."""
+    """A named store failure of integrity, format, conflict, I/O, retention, contention or working resources."""
 
     pub kind: StoreFailure
     pub object: str

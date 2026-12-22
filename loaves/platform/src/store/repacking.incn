@@ -104,7 +104,7 @@ pub class Repacking:
         charge = page_working_bytes(self.root, reference).map_err(index_failure)?
         self.walk.reserve(charge, reference).map_err(
             (_) => failure(
-                StoreFailure.Busy, reference,
+                StoreFailure.Resource, reference,
                 "collection cannot open this index path within its working allowance"
                 + ". Retain the Bakery and report this page",
             ),
@@ -142,7 +142,7 @@ pub class Repacking:
             encoded = self.page_bytes(page, children)?
         if len(encoded) > self.limit:
             return Err(failure(
-                StoreFailure.Busy, self.root.value,
+                StoreFailure.Resource, self.root.value,
                 "collection cannot fit one rewritten index page in its pack buffer"
                 + ". Retain the Bakery and report its index",
             ))

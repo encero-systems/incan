@@ -34,7 +34,7 @@ from std.primitives.views import MappedFile, MappedView
 from loaf.store.bytes import append_bytes, append_u64
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.path import StoreIoError, StorePath as Path
-from loaf.store.page_request import PageRequest, page_request
+from loaf.store.page_request import PageRequest, isolated_page_request, page_request
 from loaf.store.page_proofs import PageProof, RequestPages, Span
 from loaf.store.segment_data import COORDINATE_BYTES, INLINE_VALUE_DIGEST_KIND
 
@@ -717,13 +717,16 @@ pub def page_working_bytes(root: Path, reference: str) -> Result[int, IndexError
     if length < 0:
         length = location.file.store_stat().map_err((error) => unreadable(location.file, error))?.length
     if length > (9223372036854775807 - 4096) // 16:
-        return Err(IndexError(kind=StoreFailure.Busy, object=reference, detail="index page exceeds working range"))
+        return Err(IndexError(
+            kind=StoreFailure.Resource, object=reference,
+            detail="index page exceeds working range; retain the store and report this page",
+        ))
     return Ok(4096 + length * 16)
 
 
 pub def read_transient_page(root: Path, reference: str) -> Result[Page, IndexError]:
-    """Decode a collection page without adding it to the process's persistent page cache."""
-    mut request = page_request()
+    """Decode one collection page without retaining its backing in an outer request or the persistent page cache."""
+    mut request = isolated_page_request()
     return decoded_page(mapped_page(request, root, reference, keep=false)?, reference)
 
 
@@ -810,7 +813,10 @@ def admit_cursor_page(path: Path, length: int, count: int, available: Option[int
     """Refuse the span allocation when the mapped extent and its layout would exceed the live cursor budget."""
     if let Some(ceiling) = available:
         if length > ceiling or count > (ceiling - length - 256) // 48 or ceiling - length < 256:
-            return Err(IndexError(kind=StoreFailure.Busy, object=path.value, detail="index cursor working limit"))
+            return Err(IndexError(
+                kind=StoreFailure.Resource, object=path.value,
+                detail="index cursor working limit exceeded; retain the store and report this page",
+            ))
     return Ok(None)
 
 
@@ -1158,7 +1164,10 @@ def placed_page(data: bytes, mut state: BorrowedMut[PackState], limit: Option[in
         return Ok(state.placed[digest])
     if let Some(ceiling) = limit:
         if len(data) > ceiling - state.size:
-            return Err(IndexError(kind=StoreFailure.Busy, object="index pack", detail="compaction pack budget"))
+            return Err(IndexError(
+                kind=StoreFailure.Resource, object="index pack",
+                detail="compaction pack budget exceeded; retain the store and report this pack",
+            ))
     reference = f":{state.size}:{len(data)}:{digest}"
     state.pages.append(data)
     state.size += len(data)
