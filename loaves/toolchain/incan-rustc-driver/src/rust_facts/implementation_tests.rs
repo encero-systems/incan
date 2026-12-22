@@ -10,6 +10,7 @@ use incan_frontend::typechecker::TypeChecker;
 use incan_frontend::{lexer, parser};
 
 use incan_lang::interop::{RustImplementedTrait, RustItemKind};
+use incan_lang::lang::traits::{self, TraitId};
 
 use super::declaration_tests::{TestResult, compile};
 use super::{RustFactsRequest, RustFactsScope, extract};
@@ -82,15 +83,20 @@ fn a_type_lists_only_the_implementations_that_can_apply_to_it() -> TestResult {
     })?;
 
     let key = implementations(&facts, "provider_native::Key")?;
-    for (name, self_type) in [("Shape", "provider_native::Key"), ("Shape", "&T"), ("From", "T")] {
+    for (name, self_type) in [
+        ("Shape", "provider_native::Key"),
+        ("Shape", "&T"),
+        (traits::as_str(TraitId::From), "T"),
+    ] {
         assert!(
             lists(&key, name, self_type),
             "`{name}` for `{self_type}` was dropped: {key:#?}"
         );
     }
     assert!(
-        key.iter()
-            .any(|(path, listed)| path.ends_with("IntoIterator") && listed.contains("provider_native::Key")),
+        key.iter().any(|(path, listed)| {
+            path.ends_with(traits::as_str(TraitId::IntoIterator)) && listed.contains("provider_native::Key")
+        }),
         "the impl for a borrow of the type was dropped: {key:#?}"
     );
     for (name, self_type) in [("Mark", "&usize"), ("Never", "&T"), ("Shl", "&usize")] {

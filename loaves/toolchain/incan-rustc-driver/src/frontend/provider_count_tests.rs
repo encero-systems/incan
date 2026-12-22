@@ -138,8 +138,9 @@ pub(super) fn authored_source_request(root: &Path, sources: &[&str]) -> Result<S
     .to_string())
 }
 
-/// Describe the smallest ordinary library to the same reader used by Oven's provider command.
+/// Describe the smallest ordinary library with the physical root spelling Oven uses for authored source identity.
 pub(super) fn describe_provider(root: &Path, name: &str, source: &str) -> std::io::Result<std::path::PathBuf> {
+    let root = fs::canonicalize(root)?;
     let entry = root.join("lib.incn");
     fs::write(&entry, source)?;
     let unit = root.join("provider.unit.json");
