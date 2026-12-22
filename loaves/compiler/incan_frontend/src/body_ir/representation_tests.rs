@@ -22,9 +22,11 @@ mod class_inheritance;
 
 mod comparison;
 mod construction_order;
+mod consumed_payloads;
 mod equality;
 mod field_hand_over;
 mod index_order;
+mod lent_reads;
 mod metadata;
 mod module_path_newtypes;
 mod named_payloads;
@@ -41,7 +43,9 @@ mod static_observer_reads;
 mod static_reads;
 mod static_slice_reads;
 mod stored_collection_inputs;
+mod table_views;
 mod trait_adoptions;
+mod whole_lists;
 
 use baselines::{assert_free_function_input_baseline, assert_settled_function_seeds, capture_module_baseline};
 use carriers::{

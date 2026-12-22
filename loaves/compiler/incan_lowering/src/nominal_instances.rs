@@ -951,6 +951,7 @@ pub(crate) fn close_owner_body_at(
     for local in &mut result.locals {
         local.ty = substitute(&local.ty, &names, &arguments)?;
     }
+    crate::type_parameters::settle_inferred_loans(&body.locals, &mut result.locals);
     // An owner type argument keeps a value parameter's owned ABI, as a callable's own type argument does.
     for parameter in &mut result.params {
         *parameter = instantiate_parameter(parameter, &names, &arguments)?;

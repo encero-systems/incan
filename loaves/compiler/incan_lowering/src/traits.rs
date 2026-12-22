@@ -200,6 +200,7 @@ fn specialize_body(body: &Body, concrete: &IncanType, arguments: &[TraitTypeArgu
     for local in &mut result.locals {
         local.ty = instantiate_type(&local.ty, concrete, arguments);
     }
+    crate::type_parameters::settle_inferred_loans(&body.locals, &mut result.locals);
     for parameter in &mut result.params {
         parameter.ty = instantiate_type(&parameter.ty, concrete, arguments);
     }

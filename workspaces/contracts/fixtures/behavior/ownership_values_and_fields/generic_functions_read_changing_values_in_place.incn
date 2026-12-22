@@ -1,0 +1,82 @@
+# behavior: a value that changes behind a shared reference changes for the caller, whether a generic function reads it as an input, an item or a payload
+# expect-stdout:
+#   input Cell { value: 5 }, afterward 5
+#   item Cell { value: 5 }, afterward 5
+#   payload Cell { value: 5 }, afterward Cell { value: 5 }
+#   forwarded input Cell { value: 5 }, afterward 5
+#   forwarded item Cell { value: 5 }, afterward 5
+#   forwarded payload Cell { value: 5 }, afterward Cell { value: 5 }
+
+"""Change a Rust cell that a generic function only reads: one the function takes whole, one in a list, one in an Option."""
+
+from rust::std::cell import Cell
+
+
+def raise_cell(cell: Borrowed[Cell[int]]) -> None:
+    """Change a cell that the caller keeps."""
+    cell.set(5)
+
+
+def leave(_cell: Borrowed[Cell[int]]) -> None:
+    """Change nothing."""
+    pass
+
+
+def change_input[T with Debug](value: T, change: Callable[(Borrowed[T]) -> None]) -> str:
+    """Show a whole input after the change."""
+    change(value)
+    return f"{value:?}"
+
+
+def change_item[T with Debug](values: list[T], change: Callable[(Borrowed[T]) -> None]) -> str:
+    """Show an item after the change."""
+    mut shown = ""
+    for value in values:
+        change(value)
+        shown += f"{value:?}"
+    return shown
+
+
+def change_payload[T with Debug](slot: Option[T], change: Callable[(Borrowed[T]) -> None]) -> str:
+    """Show a payload after the change."""
+    match slot:
+        Some(value) =>
+            change(value)
+            return f"{value:?}"
+        None => return "none"
+
+
+def forward_input[T with Debug](value: T, change: Callable[(Borrowed[T]) -> None]) -> str:
+    """Forward a whole input to another generic function that changes it."""
+    return change_input(value, change)
+
+
+def forward_item[T with Debug](values: list[T], change: Callable[(Borrowed[T]) -> None]) -> str:
+    """Forward an item to a generic function that changes it."""
+    mut shown = ""
+    for value in values:
+        shown += change_input(value, change)
+    return shown
+
+
+def forward_payload[T with Debug](slot: Option[T], change: Callable[(Borrowed[T]) -> None]) -> str:
+    """Forward a payload to a generic function that changes it."""
+    match slot:
+        Some(value) => return change_input(value, change)
+        None => return "none"
+
+
+def main() -> None:
+    """Show what each function read, then what its caller holds."""
+    whole = Cell.new(1)
+    println(f"input {change_input(whole, raise_cell)}, afterward {whole.get()}")
+    cells = [Cell.new(1)]
+    println(f"item {change_item(cells, raise_cell)}, afterward {cells[0].get()}")
+    slot = Some(Cell.new(1))
+    println(f"payload {change_payload(slot, raise_cell)}, afterward {change_payload(slot, leave)}")
+    other = Cell.new(1)
+    println(f"forwarded input {forward_input(other, raise_cell)}, afterward {other.get()}")
+    others = [Cell.new(1)]
+    println(f"forwarded item {forward_item(others, raise_cell)}, afterward {others[0].get()}")
+    kept = Some(Cell.new(1))
+    println(f"forwarded payload {forward_payload(kept, raise_cell)}, afterward {forward_payload(kept, leave)}")

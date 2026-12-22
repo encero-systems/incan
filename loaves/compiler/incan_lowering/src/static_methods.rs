@@ -7,15 +7,14 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::{IncanInputAccess, IncanType};
 
-use crate::call_arguments::{SlotPolicy, has_defaulted_slots, ordered_slot_operands};
 use crate::callable_calls::{emit_selected_body_call, lower_callable_result};
+use crate::calls::library_call_operands;
 use crate::classes::{frame_type, function_name};
 use crate::closure_lifting::synthesize;
 use crate::closures::return_representation;
 use crate::computed_statics::{guarded_static_call, initialize_module_statics, is_computed_static, static_owner};
 use crate::decls::static_slot;
-use crate::defaults::library_default_arguments;
-use crate::explicit_arguments::explicit_place_argument;
+use crate::explicit_arguments::{explicit_place_argument, validate_source_input_call};
 use crate::frame::{Builder, terminate_call, value_type};
 use crate::layout_types::{native_source_type, shared_receiver_type};
 use crate::list_methods::call_destination;
@@ -112,24 +111,20 @@ pub fn lower_static_sdk_method(
         _ => return Err("the standard library static method requires a mutable receiver".into()),
     }
     let ordinary_types = forwarder.ordinary_types();
-    let operands = if has_defaulted_slots(&target.binding) {
-        library_default_arguments(
-            module,
-            builder,
-            delegation,
-            &target.binding,
-            &arguments[1..],
-            &ordinary_types,
-            span,
-            1,
-        )?
-    } else {
-        let policy = SlotPolicy {
-            offset: 1,
-            ..SlotPolicy::default()
-        };
-        ordered_slot_operands(builder, &target.binding, arguments, &ordinary_types, span, &policy)?
-    };
+    if let Some(frame) = delegation.declaration_frame() {
+        validate_source_input_call(module, builder, frame.into())?;
+    }
+    let operands = library_call_operands(
+        module,
+        builder,
+        delegation,
+        &target.binding,
+        arguments,
+        &ordinary_types,
+        span,
+        1,
+        false,
+    )?;
     let result = forwarder.result().clone();
     let name = forwarder.name().to_owned();
     let method = builder.claim_declared(forwarder.external(), span)?.callee(builder);
@@ -141,8 +136,8 @@ pub fn lower_static_sdk_method(
     lower_callable_result(builder, callee, operands, output, result, span)
 }
 
-/// A computed static's SDK method call passes only inferred inputs to an unprojected receiver, with no explicit trait
-/// or type arguments, and its checked binding covers every argument and declared parameter.
+/// A computed static's SDK method call reads an unprojected receiver, with no explicit trait or type arguments, and its
+/// checked binding covers every argument and declared parameter.
 fn require_supported_static_sdk_call(delegation: &LoafCallable, call: &StaticCall<'_>) -> Result<(), String> {
     let StaticCall {
         target,
@@ -150,14 +145,6 @@ fn require_supported_static_sdk_call(delegation: &LoafCallable, call: &StaticCal
         arguments,
         ..
     } = *call;
-    if let Some(frame) = delegation.declaration_frame()
-        && frame
-            .params
-            .iter()
-            .any(|parameter| parameter.input_access != IncanInputAccess::Inferred)
-    {
-        return Err("unsupported Body IR explicit input through a computed static SDK method".into());
-    }
     if !read.place.projection.is_empty() || arguments.is_empty() {
         return Err("standard library static method argument count or projected receiver is unsupported".into());
     }

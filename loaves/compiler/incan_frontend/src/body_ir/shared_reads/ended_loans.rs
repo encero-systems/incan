@@ -148,7 +148,7 @@ impl Flow<'_> {
                     };
                     let call_scoped = plain
                         && call_parameter(callee, index, self.signatures, self.candidates).is_some_and(|parameter| {
-                            parameter.shared_owner(self.candidates).is_some() && !parameter.result_holds_loan
+                            parameter.takes_loan(self.candidates) && !parameter.result_holds_loan
                         });
                     head.reads.extend(read_of(read, call_scoped));
                 }
@@ -340,7 +340,7 @@ impl SlotUses<'_> {
 
 /// Whether a value of this type can hold a loan: a reference always can; a scalar, text, bytes, and a tuple or
 /// builtin collection of such values own all they reach. Any other type may wrap a reference.
-fn holds_loan(ty: &IncanType) -> bool {
+pub(super) fn holds_loan(ty: &IncanType) -> bool {
     match ty {
         IncanType::Ref(_) | IncanType::RefMut(_) => true,
         IncanType::Primitive(_) => false,
@@ -353,40 +353,35 @@ fn holds_loan(ty: &IncanType) -> bool {
 }
 
 /// Insert the accepted drops, numbering statements as `Flow::block` did, and remove a later drop of the same local
-/// from the same list: every path that reaches it has already run the new one.
+/// from the same list: every path that reaches it has already run the new one. A removed drop still takes its number,
+/// so the calls after it keep theirs.
 fn insert_drops(
     statements: &mut Vec<bir::Statement>,
     accepted: &HashMap<usize, Vec<bir::LocalId>>,
     visited: &mut usize,
 ) {
-    let mut index = 0;
-    while index < statements.len() {
+    let mut ended = HashSet::new();
+    let mut kept = Vec::with_capacity(statements.len());
+    for mut statement in std::mem::take(statements) {
         let ordinal = *visited;
         *visited += 1;
-        for (nested, _) in nested_lists(&mut statements[index].kind) {
+        if matches!(statement.kind, bir::StatementKind::Drop { local } if ended.contains(&local)) {
+            continue;
+        }
+        for (nested, _) in nested_lists(&mut statement.kind) {
             insert_drops(nested, accepted, visited);
         }
-        let span = statements[index].span;
+        let span = statement.span;
+        kept.push(statement);
         for &local in accepted.get(&ordinal).into_iter().flatten() {
-            index += 1;
-            statements.insert(
-                index,
-                bir::Statement {
-                    kind: bir::StatementKind::Drop { local },
-                    span,
-                },
-            );
-            let mut later = index + 1;
-            while later < statements.len() {
-                if matches!(statements[later].kind, bir::StatementKind::Drop { local: dropped } if dropped == local) {
-                    statements.remove(later);
-                } else {
-                    later += 1;
-                }
-            }
+            ended.insert(local);
+            kept.push(bir::Statement {
+                kind: bir::StatementKind::Drop { local },
+                span,
+            });
         }
-        index += 1;
     }
+    *statements = kept;
 }
 
 /// The statement lists inside one statement, in the order the call walk enters them, each with whether it is a closure

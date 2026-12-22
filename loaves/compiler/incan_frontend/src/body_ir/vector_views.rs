@@ -43,27 +43,9 @@ pub(super) fn retain_vector_inputs(
     if sources.is_empty() {
         return;
     }
-    let mut aliases = HashMap::new();
-    super::shared_reads::walk_neighbors(statements, &mut |statement, _| {
-        if let bir::StatementKind::Assign {
-            place,
-            rvalue: bir::Rvalue::Use(bir::Operand::Place(read)),
-        } = &statement.kind
-            && place.projection.is_empty()
-            && read.place.projection.is_empty()
-            && let (Some(alias), Some(source)) = (place.local_id(), read.place.local_id())
-        {
-            aliases.entry(alias).or_insert(source);
-        }
-    });
-    for &source in sources {
-        let mut root = source;
-        for _ in 0..=aliases.len() {
-            match aliases.get(&root) {
-                Some(&next) if next != root => root = next,
-                _ => break,
-            }
-        }
+    let roots = alias_roots([statements]);
+    for source in sources {
+        let root = *roots.get(source).unwrap_or(source);
         if let Some(parameter) = params.iter_mut().find(|parameter| parameter.local == root)
             && native_vector(&parameter.ty)
         {
@@ -72,8 +54,63 @@ pub(super) fn retain_vector_inputs(
     }
 }
 
+/// The local that each other name of a value goes back to, over these frames of one body: a local that takes a whole
+/// other local, and the local that a closure reads a captured value from.
+pub(super) fn alias_roots<'a>(
+    frames: impl IntoIterator<Item = &'a [bir::Statement]>,
+) -> HashMap<bir::LocalId, bir::LocalId> {
+    let mut aliases = HashMap::new();
+    let mut name = |alias: bir::LocalId, source: &bir::Operand| {
+        if let bir::Operand::Place(read) = source
+            && read.place.projection.is_empty()
+            && let Some(source) = read.place.local_id()
+        {
+            aliases.entry(alias).or_insert(source);
+        }
+    };
+    for statements in frames {
+        super::shared_reads::walk_neighbors(statements, &mut |statement, _| match &statement.kind {
+            bir::StatementKind::Assign {
+                place,
+                rvalue: bir::Rvalue::Use(source),
+            } => {
+                if let Some(alias) = place.local_id().filter(|_| place.projection.is_empty()) {
+                    name(alias, source);
+                }
+            }
+            bir::StatementKind::Assign {
+                rvalue:
+                    bir::Rvalue::Closure {
+                        captured_operands,
+                        body,
+                        ..
+                    },
+                ..
+            } => {
+                for (capture, source) in body.capture_locals.iter().zip(captured_operands) {
+                    name(*capture, source);
+                }
+            }
+            _ => {}
+        });
+    }
+    aliases
+        .keys()
+        .map(|&alias| {
+            let mut root = alias;
+            for _ in 0..=aliases.len() {
+                match aliases.get(&root) {
+                    Some(&next) if next != root => root = next,
+                    _ => break,
+                }
+            }
+            (alias, root)
+        })
+        .collect()
+}
+
 /// Whether `ty` is a list, or a shared or exclusive reference to one: the native vector carrier.
-fn native_vector(ty: &IncanType) -> bool {
+pub(super) fn native_vector(ty: &IncanType) -> bool {
     match ty {
         IncanType::Ref(inner) | IncanType::RefMut(inner) => native_vector(inner),
         _ => matches!(ty.collection(), Some((CollectionTypeId::List, _))),

@@ -1,12 +1,8 @@
-//! Exercise a checked spool through the stock MIR boundary in the driver's native query harness.
+//! Exercise a unit's checked bodies through the stock MIR boundary in the driver's native query harness.
 
 use super::super::{COMPILATION, Callbacks, active_plan, compilation_arguments, external_verification};
-use super::{
-    NativeBodyError, NativeBodySource, PlanReader,
-    checked_frames::{CheckedBodyProvider, CheckedNativeInputs},
-};
-use crate::frontend::checked_declaration_archive::CheckedDeclarationArchive;
-use crate::frontend::checked_unit_spool::CheckedUnitSpool;
+use super::{NativeBodySource, PlanReader, checked_frames::CheckedNativeInputs};
+use crate::frontend::checked_module_archive::CheckedModuleArchive;
 use crate::native_declarations::{
     CallableHeader, DeclarationIndexes, DeclarationInputs, NativeBodyDeclarations, NativeUnitDeclarations,
 };
@@ -16,22 +12,21 @@ use incan_frontend::body_ir::{BodyIrContext, ContextModules, ProviderOperationCa
 use incan_frontend::typechecker::executable_frames::nominal_planning::encode_nominal_frames;
 use incan_frontend::{lexer, parser, typechecker::TypeChecker};
 use incan_lowering::{
-    CheckedExecutableIdentity, ClosureConstructor, NamespaceBodyDemand, NamespaceExecutableSource, PlanAdmissions,
-    PreparedOrdinaryFrames, RecordedLayouts, SourceInputs, SpooledExecutables, UnitPlanning, namespace_nominal_frames,
-    unit_plan,
+    AuthoredModule, BodyCustody, BodyReaders, CheckedDeclarationAttempt, CheckedExecutableIdentity, ClosureConstructor,
+    NamespaceBodyDemand, NamespaceExecutableSource, NativeBodies, NativeFrameStores, PlanAdmissions,
+    PreparedOrdinaryFrames, RecordedLayouts, ResidentExecutables, SourceInputs, UnitPlanning, namespace_nominal_frames,
+    reference_contract, unit_plan,
 };
-use incan_mir_plan_native::{Plan, PlanType, PositionedFunction, fold_native_frame, source_span};
-use incan_semantics_core::body_ir::{Block, Body, BodyIrModule, DefaultComputation, IdentityScope};
+use incan_mir_plan_native::{ListLeaf, Plan, PlanType, PositionedFunction, list_leaf_type, source_span};
+use incan_semantics_core::body_ir::{Block, Body, BodyIrModule, DefaultComputation};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
 use rustc_driver::{Callbacks as RustcCallbacks, Compilation};
 use rustc_hir::def::DefKind;
 use rustc_interface::interface;
 use rustc_middle::ty::TyCtxt;
-use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex, Weak};
@@ -39,12 +34,17 @@ use std::sync::{Arc, Mutex, Weak};
 #[path = "active_plan_checked_edits_tests.rs"]
 mod edits;
 
+#[path = "active_plan_checked_entry_tests.rs"]
+mod entry_tests;
+
 #[path = "active_plan_checked_header_tests.rs"]
 mod header_tests;
 
 const OWNERS: [&str; 3] = ["zeta", "__incan_async_body_alpha", "alpha"];
 const SOURCE: &str = "enum Shade:\n    Low\n\ndef zeta() -> int:\n    return 17\n\nasync def alpha() -> Option[int]:\n    return Some(23)\n";
 const FRESH_FIXTURE: &str = "INCAN_CHECKED_MIR_TEST_FIXTURE";
+/// A fixture with this directory, which names its producer, keeps its frame headers there between native processes.
+const NATIVE_STATE: &str = "native";
 
 #[path = "active_plan_checked_runtime_layout_tests.rs"]
 mod runtime_layout_tests;
@@ -58,6 +58,9 @@ mod program_tests;
 #[path = "active_plan_checked_roster_programs.rs"]
 mod roster_programs;
 
+#[path = "active_plan_checked_lent_reads_tests.rs"]
+mod lent_reads;
+
 #[path = "active_plan_checked_library_layouts.rs"]
 mod library_layouts;
 
@@ -67,40 +70,29 @@ mod role_tests;
 #[path = "active_plan_checked_inherited_tests.rs"]
 mod inherited_tests;
 
-/// Test transport of existing declaration records and the checked archive's independently issued receipt.
-#[derive(Serialize, Deserialize)]
-struct CheckedFixtureReceipt {
-    declarations: CheckedDeclarationArchive,
-    executables: CheckedUnitSpool,
-}
-
-type CheckedScope = Weak<IdentityScope>;
-
 /// One checked role of one owner.
 type CheckedOwner = (CheckedBodyRole, CompilerNodeId);
 
-/// Observe only allocations the real checked reader materializes. Weak references leave ownership with the reader.
-/// A template that several generic instances share is decoded once, so its statements are kept to prove that a
-/// repeated instance demand reads the same decoded template.
+/// Observe the statements that the unit's own bodies lend. Weak references leave ownership with the reader, and prove
+/// that a repeated instance demand reads the same template.
 #[derive(Debug)]
-struct ObservedSpool {
-    source: Arc<SpooledExecutables<File>>,
-    scopes: Mutex<BTreeMap<CheckedOwner, CheckedScope>>,
-    templates: Mutex<BTreeMap<CheckedOwner, Weak<Block>>>,
+struct ObservedBodies {
+    source: Arc<ResidentExecutables>,
+    opened: Mutex<BTreeMap<CheckedOwner, Weak<Block>>>,
 }
 
-impl NamespaceExecutableSource for ObservedSpool {
-    /// Route the exact checked role using the observed archive's admitted catalog.
+impl NamespaceExecutableSource for ObservedBodies {
+    /// Route the exact checked role to the unit's own bodies.
     fn includes(&self, frame: &Body, role: CheckedBodyRole) -> Result<bool, String> {
         self.source.includes(frame, role)
     }
 
-    /// Lend the same authenticated input as the underlying selected archive.
+    /// Lend the same identity as the unit's own bodies.
     fn identity<'a>(&'a self, body: &Body) -> Result<Option<CheckedExecutableIdentity<'a>>, String> {
         self.source.identity(body)
     }
 
-    /// Lend the exact checked input of an initializer or callable from the selected spool catalog.
+    /// Lend the same identity of an initializer or callable as the unit's own bodies.
     fn identity_for_role<'a>(
         &'a self,
         body: &Body,
@@ -109,30 +101,30 @@ impl NamespaceExecutableSource for ObservedSpool {
         self.source.identity_for_role(body, role)
     }
 
-    /// Register the actual checked scope of the demanded frame while its executable is still owned. Each owner is
-    /// opened once: a repeated demand is admitted only for an instance of a shared template, and only when the source
-    /// lends the statements it decoded for the first instance.
+    /// Count the readers where the unit does.
+    fn count_readers(&self, frame: &Body, role: CheckedBodyRole, readers: BodyReaders) -> Result<(), String> {
+        self.source.count_readers(frame, role, readers)
+    }
+
+    /// Register the statements of the demanded frame while its executable is still owned. Each owner is opened once:
+    /// the source refuses a demand past the readers that the unit counted, and lends every earlier one the statements
+    /// that it lent for the first.
     fn demand(&self, frame: &Body, demand: NamespaceBodyDemand) -> Result<Body, String> {
         let body = self.source.demand(frame, demand)?;
         let owner = (demand.role(), body.direct_call_id.clone());
-        let shared = demand.shares_template(frame);
-        let mut templates = self.templates.lock().map_err(|why| why.to_string())?;
-        let mut scopes = self.scopes.lock().map_err(|why| why.to_string())?;
-        if scopes.contains_key(&owner) {
-            let decoded = templates.get(&owner).and_then(Weak::upgrade);
-            if !shared || !decoded.is_some_and(|block| Arc::ptr_eq(&block, &body.block)) {
+        let mut opened = self.opened.lock().map_err(|why| why.to_string())?;
+        if let Some(first) = opened.get(&owner) {
+            let lent = first.upgrade().is_some_and(|block| Arc::ptr_eq(&block, &body.block));
+            if !lent {
                 return Err("fixture opened a checked owner twice".into());
             }
             return Ok(body);
         }
-        if shared {
-            templates.insert(owner.clone(), Arc::downgrade(&body.block));
-        }
-        scopes.insert(owner, Arc::downgrade(&body.named_type_identities));
+        opened.insert(owner, Arc::downgrade(&body.block));
         Ok(body)
     }
 
-    /// Release the observed archive's shared templates where the unit does.
+    /// Release the shared templates where the unit does.
     fn release_templates(&self) -> Result<(), String> {
         self.source.release_templates()
     }
@@ -143,28 +135,30 @@ impl NamespaceExecutableSource for ObservedSpool {
     }
 }
 
-impl ObservedSpool {
+impl ObservedBodies {
     /// Count the executables opened so far, each exactly once and none of them still held.
     fn opened(&self) -> Result<usize, String> {
-        let scopes = self.scopes.lock().map_err(|why| why.to_string())?;
-        if scopes.values().any(|scope| scope.upgrade().is_some()) {
+        let opened = self.opened.lock().map_err(|why| why.to_string())?;
+        if opened.values().any(|block| block.upgrade().is_some()) {
             return Err("fixture still holds an executable it lowered".into());
         }
-        Ok(scopes.len())
+        Ok(opened.len())
     }
 }
 
 /// One fixture activation whose frames all lowered when they were declared, before rustc enters the provider.
 struct CheckedFrames {
-    native: CheckedBodyProvider,
-    spool: Arc<ObservedSpool>,
+    native: NativeBodies,
+    /// How many of the plan's enums the source declares.
+    source_enums: i64,
+    executables: Arc<ObservedBodies>,
     local_types: Vec<Option<Vec<PlanType>>>,
     requested: Mutex<Vec<usize>>,
 }
 
 impl CheckedFrames {
     /// Request a product directly when a fixture compares checked frame bytes without opening a native session.
-    fn claim_from(&self, position: usize, plan: &Plan) -> Result<Arc<PositionedFunction>, NativeBodyError> {
+    fn claim_from(&self, position: usize, plan: &Plan) -> Result<Arc<PositionedFunction>, String> {
         let indexes = DeclarationIndexes::new(&plan.functions, &plan.externals);
         self.claim(position, &DeclarationInputs::from_plan(plan, &indexes))
     }
@@ -172,25 +166,64 @@ impl CheckedFrames {
 
 impl NativeBodySource for CheckedFrames {
     /// Lend the same checked identity as the native provider.
-    fn checked_input(&self, position: usize) -> Result<Option<String>, String> {
+    fn checked_input(&self, position: usize) -> Result<Option<&str>, String> {
         self.native.checked_input(position)
     }
 
     /// Observe the requested order and declared locals after the native provider releases the selected checked body.
-    fn claim(
-        &self,
-        position: usize,
-        declarations: &DeclarationInputs<'_>,
-    ) -> Result<Arc<PositionedFunction>, NativeBodyError> {
+    fn claim(&self, position: usize, declarations: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String> {
         let function = self.native.claim(position, declarations)?;
         if let Some(types) = &self.local_types[position] {
             assert!(function.locals.len() >= types.len());
-            for (slot, (local, declared)) in function.locals.iter().zip(types).enumerate() {
-                assert_eq!(&local.ty, declared, "native storage at {} slot {slot}", function.name);
-            }
+            check_declared_storage(&function.name, types, function.locals.iter().map(|local| &local.ty));
         }
         self.requested.lock().map_err(|why| why.to_string())?.push(position);
         Ok(function)
+    }
+}
+
+/// Compare a frame's native storage with the types its declaration gave the same slots. Only a loop's site changes a
+/// declared carrier: a declaration types a builtin loop's cursor as a shared reference to its iterable, and its item as
+/// the element, before the body opens.
+fn check_declared_storage<'a>(name: &str, declared: &[PlanType], native: impl Iterator<Item = &'a PlanType> + Clone) {
+    let changed = declared
+        .iter()
+        .zip(native.clone())
+        .filter_map(|(declared, native)| match (declared, native) {
+            (PlanType::ListRef(leaf, depth), PlanType::ListMutRef(..)) => Some(cursor_element(leaf, *depth)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for (slot, (declared, native)) in declared.iter().zip(native).enumerate() {
+        if !settles_cursor(declared, native) && !settles_changed_item(declared, native, &changed) {
+            assert_eq!(native, declared, "native storage at {name} slot {slot}");
+        }
+    }
+}
+
+/// Whether lowering settled a loop's cursor where the loop starts: as a lent list input's own slice, as the exclusive
+/// list of a loop that changes its items in place, or as the characters a text loop draws. Each holds the declared
+/// carrier's own elements, so the native roots read from the declaration still cover it.
+fn settles_cursor(declared: &PlanType, native: &PlanType) -> bool {
+    match (declared, native) {
+        (PlanType::ListRef(leaf, depth), PlanType::SliceRef(elements)) => *elements == [cursor_element(leaf, *depth)],
+        (PlanType::ListRef(leaf, depth), PlanType::ListMutRef(held, held_depth)) => leaf == held && depth == held_depth,
+        (PlanType::StringRef, PlanType::List(ListLeaf::Str, 1)) => true,
+        _ => false,
+    }
+}
+
+/// Whether lowering settled a loop's item as the exclusive reference to its own declared type, in a frame whose loop
+/// changes the items of a list of that type.
+fn settles_changed_item(declared: &PlanType, native: &PlanType, changed: &[PlanType]) -> bool {
+    changed.contains(declared) && reference_contract(native) == Ok((declared.clone(), true))
+}
+
+/// The element a cursor over a list of this layout visits.
+fn cursor_element(leaf: &ListLeaf, depth: i64) -> PlanType {
+    match depth {
+        1 => list_leaf_type(leaf),
+        _ => PlanType::List(leaf.clone(), depth - 1),
     }
 }
 
@@ -241,7 +274,27 @@ fn check_fixture_in(
     Ok(module)
 }
 
-/// Check the fixture once and issue its selected declaration records and checked archive.
+/// Admit the bodies of a fixture's module as its unit does, before `layouts` leave the fixture. The fixture publishes
+/// no Loaf, so its custody is lowering's unless it prepares the same layouts twice.
+fn admit_fixture(
+    layouts: &mut RecordedLayouts,
+    module: &mut BodyIrModule,
+    source: &str,
+    custody: BodyCustody,
+) -> Result<Arc<ResidentExecutables>, String> {
+    let authored = AuthoredModule {
+        module,
+        source,
+        keep_resident: false,
+        retained_meanings: None,
+        native_meanings: None,
+    };
+    layouts
+        .admit_authored_modules([authored], custody)?
+        .ok_or_else(|| "checked fixture has no body to admit".into())
+}
+
+/// Check the fixture once and issue its selected declaration records and checked bodies.
 fn issue_fixture(directory: &Path, source: &str) -> Result<(), Box<dyn std::error::Error>> {
     issue_fixture_module(directory, source, check_fixture(source)?)
 }
@@ -250,24 +303,10 @@ fn issue_fixture(directory: &Path, source: &str) -> Result<(), Box<dyn std::erro
 fn issue_fixture_module(
     directory: &Path,
     source: &str,
-    mut module: BodyIrModule,
+    module: BodyIrModule,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let frames = namespace_nominal_frames(&module);
-    let nominal = encode_nominal_frames(&frames)?;
-    let mut layouts = RecordedLayouts::default();
-    layouts.record_plan_frames(module.module_id.path(), Vec::new(), frames, "test".into())?;
-    let executables = CheckedUnitSpool::issue(directory, &mut layouts, std::slice::from_mut(&mut module))?
-        .ok_or("checked fixture had no selected spool bodies")?;
-    assert!(
-        module.executable_roles().all(|(frame, _)| {
-            frame.block.stmts.is_empty() && frame.scopes.is_empty() && frame.panic_facts.is_empty()
-        })
-    );
-    let declarations = CheckedDeclarationArchive::stage(directory, "lease", module, &nominal)?;
-    let receipt = CheckedFixtureReceipt {
-        declarations,
-        executables,
-    };
+    let nominal = encode_nominal_frames(&namespace_nominal_frames(&module))?;
+    let receipt = CheckedModuleArchive::stage(directory, "lease", module, &nominal)?;
     std::fs::write(directory.join("lease.incn"), source)?;
     std::fs::write(directory.join("receipt"), postcard::to_allocvec(&receipt)?)?;
     Ok(())
@@ -295,48 +334,76 @@ fn fixture_static_exports(
     )
 }
 
-/// Bind the fixture's checked declarations and a role reader that observes scope ownership.
+/// Bind the fixture's checked declarations and a role reader that observes who holds a body.
 fn fixture_layouts(
     directory: &Path,
-) -> Result<(BodyIrModule, Arc<RecordedLayouts>, Arc<ObservedSpool>), Box<dyn std::error::Error>> {
-    let receipt: CheckedFixtureReceipt = postcard::from_bytes(&std::fs::read(directory.join("receipt"))?)?;
-    let (module, nominal) = receipt.declarations.open(directory)?;
+    source: &str,
+) -> Result<(Vec<BodyIrModule>, Arc<RecordedLayouts>, Arc<ObservedBodies>), Box<dyn std::error::Error>> {
+    let receipt: CheckedModuleArchive = postcard::from_bytes(&std::fs::read(directory.join("receipt"))?)?;
+    let (mut module, nominal) = receipt.open(directory)?;
     let mut layouts = RecordedLayouts::default();
+    let mut modules = super::super::fixture_prelude::native_modules(&module);
+    for native in &modules {
+        let nominal = namespace_nominal_frames(native);
+        layouts.record_plan_frames(native.module_id.path(), Vec::new(), nominal, "test".into())?;
+    }
     layouts.record_plan_frames(module.module_id.path(), Vec::new(), nominal, "test".into())?;
-    let mut admitted = layouts.clone();
-    let source = receipt.executables.install(directory, &mut admitted)?;
-    drop(admitted);
-    let spool = Arc::new(ObservedSpool {
-        source,
-        scopes: Mutex::default(),
-        templates: Mutex::default(),
+    let observed = Arc::new(ObservedBodies {
+        source: admit_fixture(&mut layouts, &mut module, source, BodyCustody::Lowering)?,
+        opened: Mutex::default(),
     });
-    layouts.select_executable(module.module_id.path().into(), spool.clone())?;
-    Ok((module, Arc::new(layouts), spool))
+    layouts.supply_authored(observed.clone());
+    modules.push(module);
+    Ok((modules, Arc::new(layouts), observed))
 }
 
-/// Prepare the selected native roster before the fixture requests an executable.
+/// Prepare the selected native roster before the fixture requests an executable, and count its source enums.
 fn fixture_native_inputs(
     directory: &Path,
     kind: &str,
     tests: &[&str],
-) -> Result<(CheckedNativeInputs, Arc<ObservedSpool>), Box<dyn std::error::Error>> {
-    let (module, layouts, spool) = fixture_layouts(directory)?;
+) -> Result<(CheckedNativeInputs, Arc<ObservedBodies>, i64), Box<dyn std::error::Error>> {
     let file = directory.join("lease.incn");
     let source = std::fs::read_to_string(&file)?;
+    let (modules, layouts, executables) = fixture_layouts(directory, &source)?;
+    let entry = modules
+        .len()
+        .checked_sub(1)
+        .ok_or("checked fixture has no source module")?;
     let file = file.to_str().ok_or("invalid checked fixture path")?;
+    let mut files = modules
+        .iter()
+        .map(|module| module.module_id.path().to_owned())
+        .collect::<Vec<_>>();
+    files[entry] = file.to_owned();
+    let mut sources = vec![String::new(); modules.len()];
+    sources[entry] = source;
+    let state = Some(directory.join(NATIVE_STATE)).filter(|state| state.is_dir());
     let inputs = SourceInputs {
-        sources: vec![source],
-        files: vec![file.to_owned()],
+        files,
+        scalar_products: state.as_ref().map(|state| state.to_string_lossy().into_owned()),
+        record_report: state
+            .as_ref()
+            .map(|state| state.join("reports").to_string_lossy().into_owned()),
         recorded_layouts: layouts,
-        linked_static_exports: fixture_static_exports(kind, &module),
+        linked_static_exports: fixture_static_exports(kind, &modules[entry]),
         tests: tests.iter().map(|name| (*name).to_owned()).collect(),
         ..Default::default()
     };
-    let (pending, tables) = PreparedOrdinaryFrames::prepare(&[module], inputs, 0, kind)?;
-    let inputs = CheckedNativeInputs::prepare(pending, tables, source_span(file, 1, 1))?
+    let stores = NativeFrameStores {
+        incremental: state,
+        ..Default::default()
+    };
+    let attempt =
+        PreparedOrdinaryFrames::start_borrowed(&modules, inputs, &sources, stores, i64::try_from(entry)?, kind)?;
+    let CheckedDeclarationAttempt::Ready(ready) = attempt else {
+        return Err("checked fixture asked for a runtime module".into());
+    };
+    let (pending, tables) = *ready;
+    let source_enums = tables.source_enums;
+    let inputs = CheckedNativeInputs::prepare(pending, tables, None, source_span(file, 1, 1))?
         .ok_or("checked fixture has no program entry")?;
-    Ok((inputs, spool))
+    Ok((inputs, executables, source_enums))
 }
 
 /// Reopen the same checked owners and layouts and observe which executables the native reader claims.
@@ -345,7 +412,7 @@ fn prepare_frames(
     kind: &str,
     tests: &[&str],
 ) -> Result<(Plan, Vec<CallableHeader>, Arc<CheckedFrames>), Box<dyn std::error::Error>> {
-    let (inputs, spool) = fixture_native_inputs(directory, kind, tests)?;
+    let (inputs, executables, source_enums) = fixture_native_inputs(directory, kind, tests)?;
     let CheckedNativeInputs {
         declarations: plan,
         callables,
@@ -358,7 +425,8 @@ fn prepare_frames(
         postcard::from_bytes(&encoded)?,
         Arc::new(CheckedFrames {
             native,
-            spool,
+            source_enums,
+            executables,
             local_types,
             requested: Mutex::new(Vec::new()),
         }),
@@ -414,15 +482,19 @@ impl RustcCallbacks for CheckedQueries {
             } else {
                 owner
             };
-            tcx.mir_built(body);
-            let opened = self.checked.spool.opened().unwrap_or_else(|why| tcx.dcx().fatal(why));
+            let _ = tcx.mir_built(body);
+            let opened = self
+                .checked
+                .executables
+                .opened()
+                .unwrap_or_else(|why| tcx.dcx().fatal(why));
             assert_eq!(opened, self.order.len(), "a claim opened an executable again");
         }
         let boxed = reader
             .item(tcx, OWNERS[2])
             .and_then(|owner| owner.as_local())
             .unwrap_or_else(|| tcx.dcx().fatal("async export constructor is not declared"));
-        tcx.mir_built(boxed);
+        let _ = tcx.mir_built(boxed);
         let observed = self
             .checked
             .requested
@@ -502,10 +574,9 @@ fn checked_fixture_archive(
         super::super::SYNTHETIC_SOURCE_NAME,
     );
     let (native, checked) = checked_fixture_callbacks(directory)?;
-    assert_eq!(checked.native.source_enums, 1, "fixture has no declared enum prefix");
-    let pending = checked.native.pending.lock().map_err(|why| why.to_string())?;
-    assert!(pending.owners().eq(OWNERS));
-    drop(pending);
+    assert_eq!(checked.source_enums, 1, "fixture has no declared enum prefix");
+    let reader = native.reader.as_ref().ok_or("fixture has no native reader")?;
+    assert!(reader.query_owners.iter().map(|owner| owner.name.as_str()).eq(OWNERS));
     let mut callbacks = CheckedQueries { native, checked, order };
     rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(&args, &mut callbacks))
         .map_err(|_| "native checked body demand test failed")?;
@@ -514,7 +585,7 @@ fn checked_fixture_archive(
 
 /// Prove one checked receipt serves either request order and a fresh rustc process without checking again.
 #[test]
-fn native_checked_spool_frames_can_lower_at_mir_built() -> Result<(), Box<dyn std::error::Error>> {
+fn native_checked_frames_can_lower_at_mir_built() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(directory) = std::env::var_os(FRESH_FIXTURE) {
         let directory = Path::new(&directory);
         checked_fixture_archive(directory, &directory.join("fresh/libchecked_queries.rlib"), [1, 0])?;
@@ -534,7 +605,7 @@ fn native_checked_spool_frames_can_lower_at_mir_built() -> Result<(), Box<dyn st
     let child = Command::new(std::env::current_exe()?)
         .args([
             "--exact",
-            "adapter::active_plan::checked_source_tests::native_checked_spool_frames_can_lower_at_mir_built",
+            "adapter::active_plan::checked_source_tests::native_checked_frames_can_lower_at_mir_built",
             "--nocapture",
         ])
         .env(FRESH_FIXTURE, directory)
@@ -579,6 +650,51 @@ fn compare_checked_refusal() -> Result<(), Box<dyn std::error::Error>> {
         .err()
         .ok_or("a declaration lowered the refused fixture")?;
     assert_eq!(refusal.to_string(), ordinary.to_string());
+    Ok(())
+}
+
+/// A loop that changes a list's items in place settles its cursor and its item as exclusive references, which the
+/// lowered frame's storage check admits against its declaration. Another element, a shared reference in place of the
+/// exclusive one, and an exclusive item outside such a loop are still storage mismatches.
+#[test]
+fn a_loop_settles_only_its_own_list_storage() -> Result<(), Box<dyn std::error::Error>> {
+    let source = concat!(
+        "model Entry:\n    pub rank: int\n\n",
+        "pub def raised(mut entries: list[Entry], mut rows: list[list[int]]) -> None:\n",
+        "    for entry in entries:\n",
+        "        entry.rank = entry.rank + 1\n",
+        "    for row in rows:\n",
+        "        row.append(9)\n",
+    );
+    let directory = tempfile::tempdir()?;
+    issue_fixture(directory.path(), source)?;
+    let (tables, headers, checked) = prepare_frames(directory.path(), "library", &[])?;
+    let position = headers
+        .iter()
+        .position(|header| header.name == "raised")
+        .ok_or("fixture has no in-place loop")?;
+    let raised = checked.claim_from(position, &tables)?;
+    let declared = checked.local_types[position]
+        .as_deref()
+        .ok_or("in-place loop has no declared storage")?;
+    check_declared_storage("raised", declared, raised.locals.iter().map(|local| &local.ty));
+    let holds = |settled: fn(&PlanType) -> bool| raised.locals.iter().any(|local| settled(&local.ty));
+    assert!(holds(|ty| matches!(ty, PlanType::ModelMutRef(..))));
+    assert!(holds(|ty| *ty == PlanType::ListMutRef(ListLeaf::Int, 1)));
+
+    let entry = || PlanType::Model(0, "Entry".into());
+    let entries = || PlanType::ListRef(ListLeaf::Model(0, "Entry".into()), 1);
+    assert!(!settles_cursor(&entries(), &PlanType::SliceRef(vec![PlanType::Int])));
+    assert!(!settles_cursor(&entries(), &PlanType::ListMutRef(ListLeaf::Int, 1)));
+    let exclusive = PlanType::ModelMutRef(0, "Entry".into());
+    assert!(settles_changed_item(&entry(), &exclusive, &[entry()]));
+    assert!(!settles_changed_item(&entry(), &exclusive, &[]));
+    assert!(!settles_changed_item(&PlanType::Int, &exclusive, &[PlanType::Int]));
+    assert!(!settles_changed_item(
+        &entry(),
+        &PlanType::ModelRef(0, "Entry".into()),
+        &[entry()]
+    ));
     Ok(())
 }
 
@@ -628,14 +744,7 @@ fn generator_wrapper_supplies_injected_declaration_without_its_producer() -> Res
         checked.checked_input(0)?.is_some(),
         "generator producer's checked frame was consumed by its wrapper"
     );
-    let mut pending = checked.native.pending.lock().map_err(|why| why.to_string())?;
-    let (mut producer, _, _, _) = pending.lower(
-        0,
-        NamespaceBodyDemand::OrdinaryFrame {
-            page_miss: "checked fixture",
-        },
-    )?;
-    fold_native_frame(&mut producer, checked.native.source_enums)?;
+    let producer = checked.claim_from(0, &tables)?;
     let carried = checked.local_types[0]
         .as_deref()
         .ok_or("missing generator local declarations")?;
@@ -653,7 +762,7 @@ fn generator_wrapper_supplies_injected_declaration_without_its_producer() -> Res
             .eq(carried)
     );
     assert_eq!(
-        postcard::to_allocvec(&producer)?,
+        postcard::to_allocvec(&**producer)?,
         postcard::to_allocvec(&*eager.functions[0])?
     );
     Ok(())
@@ -688,20 +797,9 @@ fn integer_entry_wrapper_keeps_its_checked_evaluator_pending() -> Result<(), Box
     assert_eq!(&*checked.requested.lock().map_err(|why| why.to_string())?, &[1]);
     assert!(checked.checked_input(0)?.is_some());
 
-    let mut pending = checked.native.pending.lock().map_err(|why| why.to_string())?;
-    let (mut evaluator, _, _, helpers) = pending.lower(
-        0,
-        NamespaceBodyDemand::OrdinaryFrame {
-            page_miss: "checked fixture",
-        },
-    )?;
-    assert!(
-        helpers.is_empty(),
-        "the evaluator emitted an already declared entry wrapper"
-    );
-    fold_native_frame(&mut evaluator, checked.native.source_enums)?;
+    let evaluator = checked.claim_from(0, &tables)?;
     assert_eq!(
-        postcard::to_allocvec(&evaluator)?,
+        postcard::to_allocvec(&**evaluator)?,
         postcard::to_allocvec(&*eager.functions[0])?
     );
     Ok(())
@@ -891,7 +989,7 @@ fn checked_foreign_preflight_selects_the_authorized_literal_branch() -> Result<(
     let directory = directory.path();
     issue_fixture_module(directory, source, checked_foreign_fixture(source)?)?;
     let (plan, headers, checked_frames) = prepare_frames(directory, "library", &[])?;
-    assert_eq!(checked_frames.spool.opened()?, 1);
+    assert_eq!(checked_frames.executables.opened()?, 1);
     let requirements = NativeRequirements::from_declarations(
         NativeUnitDeclarations::from(&plan),
         |name| headers.iter().find(|header| header.name == name).map(Into::into),
@@ -908,11 +1006,10 @@ fn checked_foreign_preflight_selects_the_authorized_literal_branch() -> Result<(
         postcard::to_allocvec(&requirements)?,
         postcard::to_allocvec(&NativeRequirements::from_plan(&eager))?
     );
-    let (built, _) = fixture_native_inputs(directory, "library", &[])?;
+    let (built, _, _) = fixture_native_inputs(directory, "library", &[])?;
     let resident = built.into_compilation()?;
     let receipt = resident.stage(directory)?;
-    let (_, layouts, _) = fixture_layouts(directory)?;
-    let transferred = receipt.open(directory, layouts, None)?;
+    let transferred = receipt.open(directory, None)?;
     let (placed, transferred_headers, transferred_requirements) = transferred.declarations();
     assert_eq!(
         postcard::to_allocvec(transferred_requirements)?,
@@ -1021,7 +1118,7 @@ fn checked_preflight_declares_the_selected_field_table() -> Result<(), Box<dyn s
     };
     assert_eq!(plan.models[usize::try_from(*owner)?].source_name, "Entry");
     assert_eq!(plan.models[usize::try_from(*carrier)?].source_name, "FieldInfo");
-    assert_eq!(checked_frames.spool.opened()?, 1);
+    assert_eq!(checked_frames.executables.opened()?, 1);
     let (position, header) = headers
         .iter_mut()
         .enumerate()
@@ -1098,7 +1195,7 @@ fn checked_library_declares_exact_native_templates_and_exports() -> Result<(), B
     assert_eq!(plan.exports, eager.exports);
     assert_eq!(plan.generic_models, eager.generic_models);
     assert_eq!(plan.generic_enums, eager.generic_enums);
-    assert_eq!(checked.spool.opened()?, 1);
+    assert_eq!(checked.executables.opened()?, 1);
     let [header] = headers.as_slice() else {
         return Err("fixture does not have one public native callable".into());
     };
@@ -1148,7 +1245,7 @@ fn checked_library_declares_static_aliases_and_scalar_wrappers() -> Result<(), B
             .ok_or("missing eager static accessor")?;
         assert_eq!(postcard::to_allocvec(&**product)?, postcard::to_allocvec(&**expected)?);
     }
-    assert_eq!(checked.spool.opened()?, 1);
+    assert_eq!(checked.executables.opened()?, 1);
 
     let moved_source = format!("pub static ADDED: int = 0\n{source}");
     let moved = tempfile::tempdir()?;
@@ -1163,96 +1260,6 @@ fn checked_library_declares_static_aliases_and_scalar_wrappers() -> Result<(), B
         assert!(shifted.exports.contains(export));
     }
     assert!(shifted_headers.len() > headers.len());
-    assert_eq!(shifted_bodies.spool.opened()?, 1);
-    Ok(())
-}
-
-/// Declare the native executor and future wrapper with either variant of the checked async main.
-#[test]
-fn async_entry_declares_its_executor_and_constructor_without_mir() -> Result<(), Box<dyn std::error::Error>> {
-    for (source, executor) in [
-        (
-            "async def main() -> None:\n    return None\n",
-            "incan_native_runtime::run_future_entry",
-        ),
-        (
-            "async def main() -> Result[None, str]:\n    return Ok(None)\n",
-            "incan_native_runtime::run_result_future_entry",
-        ),
-    ] {
-        let directory = tempfile::tempdir()?;
-        let directory = directory.path();
-        issue_fixture(directory, source)?;
-        let (tables, headers, checked) = prepare_frames(directory, "program", &[])?;
-        let eager = eager_fixture_plan(directory, source, "program", &[])?;
-        assert_eq!(tables.programs, eager.programs);
-        assert_eq!(tables.externals, eager.externals);
-        assert!(headers.iter().map(|frame| frame.name.as_str()).eq([
-            "__incan_async_body_main",
-            "main",
-            "__incan_main_future",
-        ]));
-        for position in [2, 1] {
-            let product = checked.claim_from(position, &tables)?;
-            assert!(headers[position].matches(&product));
-            if position == 1 {
-                assert!(product.blocks.iter().any(|block| {
-                    use incan_mir_plan_native::{CalleeKind, TerminatorKind};
-                    matches!(&block.terminator.kind, TerminatorKind::Call(callee, ..)
-                        if matches!(&callee.kind, CalleeKind::Instantiated(path, ..) | CalleeKind::External(path)
-                            if path == executor))
-                }));
-                println!("checked-native-body\tmain\t{executor}");
-            }
-            assert_eq!(
-                postcard::to_allocvec(&**product)?,
-                postcard::to_allocvec(&*eager.functions[position])?
-            );
-            assert!(checked.checked_input(0)?.is_some());
-        }
-        assert_eq!(&*checked.requested.lock().map_err(|why| why.to_string())?, &[2, 1]);
-        let mut pending = checked.native.pending.lock().map_err(|why| why.to_string())?;
-        let (mut evaluator, externals, requests, helpers) = pending.lower(
-            0,
-            NamespaceBodyDemand::OrdinaryFrame {
-                page_miss: "checked fixture",
-            },
-        )?;
-        assert!(requests.is_empty() && helpers.is_empty());
-        assert_eq!(externals.as_slice(), &tables.externals[1..]);
-        fold_native_frame(&mut evaluator, checked.native.source_enums)?;
-        assert!(headers[0].matches(&evaluator));
-        assert_eq!(
-            postcard::to_allocvec(&evaluator)?,
-            postcard::to_allocvec(&*eager.functions[0])?
-        );
-    }
-    Ok(())
-}
-
-/// Resolve requested sync and coroutine tests in collection order from their declared signatures.
-#[test]
-fn checked_test_roster_uses_only_declared_entry_signatures() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "def zeta() -> None:\n    return None\n\nasync def alpha() -> Result[None, str]:\n    return Ok(None)\n\ndef invalid() -> int:\n    return 17\n";
-    let directory = tempfile::tempdir()?;
-    let directory = directory.path();
-    issue_fixture(directory, source)?;
-    let tests = ["alpha", "zeta"];
-    let (plan, headers, checked) = prepare_frames(directory, "test", &tests)?;
-    let eager = eager_fixture_plan(directory, source, "test", &tests)?;
-    assert_eq!(plan.tests, ["__incan_test_alpha", "zeta"]);
-    assert_eq!(plan.tests, eager.tests);
-    assert!(plan.programs.is_empty());
-    assert!(headers.iter().any(|frame| frame.name == "__incan_test_alpha"));
-    assert_eq!(checked.spool.opened()?, 3);
-
-    let tests = ["invalid", "omitted"];
-    let prepared = prepare_frames(directory, "test", &tests)
-        .err()
-        .ok_or("prepared test roster accepted int output")?;
-    let eager = eager_fixture_plan(directory, source, "test", &tests)
-        .err()
-        .ok_or("eager test roster accepted int output")?;
-    assert_eq!(prepared.to_string(), eager.to_string());
+    assert_eq!(shifted_bodies.executables.opened()?, 1);
     Ok(())
 }

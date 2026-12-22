@@ -32,6 +32,11 @@ pub struct LocalDecl {
     /// recovery locals.
     pub identity: Option<Box<CanonicalSymbolId>>,
     pub ty: IncanType,
+    /// The shared-read settlement proved that the body only reads this local, so it is lent the value it would
+    /// otherwise own. A concrete type is lent at once, and `ty` is then a shared reference the source never wrote,
+    /// unlike a `Borrowed[T]` binding. A plain type parameter keeps its own type here, and each instance lends the
+    /// local where lowering lends its argument, so a Copy scalar stays a value.
+    pub inferred_loan: bool,
     pub origin: LocalOrigin,
     /// Lexical scope this local is declared in.
     pub scope: ScopeId,

@@ -356,6 +356,11 @@ fn verify_static_native_operations() -> Result<(), Box<dyn std::error::Error>> {
             })
             .collect())
     };
+    let selects = |selected: &[CalleeKind], external: &str| {
+        selected.iter().any(|callee| {
+            matches!(callee, CalleeKind::External(path) | CalleeKind::Instantiated(path, ..) if path == external)
+        })
+    };
     for (body, dependencies) in [
         (
             "__incan_init_module_statics_",
@@ -367,10 +372,6 @@ fn verify_static_native_operations() -> Result<(), Box<dyn std::error::Error>> {
                 "read_static_bool_in_unit",
                 "read_static_float_in_unit",
                 "read_static_int_in_unit",
-                "read_static_text_in_unit",
-                "length_list",
-                "length_set",
-                "length_dict",
             ][..],
         ),
         (
@@ -379,7 +380,6 @@ fn verify_static_native_operations() -> Result<(), Box<dyn std::error::Error>> {
                 "write_static_bool_in_unit",
                 "write_static_float_in_unit",
                 "write_static_int_in_unit",
-                "write_static_text_in_unit",
             ][..],
         ),
         ("own_baked_bytes", &["own_static_bytes"][..]),
@@ -387,24 +387,42 @@ fn verify_static_native_operations() -> Result<(), Box<dyn std::error::Error>> {
         let selected = calls(body)?;
         for dependency in dependencies {
             let external = format!("incan_native_runtime::{dependency}");
-            assert!(
-                selected.iter().any(|callee| {
-                    matches!(callee, CalleeKind::External(path) | CalleeKind::Instantiated(path, ..) if path == &external)
-                }),
-                "{body} did not select {external}"
-            );
+            assert!(selects(&selected, &external), "{body} did not select {external}");
             println!("checked-native-body\t{body}\t{external}");
         }
-        if matches!(body, "main" | "update") {
-            for cell in &tables.statics {
-                if matches!(cell.ty, PlanType::Set(..) | PlanType::Dict(..) | PlanType::List(..)) {
-                    let operation = if body == "update" {
-                        CalleeKind::StaticStore(cell.slot)
-                    } else {
-                        CalleeKind::StaticLoad(cell.slot)
-                    };
-                    assert!(selected.contains(&operation), "{body} did not select {operation:?}");
-                    println!("checked-native-body\t{body}\t{operation:?}\t{:?}", cell.ty);
+        for cell in &tables.statics {
+            let measure = match cell.ty {
+                PlanType::String => None,
+                PlanType::List(..) => Some("incan_native_runtime::length_list"),
+                PlanType::Set(..) => Some("incan_native_runtime::length_set"),
+                PlanType::Dict(..) => Some("incan_native_runtime::length_dict"),
+                _ => continue,
+            };
+            if body == "update" {
+                let operation = CalleeKind::StaticStore(cell.slot);
+                assert!(selected.contains(&operation), "{body} did not select {operation:?}");
+                println!("checked-native-body\t{body}\t{operation:?}\t{:?}", cell.ty);
+            }
+            if body == "main" {
+                // Owned text and collections are observed in their storage under the static's guard.
+                let load = CalleeKind::StaticLoad(cell.slot);
+                assert!(!selected.contains(&load), "{body} copied {:?}", cell.ty);
+                let mut guarded = Vec::new();
+                let mut observed = false;
+                for callee in &selected {
+                    if let CalleeKind::StaticMethod(slot, accessor) = callee
+                        && *slot == cell.slot
+                    {
+                        observed = true;
+                        guarded.extend(calls(accessor)?);
+                    }
+                }
+                assert!(observed, "{body} did not observe {:?} under its guard", cell.ty);
+                if let Some(measure) = measure {
+                    assert!(selects(&guarded, measure), "{body} did not select {measure}");
+                    println!("checked-native-body\t{body}\t{measure}\t{:?}", cell.ty);
+                } else {
+                    assert!(!selects(&selected, "incan_native_runtime::read_static_text_in_unit"));
                 }
             }
         }

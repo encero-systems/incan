@@ -1,0 +1,89 @@
+# behavior: a list input reaches a callable value, a search in a list of lists or a comparison under its own name, another name, a closure or a slice, and the caller keeps its list (RFC 164)
+# expect-stdout:
+#   6
+#   3
+#   9
+#   3
+#   6
+#   12
+#   3
+#   true
+#   true
+#   4
+#   3
+#   6
+
+model Runner:
+    pub measure: Callable[(list[str]) -> int]
+
+    pub def run(self, items: list[str]) -> int:
+        return self.measure(items) + self.measure(items)
+
+
+def counted(items: list[str], measure: Callable[(list[str]) -> int]) -> int:
+    return measure(items) + measure(items)
+
+
+def renamed(items: list[str], measure: Callable[(list[str]) -> int]) -> int:
+    again = items
+    return measure(again)
+
+
+def twice(items: list[str], measure: Callable[(list[str]) -> int]) -> int:
+    return counted(items, measure) + len(items)
+
+
+def looped(rows: list[list[str]], measure: Callable[(list[str]) -> int]) -> int:
+    mut found = 0
+    for row in rows:
+        found += measure(row)
+    return found
+
+
+def picked(items: list[str], handlers: list[Callable[(list[str]) -> int]]) -> int:
+    mut found = 0
+    for handler in handlers:
+        found += handler(items)
+    return found + handlers[0](items)
+
+
+def captured(items: list[str], measure: Callable[(list[str]) -> int]) -> int:
+    run = () => measure(items) + len(items)
+    return run() + run()
+
+
+def generic[T](items: list[T], measure: Callable[(list[T]) -> int]) -> int:
+    return measure(items)
+
+
+def looked(rows: list[list[str]], row: list[str]) -> bool:
+    return row in rows and rows.index(row) == rows.count(row)
+
+
+def same(row: list[str], other: list[str]) -> bool:
+    return row == other
+
+
+def part(items: list[str], measure: Callable[(list[str]) -> int]) -> int:
+    return counted(items[1:], measure)
+
+
+def pair(items: list[str], measure: Callable[(list[str]) -> int]) -> int:
+    held = (items, 1)
+    return measure(held[0])
+
+
+def main() -> None:
+    items = ["a", "b", "c"]
+    println(counted(items, (values) => len(values)))
+    println(renamed(items, (values) => len(values)))
+    println(twice(items, (values) => len(values)))
+    println(looped([["a"], ["b", "c"]], (values) => len(values)))
+    println(picked(items, [(values) => len(values)]))
+    println(captured(items, (values) => len(values)))
+    println(generic(items, (values) => len(values)))
+    println(looked([["a"], ["b"]], ["b"]))
+    println(same(items, items))
+    println(part(items, (values) => len(values)))
+    println(pair(items, (values) => len(values)))
+    println(Runner(measure=(values) => len(values)).run(items))

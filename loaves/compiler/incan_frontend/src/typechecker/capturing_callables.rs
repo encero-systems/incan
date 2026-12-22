@@ -10,8 +10,9 @@
 //! - as the callee of a call;
 //! - as an argument for a function-typed parameter of a function or method of this module whose body only calls the
 //!   parameter, which is spelled `impl Fn(A) -> R` ([`TypeCheckInfo::closure_holding_params`]);
-//! - as the value of the one `return` of a function or method of this module whose returned closure captures, whose
-//!   return type is spelled `impl Fn(A) -> R` ([`TypeCheckInfo::closure_returning_callables`]).
+//! - as the value of the one `return` of a function or method of this module whose returned closure captures, or as a
+//!   local that this `return` reads, whose return type is spelled `impl Fn(A) -> R`
+//!   ([`TypeCheckInfo::closure_returning_callables`]).
 //!
 //! A function of this module qualifies only when it is called by name and never read as a value, since such a
 //! function has no function-pointer type of its own; a free function qualifies only when it is not `pub`, since
@@ -284,11 +285,16 @@ impl TypeChecker {
         let values = returned_values(candidate.body);
         let authored_view = self.is_callable_view_annotation(&candidate.return_type.node);
         let mixed = authored_view
-            && values.split_first().is_some_and(|(first, rest)| {
-                rest.iter()
-                    .any(|value| !matches!((&first.node, &value.node), (Expr::Ident(a), Expr::Ident(b)) if a == b))
-            });
-        if mixed || matches!(values.as_slice(), [value] if returns_capturing_closure(value, candidate)) {
+            && values
+                .split_first()
+                .is_some_and(|(first, rest)| rest.iter().any(|value| !same_local(first, value)));
+        // Every path that returns one local returns the same closure.
+        let single = match values.as_slice() {
+            [value] => Some(*value),
+            [value, rest @ ..] if rest.iter().all(|other| same_local(value, other)) => Some(*value),
+            _ => None,
+        };
+        if mixed || single.is_some_and(|value| returns_capturing_closure(value, candidate)) {
             self.capturing_callables
                 .closure_returning
                 .insert(candidate.identity.clone());
@@ -865,12 +871,12 @@ fn collect_expression_returns<'a>(expr: &'a Spanned<Expr>, values: &mut Vec<&'a 
 }
 
 /// Return whether `value`, the one returned value of `candidate`, is a capturing closure it can return: a local
-/// partial, or a closure that reads a parameter or a local of the candidate.
+/// partial, a closure that reads a parameter or a local of the candidate, or a local that holds one of these.
 ///
 /// A closure that reads `self` borrows the receiver, which does not outlive the call, so it is not one: its `return` is
 /// refused.
-fn returns_capturing_closure(value: &Spanned<Expr>, candidate: &CallableCandidate<'_>) -> bool {
-    match &strip_parens(value).node {
+fn returns_capturing_closure<'a>(value: &'a Spanned<Expr>, candidate: &CallableCandidate<'a>) -> bool {
+    match &held_value(value, candidate).node {
         Expr::Partial(_) => true,
         Expr::Closure(params, body) => {
             if any_expr_in_expr(&body.node, |expr| matches!(expr, Expr::SelfExpr)) {
@@ -888,6 +894,37 @@ fn returns_capturing_closure(value: &Spanned<Expr>, candidate: &CallableCandidat
         }
         _ => false,
     }
+}
+
+/// Follow a returned local to the value it was bound to, through other locals. Only a local that the body of
+/// `candidate` binds once, in a statement of its own, stands for its value; any other expression stands for itself.
+fn held_value<'a>(value: &'a Spanned<Expr>, candidate: &CallableCandidate<'a>) -> &'a Spanned<Expr> {
+    let mut held = strip_parens(value);
+    let mut followed = HashSet::new();
+    while let Expr::Ident(name) = &held.node
+        && followed.insert(name.as_str())
+        && candidate.params.iter().all(|param| param.node.name != *name)
+        && bindings_of(name, candidate.body) == 1
+        && let Some(bound) = candidate.body.iter().find_map(|statement| match &statement.node {
+            Statement::Assignment(assign) if assign.name == *name => Some(&assign.value),
+            _ => None,
+        })
+    {
+        held = strip_parens(bound);
+    }
+    held
+}
+
+/// Count the statements that bind `name`, in nested blocks too.
+fn bindings_of(name: &str, statements: &[Spanned<Statement>]) -> usize {
+    statements
+        .iter()
+        .filter(|statement| {
+            let mut names = HashSet::new();
+            collect_local_names(std::slice::from_ref(*statement), &mut names);
+            names.contains(name)
+        })
+        .count()
 }
 
 /// Collect the names the statements of a body bind, in nested blocks too: assigned and unpacked names and the names a
@@ -921,6 +958,11 @@ fn collect_local_names(statements: &[Spanned<Statement>], names: &mut HashSet<St
             _ => {}
         }
     }
+}
+
+/// Whether two returned values read the same local by name.
+fn same_local(first: &Spanned<Expr>, second: &Spanned<Expr>) -> bool {
+    matches!((&first.node, &second.node), (Expr::Ident(first), Expr::Ident(second)) if first == second)
 }
 
 /// Return the trailing expression statement of a block, the value a block-bodied branch produces.

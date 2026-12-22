@@ -16,11 +16,12 @@ use crate::builtins::{ScalarBuiltin, emit_list_declaration, emit_power_operator,
 use crate::call_arguments::call_argument_operand;
 use crate::calls::instantiated_external_call;
 use crate::checked_values::scalar_place;
-use crate::collections::{borrow_collection, collection_call, collection_reference, is_collection};
+use crate::collections::{borrow_collection, emit_collection_declaration, is_collection};
 use crate::computed_statics::has_native_static_cell;
 use crate::decls::{has_derive, static_slot};
 use crate::element_places::{element_place_type, is_element_place};
 use crate::frame::{Builder, literal, place_type, read_place, temporary, value_type};
+use crate::hashed_collections::collection_length_declaration;
 use crate::layout_types::native_source_type;
 use crate::list_iteration::shared_sequence_receiver;
 use crate::list_methods::{argument_value, borrowed_list_argument, call_destination, shared_receiver_place};
@@ -32,6 +33,8 @@ use crate::operand_borrows::borrow_text_operand;
 use crate::operators::{binary_operands, scalar_operator_operand};
 use crate::plan_indices::table_position;
 use crate::slice_inputs::{require_viewed_list_shape, slice_argument, slice_length, slice_view};
+use crate::static_guards::{guarded_collection, guarded_collection_call};
+use crate::static_projections;
 use crate::static_storage::computed_static_type;
 use crate::text_ownership::drop_borrowed_text_temporaries;
 
@@ -354,19 +357,16 @@ pub fn lower_truth_builtin(
         return Ok(());
     }
     if is_collection(&ty) {
-        let receiver = shared_receiver_place(builder, arguments, 0, span)?;
-        let reference = borrow_collection(builder, &receiver, false, span)?;
         let length = temporary(builder, PlanType::Int, span);
-        collection_call(
-            builder,
-            &ty,
-            "length",
-            vec![collection_reference(&ty, false)],
-            PlanType::Int,
-            vec![reference],
-            length.clone(),
-            span,
-        )?;
+        if let Some(guarded) = guarded_collection(builder, arguments)? {
+            let declaration = collection_length_declaration(&guarded.collection, span)?;
+            guarded_collection_call(builder, &guarded, declaration, Vec::new(), length.clone(), span)?;
+        } else {
+            let receiver = shared_receiver_place(builder, arguments, 0, span)?;
+            let reference = borrow_collection(builder, &receiver, false, span)?;
+            let declaration = collection_length_declaration(&ty, span)?;
+            emit_collection_declaration(builder, declaration, vec![reference], length.clone(), span)?;
+        }
         let nonempty = RvalueKind::Binary(
             BinaryOp::NotEqual,
             read_place(length, false, span),
@@ -391,6 +391,12 @@ pub fn lower_truth_builtin(
     }
     if is_list(&ty) {
         let (leaf, depth) = require_list_shape(&ty, "unsupported Body IR Bool list")?;
+        if let Some(list) = static_projections::observed_list(builder, arguments)? {
+            let element = list_element(&leaf, depth);
+            let inputs = vec![PlanType::ListRef(leaf, depth)];
+            let declaration = list_declaration("truth_list", element, inputs, PlanType::Bool, span);
+            return static_projections::observe_list(builder, &list, declaration, Vec::new(), output, span);
+        }
         let reference = borrowed_list_argument(builder, arguments, 0, false, span)?;
         list_call(
             builder,

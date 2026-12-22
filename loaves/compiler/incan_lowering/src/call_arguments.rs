@@ -556,7 +556,8 @@ pub fn function_argument(
     Ok(value)
 }
 
-/// Borrow a checked nominal or enum, preserving existing loans and lending the copy an ordinary static read takes.
+/// Borrow a checked nominal or enum, preserving existing loans and lending the copy an ordinary static read takes. A
+/// value without storage, such as `None`, gets its own.
 pub fn shared_nominal_argument(
     builder: &mut Builder,
     value: &SourceOperand,
@@ -564,7 +565,8 @@ pub fn shared_nominal_argument(
     span: &SourceSpan,
 ) -> Result<Operand, String> {
     let SourceOperand::Place(read) = value else {
-        return Err("unsupported Body IR shared receiver without a place".into());
+        let (referent, _) = reference_contract(ty)?;
+        return materialized_shared_argument(builder, value, ty, referent, span);
     };
     let receiver = if read.place.global().is_some() {
         computed_static_root(builder, &read.place, span)?

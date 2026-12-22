@@ -229,7 +229,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     }
 
     /// Retain the checked native type and candidate binding for a single owned payload of an unguarded arm.
-    /// Liveness decides whether the carrier can transfer on that arm, after its body is available.
+    /// Liveness decides whether the carrier can transfer on that arm, after its body is available. An input's payload
+    /// also waits for the settled access of that input ([`shared_reads`](super::super::shared_reads)).
     fn retain_carrier_payload_candidate(
         &mut self,
         source: &bir::Place,
@@ -296,6 +297,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         {
             self.pattern_transfer_candidates.insert(binding.local);
             self.native_enum_payload_bindings.insert(binding.local);
+        } else if access == PatternAccess::Ordinary
+            && local.origin == bir::LocalOrigin::Parameter
+            && matches!(binding.fact, bir::OwnershipFact::Borrow | bir::OwnershipFact::Clone)
+        {
+            self.pattern_transfer_candidates.insert(binding.local);
+            self.input_payload_candidates.insert(binding.local);
         }
     }
 

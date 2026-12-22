@@ -1,0 +1,41 @@
+# behavior: a callable that a static list, dictionary or model field holds is read alone and called, and one read out earlier outlives a change of the list (RFC 164)
+# expect-stdout:
+#   7
+#   3
+#   4
+#   3
+#   4
+#   4
+#   7
+
+def three() -> int:
+    return 3
+
+
+def four() -> int:
+    return 4
+
+
+model Holder:
+    pub name: str
+    pub handlers: list[Callable[() -> int]]
+    pub named: dict[str, Callable[() -> int]]
+
+
+static HANDLERS: list[Callable[() -> int]] = [three, four]
+static NAMED: dict[str, Callable[() -> int]] = {"three": three}
+static NESTED: list[list[Callable[() -> int]]] = [[three], [four]]
+static HOLDER: Holder = Holder(name="held", handlers=[three, four], named={"four": four})
+
+
+def main() -> None:
+    println(HANDLERS[0]() + HANDLERS[1]())
+    println(NAMED["three"]())
+    println(NESTED[1][0]())
+    first = NESTED[0]
+    println(first[0]())
+    println(HOLDER.handlers[1]())
+    println(HOLDER.named["four"]())
+    kept = HANDLERS[1]
+    HANDLERS.append(three)
+    println(kept() + len(HANDLERS))

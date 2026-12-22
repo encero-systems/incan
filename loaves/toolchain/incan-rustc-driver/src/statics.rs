@@ -12,7 +12,7 @@
 use crate::ast_build::{RUST_CLONE_SYMBOL, function_pointer, ident, path_ty};
 use crate::native_declarations::{CallableDeclaration, DeclarationInputs};
 use crate::native_requirements::StaticGuard;
-use crate::plan::{ListLeaf, PlanType, StaticCell, tuple_element_type};
+use crate::plan::{ListLeaf, PlanType, StaticCell, list_leaf_type, tuple_element_type};
 use crate::static_native_names::StaticNativeName;
 use crate::{declarations, error::PlanError};
 use incan_mir_plan_native::plan::{static_accessor_name, static_loan_accessor};
@@ -66,25 +66,51 @@ pub(crate) fn method_target<'plan>(
     Ok(method)
 }
 
-/// Whether a guarded method's result borrows nothing from the storage its guard protects. A dictionary reader
-/// returns a clone of the value type the cell itself stores, which a static can only hold when it is owned.
+/// Whether a guarded method's result borrows nothing from the storage its guard protects. A reader of one element
+/// returns a clone of a type that the cell itself stores, which a static can only hold when it is owned.
 fn result_outlives_guard(
     plan: &DeclarationInputs<'_>,
     method: &CallableDeclaration<'_>,
     tcx: Option<TyCtxt<'_>>,
 ) -> bool {
-    if let Some(PlanType::DictRef(_, value)) = method.parameters.first().map(|receiver| &receiver.ty)
-        && &crate::plan::list_leaf_type(&value) == method.return_type
+    let receiver = method
+        .parameters
+        .first()
+        .and_then(|receiver| incan_lowering::reference_contract(&receiver.ty).ok());
+    if receiver
+        .as_ref()
+        .is_some_and(|(carrier, _)| stores_element(plan, carrier, method.return_type, &mut BTreeSet::new()))
     {
         return true;
     }
     guard_owned_result(plan, method.return_type, &mut BTreeSet::new(), tcx)
-        || (method
-            .parameters
-            .first()
-            .and_then(|receiver| incan_lowering::reference_contract(&receiver.ty).ok())
-            .is_some_and(|(carrier, mutable)| !mutable && &carrier == method.return_type)
+        || (receiver.is_some_and(|(carrier, mutable)| !mutable && &carrier == method.return_type)
             && native_result_is_owned(tcx, method.return_type))
+}
+
+/// Whether a carrier stores elements or dictionary values of the `wanted` type, itself or in a field of its model.
+fn stores_element(
+    plan: &DeclarationInputs<'_>,
+    carrier: &PlanType,
+    wanted: &PlanType,
+    visiting: &mut BTreeSet<i64>,
+) -> bool {
+    match carrier {
+        PlanType::List(leaf, 1) => &list_leaf_type(leaf) == wanted,
+        PlanType::List(leaf, depth) => &PlanType::List(leaf.clone(), depth - 1) == wanted,
+        PlanType::Dict(_, value) => &list_leaf_type(value) == wanted,
+        PlanType::Model(index, name) if visiting.insert(*index) => usize::try_from(*index)
+            .ok()
+            .and_then(|index| plan.models.get(index))
+            .is_some_and(|model| {
+                model.name == *name
+                    && model
+                        .fields
+                        .iter()
+                        .any(|field| stores_element(plan, &field.ty, wanted, visiting))
+            }),
+        _ => false,
+    }
 }
 
 /// Require owned source layouts and defer opaque native ownership to the exact metadata type. Preflight has no

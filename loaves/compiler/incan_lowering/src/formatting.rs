@@ -7,8 +7,7 @@ use incan_mir_plan_native::{
     assign as plan_assign, carrier_position, is_carrier_index,
 };
 use incan_semantics_core::body_ir::{
-    Constant as SourceConstant, FormatPart, FormatStyle, Operand as SourceOperand, OwnershipFact, Place as SourcePlace,
-    Rvalue,
+    Constant as SourceConstant, FormatStyle, Operand as SourceOperand, OwnershipFact, Place as SourcePlace, Rvalue,
 };
 
 use crate::checked_values::{clone_nominal_operand, scalar_place};
@@ -26,67 +25,22 @@ use crate::list_methods::materialized_receiver;
 use crate::list_values::{element_read, list_borrow, value_operand};
 use crate::lists::{is_list, is_mutable_list_reference, is_owned_list};
 use crate::model_construction::lower_string_field_assignment;
-use crate::model_values::{debug_model_operand, display_model_place};
+use crate::model_values::{debug_model, debug_model_operand, display_model_place};
 use crate::numerics::{has_sized_numeric, numeric_carrier};
 use crate::option_tests::is_union_carrier;
 use crate::options::format_carrier;
 use crate::plan_indices::{plan_index, table_position};
 use crate::slice_inputs::slice_element;
 use crate::static_observations::{StaticObservation, borrow_observed_place};
-use crate::text_plan::{
-    clone_text, clone_text_reference, format_parts, owned_borrowed_text, owned_literal, owned_slice_text,
-};
+use crate::text_plan::{clone_text, clone_text_reference, owned_borrowed_text, owned_literal, owned_slice_text};
 use crate::tuples::{display_tuple, flat_tuple_display};
 use crate::validation_errors::{display_validation_error, validation_error_reference};
 use crate::value_enum_methods::{select_value_enum_raw, value_enum_raw_type};
 
-/// Lower an interpolation, keeping the checked display order and literal boundaries.
-pub(crate) fn lower_format(
-    builder: &mut Builder,
-    destination: Place,
-    retained: &[FormatPart],
-    span: &SourceSpan,
-) -> Result<(), String> {
-    let mut parts = vec![String::new()];
-    let mut values: Vec<Place> = Vec::new();
-    for part in retained {
-        append_format_part(builder, part, &mut parts, &mut values, span)?;
-    }
-    format_parts(builder, destination, &parts, &values, span)?;
-    Ok(())
-}
-
-/// Add one f-string part: literal text extends the current text run, a value starts a new one.
-///
-/// `parts` always has one more entry than `values`: the text before, between and after the values.
-fn append_format_part(
-    builder: &mut Builder,
-    part: &FormatPart,
-    parts: &mut Vec<String>,
-    values: &mut Vec<Place>,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    match part {
-        FormatPart::Literal(text) => {
-            if let Some(last) = parts.last_mut() {
-                last.push_str(text);
-            }
-        }
-        FormatPart::Expr { operand, style } => {
-            let value = match style {
-                FormatStyle::Display => display_operand(builder, operand, span)?,
-                FormatStyle::Debug => debug_operand(builder, operand, span)?,
-                FormatStyle::TypeParameterDisplay => display_value_operand(builder, operand, span, true)?,
-            };
-            values.push(value);
-            parts.push(String::new());
-        }
-    }
-    Ok(())
-}
+pub(crate) use crate::fstring_lowering::lower_format;
 
 /// Borrow structural nominal places through their retained Debug implementation before materializing other values.
-fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) -> Result<Place, String> {
+pub(crate) fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) -> Result<Place, String> {
     if let Some(text) = format_static_place(builder, value, FormatStyle::Debug, span)? {
         return Ok(text);
     }
@@ -106,10 +60,11 @@ fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan
                 return format_borrowed_storage(builder, place, &ty, true, span);
             }
         } else if read.place.global().is_none() {
-            let place = scalar_place(builder, &read.place, span)?;
+            let source = scalar_place(builder, &read.place, span)?;
+            let place = lent_nominal(builder, source, span)?;
             let ty = place_type(&builder.locals, &place);
             match ty {
-                PlanType::Model(..) => return debug_model_operand(builder, value, span),
+                PlanType::Model(..) => return debug_model(builder, place, span),
                 PlanType::Enum(owner, _) => return debug_enum_operand(builder, place, owner, span),
                 PlanType::ValidationError | PlanType::ValidationErrorRef => {
                     let reference = validation_error_reference(builder, place, span)?;
@@ -152,6 +107,17 @@ fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan
         return debug_plan_operand(builder, operand, span);
     }
     Err("unsupported Body IR nonmodel FormatStyle.Debug".into())
+}
+
+/// The model or enum behind a shared reference, such as a lent loop item, so it formats as its owner does. Any other
+/// place is returned as it is.
+fn lent_nominal(builder: &Builder, place: Place, span: &SourceSpan) -> Result<Place, String> {
+    let ty = place_type(&builder.locals, &place);
+    if !matches!(ty, PlanType::ModelRef(..) | PlanType::EnumRef(..)) {
+        return Ok(place);
+    }
+    let (referent, _) = reference_contract(&ty)?;
+    dereferenced_place(&place, referent, span)
 }
 
 /// Keep an open parameter in its original storage while native formatting borrows it.
@@ -211,7 +177,7 @@ pub fn display_operand(builder: &mut Builder, value: &SourceOperand, span: &Sour
 /// Produce an owned `String` holding a value's display text, honoring the value's ownership fact.
 ///
 /// A value whose checked type is a type parameter displays as generic code displays it (see `display_plan_value`).
-fn display_value_operand(
+pub(crate) fn display_value_operand(
     builder: &mut Builder,
     value: &SourceOperand,
     span: &SourceSpan,
@@ -245,6 +211,10 @@ fn display_value_operand(
             return display_plan_value(builder, item, span, type_parameter);
         }
         let place = scalar_place(builder, &read.place, span)?;
+        let lent = lent_nominal(builder, place.clone(), span)?;
+        if lent != place {
+            return display_observed_value(builder, lent, type_parameter, span);
+        }
         let ty = place_type(&builder.locals, &place);
         if open_parameter(&ty) {
             return format_borrowed_storage(builder, place, &ty, false, span);
