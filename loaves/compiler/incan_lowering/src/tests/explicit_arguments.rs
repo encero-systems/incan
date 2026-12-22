@@ -195,6 +195,101 @@ fn explicit_inputs_borrow_existing_storage_and_reborrow_exclusively() -> Result<
             );
         }
     }
+    source_default_take_uses_replacement()?;
+    Ok(())
+}
+
+/// A checked native memory take lends stored source values but constructs their replacement through Incan Default.
+fn source_default_take_uses_replacement() -> Result<(), String> {
+    use incan_semantics_core::body_ir::{
+        ArgumentBinding, ArgumentElement, LoafCallable, NamedCallableTarget, rust_item_identity,
+    };
+    use incan_semantics_core::{
+        CanonicalSymbolId, HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind,
+    };
+
+    let span = span();
+    let identity = CanonicalSymbolId::module_declaration(
+        vec!["app".into()],
+        "Row",
+        SemanticSourceTargetKind::Model,
+        HirSourceSpan::new(0, 10),
+    );
+    let mut row = super::model_types::nominal(identity, "Row", &[]);
+    row.fields.push("value".into());
+    row.field_identities.push(CanonicalSymbolId::module_declaration(
+        vec!["app".into()],
+        "value",
+        SemanticSourceTargetKind::Field,
+        HirSourceSpan::new(1, 2),
+    ));
+    row.field_aliases.push(None);
+    row.field_types.push(IncanType::Primitive(IncanPrimitiveType::Int));
+    row.field_public.push(true);
+    row.derives.push("Default".into());
+    let mut module = BodyIrModule::declarations_only("app".into());
+    module.nominal_declarations.push(row);
+    let canonical = rust_item_identity("std::mem::take").ok_or("test memory take lacks its native identity")?;
+    let row_type = IncanType::Named("Row".into());
+    module.loaf_callables.push(LoafCallable {
+        canonical: canonical.clone(),
+        item: "std::mem::take".into(),
+        parameters: vec![IncanType::RefMut(Box::new(row_type.clone()))],
+        return_type: row_type.clone(),
+        type_parameters: Vec::new(),
+        native_type_arguments: vec![row_type],
+        native_callable_parameters: Vec::new(),
+        parameter_defaults: Vec::new(),
+        declaration_frame: None,
+    });
+    let constructors = crate::native_type_identity::constructor_index(&module.nominal_declarations);
+    let mut builder = synthetic_builder(
+        synthetic_program_context(&module, Arc::new(constructors)),
+        SyntheticFrame {
+            locals: vec![
+                local(PlanType::Unit),
+                local(PlanType::Model(0, "Row".into())),
+                local(PlanType::Model(0, "Row".into())),
+            ],
+            parameter_count: 0,
+            file: span.file.to_string(),
+            module_identity: "app".into(),
+            unions: Vec::new(),
+            intrinsics: Vec::new(),
+            name: "take_source".into(),
+            owned: Vec::new(),
+        },
+    );
+    builder.new_block(&span);
+    let target = NamedCallableTarget {
+        name: "take".into(),
+        canonical: Some(canonical),
+        direct_call_id: None,
+        builtin: None,
+        type_args: vec![IncanType::Named("Row".into())],
+        binding: ArgumentBinding::UnresolvedPositional,
+        receiver_type: None,
+        trait_arguments: None,
+    };
+    crate::calls::lower_loaf_call(
+        &module,
+        &mut builder,
+        &target,
+        &[ArgumentElement::One(Operand::place(
+            SourcePlace::from_local(LocalId(0)),
+            OwnershipFact::MutBorrow,
+            false,
+        ))],
+        &Some(SourcePlace::from_local(LocalId(1))),
+        &span,
+    )?;
+    assert!(
+        builder
+            .externals
+            .iter()
+            .any(|call| call.path == "core::mem::replace" && call.parameters.len() == 2)
+    );
+    assert!(!builder.externals.iter().any(|call| call.path == "std::mem::take"));
     Ok(())
 }
 

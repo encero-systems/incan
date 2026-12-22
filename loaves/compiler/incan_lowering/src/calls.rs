@@ -274,7 +274,7 @@ fn lower_delegated_call(
             type_arguments,
         )?;
     }
-    let operands = library_call_operands(
+    let mut operands = library_call_operands(
         module,
         builder,
         delegation,
@@ -288,6 +288,20 @@ fn lower_delegated_call(
     let output = call_destination(builder, destination, result.clone(), span)?;
     let Some(path) = delegation.rust_path() else {
         return Err("the standard library call target has no checked native identity".into());
+    };
+    let path = if checked_rust
+        && matches!(path.as_str(), "core::mem::take" | "std::mem::take")
+        && crate::derived_defaults::requires_source_default(builder, &result)
+    {
+        if parameters.len() != 1 || operands.len() != 1 {
+            return Err("invalid checked native memory take signature".into());
+        }
+        // Incan Default owns authored field expressions. Rust replacement consumes exactly that value.
+        operands.push(crate::derived_defaults::type_default(module, builder, &result, span)?);
+        parameters.push(result.clone());
+        "core::mem::replace".to_owned()
+    } else {
+        path
     };
     if let PlanType::Future(outputs) = &result {
         let [output_type] = outputs.as_slice() else {

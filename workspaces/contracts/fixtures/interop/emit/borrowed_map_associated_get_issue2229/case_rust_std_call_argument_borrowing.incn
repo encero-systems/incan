@@ -52,6 +52,7 @@ pub def main() -> None:
     show_mutable_slice()
     show_shared_slice()
     check_indexed_borrows()
+    check_authored_defaults()
 
 
 @derive(Default, Clone)
@@ -100,3 +101,31 @@ def check_indexed_borrows() -> None:
     mut keyed = {"present": Row(value=31)}
     removed = take(keyed["present"])
     assert removed.value == 31 and keyed["present"].value == 0
+
+
+@derive(Default)
+model ConfiguredRow:
+    """An authored field default must survive native memory take."""
+
+    value: int = 43
+
+
+@derive(Default)
+model NestedDefault:
+    """A nested source default uses the same checked construction."""
+
+    row: ConfiguredRow
+
+
+def check_authored_defaults() -> None:
+    """Replace stored nominal and tuple values with their authored defaults."""
+    mut rows = [ConfiguredRow(value=37)]
+    selected = take(rows[0])
+    assert selected.value == 37 and rows[0].value == 43
+    mut nested = NestedDefault(row=ConfiguredRow(value=41))
+    previous = take(nested)
+    assert previous.row.value == 41 and nested.row.value == 43
+    mut pairs = [(ConfiguredRow(value=47), "kept")]
+    pair = take(pairs[0])
+    assert pair[0].value == 47 and pair[1] == "kept"
+    assert pairs[0][0].value == 43 and pairs[0][1] == ""
