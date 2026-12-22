@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::closures::{CaptureTransfer, capture_transfer};
 use crate::native_crates::callee_root;
 use crate::native_declarations::{CallableDeclaration, NativeBodyDeclarations, NativeUnitDeclarations};
-use crate::plan::{Callee, CalleeKind, ForeignFunction, Plan, PlanType};
+#[cfg(test)]
+use crate::plan::Plan;
+use crate::plan::{Callee, CalleeKind, ForeignFunction, PlanType};
 
 /// An exact foreign declaration and the first frame that requires it, in diagnostic order.
 #[derive(Serialize, Deserialize)]
@@ -161,6 +163,7 @@ pub(crate) struct NativeRequirements {
 
 impl NativeRequirements {
     /// Collect the current eager producer's exact requirements once, before either native placement uses them.
+    #[cfg(test)]
     pub(crate) fn from_plan(plan: &Plan) -> Self {
         let indexes = crate::native_declarations::DeclarationIndexes::new(&plan.functions, &plan.externals);
         let inputs = crate::native_declarations::DeclarationInputs::from_plan(plan, &indexes);

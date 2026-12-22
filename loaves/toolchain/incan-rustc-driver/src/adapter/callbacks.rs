@@ -8,7 +8,6 @@ use super::{
     native_function_signature, native_static_items, refuse, verify_library_argument_profiles, verify_library_enum,
     verify_library_layouts, verify_planned_clone_bounds,
 };
-use crate::native_macro_reach::NativeMacroReach;
 
 /// Replace the session's plan with one refined against native metadata; MIR building reads the replacement.
 fn replace_plan(tcx: TyCtxt<'_>, active: &mut Arc<PlanReader>, plan: Plan, inferred_externals: Option<Vec<usize>>) {

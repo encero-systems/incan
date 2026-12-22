@@ -3,11 +3,11 @@
 use super::super::{COMPILATION, Callbacks, compilation_arguments};
 use super::super::{active_plan, external_verification};
 use super::PlanReader;
-use crate::plan::{Callee, CalleeKind, Function, Parameter, Plan, PlanType, Terminator, TerminatorKind, Unwind};
+use crate::plan::{Callee, CalleeKind, Function, Parameter, Plan, PlanType, TerminatorKind, Unwind};
 use incan_driver::invocation_inputs::{InvocationInputs, InvocationScope};
 use incan_driver::unit::{UnitDescription, UnitKind};
 use incan_mir_plan_native::{
-    AdmittedDefinition, BasicBlock, Local, LoweringEvent, NATIVE_DEFINITIONS, NativeInterface, PlanFunctionRecord,
+    AdmittedDefinition, Local, LoweringEvent, NATIVE_DEFINITIONS, NativeInterface, PlanFunctionRecord,
     PlanModuleFunction, PlanModuleValue, admitted_definitions_filename, decode_lowering_event,
     decode_plan_function_record, decode_plan_module, decode_product, encode_admitted_definitions,
     encode_lowering_event, encode_native_interface, encode_plan_function_record, encode_plan_module, encode_product,
@@ -43,8 +43,8 @@ impl OrderedProducts {
                     && tcx.parent(owner.to_def_id()).as_local() == Some(constructor)
             })
             .unwrap_or_else(|| tcx.dcx().fatal("missing the injected closure body"));
-        tcx.mir_built(constructor);
-        tcx.mir_built(callback);
+        let _ = tcx.mir_built(constructor);
+        let _ = tcx.mir_built(callback);
     }
 }
 
@@ -94,7 +94,7 @@ impl RustcCallbacks for OrderedProducts {
                 "the native callback took its lifted evaluator"
             );
         }
-        tcx.mir_built(first);
+        let _ = tcx.mir_built(first);
         assert!(
             first_body.upgrade().is_none(),
             "rustc holds MIR but the first product is still live"
@@ -110,7 +110,7 @@ impl RustcCallbacks for OrderedProducts {
                 "the native callback took its lifted evaluator"
             );
         }
-        tcx.mir_built(second);
+        let _ = tcx.mir_built(second);
         assert!(
             second_body.upgrade().is_none(),
             "the second product outlived its MIR allocation"

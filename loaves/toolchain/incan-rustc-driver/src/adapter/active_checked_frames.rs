@@ -199,20 +199,6 @@ impl CheckedNativeCompilation {
         Ok((reader, self.roster.requirements))
     }
 
-    /// Run the native session using the same body provider for each checked role.
-    pub(crate) fn compile(self, session: CompilationSession<'_>) -> Result<(), DriverError> {
-        session.compile_checked(self.roster, self.bodies)
-    }
-
-    /// Run either placement with the same exact consumer of ordered native product rows.
-    pub(crate) fn compile_products(
-        self,
-        session: CompilationSession<'_>,
-        products: Option<&std::path::Path>,
-    ) -> Result<(), DriverError> {
-        session.compile_checked_products(self.roster, self.bodies, products)
-    }
-
     /// Return a requested governed transfer before rustc reads any body.
     pub(crate) fn compile_at(
         &self,

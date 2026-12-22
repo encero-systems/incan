@@ -149,7 +149,7 @@ impl QueryInputs {
         let Some(owner) = index.get(&Symbol::intern(name)) else {
             tcx.dcx().fatal(format!("missing native query input owner {name}"));
         };
-        tcx.hir_attr_map(*owner);
+        let _ = tcx.hir_attr_map(*owner);
     }
 
     /// Read the authenticated executable input for an ordinary function or its injected coroutine.

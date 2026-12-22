@@ -29,7 +29,7 @@ use incan_driver::session::CompilationSession;
 use incan_driver::testing::types::{DiscoveryResult, FixtureInfo, ParametrizeCase, TestInfo, TestMarker};
 use incan_frontend::ast::{CallArg, Declaration, DecoratorArg, Expr, FunctionDecl, ListEntry, Program, Spanned};
 use incan_frontend::decorator_resolution::collect_import_aliases;
-use incan_frontend::testing_markers::{TestingMarkerKind, TestingMarkerSemantics, resolve_testing_marker_kind};
+use incan_frontend::testing_markers::{TestingMarkerKind, resolve_testing_marker_kind};
 use incan_lang::lang::conventions::NONE_TYPE_NAME;
 
 /// The crate path 0.5.1's documentation imports `TestEnv` from, and the standard testing crate that provides it now.

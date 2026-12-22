@@ -53,7 +53,6 @@ pub(crate) use compilation_session::{CompilationSession, NativeArchiveReuse, Nat
 pub(crate) use external_verification::{VerifiedExternals, verify_signature};
 pub(crate) use late_hir::active as mixed_active;
 pub(crate) use late_hir::is_incan as mixed_incan_definition;
-pub(crate) use late_hir::item as mixed_plan_item;
 use library_verification::{
     add_source_backed_declarations, has_opaque_return_abi, instantiate_generic_externals, native_bridge_items,
     native_static_items, verify_library_argument_profiles, verify_library_enum, verify_library_layouts,
@@ -65,7 +64,6 @@ pub(crate) use query_inputs::ExternalSite;
 pub(crate) use rustc_queries::{active_plan, mixed_layout_type, recover};
 use rustc_queries::{
     ensure_no_active_plan, install_active_plan, mir_built, native_alias_type, native_function_signature, refuse,
-    replace_active_plan,
 };
 
 /// Serialize native compiles and the typed failure and extern-binding state they share.
@@ -647,8 +645,6 @@ pub(crate) fn absolute_rpaths(linked: &[(String, PathBuf)], identity: &DriverIde
     args
 }
 
-#[cfg(test)]
-mod callable_fixture;
 #[cfg(test)]
 #[path = "adapter/fixture_prelude.rs"]
 mod fixture_prelude;

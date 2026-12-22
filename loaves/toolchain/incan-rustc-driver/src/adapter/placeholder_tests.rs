@@ -44,7 +44,7 @@ impl rustc_driver::Callbacks for MissingClosureReader {
         let Some(closure) = closure else {
             tcx.dcx().fatal("test constructor did not declare a closure");
         };
-        tcx.mir_built(closure);
+        let _ = tcx.mir_built(closure);
         Compilation::Stop
     }
 }

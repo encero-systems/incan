@@ -462,7 +462,7 @@ impl RustcCallbacks for CheckedQueries {
             } else {
                 owner
             };
-            tcx.mir_built(body);
+            let _ = tcx.mir_built(body);
             let opened = self
                 .checked
                 .executables
@@ -474,7 +474,7 @@ impl RustcCallbacks for CheckedQueries {
             .item(tcx, OWNERS[2])
             .and_then(|owner| owner.as_local())
             .unwrap_or_else(|| tcx.dcx().fatal("async export constructor is not declared"));
-        tcx.mir_built(boxed);
+        let _ = tcx.mir_built(boxed);
         let observed = self
             .checked
             .requested

@@ -83,7 +83,7 @@ impl RustcCallbacks for EditQueries {
             let owner = reader
                 .item(tcx, name)
                 .unwrap_or_else(|| tcx.dcx().fatal(format!("missing checked edit owner {name}")));
-            tcx.optimized_mir(owner);
+            let _ = tcx.optimized_mir(owner);
         }
         self.0.after_analysis(compiler, tcx)
     }

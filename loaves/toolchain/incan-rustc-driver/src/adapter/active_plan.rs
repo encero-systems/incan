@@ -5,9 +5,12 @@ use super::{Arc, DriverError, Path, Plan, TyCtxt};
 use crate::native_declarations::{CallableDeclarations, CallableHeader, DeclarationIndexes, DeclarationInputs};
 use crate::native_requirements::{InjectedBody, LiftedClosure};
 use crate::validation::BodyValidation;
-use incan_mir_plan_native::{AdmittedDefinition, Callee, Function, FunctionSlot, GenericLoan, PositionedFunction};
+#[cfg(test)]
+use incan_mir_plan_native::AdmittedDefinition;
+use incan_mir_plan_native::{Callee, Function, FunctionSlot, GenericLoan, PositionedFunction};
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
+#[cfg(test)]
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::AtomicBool;
@@ -162,8 +165,10 @@ pub(super) trait NativeBodySource: Send + Sync {
 }
 
 /// One offer per checked owner whose executable product has already been positioned.
+#[cfg(test)]
 pub(super) struct PositionedBodySource(pub(super) Mutex<Vec<Option<Arc<PositionedFunction>>>>);
 
+#[cfg(test)]
 impl NativeBodySource for PositionedBodySource {
     /// Transfer the selected positioned product out of its slot so another demand cannot consume it twice.
     fn claim(&self, position: usize, _: &DeclarationInputs<'_>) -> Result<Arc<PositionedFunction>, String> {
@@ -189,6 +194,7 @@ pub(super) struct BodyUse {
 
 /// The callable declarations available to one session and any typed validation they authorize.
 enum ReaderDeclarations {
+    #[cfg(test)]
     Positioned {
         preflight: Option<Arc<Vec<FunctionSlot>>>,
         signatures: Arc<[FunctionSlot]>,
@@ -225,6 +231,7 @@ pub(crate) struct PlanReader {
 
 impl PlanReader {
     /// Authenticate per-function products and retain the unit's indexed declarations across metadata refinement.
+    #[cfg(test)]
     pub(super) fn for_unit(
         mut plan: Plan,
         indexes: DeclarationIndexes,
@@ -355,9 +362,18 @@ impl PlanReader {
         })
     }
 
+    /// Lend the production roster; eager positioned products are confined to the test harness.
+    fn checked_headers(&self) -> Option<&[CallableHeader]> {
+        match &self.declarations {
+            ReaderDeclarations::Checked { headers, .. } => Some(headers),
+            #[cfg(test)]
+            ReaderDeclarations::Positioned { .. } => None,
+        }
+    }
+
     /// Fingerprint the declarations and checked body authorities that define a library's native symbols.
     pub(super) fn library_digest(&self, root: &Path) -> Result<[u8; 32], String> {
-        let ReaderDeclarations::Checked { headers, .. } = &self.declarations else {
+        let Some(headers) = self.checked_headers() else {
             return Err("native library metadata requires checked callable declarations".into());
         };
         let bodies = self
@@ -367,7 +383,7 @@ impl PlanReader {
         let mut digest = crate::native_plan_report::PlanDigest::new(std::io::sink());
         incan_mir_plan_native::with_logical_span_paths(root, || {
             postcard::to_io(
-                &("incan.library-checked-inputs/2", &*self.plan, &**headers, bodies),
+                &("incan.library-checked-inputs/2", &*self.plan, headers, bodies),
                 &mut digest,
             )
             .map(|_| ())
@@ -406,6 +422,7 @@ impl PlanReader {
     pub(super) fn declarations_for<'a>(&'a self, refined: &'a Plan) -> DeclarationInputs<'a> {
         let functions = match &self.declarations {
             ReaderDeclarations::Checked { headers, .. } => CallableDeclarations::Headers(headers),
+            #[cfg(test)]
             ReaderDeclarations::Positioned { preflight, signatures } => {
                 CallableDeclarations::Positioned(preflight.as_deref().map_or(signatures.as_ref(), Vec::as_slice))
             }
@@ -416,6 +433,7 @@ impl PlanReader {
     /// Lend the preflight product roster until AST injection, metadata verification and reporting finish.
     pub(super) fn preflight_products(&self) -> &[FunctionSlot] {
         match &self.declarations {
+            #[cfg(test)]
             ReaderDeclarations::Positioned { preflight, .. } => preflight.as_deref().map_or(&[], Vec::as_slice),
             ReaderDeclarations::Checked { .. } => &[],
         }
@@ -428,6 +446,7 @@ impl PlanReader {
         inferred_externals: Option<Vec<usize>>,
     ) -> Result<Self, super::PlanError> {
         let declarations = match &self.declarations {
+            #[cfg(test)]
             ReaderDeclarations::Positioned { preflight, signatures } => ReaderDeclarations::Positioned {
                 preflight: preflight.clone(),
                 signatures: Arc::clone(signatures),
@@ -470,6 +489,7 @@ impl PlanReader {
     }
 
     /// Validate each authenticated compact definition against the existing indexed active plan exactly once.
+    #[cfg(test)]
     fn index_compact_definitions(
         &self,
         definitions: Vec<AdmittedDefinition>,
@@ -486,6 +506,7 @@ impl PlanReader {
     }
 
     /// Read authenticated function events and admitted definitions, requiring coverage of the active plan.
+    #[cfg(test)]
     fn read_function_inputs(
         &self,
         report: &Path,
@@ -536,6 +557,7 @@ impl PlanReader {
     /// Add the definitions a report lists in `filename` for functions that reported no event: those restored from
     /// admitted module plan records, and the native definitions of helper frames and generated functions. A function
     /// that also reported an event keeps the input its event authenticated.
+    #[cfg(test)]
     fn read_admitted_definitions(
         &self,
         report: &Path,
@@ -569,6 +591,7 @@ impl PlanReader {
     }
 
     /// Bind a scalar or compact product to the same exact active function and native fingerprint.
+    #[cfg(test)]
     fn admitted_definition_input(
         &self,
         definition: AdmittedDefinition,
@@ -592,6 +615,7 @@ impl PlanReader {
     }
 
     /// Check one definition against the existing active function index.
+    #[cfg(test)]
     fn contains_active_function(&self, name: &str) -> bool {
         #[cfg(test)]
         tests::record_active_function_probe();
@@ -649,16 +673,17 @@ impl PlanReader {
 
     /// End the preflight reader's lease after validation, metadata refinement and reporting have finished.
     pub(super) fn release_preflight_bodies(&mut self) -> Result<(), DriverError> {
-        let ReaderDeclarations::Positioned { preflight, signatures } = &mut self.declarations else {
-            return Ok(());
-        };
-        let products = preflight.take().ok_or(DriverError::State)?;
-        let mut products = Arc::try_unwrap(products)
-            .map_err(|_| DriverError::Invocation("native preflight products still have a declaration reader".into()))?;
-        for slot in &mut products {
-            slot.release_executable();
+        #[cfg(test)]
+        if let ReaderDeclarations::Positioned { preflight, signatures } = &mut self.declarations {
+            let products = preflight.take().ok_or(DriverError::State)?;
+            let mut products = Arc::try_unwrap(products).map_err(|_| {
+                DriverError::Invocation("native preflight products still have a declaration reader".into())
+            })?;
+            for slot in &mut products {
+                slot.release_executable();
+            }
+            *signatures = products.into();
         }
-        *signatures = products.into();
         Ok(())
     }
 
@@ -849,7 +874,7 @@ impl PlanReader {
             .copied()
             .inspect(|def| {
                 // This per-definition read also applies when the request-local index was already populated.
-                tcx.def_kind(*def);
+                let _ = tcx.def_kind(*def);
             })
     }
 
@@ -860,6 +885,7 @@ impl PlanReader {
         };
         let mut rows = match &self.declarations {
             ReaderDeclarations::Checked { .. } => self.checked_fingerprint_rows().map_err(DriverError::Invocation)?,
+            #[cfg(test)]
             ReaderDeclarations::Positioned { .. } => self
                 .function_inputs
                 .iter()

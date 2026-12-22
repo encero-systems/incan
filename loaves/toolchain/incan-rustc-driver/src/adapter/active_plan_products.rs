@@ -141,7 +141,7 @@ impl CheckedPlanReport {
 
     /// Publish one body at a time, each read again from its settled product.
     pub(super) fn publish(self, plan: &PlanReader) -> Result<(), String> {
-        let ReaderDeclarations::Checked { headers, .. } = &plan.declarations else {
+        let Some(headers) = plan.checked_headers() else {
             return Err("checked native report has no declaration roster".into());
         };
         let products = NativePublicationBodies { plan, headers };

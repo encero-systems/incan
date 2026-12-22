@@ -50,17 +50,15 @@ mod namespace_layout_pages;
 pub(crate) mod namespace_pages;
 mod namespace_preparation;
 mod native_loaf_receipt;
-mod runtime_plan_records;
 mod signature_documentation;
 mod unit_compilation;
 
 use checked_program::{
-    PreparedRuntimeRequirements, RuntimeDependencyContext, apply_runtime_requirements, checked_modules,
-    prepare_runtime_layouts, prepare_runtime_requirements, satisfy_runtime_requirements,
+    RuntimeDependencyContext, apply_runtime_requirements, checked_modules, prepare_runtime_layouts,
+    prepare_runtime_requirements, satisfy_runtime_requirements,
 };
 use declaration_validation::{validate_module_declarations, validate_retained_storage};
 use graph_body_pages::read_graph_body_records;
-use runtime_plan_records::{RuntimeCompletion, RuntimePlanRecords, same_requirements};
 use unit_compilation::compile_unit;
 pub(crate) use unit_compilation::{CheckedWorker, POSITIONED_NATIVE_HANDOFF, compile_positioned_handoff};
 #[cfg(test)]
@@ -914,7 +912,6 @@ fn lower_compilation_plan(
     native_products: Option<String>,
     recorded_layouts: Arc<RecordedLayouts>,
     plan_record_report: Option<String>,
-    runtime_records: &mut RuntimePlanRecords,
     admissions: &mut PlanAdmissions,
     records: &incan_frontend::checker_records::GraphBodyRecords,
     externs: &[(String, PathBuf)],
@@ -947,27 +944,11 @@ fn lower_compilation_plan(
         loaves,
         externs,
     };
-    let completion = RuntimeCompletion {
-        kind: &kind_name,
-        receipt,
-        loaves,
-    };
     loop {
-        let prepared = prefetch_runtime_requirements(program, runtime_records);
         let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::lower_program", modules = program.modules.len()).entered();
         tracing::debug!(target: "incan::invocation", held = %held_modules(&program.modules), "lowering Body IR modules");
-        let mut planning =
-            plan_lowering_attempt(program, &request, continuation.take(), retry_indices.take(), admissions)?;
+        let planning = plan_lowering_attempt(program, &request, continuation.take(), retry_indices.take(), admissions)?;
         timing.mark("plan_attempt_finished");
-        planning = finish_matching_runtime_attempt(
-            program,
-            runtime_records,
-            &completion,
-            admissions,
-            &mut timing,
-            prepared,
-            planning,
-        )?;
         match planning {
             UnitAttempt::NeedsRuntime(preserved, requirements) => {
                 // The attempt's worker contexts and temporaries are freed; return their pages before runtime
@@ -976,7 +957,6 @@ fn lower_compilation_plan(
                 timing.mark("lowering_attempt_heap_released");
                 let prepared = prepare_runtime_requirements(program, &program.dependencies.loaves, &requirements)?;
                 retry_indices = Some(apply_runtime_requirements(program, &requirements, prepared)?);
-                runtime_records.record(requirements);
                 timing.mark("runtime_requirements_resolved");
                 continuation = Some(preserved);
             }
@@ -1011,47 +991,6 @@ fn lower_compilation_plan(
         }
     }
     Err(receipt.missing_entrypoint(source))
-}
-
-/// Prepare one previously recorded runtime batch while leaving the active resolver in the program unchanged.
-fn prefetch_runtime_requirements(
-    program: &CheckedProgram,
-    records: &RuntimePlanRecords,
-) -> Option<(Arc<incan_frontend::loaf_index::LoafIndex>, PreparedRuntimeRequirements)> {
-    records.next().and_then(|requirements| {
-        let _prefetch =
-            tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::prepare_recorded_runtime").entered();
-        let loaves = Arc::new(program.dependencies.loaves.runtime_prefetch());
-        let batch = prepare_runtime_requirements(program, &loaves, requirements).ok()?;
-        loaves.validate_demands().ok()?;
-        Some((loaves, batch))
-    })
-}
-
-/// Resume a recorded batch only when it matches the requirements produced by this attempt.
-fn finish_matching_runtime_attempt(
-    program: &mut CheckedProgram,
-    runtime_records: &mut RuntimePlanRecords,
-    completion: &RuntimeCompletion<'_>,
-    admissions: &mut PlanAdmissions,
-    timing: &mut crate::native_timing::Timing,
-    prepared: Option<(Arc<incan_frontend::loaf_index::LoafIndex>, PreparedRuntimeRequirements)>,
-    mut planning: UnitAttempt,
-) -> Result<UnitAttempt, Box<dyn std::error::Error>> {
-    // Resolve a recorded batch before lowering, but install it only after these ordinary frames demand it.
-    // The checked delta can finish directly with borrowed modules in the very same frame order as a retry.
-    if let (Some((loaves, prepared)), UnitAttempt::NeedsRuntime(_, requirements)) = (prepared, &planning)
-        && runtime_records
-            .next()
-            .is_some_and(|saved| same_requirements(saved, requirements))
-        && let UnitAttempt::NeedsRuntime(preserved, requirements) = planning
-    {
-        program.dependencies.loaves = loaves;
-        planning =
-            runtime_records.complete_matches(program, preserved, requirements, prepared, completion, admissions)?;
-        timing.mark("recorded_runtime_plan_finished");
-    }
-    Ok(planning)
 }
 
 /// The inputs every lowering attempt of one unit shares.

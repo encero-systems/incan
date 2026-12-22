@@ -534,7 +534,7 @@ impl DeferredTrial<'_> {
             let _ = std::fs::remove_file(&packet);
             return Err(error);
         }
-        staging.keep();
+        let _ = staging.keep();
         if let Some(publication) = publication {
             publication.transfer();
         }

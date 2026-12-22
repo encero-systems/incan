@@ -70,7 +70,6 @@ pub fn dependency_report(arguments: &[String]) -> Result<(), Box<dyn std::error:
         None,
         Arc::default(),
         None,
-        &mut RuntimePlanRecords::default(),
         &mut PlanAdmissions::default(),
         &dependencies.graph_body_records,
         &dependencies.externs,
