@@ -3,8 +3,9 @@
 use super::{
     Arc, HashMap, IdentKind, ResolvedType, RustFunctionSig, RustImplementedTrait, RustItemKind, RustItemMetadata,
     RustPathMethodCall, RustTraitAssoc, RustTypeInfo, TraitCandidate, TypeChecker, contextual_integer_literal_fits,
-    numerics, render_resolved_type_as_rust_arg,
+    numerics,
 };
+use crate::symbols::render_rust_signature_argument;
 use incan_lang::lang::traits::TraitId;
 
 impl TypeChecker {
@@ -121,7 +122,7 @@ impl TypeChecker {
         let owner_display = Self::rust_owner_display(&storage, call.rust_path);
         let displays = bindings
             .iter()
-            .map(|(name, value)| (name.as_str(), render_resolved_type_as_rust_arg(value)))
+            .map(|(name, value)| (name.as_str(), render_rust_signature_argument(value)))
             .collect::<HashMap<_, _>>();
         let mut closed = displays.clone();
         for (name, template) in &substitutions {
@@ -250,7 +251,7 @@ impl TypeChecker {
         if *storage == ResolvedType::Str {
             path.to_owned()
         } else {
-            render_resolved_type_as_rust_arg(storage)
+            render_rust_signature_argument(storage)
         }
     }
 

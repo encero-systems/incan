@@ -4,7 +4,7 @@ from rust::std::rc import Rc
 from std.primitives.crumb.values import Value
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
-from loaf.error_text import store_io_result, store_result
+from loaf.error_text import record_replay_result, store_io_result, store_result
 from loaf.store import (
     BindingLookup, Snapshot, ViewRoot, begin_compared, commit, durable_commits, install_segment, locate_value,
     lookup_binding_metadata, read_counts, snapshot, stage_delete, stage_put, switch,
@@ -18,7 +18,11 @@ from loaf.store.record_journal import (
 )
 from loaf.store.record_rows import StoreRow
 from loaf.store.replay_control import JOURNAL_PREFIX
-from loaf.store.codec import EXPECT_ANY, KIND_VALUE, Write, encoded_frames, leaf_entries
+from loaf.store.codec import (
+    EXPECT_ANY, KIND_VALUE, Write, encoded_frames, frame_digest, leaf_entries, matches_value_frame,
+)
+from loaf.store.segment_data import StagedValue, payload_hash_work
+from loaf.store.staged_values import stage_value
 from loaf.store.compaction import compact
 from loaf.store.files import index_failure
 from loaf.store.index import Entry, write_index
@@ -51,7 +55,7 @@ pub def test_journal_replays_added_modified_and_retired_keys_after_a_saved_obser
     journal = RecordJournal.open(third, "declarations")
 
     before = read_counts()
-    changes = journal.changes_since(cursor).map_err((error) => error.message())?
+    changes = record_replay_result(journal.changes_since(cursor))?
     after = read_counts()
     assert after.records - before.records == 3, "expected one head and the two appended batches"
     assert after.listed == before.listed, "a journal observation enumerated store keys"
@@ -63,7 +67,7 @@ pub def test_journal_replays_added_modified_and_retired_keys_after_a_saved_obser
     assert changes[1].before == revision(first, "modify")? and changes[1].after == revision(third, "modify")?
     assert store_result(changes[2].kind())? == RecordChangeKind.Retired
     assert changes[2].before == revision(second, "retire")? and changes[2].after is None
-    assert len(RecordJournal.open(first, "declarations").changes_since(cursor).map_err((error) => error.message())?) == 0
+    assert len(record_replay_result(RecordJournal.open(first, "declarations").changes_since(cursor))?) == 0
 
     mut unchanged = begin_compared(third)
     stage_put(unchanged, "add", b"new")
@@ -122,7 +126,7 @@ pub def test_one_publication_journals_more_changes_than_one_batch_holds() -> Res
     store_result(RecordJournal.open(empty, "declarations").observe(publication, keys))?
     latest = store_result(commit(publication))?
     before = read_counts()
-    changes = RecordJournal.open(latest, "declarations").changes_since(cursor).map_err((error) => error.message())?
+    changes = record_replay_result(RecordJournal.open(latest, "declarations").changes_since(cursor))?
     after = read_counts()
     assert after.records - before.records == 4, "expected one head and three chained batches"
     assert [change.key for change in changes] == sorted([key for key in keys])
@@ -148,7 +152,7 @@ pub def test_long_record_keys_close_a_journal_batch_early() -> Result[None, str]
     store_result(RecordJournal.open(empty, "declarations").observe(publication, keys))?
     latest = store_result(commit(publication))?
     before = read_counts()
-    changes = RecordJournal.open(latest, "declarations").changes_since(cursor).map_err((error) => error.message())?
+    changes = record_replay_result(RecordJournal.open(latest, "declarations").changes_since(cursor))?
     after = read_counts()
     assert after.records - before.records == 4, "expected one head and one batch for each long key"
     assert [change.key for change in changes] == sorted([key for key in keys])
@@ -163,13 +167,13 @@ def verify_shared_revision() -> Result[None, str]:
     original = RecordJournal.open(empty, "shared")
     cursor = store_result(original.cursor())?
     mut creation = begin_compared(empty)
-    creation.writes.append(Rc.new(Write(
+    creation.writes.append(Rc.new(Write.create(
         key="shared", kind=KIND_VALUE, value=b"one", expect=EXPECT_ANY, shared=true,
     )))
     store_result(original.observe(creation, {"shared"}))?
     first = store_result(commit(creation))?
     mut replacement = begin_compared(first)
-    replacement.writes.append(Rc.new(Write(
+    replacement.writes.append(Rc.new(Write.create(
         key="shared", kind=KIND_VALUE, value=b"two", expect=EXPECT_ANY, shared=true,
     )))
     store_result(RecordJournal.open(first, "shared").observe(replacement, {"shared"}))?
@@ -177,7 +181,7 @@ def verify_shared_revision() -> Result[None, str]:
     match store_result(lookup_binding_metadata(latest, "shared"))?:
         BindingLookup.Present(binding) => assert binding.semantic_digest == hexlify(sha256.digest(b"two"))
         _ => return Err("the shared binding did not expose its authenticated value digest")
-    changes = RecordJournal.open(latest, "shared").changes_since(cursor).map_err((error) => error.message())?
+    changes = record_replay_result(RecordJournal.open(latest, "shared").changes_since(cursor))?
     assert len(changes) == 2
     assert changes[0].before is None and changes[0].after == revision(first, "shared")?
     assert changes[1].before == changes[0].after and changes[1].after == revision(latest, "shared")?
@@ -216,25 +220,61 @@ def verify_inline_value_digest() -> Result[None, str]:
     store = root().managed()
     mut writes = begin_compared(store_result(snapshot(store))?)
     value = b"inline value"
-    stage_put(writes, "inline", value)
+    captured = StagedValue.create(value)
+    before = payload_hash_work()
+    known = captured.payload_digest()
+    assert payload_hash_work() == (before[0] + 1, before[1] + len(value))
+    owner = Write.from_value("inline", KIND_VALUE, captured, EXPECT_ANY)
+    assert frame_digest(b"", owner) == known
+    assert frame_digest(b"", owner) == known
+    _ = store_result(encoded_frames([Rc.new(owner)]))?
+    assert payload_hash_work() == (before[0] + 1, before[1] + len(value)), "encoding rehashed its captured owner"
+    stage_value(writes, "inline", captured)
     selected = store_result(commit(writes))?
     match store_result(locate_value(selected, "inline"))?:
         None => return Err("inline write did not publish its frame")
         Some(location) =>
             assert location.inline_value
+            assert location.digest == known
+            assert store_result(matches_value_frame(owner, location))?
+            # A same-size edit first fails comparison, then encodes from the same owner without hashing it twice.
+            changed = Write.create(key="inline", kind=KIND_VALUE, value=b"inline edit!", expect=EXPECT_ANY)
+            before_edit = payload_hash_work()
+            assert not store_result(matches_value_frame(changed, location))?
+            _ = store_result(encoded_frames([Rc.new(changed)]))?
+            assert payload_hash_work() == (before_edit[0] + 1, before_edit[1] + len(value))
+            println(f"same-size payload comparison + encoding: 1 hash, {len(value)} bytes")
             assert hexlify(location.digest) == hexlify(sha256.digest(value)), "inline frame stores a second digest"
     match store_result(lookup_binding_metadata(selected, "inline"))?:
         BindingLookup.Present(binding) =>
             assert binding.semantic_digest == hexlify(sha256.digest(value))
         _ => return Err("inline binding did not authenticate")
+    # An overridden value that is never compared or encoded incurs no digest work.
+    unused = StagedValue.create(b"unused")
+    before_unused = payload_hash_work()
+    mut overwritten = begin_compared(selected)
+    stage_value(overwritten, "inline", unused)
+    stage_put(overwritten, "inline", value)
+    _ = store_result(commit(overwritten))?
+    assert payload_hash_work()[0] == before_unused[0] + 1
+    assert payload_hash_work()[1] == before_unused[1] + len(value)
+    println("overwritten payload: 0 hashes, 0 bytes")
     return verify_legacy_inline(store, selected)
 
 
 def verify_legacy_inline(store: StorePath, latest: Snapshot) -> Result[None, str]:
     """Admit a legacy-format producer and preserve its binding through an explicit compaction."""
     original = b"legacy value"
-    producer = Rc.new(Write(key="legacy", kind=KIND_VALUE, value=original, expect=EXPECT_ANY, legacy_digest=true))
+    producer = Rc.new(Write.create(
+        key="legacy", kind=KIND_VALUE, value=original, expect=EXPECT_ANY, legacy_digest=true,
+    ))
+    before = payload_hash_work()
+    prefix = b"\x06\x00\x00\x00\x00\x00\x00\x00legacy"
+    first_digest = frame_digest(prefix, producer.as_ref())
+    assert frame_digest(prefix, producer.as_ref()) == first_digest
     data, frames = store_result(encoded_frames([producer]))?
+    assert payload_hash_work() == (before[0] + 1, before[1] + len(prefix) + len(original))
+    println(f"legacy comparison + encoding: 1 hash, {len(prefix) + len(original)} bytes")
     legacy = store_result(install_segment(store, store.joinpath("legacy-stage.seg"), data))?
     inline = store_result(locate_value(latest, "inline"))?
     mut entries = [Entry(key="inline", location=inline, child="")]

@@ -246,7 +246,7 @@ def entry_value(
         let write: Borrowed[Write] = transaction.writes[position].as_ref()
         if write.kind == KIND_TOMBSTONE:
             return Ok(None)
-        return Ok(Some(write.value.clone()))
+        return Ok(Some(write.copy_payload()))
     note_graph_demand("reverse-edge", selected, indexed)
     return Ok(Some(required_value(selected, indexed)?))
 

@@ -240,7 +240,7 @@ def revision_write(shape: Borrowed[StoreRow], item: HistoricalRevision) -> Resul
         history_integer(item.revision), history_integer(item.generation),
         Value.Text(item.digest), history_integer(item.replaced_at),
     ])?
-    return Ok(Rc.new(Write(key=key, kind=KIND_VALUE, value=value, expect=EXPECT_ANY)))
+    return Ok(Rc.new(Write.create(key=key, kind=KIND_VALUE, value=value, expect=EXPECT_ANY)))
 
 
 def read_revision(root: StorePath, key: str, location: Location) -> Result[HistoricalRevision, StoreError]:

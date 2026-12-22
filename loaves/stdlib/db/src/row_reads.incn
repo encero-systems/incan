@@ -2,7 +2,7 @@
 
 from pub::incan_platform.store import BindingLookup, PresentBinding, Snapshot as StoreSnapshot
 from pub::incan_platform.store import lookup_binding, lookup_binding_metadata
-from pub::incan_platform.store.codec import tombstone_revision
+from pub::incan_platform.store.codec import Write, tombstone_revision
 from std.primitives.crumb import operation_budget
 from std.primitives.crumb.typed_schema import RowCompatibility
 from std.primitives.crumb.typed_value import decode_view
@@ -18,6 +18,14 @@ pub def view_bytes(data: bytes, op: str, key: str) -> Result[MappedView, DbError
     owner = MappedFile.owned(data).map_err((_) => failure(DbFailure.Io, op, key))?
     match owner.view(0, owner.len()):
         Some(view) => return Ok(view)
+        None => return Err(failure(DbFailure.Corruption, op, key))
+
+
+pub def staged_view(write: Borrowed[Write], op: str, key: str) -> Result[MappedView, DbError]:
+    """Share an unpublished row's existing backing, preserving byte-view I/O and extent failures."""
+    view = write.payload_view().map_err((_) => failure(DbFailure.Io, op, key))?
+    match view:
+        Some(value) => return Ok(value)
         None => return Err(failure(DbFailure.Corruption, op, key))
 
 

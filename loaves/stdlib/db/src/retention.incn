@@ -180,9 +180,7 @@ def effective_policy(
     key = policy_key(updated.family)
     if key in pending:
         let write: Borrowed[Write] = pending[key].as_ref()
-        text = match write.mapped:
-            Some(view) => decode_text(view.to_bytes())
-            None => decode_text(write.value)
+        text = write.payload_text()
         if let Some(value) = text:
             return parse_policy(value, key)
         return Err(failure(DbFailure.Corruption, "record retention", key))
@@ -201,7 +199,7 @@ def text_at(selected: StoreSnapshot, key: str) -> Result[Option[str], DbError]:
 
 def change(key: str, kind: int, value: bytes) -> Rc[Write]:
     """Stage an internal change against the same immutable transaction base."""
-    return Rc.new(Write(key=key, kind=kind, value=value, expect=EXPECT_ANY))
+    return Rc.new(Write.create(key=key, kind=kind, value=value, expect=EXPECT_ANY))
 
 
 def scheduled_key(binding: str) -> str:

@@ -58,7 +58,7 @@ pub def stage_executable(
             Some(found) => found
             None => return Err(failure(StoreFailure.Format, source.value, "executable payload has no whole view"))
         key = payload_key(prefix, payload.name)
-        transaction.writes.append(Rc.new[Write](Write(
+        transaction.writes.append(Rc.new[Write](Write.create(
             key=key, kind=KIND_VALUE, value=b"", expect=EXPECT_ABSENT, mapped=Some(view), shared=true,
         )))
     key = prefix + "receipt"

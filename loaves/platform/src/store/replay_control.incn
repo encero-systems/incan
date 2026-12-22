@@ -25,7 +25,7 @@ pub def journal_expiry(batch: str, revision: int) -> Result[Write, StoreError]:
     identity = hexlify(sha256.digest(batch.encode("utf-8")))
     key = f"{expiry_boundary(revision)}{identity}"
     value = expiry_shape().encode(key, [Value.Text(batch)])?
-    return Ok(Write(key=key, kind=KIND_VALUE, value=value, expect=EXPECT_ANY))
+    return Ok(Write.create(key=key, kind=KIND_VALUE, value=value, expect=EXPECT_ANY))
 
 
 pub def retain_locator(mut transaction: Transaction, owner: str, revision: int) -> Result[None, StoreError]:

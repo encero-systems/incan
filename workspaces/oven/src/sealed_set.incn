@@ -587,7 +587,7 @@ def index_bytes(spec: SetSpec, entries: list[Entry], work: Option[WorkBudget] = 
         value = envelope_bytes(spec, entry)?
         if let Some(budget) = work:
             reserve_envelope(budget, key, value)?
-        Vec.push(writes, Rc.new(Write(key=key, kind=KIND_VALUE, value=value, expect=EXPECT_ABSENT)))
+        Vec.push(writes, Rc.new(Write.create(key=key, kind=KIND_VALUE, value=value, expect=EXPECT_ABSENT)))
     return encode_segment(writes)
 
 

@@ -3,10 +3,10 @@
 from pub::incan_platform.trace import Operation, enter_producer, finish_producer
 from rust::std::mem import take
 from std.fs import Path
-from std.primitives.hash import sha256
 from std.encoding.hex import hexlify, unhexlify
 from pub::incan_mir_plan import AdmittedFunction, AdmittedModule, LoweringEvent, decode_lowering_event, encode_lowering_event, placed_admission, read_module_admission
 from pub::incan_platform.store import Snapshot, Transaction
+from pub::incan_platform.store.segment_data import StagedValue
 from pub::internal_models import ProducerRank, ProducerStage
 from pub::incan_mir_plan import (
     ADMITTED_MODULE_NOTE,
@@ -24,7 +24,7 @@ from compiler_source_projection import positioned_source_key
 from compiler_body_keys import IDENTITY_PROFILE, body_key
 from compiler_lowering_order import LoweringOrder, LoweringOrders
 from compiler_graph_records import (
-    EditCutoff, OutputSlots, decode_record_key, family_outputs, matching_plan_evaluation, prepare_evaluation,
+    EditCutoff, OutputSlots, decode_record_key, family_outputs, matching_plan_evaluation, prepare_staged_evaluation,
     retire_output,
 )
 from compiler_plan_frames import canonical_digest, positioned_admission_at
@@ -50,7 +50,12 @@ pub model StagedPlan:
 
 pub def plan_module_key(origin: str, file: str, value: bytes) -> RecordKey:
     """Name one module's plan record under its module file; its context is the content it holds."""
-    return body_key(PLAN_MODULE_FAMILY, origin, file, "checked", hexlify(sha256.digest(value)))
+    return staged_module_key(origin, file, StagedValue.create(value))
+
+
+def staged_module_key(origin: str, file: str, value: StagedValue) -> RecordKey:
+    """Name the exact value whose digest its evaluation and store frame will also use."""
+    return body_key(PLAN_MODULE_FAMILY, origin, file, "checked", hexlify(value.payload_digest()))
 
 
 pub def folded_modules(staged: list[StagedPlan]) -> Dict[str, list[StagedPlan]]:
@@ -410,11 +415,12 @@ def rebind_complete_module(
     attempt = enter_producer("oven", "plan-module", module.key.identity, "reposition")
     value = encode_plan_module(page).map_err((error) => f"positioned plan module refused: {error:?}")?
     finish_producer(attempt, "produced")
-    output = plan_module_key(module.key.origin, module.key.identity, value)
+    staged_value = StagedValue.create(value)
+    output = staged_module_key(module.key.origin, module.key.identity, staged_value)
     bind_source_position(source, module.key.origin, module.key.identity, requests)?
     receipt = source.receipt(scope, output, requests, order.evidence, proofs)?
-    _ = prepare_evaluation(prepared, "plan-module-" + module.key.identity,
-        ProducerRank(namespace=order.rank, stage=ProducerStage.PlanFunction, dependency=1), value, receipt)?
+    _ = prepare_staged_evaluation(prepared, "plan-module-" + module.key.identity,
+        ProducerRank(namespace=order.rank, stage=ProducerStage.PlanFunction, dependency=1), staged_value, receipt)?
     source.add(encode_record_key(output)?, value)
     return Ok(Some(output))
 
@@ -519,7 +525,8 @@ pub def stage_plan_modules(
         attempt = enter_producer("oven", "plan-module", file, "fold")
         value = module_value(plans, report)?
         finish_producer(attempt, "produced")
-        key = plan_module_key(origin, file, value)
+        staged_value = StagedValue.create(value)
+        key = staged_module_key(origin, file, staged_value)
         # A folded module can publish independent order only when every function supplies the same proof.
         namespace = max([orders.fresh(file).rank] + [plan.order.rank for plan in plans])
         mut certificate = plans[0].order.evidence.clone()
@@ -530,11 +537,11 @@ pub def stage_plan_modules(
         mut requests = [prepared_product_request(plan.plan) for plan in plans]
         bind_source_position(source, origin, file, requests)?
         receipt = source.receipt(scope, key, requests, certificate)?
-        _ = prepare_evaluation(
+        _ = prepare_staged_evaluation(
             prepared,
             "plan-module-" + file,
             ProducerRank(namespace=namespace, stage=ProducerStage.PlanFunction, dependency=1),
-            value,
+            staged_value,
             receipt,
         )?
         folded.append(file)

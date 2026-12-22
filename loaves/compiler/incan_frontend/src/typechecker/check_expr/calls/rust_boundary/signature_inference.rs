@@ -647,9 +647,7 @@ impl TypeChecker {
             return ResolvedType::RustPath("str".into());
         }
         // A compiled Incan library's source-named layouts keep their Incan types.
-        if let Some(source) = crate::typechecker::rust_signatures::compiled_layout_carrier_key(display)
-            .and_then(|key| self.resolved_source_from_carrier_key(key))
-        {
+        if let Some(source) = self.resolved_source_from_rust_carrier(display) {
             return source;
         }
         if display.starts_with("dyn ")

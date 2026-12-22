@@ -344,7 +344,7 @@ def prepare_publication_sources(
     for positioned in inputs.captured_positions.keys():
         match inputs.captured_positions[positioned]:
             CapturedPosition.Carried(value) => staged.source.add(positioned, value)
-            CapturedPosition.Staged(write) => staged.source.add(positioned, write.as_ref().value)
+            CapturedPosition.Staged(write) => staged.source.add(positioned, write.as_ref().copy_payload())
     record_work(Operation.EngineGraphStaging, "compiled-source-staging", staging_sources)
     return Ok(staged)
 
