@@ -274,35 +274,89 @@ fn lower_delegated_call(
             type_arguments,
         )?;
     }
-    let mut operands = library_call_operands(
+    let Some(path) = delegation.rust_path() else {
+        return Err("the standard library call target has no checked native identity".into());
+    };
+    let declaration = ExternalFunction {
+        path,
+        type_arguments,
+        parameters,
+        return_type: result,
+        span: span.clone(),
+    };
+    if checked_rust && crate::static_native_calls::has_static_loan(arguments) {
+        let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
+        return crate::static_native_calls::lower_static_native_call(
+            module,
+            builder,
+            &declaration,
+            &target.binding,
+            arguments,
+            output,
+            span,
+        );
+    }
+    let operands = library_call_operands(
         module,
         builder,
         delegation,
         &target.binding,
         arguments,
-        &parameters,
+        &declaration.parameters,
         span,
         0,
         true,
     )?;
-    let output = call_destination(builder, destination, result.clone(), span)?;
-    let Some(path) = delegation.rust_path() else {
-        return Err("the standard library call target has no checked native identity".into());
-    };
-    let path = if checked_rust
-        && matches!(path.as_str(), "core::mem::take" | "std::mem::take")
-        && crate::derived_defaults::requires_source_default(builder, &result)
+    let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
+    emit_native_delegation(module, builder, declaration, operands, output, checked_rust, span)
+}
+
+/// Construct the checked source default for native take without lending or snapshotting its argument.
+/// Static invocations call this after freezing indices and before locking, so a default may read provider statics.
+pub(crate) fn source_take_replacement(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    declaration: &ExternalFunction,
+    span: &SourceSpan,
+) -> Result<Option<(ExternalFunction, Operand)>, String> {
+    if !matches!(declaration.path.as_str(), "core::mem::take" | "std::mem::take")
+        || !crate::derived_defaults::requires_source_default(builder, &declaration.return_type)
     {
-        if parameters.len() != 1 || operands.len() != 1 {
-            return Err("invalid checked native memory take signature".into());
-        }
-        // Incan Default owns authored field expressions. Rust replacement consumes exactly that value.
-        operands.push(crate::derived_defaults::type_default(module, builder, &result, span)?);
-        parameters.push(result.clone());
-        "core::mem::replace".to_owned()
-    } else {
-        path
-    };
+        return Ok(None);
+    }
+    if declaration.parameters.len() != 1 {
+        return Err("invalid checked native memory take signature".into());
+    }
+    let value = crate::derived_defaults::type_default(module, builder, &declaration.return_type, span)?;
+    // The generated call owns this small ABI record; it shares no source or runtime payload allocation.
+    let mut selected = declaration.clone();
+    selected.path = "core::mem::replace".into();
+    selected.parameters.push(declaration.return_type.clone());
+    Ok(Some((selected, value)))
+}
+
+/// Emit one exact native declaration through the same default and result boundary inside or outside a static guard.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_native_delegation(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    mut declaration: ExternalFunction,
+    mut operands: Vec<Operand>,
+    output: Place,
+    checked_rust: bool,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    if checked_rust && let Some((selected, value)) = source_take_replacement(module, builder, &declaration, span)? {
+        declaration = selected;
+        operands.push(value);
+    }
+    let ExternalFunction {
+        path,
+        type_arguments,
+        parameters,
+        return_type: result,
+        ..
+    } = declaration;
     if let PlanType::Future(outputs) = &result {
         let [output_type] = outputs.as_slice() else {
             return Err("the standard library future requires exactly one output type".into());

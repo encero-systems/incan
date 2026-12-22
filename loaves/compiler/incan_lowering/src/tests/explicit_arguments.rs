@@ -290,6 +290,79 @@ fn source_default_take_uses_replacement() -> Result<(), String> {
             .any(|call| call.path == "core::mem::replace" && call.parameters.len() == 2)
     );
     assert!(!builder.externals.iter().any(|call| call.path == "std::mem::take"));
+    static_source_take_keeps_element_loan(&module, &target)?;
+    Ok(())
+}
+
+/// A source model element is lent under its root guard without snapshotting the list.
+fn static_source_take_keeps_element_loan(
+    module: &BodyIrModule,
+    target: &incan_semantics_core::body_ir::NamedCallableTarget,
+) -> Result<(), String> {
+    use incan_semantics_core::body_ir::{
+        ArgumentElement, GlobalPlace, GlobalWritePolicy, StaticDeclaration, StaticInitializer,
+    };
+    use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanType, SemanticSourceTargetKind};
+
+    // This test owns its checked declaration metadata; cloning it does not duplicate a runtime collection.
+    let mut module = module.clone();
+    let canonical = CanonicalSymbolId::module_declaration(
+        vec!["app".into()],
+        "ROWS",
+        SemanticSourceTargetKind::Static,
+        HirSourceSpan::new(20, 30),
+    );
+    let ty = IncanType::Generic {
+        base: "List".into(),
+        args: vec![IncanType::Named("Row".into())],
+    };
+    module.static_declarations.push(StaticDeclaration {
+        canonical: canonical.clone(),
+        ty: ty.clone(),
+        initial: StaticInitializer::Computed(Box::new(super::bodies::empty_body("ROWS"))),
+    });
+    let mut root = SourcePlace::from_global(GlobalPlace {
+        identity: canonical,
+        ty,
+        write_policy: GlobalWritePolicy::ProjectionOnly,
+    });
+    root.projection
+        .push(PlaceElem::Index(Box::new(Operand::Constant(Constant::Int(0)))));
+    let constructors = crate::native_type_identity::constructor_index(&module.nominal_declarations);
+    let mut builder = synthetic_builder(
+        synthetic_program_context(&module, Arc::new(constructors)),
+        SyntheticFrame {
+            locals: vec![local(PlanType::Unit), local(PlanType::Model(0, "Row".into()))],
+            parameter_count: 0,
+            file: span().file.to_string(),
+            module_identity: "app".into(),
+            unions: Vec::new(),
+            intrinsics: Vec::new(),
+            name: "static_take_source".into(),
+            owned: Vec::new(),
+        },
+    );
+    builder.new_block(&span());
+    crate::calls::lower_loaf_call(
+        &module,
+        &mut builder,
+        target,
+        &[ArgumentElement::One(Operand::place(
+            root,
+            OwnershipFact::MutBorrow,
+            false,
+        ))],
+        &Some(SourcePlace::from_local(LocalId(0))),
+        &span(),
+    )?;
+    assert!(builder.externals.iter().any(|call| call.path == "core::mem::replace"));
+    assert!(
+        builder
+            .externals
+            .iter()
+            .any(|call| call.path.ends_with("borrow_list_mut"))
+    );
+    assert!(!builder.externals.iter().any(|call| call.path.ends_with("clone_list")));
     Ok(())
 }
 

@@ -53,6 +53,7 @@ pub def main() -> None:
     show_shared_slice()
     check_indexed_borrows()
     check_authored_defaults()
+    check_static_loans()
 
 
 @derive(Default, Clone)
@@ -129,3 +130,34 @@ def check_authored_defaults() -> None:
     pair = take(pairs[0])
     assert pair[0].value == 47 and pair[1] == "kept"
     assert pairs[0][0].value == 43 and pairs[0][1] == ""
+
+
+static GUARDED_ROWS: list[Row] = [Row(value=53), Row(value=59)]
+static GUARDED_OTHER: list[Row] = [Row(value=61)]
+static INDEX_CALLS: int = 0
+
+
+@derive(Default)
+model ObservingDefault:
+    """An authored default can observe the static that the native call will mutate."""
+
+    value: int = len(OBSERVED_ROWS)
+
+
+static OBSERVED_ROWS: list[ObservingDefault] = [ObservingDefault(value=67)]
+
+
+def guarded_index() -> int:
+    """Count evaluation before entering the selected static's guard."""
+    INDEX_CALLS += 1
+    return 0
+
+
+def check_static_loans() -> None:
+    """Hold exclusive static guards through native element loans and release them before observing the result."""
+    selected = take(GUARDED_ROWS[guarded_index()])
+    assert INDEX_CALLS == 1 and selected.value == 53 and GUARDED_ROWS[0].value == 0
+    swap(GUARDED_ROWS[1], GUARDED_OTHER[0])
+    assert GUARDED_ROWS[1].value == 61 and GUARDED_OTHER[0].value == 59
+    previous = take(OBSERVED_ROWS[0])
+    assert previous.value == 67 and OBSERVED_ROWS[0].value == 1
