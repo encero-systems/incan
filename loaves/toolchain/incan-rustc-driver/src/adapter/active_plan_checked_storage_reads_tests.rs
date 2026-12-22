@@ -505,7 +505,9 @@ fn a_text_of_a_tuple_is_read_in_place() -> Result<(), Box<dyn std::error::Error>
     )
 }
 
-/// Interpolation lends each text to the result, while an explicit clone and a returned field retain their owner.
+/// Interpolation lends each text to the result, while an explicit clone and a returned field retain their owner. Text
+/// held in a const, a static, an element of a frozen collection, a match arm, a loop and a Callable is lent the same
+/// way.
 #[test]
 fn interpolated_texts_are_lent_to_one_result() -> Result<(), Box<dyn std::error::Error>> {
     const SOURCE: &str = r#"
@@ -513,6 +515,49 @@ model Label:
     pub text: str
 
 static LABEL: Label = Label(text="static")
+const PINNED: str = "pinned"
+const TARGETS: FrozenList[str] = ["arm", "x86"]
+const TABLE: FrozenDict[str, str] = {"a": "va"}
+static GREETING: str = "hi"
+static WORDS: list[str] = ["s0", "s1"]
+
+enum Pick:
+    Named(str)
+    Empty
+
+def constant() -> str:
+    return f"{PINNED} has no pin for {TARGETS[1]}"
+
+def keyed() -> str:
+    return f"{TABLE["a"]}:{TARGETS[-1]}"
+
+def stored() -> str:
+    return f"{GREETING}:{WORDS[1]}"
+
+def borrowed(text: Borrowed[str]) -> str:
+    return f"{text}!"
+
+def called() -> str:
+    return f"{kept(("call", 1))}!"
+
+def arm(pick: Pick) -> str:
+    match pick:
+        Pick.Named(name) => return f"{name}|{TARGETS[0]}|{GREETING}"
+        Pick.Empty => return f"{PINNED:?}"
+
+def looped() -> str:
+    mut out = ""
+    for word in WORDS:
+        out = f"{out}{word}{TARGETS[0]}"
+    return out
+
+def through_callable(index: int) -> str:
+    shown: Callable[(int) -> str] = (at) => f"{TARGETS[at]}|{WORDS[at]}|{PINNED}"
+    return shown(index)
+
+def frozen_debug() -> str:
+    frozen: FrozenStr = "f"
+    return f"{frozen:?}{PINNED:?}{TARGETS[0]:?}"
 
 def shown(pair: tuple[str, int]) -> str:
     return f"{pair[0]}!"
@@ -562,6 +607,11 @@ def main() -> int:
     mut names = ["old"]
     assert ordered(names) == "old:done:changed"
     assert reassigned() == "ab"
+    assert constant() == "pinned has no pin for x86" and keyed() == "va:x86"
+    assert stored() == "hi:s1" and borrowed("b") == "b!" and called() == "call!"
+    assert arm(Pick.Named("n")) == "n|arm|hi" and arm(Pick.Empty) == "\"pinned\""
+    assert looped() == "s0arms1arm" and through_callable(1) == "x86|s1|pinned"
+    assert frozen_debug() == "\"f\"\"pinned\"\"arm\""
     return 0
 "#;
     assert_owned_answers(
@@ -573,6 +623,9 @@ def main() -> int:
             ("kept", &[1]),
             ("generic", &[1]),
             ("number", &[2]),
+            ("constant", &[1]),
+            ("keyed", &[1]),
+            ("borrowed", &[1]),
         ],
     )?;
     verify_checked_program(SOURCE, "borrowed-interpolated-texts")
