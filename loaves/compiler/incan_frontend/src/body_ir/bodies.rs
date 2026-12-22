@@ -421,13 +421,7 @@ pub(super) fn lower_method_body(
     let checked_receiver = lowering_facts.type_info.qualify_semantic_type(receiver_ty.clone());
     let receiver_ty = &checked_receiver;
 
-    // Method names are not unique across a module the way top-level function names are (two classes can each
-    // declare a method named `new`), so the method's CompilerNodeId is scoped under its owning declaration's name
-    // rather than reusing `CompilerNodeId::declaration(module_identity, &method.name)` directly.
-    let decl_id = CompilerNodeId::declaration(
-        lowering_facts.module_identity,
-        &format!("{owner_name}::{}", method.name),
-    );
+    let decl_id = method_declaration_id(lowering_facts.module_identity, owner_name, &method.name);
     let direct_call_id = CompilerNodeId::declaration_at(lowering_facts.module_identity, decl_span);
     // Computed getters use their dedicated checked property frame in `lower_getter_body`.
     let binding = lowering_facts
@@ -531,6 +525,11 @@ pub(super) fn lower_method_body(
         retired_rust_facade_wire: None,
         native_attributes: Vec::new(),
     })
+}
+
+/// Scope a method's declaration identity under its owner because distinct owners may use the same method name.
+fn method_declaration_id(module: &str, owner: &str, name: &str) -> CompilerNodeId {
+    CompilerNodeId::declaration(module, &format!("{owner}::{name}"))
 }
 
 /// Keep the selected carrier when possible. A view of the whole receiver returns its actual frame type so

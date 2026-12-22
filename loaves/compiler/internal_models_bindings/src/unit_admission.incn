@@ -1,5 +1,6 @@
 """Store the path-bound proof of an imported artifact's producer and verified bytes."""
 
+from error_text import crumb_result
 from rust::incan_std_primitives::crumb import RowRequest
 from std.primitives.crumb import Budget
 from std.primitives.crumb.descriptions import Description, DescriptionMode
@@ -58,10 +59,10 @@ pub def encode_unit_admission(location: str, proof: Borrowed[PayloadAdmission]) 
 
     # 2. Reuse the wire description and bound the output size.
     mut budget = admission_budget()?
-    registry = KindRegistry.create([], budget).map_err((error) => error.message())?
-    encoded = write_encoded_rows(
+    registry = crumb_result(KindRegistry.create([], budget))?
+    encoded = crumb_result(write_encoded_rows(
         [(description_bytes()?, false)], [row], registry, false, budget,
-    ).map_err((error) => error.message())?
+    ))?
     if len(encoded) > MAX_RECORD_BYTES:
         return Err(f"encoded Crumb rows need {len(encoded)} bytes, limit {MAX_RECORD_BYTES}")
     return Ok(encoded)
@@ -127,7 +128,7 @@ def required(identity: bytes, value: Value) -> ValueField:
 
 def admission_budget() -> Result[Budget, str]:
     """Bound the combined work of the row and its dictionary."""
-    return Budget.create(MAX_RECORD_BYTES * 4, 4194304, 128).map_err((error) => error.message())
+    return crumb_result(Budget.create(MAX_RECORD_BYTES * 4, 4194304, 128))
 
 
 def description_bytes() -> Result[bytes, str]:
@@ -135,7 +136,7 @@ def description_bytes() -> Result[bytes, str]:
     if let Some(known) = encoded_description:
         return Ok(known)
     mut budget = admission_budget()?
-    encoded = encode(description().metadata, budget).map_err((error) => error.message())?
+    encoded = crumb_result(encode(description().metadata, budget))?
     encoded_description = Some(encoded)
     return Ok(encoded)
 

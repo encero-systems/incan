@@ -1,6 +1,12 @@
 """Selectable publication facts keep legacy interoperability and omit unused current fields."""
 
-from std.primitives.crumb.values import Metadata, MetadataEntry
+from std.primitives.crumb import Budget
+from std.primitives.crumb.descriptions import Description, DescriptionMode
+from std.primitives.crumb.metadata_values import get
+from std.primitives.crumb.records import RowRecord
+from std.primitives.crumb.values import Metadata, MetadataEntry, Value
+from loaf.library_fact_text import render_compiler_facts
+from loaf.error_text import crumb_result
 from loaf.executable_publication import (
     LibraryDesugarer, LibraryHeader, encode_executable_publication, encode_library_header, select_library_header,
 )
@@ -8,6 +14,16 @@ from loaf.executable_publication import (
 
 pub def test_library_header_materializes_one_selected_field() -> Result[None, str]:
     """Admit both header generations and return one selected field independently of their other facts."""
+    empty = Metadata.Map([])
+    mut budget = crumb_result(Budget.create(268435456, 4194304, 128))?
+    match get(empty, "path", budget):
+        Ok(_) => return Err("an absent compiler fact path was read")
+        Err(expected) =>
+            invalid = Description(mode=DescriptionMode.Inline, metadata=empty)
+            row = RowRecord(key=b"probe_", value=Value.Boolean(false))
+            match render_compiler_facts([(invalid, row)]):
+                Ok(_) => return Err("a compiler fact without its path was printed")
+                Err(actual) => assert actual == expected.message()
     header = LibraryHeader(
         name="probe", version="0.1.0", desugarer=Some(LibraryDesugarer(artifact_kind=Some("NativeWorker"))),
         active_features=["probe_feature"], install_record_digest=Some("selected install receipt"),
