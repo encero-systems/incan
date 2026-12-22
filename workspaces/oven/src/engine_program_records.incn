@@ -344,6 +344,8 @@ pub model ProgramOutcome:
     pub graph_base: Option[Snapshot] = None
     pub changed_records: list[RecordKey] = []
     pub kept_bodies: list[str] = []
+    # Request-local guards only; these keys are not part of a native record or reply transport.
+    pub carried_evaluations: list[RecordKey] = []
     # The direct readers selected during production, reusable while the shared graph stays at that revision.
     pub graph_readers: list[InputReaders] = []
     # Publications that found the shared graph view moved, the evaluations validated against it then, and the times

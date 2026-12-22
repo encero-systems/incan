@@ -19,7 +19,7 @@ from pub::internal_models.records import ReadReceipt, ReadWitness, RecordKey, en
 from pub::incan_mir_plan import LoweringEvent
 from pub::internal_models.namespace_order import NamespaceOrder, decode_namespace_order
 from compiler_body_keys import EXECUTABLE_BODY_PROFILE, IDENTITY_PROFILE, NAMESPACE_IDENTITY_PROFILE
-from compiler_source_projection import project_span
+from compiler_source_projection import SourceFamily, project_span
 from compiler_namespace_layouts import select_layout_references
 from compiler_owner_records import read_body_frame
 from compiler_plan_reads import PlanReads
@@ -60,6 +60,16 @@ pub model PublishedBodyValues:
     pub final: PublishedEvaluation
 
 
+pub model SelectedBodyAuthority:
+    """The exact output keys, ranks and source/declaration addresses admitted with one selected checker pair."""
+
+    pub keys: list[RecordKey] = []
+    pub ranks: list[tuple[int, str]] = []
+    pub module: str = ""
+    pub name: str = ""
+    pub declaration: Option[RecordKey] = None
+
+
 pub model SelectedBodyRecord:
     """One owner identity with its graph-admitted checker pair and final kernel Body IR frame."""
 
@@ -69,6 +79,7 @@ pub model SelectedBodyRecord:
     pub body_ir: bytes
     pub semantic_root: str = ""
     pub project_declaration_spans: list[RecordKey] = []
+    pub authority: SelectedBodyAuthority = SelectedBodyAuthority()
 
 
 pub model SelectedBodyPage:
@@ -91,6 +102,7 @@ pub model NamespaceInventory:
 
     pub pages: list[SelectedBodyPage] = []
     pub complete: Dict[str, str] = {}
+    pub ranks: Dict[str, tuple[int, str]] = {}
 
 
 pub def select_namespace_inventory_except(
@@ -120,7 +132,7 @@ pub def select_namespace_inventory_except(
         legacy = reusable_family_records(selected, "namespace", profile, Some(slots), false, cutoff)?
         selection.frames = [
             NamespaceRecord(key=record.key, value=record.value, value_digest=record.value_digest,
-                rank_certificate=record.receipt.preparation.rank_certificate, location=record.location)
+                rank_certificate=record.receipt.preparation.rank_certificate, namespace=record.namespace, location=record.location)
             for record in legacy
         ]
     for record in selection.frames:
@@ -151,6 +163,10 @@ pub def select_namespace_inventory_except(
                     orders[certificate] = order
         if module not in orders[certificate].members:
             return Err("namespace selection is outside its certified cycle")
+        if record.namespace != orders[certificate].rank:
+            return Err("namespace selection differs from its certified numeric rank")
+        if record.holder is None:
+            inventory.ranks[module] = (record.namespace, certificate)
         modules[module] = (certificate, record.value_digest)
     if len(references) > 0:
         inventory.pages.append(SelectedBodyPage(key=namespace_reference_filename(), value=encode_namespace_references(references)?))
@@ -364,9 +380,37 @@ def paired_records(
                     if project_span(prior.request.key, body.key.origin):
                         spans.append(prior.request.key)
         if len(frame) > 0 or allow_checking_pair:
+            mut ranks: list[tuple[int, str]] = []
+            mut keys: list[RecordKey] = []
+            if owner in body_positions:
+                final: Borrowed[ReusableRecord] = finals[final_positions[owner]]
+                body: Borrowed[ReusableRecord] = bodies[body_positions[owner]]
+                if local.holder is None and final.holder is None and body.holder is None:
+                    ranks = [
+                        (local.namespace, local.receipt.preparation.rank_certificate),
+                        (final.namespace, final.receipt.preparation.rank_certificate),
+                        (body.namespace, body.receipt.preparation.rank_certificate),
+                    ]
+                    keys = [local.key, final.key, body.key]
+            mut authority = SelectedBodyAuthority(keys=keys, ranks=ranks)
+            mut source_modules: set[str] = set()
+            for witness in local.receipt.witnesses:
+                if let ReadWitness.Found(found, _) = witness:
+                    input = found.request.key
+                    if input.origin != local.key.origin:
+                        continue
+                    if input.family == SourceFamily.OwnerSource.value():
+                        source_modules.add(input.identity)
+                    if input.family == "declaration" and input.identity == local.key.identity:
+                        authority.name = input.facet
+                        authority.declaration = Some(input)
+            if len(source_modules) == 1:
+                for module in source_modules:
+                    authority.module = module
             selected_records.append(SelectedBodyRecord(identity=local.key.identity, local=local.value,
                 final=finals[final_positions[owner]].value, body_ir=frame, semantic_root=semantic_root,
-                project_declaration_spans=spans))
+                project_declaration_spans=spans,
+                authority=authority))
     return Ok(selected_records)
 
 

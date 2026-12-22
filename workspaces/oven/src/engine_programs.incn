@@ -594,6 +594,7 @@ def settle_record_program(
     mut body_evaluations = 0
     mut body_reuses = 0
     mut body_ir_evaluations = 0
+    mut carried_evaluations: list[RecordKey] = []
     mut checker_counts = CheckerRecordCounts()
     mut demand_work = LoweringDemandWork()
     mut lowering_work: Option[LoweringWork] = None
@@ -615,16 +616,23 @@ def settle_record_program(
         body_evaluations = bodies.checking_evaluations
         body_reuses = bodies.body_reuses
         body_ir_evaluations = bodies.body_ir_evaluations
+        carried_evaluations = bodies.carried_evaluations
     # The plan-module selection is recorded with the request: the next one selects again only the slots that changed.
+    retiring = begin_work()
     selected.stage_next_plan_selection(request_transaction)?
     selected.interface.publish(request_transaction, graph, plan_report)?
     # Each slot keeps one indexed output: the request's new evaluations retire the outputs they replace.
     retire_compiler_versions(graph, request_transaction, origin, CHECKER_PROFILE)?
     retire_executable_predecessors(graph, request_transaction, origin, CHECKER_PROFILE)?
     retire_compiler_versions(graph, request_transaction, origin, LOWERING_PROFILE)?
+    record_work(Operation.EngineGraphStaging, "program-profile-retirement", retiring)
+    superseding = begin_work()
     supersede_outputs(graph, request_transaction, selected.body_selection.plan_reads)?
+    record_work(Operation.EngineGraphStaging, "program-output-supersession", superseding)
     kept_bodies = [body.identity for body in selected.body_selection.retained]
+    reconciling = begin_work()
     reconciliation = reconcile_staged_graph(graph, request_transaction, reached.direct, set(kept_bodies))?
+    record_work(Operation.EngineGraphStaging, "program-reader-reconciliation", reconciling)
     mut validations = 0
     if unmarked:
         stage_put(request_transaction, trust_mark_key(origin, request.unit.source), b"")
@@ -667,6 +675,7 @@ def settle_record_program(
             graph_base=reconciliation.base,
             changed_records=take(projected.keys),
             kept_bodies=kept_bodies,
+            carried_evaluations=carried_evaluations,
             graph_readers=reconciliation.readers,
             sealed=indexed.sealed,
         ),

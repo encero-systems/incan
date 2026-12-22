@@ -70,6 +70,8 @@ pub class PreparedBodyRecordSource with RecordSource:
 
     scope: ReadScope
     values: Dict[str, bytes] = {}
+    selected: Option[Snapshot] = None
+    cutoff: EditCutoff = EditCutoff()
     absent: set[str] = set()
     pub rust_records: bool = false
     rust_snapshot: Option[Snapshot] = None
@@ -92,6 +94,11 @@ pub class PreparedBodyRecordSource with RecordSource:
     pub def open(scope: ReadScope) -> PreparedBodyRecordSource:
         """Create an empty source bound to one compiler profile and publication preparation."""
         return PreparedBodyRecordSource(scope=scope)
+
+    pub def bind_selected(mut self, selected: Option[Snapshot], cutoff: EditCutoff) -> None:
+        """Let fresh readers demand unaffected suppliers from the same selected graph; staged values take precedence."""
+        self.selected = selected
+        self.cutoff = cutoff
 
     pub def bind_compiler(mut self, key: RecordKey, interfaces: list[RecordKey] = []) -> None:
         """Make every later receipt read this staged compiler generation record."""
@@ -211,6 +218,7 @@ pub class PreparedBodyRecordSource with RecordSource:
         """Bind the same staged values to the next producer profile without weakening its read-scope check."""
         scope = ReadScope(snapshot=self.scope.snapshot, profile=profile)
         return PreparedBodyRecordSource(scope=scope, values=self.values, absent=self.absent, compiler=self.compiler,
+            selected=self.selected, cutoff=self.cutoff,
             interfaces=self.interfaces,
             rust_records=self.rust_records, rust_snapshot=self.rust_snapshot, rust_origin=self.rust_origin,
             rust_replay=self.rust_replay, rust_observed=self.rust_observed, rust_bound=self.rust_bound,
@@ -321,9 +329,7 @@ pub class PreparedBodyRecordSource with RecordSource:
             Ok(value) => value
             Err(_) => return RecordRead.Failed(ReadFault.InvalidEvidence)
 
-        if request.key.family == EXECUTABLE_SCOPE_FAMILY:
-            if key not in self.executable_scope_digests:
-                return RecordRead.Failed(ReadFault.UnfinishedSupplier)
+        if request.key.family == EXECUTABLE_SCOPE_FAMILY and key in self.executable_scope_digests:
             if request != prepared_product_request(request.key) or self.executable_scope_digests[key] != request.key.facet:
                 return RecordRead.Failed(ReadFault.InvalidEvidence)
             digest = self.executable_scope_digests[key]
@@ -364,13 +370,18 @@ pub class PreparedBodyRecordSource with RecordSource:
         return RecordRead.Found(SelectedFact(evidence=evidence, value=selected, selection_digest=semantic))
 
     def physical_value(self, request: Borrowed[RecordRequest], key: str) -> Result[Option[bytes], str]:
-        """Read the exact staged value or open one committed Rust frame on demand."""
+        """Read staged authority first, then an unaffected selected supplier or the admitted Rust witness."""
         if key in self.values:
             return Ok(Some(self.values[key]))
         if key in self.absent:
             return Ok(None)
         if key in self.rust_bound and key in self.rust_observed.present:
             return Ok(Some(self.rust_observed.present[key]))
+        if rust_evidence_key(request.key, self.rust_origin):
+            return self.rust_value(request.key, key)
+        if let Some(graph) = self.selected:
+            if not self.cutoff.revalidates(key):
+                return store_result(get(graph, key))
         return self.rust_value(request.key, key)
 
     pub def prepare_namespace_products(

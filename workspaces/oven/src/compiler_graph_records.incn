@@ -546,6 +546,7 @@ pub model NamespaceRecord:
     pub value: bytes = b""
     pub value_digest: str = ""
     pub rank_certificate: str
+    pub namespace: int = 0
     pub location: Option[Location] = None
     pub holder: Option[Snapshot] = None
 
@@ -594,7 +595,7 @@ pub def select_namespace_records(
             match select_evaluation(selected, key, profile, verified, true, cutoff, slots.plan_reach)?:
                 Some(full) =>
                     records.append(NamespaceRecord(key=key, value_digest=full.value_digest, location=full.location,
-                        rank_certificate=full.receipt.preparation.rank_certificate, holder=full.holder))
+                        rank_certificate=full.receipt.preparation.rank_certificate, namespace=full.namespace, holder=full.holder))
                 None => pass
         else:
             evaluation = match completed.get(output):
@@ -606,7 +607,7 @@ pub def select_namespace_records(
                 Some(found) if not found.tombstone => found
                 _ => return Err("selected compiler evaluation is incomplete")
             records.append(NamespaceRecord(key=key, value_digest=evaluation.value_digest, location=Some(location),
-                rank_certificate=certificate))
+                rank_certificate=certificate, namespace=evaluation.namespace))
     return Ok(records)
 
 pub def reusable_checker_records(
