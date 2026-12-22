@@ -22,7 +22,7 @@ enum ScanMode(str):
     Text = "text"
 
 
-model LogicalLine:
+pub model LogicalLine:
     """One kept logical line, its indentation and whether it is only string literals."""
 
     pub text: str
@@ -251,9 +251,37 @@ pub def documentation_free(source: str) -> str:
     return split_documentation(source)[0]
 
 
+pub class LogicalLines:
+    """
+    One file's logical lines, read once physical line by physical line, and where each physical line starts among
+    them. A slice that starts and ends at statement starts holds exactly the logical lines a scan of the slice alone
+    would keep, so its records are split from these lines without scanning its text again.
+    """
+
+    scanner: SemanticScanner = SemanticScanner.for_lines()
+    starts: list[int] = []
+
+    pub def after_line(mut self, line: str) -> bool:
+        """Read the next physical line and report whether its statement continues past it."""
+        self.starts.append(len(self.scanner.lines))
+        return self.scanner.after_line(line)
+
+    pub def finish(mut self) -> None:
+        """Mark the end of the last physical line, after every line was read."""
+        self.starts.append(len(self.scanner.lines))
+
+    pub def between(self, first: int, last: int) -> list[LogicalLine]:
+        """The logical lines of physical lines `first` up to `last`, both statement starts or the end."""
+        return self.scanner.lines[self.starts[first]:self.starts[last]]
+
+
 pub def split_documentation(source: str) -> tuple[str, str]:
     """Classify each logical line once for the semantic and documentation records of an owner."""
-    lines = scanned(source)
+    return split_lines(scanned(source))
+
+
+pub def split_lines(lines: list[LogicalLine]) -> tuple[str, str]:
+    """Split one slice's logical lines into its semantic text and its documentation."""
     mut kept: list[str] = []
     mut docs: list[str] = []
     for index in range(len(lines)):
@@ -301,9 +329,3 @@ pub def positioned_source(source: str, retain_comments: bool = false) -> tuple[s
     else:
         scanner.scan(source)
     return (scanner.positioned_text(), comments)
-
-
-pub def source_comments(source: str) -> str:
-    """Retain comment lexemes without allocating a positioned or semantic projection."""
-    mut scanner = SemanticScanner.for_boundaries()
-    return scanner.scan_comments(source)

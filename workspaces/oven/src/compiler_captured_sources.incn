@@ -41,7 +41,7 @@ from jec import begin as begin_work, record as record_work
 from compiler_graph_records import decode_record_key
 from engine_capture import CapturedInput, InputRole
 from project_library import provides_source
-from loaf.semantic_text import documentation_free, source_comments
+from loaf.semantic_text import documentation_free
 from unit import UnitDescription, dependency_source_roots
 from files import read_bytes
 from git_store import GitStore
@@ -518,8 +518,9 @@ def stage_source_input(
         Ok(source) => source
         Err(error) => return Err(f"captured source {path.0}: invalid UTF-8: {str(error)}")
     semantic = io_result(_decode_text(path, content, "utf-8", "strict"))?
-    stage_source_witnesses(transaction, identity, raw, source_comments(raw))?
-    return Ok((semantic, source_reading(raw, digest).positioned_digest))
+    observed = source_reading(raw, digest, retain_comments=true)
+    stage_source_witnesses(transaction, identity, raw, observed.comments)?
+    return Ok((semantic, observed.positioned_digest))
 
 
 def stage_source_witnesses(

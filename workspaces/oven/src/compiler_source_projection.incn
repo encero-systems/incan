@@ -12,7 +12,7 @@ from pub::incan_platform.store import Snapshot, begin, commit, put
 from pub::internal_models import CompiledNamespaceValue
 from pub::internal_models.records import RecordKey, encode_record_key
 from semantic_text import (
-    StatementContinuation, comment_free, documentation_free, positioned_source, split_documentation,
+    LogicalLine, LogicalLines, StatementContinuation, comment_free, documentation_free, positioned_source, split_lines,
 )
 from jec import begin as begin_work, record as record_work, text_size
 from pub::incan_platform.trace import Operation
@@ -195,9 +195,10 @@ pub model PublishedSourceProjection:
 
 
 model Boundary:
-    """One top-level source chunk and the callable name it owns, when it is a body owner."""
+    """One top-level source chunk, its first physical line and the callable name it owns, when it is a body owner."""
 
     start: int
+    line: int
     owner: str
 
 
@@ -265,6 +266,7 @@ class SourceProjector:
     source: str
     lines: list[str]
     boundaries: list[Boundary] = []
+    logical: LogicalLines = LogicalLines()
     guarded: bool = false
 
     @staticmethod
@@ -289,13 +291,13 @@ class SourceProjector:
         """
         mut offset = 0
         mut decorated_start = -1
+        mut decorated_line = -1
         mut conditional = false
         mut member_indent = -1
-        mut statement = StatementContinuation()
         mut continuing = false
-        for line in self.lines:
+        for index, line in enumerate(self.lines):
             starts_statement = not continuing
-            continuing = statement.after_line(line)
+            continuing = self.logical.after_line(line)
             if not starts_statement:
                 offset += len(line)
                 continue
@@ -317,47 +319,48 @@ class SourceProjector:
             if decorator:
                 if decorated_start < 0:
                     decorated_start = offset
+                    decorated_line = index
             elif chunk and not content.startswith("#"):
-                mut start = 0
-                if decorated_start >= 0:
-                    start = decorated_start
-                else:
-                    start = offset
-                self.boundaries.append(Boundary(start=start, owner=declaration_owner(content)))
+                start, first = match decorated_start >= 0:
+                    true => (decorated_start, decorated_line)
+                    false => (offset, index)
+                self.boundaries.append(Boundary(start=start, line=first, owner=declaration_owner(content)))
                 decorated_start = -1
             offset += len(line)
+        self.logical.finish()
         if decorated_start >= 0:
-            self.boundaries.append(Boundary(start=decorated_start, owner=""))
+            self.boundaries.append(Boundary(start=decorated_start, line=decorated_line, owner=""))
 
     pub def projection(mut self, declared: list[str], active: Option[list[str]]) -> Result[SourceProjection, str]:
         """Partition source owners and nested defaults while retaining a declaration surface for selector invalidation."""
         self.discover()
-        mut header = ""
-        mut declarations = ""
+        total = len(self.source)
+        mut header: list[LogicalLine] = []
+        mut declarations: list[str] = []
         mut owners: list[SourceProjectionRecord] = []
         mut selection = OwnerSelection()
         mut docs: list[tuple[str, str]] = []
         mut marks = OwnerMarks()
         if len(self.boundaries) == 0:
-            header = self.source
+            header = self.logical.between(0, len(self.lines))
         else:
-            if self.boundaries[0].start > 0:
-                header += self.source[:self.boundaries[0].start]
-            mut byte_start = len(header.encode("utf-8"))
+            first_line = self.boundaries[0].line
+            header = self.logical.between(0, first_line)
+            mut byte_start = len("".join(self.lines[:first_line]).encode("utf-8"))
             for index in range(len(self.boundaries)):
                 boundary = self.boundaries[index]
-                mut end = len(self.source)
-                if index + 1 < len(self.boundaries):
-                    end = self.boundaries[index + 1].start
-                text = self.source[boundary.start:end]
+                end, last_line = match index + 1 < len(self.boundaries):
+                    true => (self.boundaries[index + 1].start, self.boundaries[index + 1].line)
+                    false => (total, len(self.lines))
+                text = "".join(self.lines[boundary.line:last_line])
                 if boundary.owner == "":
-                    header += text
+                    header.extend(self.logical.between(boundary.line, last_line))
                 else:
                     first_owner = len(owners)
-                    semantic, documentation = split_documentation(text)
+                    semantic, documentation = split_lines(self.logical.between(boundary.line, last_line))
                     if documentation != "":
                         docs.append((boundary.owner, documentation))
-                    declarations += boundary.owner + "\n" + declaration_surface(semantic) + "\n"
+                    declarations.extend([boundary.owner, "\n", declaration_surface(semantic), "\n"])
                     owners.append(
                         SourceProjectionRecord(
                             key=source_key(SourceFamily.OwnerSource, self.origin, self.path, boundary.owner),
@@ -390,7 +393,7 @@ class SourceProjector:
                     if nominal_kind(boundary.owner.split(":")[0]):
                         marks.mark_member_spans(owners[first_owner].key, text, boundary.start, byte_start)
                 byte_start += len(text.encode("utf-8"))
-        header_semantic, module_docs = split_documentation(header)
+        header_semantic, module_docs = split_lines(header)
         if module_docs != "":
             docs.append(("", module_docs))
         mut feature_inputs: list[SourceProjectionRecord] = []
@@ -405,25 +408,25 @@ class SourceProjector:
                 feature_inputs=feature_inputs,
                 positioned=SourceProjectionRecord(
                     key=positioned_source_key(self.origin, self.path),
-                    text=hexlify(sha256.digest(self.source.encode("utf-8"))), start=0, end=len(self.source),
+                    text=hexlify(sha256.digest(self.source.encode("utf-8"))), start=0, end=total,
                 ),
                 header=SourceProjectionRecord(
                     key=source_key(SourceFamily.Header, self.origin, self.path, "module"),
                     text=header_semantic,
                     start=0,
-                    end=len(self.source),
+                    end=total,
                 ),
                 declarations=SourceProjectionRecord(
                     key=source_key(SourceFamily.DeclarationIndex, self.origin, self.path, "module"),
-                    text=declarations,
+                    text="".join(declarations),
                     start=0,
-                    end=len(self.source),
+                    end=total,
                 ),
                 census=SourceProjectionRecord(
                     key=source_key(SourceFamily.Census, self.origin, self.path, "module"),
                     text="\n".join([owner.key.facet for owner in owners]) + "\n",
                     start=0,
-                    end=len(self.source),
+                    end=total,
                 ),
                 owners=owners,
                 selection=selection,
