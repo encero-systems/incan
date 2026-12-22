@@ -712,7 +712,7 @@ fn a_lookup_borrows_the_value_it_looks_for() -> Result<(), Box<dyn std::error::E
     verify_checked_program(LOOKUPS, "lent-lookups")?;
     assert_owned_answers(
         LOOKUPS,
-        &[("closed", 1, 0), ("generic", 2, 0), ("fields", 1, 0), ("kept", 1, 2)],
+        &[("closed", &[0]), ("generic", &[0, 0]), ("fields", &[0]), ("kept", &[2])],
     )
 }
 
@@ -720,7 +720,7 @@ fn a_lookup_borrows_the_value_it_looks_for() -> Result<(), Box<dyn std::error::E
 #[test]
 fn a_hashed_loop_lends_its_items() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(HASHED_LOOPS, "lent-hashed-loops")?;
-    assert_owned_answers(HASHED_LOOPS, &[("closed", 1, 0), ("generic", 2, 0), ("kept", 1, 2)])
+    assert_owned_answers(HASHED_LOOPS, &[("closed", &[0]), ("generic", &[0, 0]), ("kept", &[2])])
 }
 
 /// A name for a borrowed set or dictionary starts no walk: only a loop polls one, and only its frame has a carrier for
@@ -729,7 +729,7 @@ fn a_hashed_loop_lends_its_items() -> Result<(), Box<dyn std::error::Error>> {
 fn a_name_for_a_borrowed_collection_starts_no_walk() -> Result<(), Box<dyn std::error::Error>> {
     assert_owned_answers(
         NAMED_COLLECTIONS,
-        &[("held", 1, 0), ("entries", 1, 0), ("generic", 1, 0), ("widths", 1, 0)],
+        &[("held", &[0]), ("entries", &[0]), ("generic", &[0]), ("widths", &[0])],
     )
 }
 
@@ -740,15 +740,15 @@ fn a_carrier_method_lends_what_it_answers_with() -> Result<(), Box<dyn std::erro
     assert_owned_answers(
         CARRIER_METHODS,
         &[
-            ("items", 1, 0),
-            ("mapped", 1, 0),
-            ("generic", 2, 0),
-            ("answers", 1, 0),
-            ("deferred", 1, 0),
-            ("places", 1, 0),
-            ("kept", 1, 3),
-            ("owned_items", 1, 4),
-            ("shared_items", 1, 2),
+            ("items", &[0]),
+            ("mapped", &[0]),
+            ("generic", &[0, 0]),
+            ("answers", &[0]),
+            ("deferred", &[0]),
+            ("places", &[0]),
+            ("kept", &[3]),
+            ("owned_items", &[4]),
+            ("shared_items", &[2]),
         ],
     )
 }
@@ -761,11 +761,11 @@ fn an_interpolation_formats_its_value_in_place() -> Result<(), Box<dyn std::erro
     assert_owned_answers(
         FORMATS,
         &[
-            ("lists", 1, 1),
-            ("tuples", 1, 1),
-            ("options", 1, 1),
-            ("models", 1, 1),
-            ("payload", 1, 1),
+            ("lists", &[1]),
+            ("tuples", &[1]),
+            ("options", &[1]),
+            ("models", &[1]),
+            ("payload", &[1]),
         ],
     )
 }
@@ -777,11 +777,11 @@ fn a_closure_that_ends_with_its_frame_copies_no_capture() -> Result<(), Box<dyn 
     assert_owned_answers(
         CAPTURES,
         &[
-            ("items", 1, 0),
-            ("generic", 2, 0),
-            ("inputs", 1, 0),
-            ("owned", 1, 1),
-            ("places", 1, 0),
+            ("items", &[0]),
+            ("generic", &[0, 0]),
+            ("inputs", &[0]),
+            ("owned", &[1]),
+            ("places", &[0]),
         ],
     )
 }
@@ -794,10 +794,10 @@ fn a_callback_copies_no_value_it_is_lent() -> Result<(), Box<dyn std::error::Err
     assert_owned_answers(
         LENT_CALLBACKS,
         &[
-            ("measured", 4, 0),
-            ("reads", 1, 0),
-            ("kept", 1, 2),
-            ("kept_model", 1, 2),
+            ("measured", &[0, 0, 0, 0]),
+            ("reads", &[0]),
+            ("kept", &[2]),
+            ("kept_model", &[2]),
         ],
     )
 }
@@ -808,7 +808,7 @@ fn a_comprehension_in_a_closure_copies_no_item() -> Result<(), Box<dyn std::erro
     verify_checked_program(CLOSURE_LOOPS, "lent-closure-loops")?;
     assert_owned_answers(
         CLOSURE_LOOPS,
-        &[("applied", 1, 1), ("reads", 1, 10), ("handed", 1, 3), ("kept", 1, 3)],
+        &[("applied", &[1]), ("reads", &[10]), ("handed", &[3]), ("kept", &[3])],
     )
 }
 
@@ -819,11 +819,11 @@ fn a_match_on_a_loop_item_copies_no_element() -> Result<(), Box<dyn std::error::
     assert_owned_answers(
         MATCHED_ITEMS,
         &[
-            ("options", 1, 1),
-            ("shapes", 1, 0),
-            ("nested", 1, 0),
-            ("generic", 2, 0),
-            ("kept", 1, 2),
+            ("options", &[1]),
+            ("shapes", &[0]),
+            ("nested", &[0]),
+            ("generic", &[0, 0]),
+            ("kept", &[2]),
         ],
     )
 }
@@ -836,31 +836,31 @@ fn a_payload_handed_to_a_callback_is_no_copy() -> Result<(), Box<dyn std::error:
     assert_owned_answers(
         HANDED_PAYLOADS,
         &[
-            ("mapped_error", 2, 0),
-            ("mapped", 2, 0),
-            ("chained", 2, 0),
-            ("recovered", 3, 0),
-            ("observed", 2, 0),
-            ("filled", 2, 0),
-            ("through_methods", 2, 0),
-            ("handed_on", 1, 0),
+            ("mapped_error", &[0, 0]),
+            ("mapped", &[0, 0]),
+            ("chained", &[0, 0]),
+            ("recovered", &[0, 0, 0]),
+            ("observed", &[0, 0]),
+            ("filled", &[0, 0]),
+            ("through_methods", &[0, 0]),
+            ("handed_on", &[0]),
         ],
     )
 }
 
 /// A generic frame reads its payload or item in place. Each interpolation creates its result; a model also calls
-/// its authored `__str__`. Counts cover both the text instance and the model instance together.
+/// its authored `__str__`, so the model instance answers twice as often as the text instance.
 #[test]
 fn a_payload_that_a_generic_frame_reads_is_no_copy() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(READ_PAYLOADS, "read-payloads")?;
     assert_owned_answers(
         READ_PAYLOADS,
         &[
-            ("failed", 2, 3),
-            ("filled", 2, 6),
-            ("paired", 2, 3),
-            ("listed", 2, 3),
-            ("equal", 2, 0),
+            ("failed", &[1, 2]),
+            ("filled", &[2, 4]),
+            ("paired", &[1, 2]),
+            ("listed", &[1, 2]),
+            ("equal", &[0, 0]),
         ],
     )
 }
@@ -869,7 +869,7 @@ fn a_payload_that_a_generic_frame_reads_is_no_copy() -> Result<(), Box<dyn std::
 #[test]
 fn a_closed_frame_lends_its_text_to_readers() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(TEXT_READERS, "lent-text-readers")?;
-    assert_owned_answers(TEXT_READERS, &[("items", 1, 0), ("places", 1, 0)])
+    assert_owned_answers(TEXT_READERS, &[("items", &[0]), ("places", &[0])])
 }
 
 /// A generic enum or model over the frame's type parameter is lent whole.
@@ -878,7 +878,12 @@ fn a_generic_nominal_input_is_lent_whole() -> Result<(), Box<dyn std::error::Err
     verify_checked_program(GENERIC_NOMINALS, "lent-generic-nominals")?;
     assert_owned_answers(
         GENERIC_NOMINALS,
-        &[("slotted", 1, 0), ("binned", 2, 0), ("forwarded", 2, 0), ("kept", 1, 1)],
+        &[
+            ("slotted", &[0]),
+            ("binned", &[0, 0]),
+            ("forwarded", &[0, 0]),
+            ("kept", &[1]),
+        ],
     )
 }
 
@@ -925,14 +930,14 @@ fn owns_storage(plan: &Plan, ty: &PlanType) -> bool {
     }
 }
 
-/// Require that each named frame of `source`, with its closures, makes exactly the given number of calls that answer
-/// with an owned value, totaled across all instances. A `kept` control answers with the list it starts and with each
-/// value it keeps.
-fn assert_owned_answers(source: &str, expected: &[(&str, usize, usize)]) -> Result<(), Box<dyn std::error::Error>> {
+/// Require that each named frame of `source`, with its closures, has one instance per listed count, and that its
+/// instances make exactly those numbers of calls that answer with an owned value, in ascending order. A `kept` control
+/// answers with the list it starts and with each value it keeps.
+fn assert_owned_answers(source: &str, expected: &[(&str, &[usize])]) -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let plan = super::eager_fixture_plan(directory.path(), source, "program", &[])?;
     let lines = source.lines().collect::<Vec<_>>();
-    for &(name, instances, count) in expected {
+    for &(name, counts) in expected {
         let heading = format!("def {name}");
         let first = lines
             .iter()
@@ -952,10 +957,21 @@ fn assert_owned_answers(source: &str, expected: &[(&str, usize, usize)]) -> Resu
             .iter()
             .filter(|function| body.contains(&function.span.line))
             .collect::<Vec<_>>();
-        let roots = frames.iter().filter(|function| function.span.line == *body.start());
-        assert_eq!(roots.count(), instances, "instances of {name}");
+        let instances = frames
+            .iter()
+            .filter(|function| function.span.line == *body.start())
+            .count();
+        assert_eq!(instances, counts.len(), "instances of {name}");
+        // Closure frames are told apart from their instance only through their own frame, so the answers of a frame
+        // whose several instances hold closures are checked together: exactly, when every instance answers none.
+        let closures_of_instances = instances > 1 && frames.len() > instances;
+        assert!(
+            !closures_of_instances || counts.iter().all(|count| *count == 0),
+            "{name} has closures in each of its {instances} instances; only answerless instances can be told apart"
+        );
         let mut answers = Vec::new();
         for function in &frames {
+            let mut answered = Vec::new();
             for block in &function.blocks {
                 let TerminatorKind::Call(callee, _, destination, ..) = &block.terminator.kind else {
                     continue;
@@ -965,11 +981,22 @@ fn assert_owned_answers(source: &str, expected: &[(&str, usize, usize)]) -> Resu
                     .get(usize::try_from(destination.local)?)
                     .ok_or("invalid call destination")?;
                 if owns_storage(&plan, &answer.ty) && !matches!(callee.kind, CalleeKind::FormatValue(..)) {
-                    answers.push(format!("line {}: {:?}", block.terminator.span.line, callee.kind));
+                    answered.push(format!("line {}: {:?}", block.terminator.span.line, callee.kind));
                 }
             }
+            answers.push(answered);
         }
-        assert_eq!(answers.len(), count, "{name} copies: {answers:#?}");
+        if instances == 1 || closures_of_instances {
+            let total = answers.concat();
+            answers = vec![Vec::new(); instances - 1];
+            answers.push(total);
+        }
+        answers.sort_by_key(Vec::len);
+        assert_eq!(
+            answers.iter().map(Vec::len).collect::<Vec<_>>(),
+            counts,
+            "{name} copies per instance: {answers:#?}"
+        );
     }
     Ok(())
 }
