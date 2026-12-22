@@ -16,6 +16,7 @@ from registry_units import RegistryDemand, RegistrySelection, RegistryUnit, Regi
 from rust_registry import bind_installed_standard_registry, bind_standard_registry_facets
 from scratch import scratch_directory
 from toolchain_native import retain_support_facet
+from toolchain_support_plan import select_support_facets
 from error_text import intake_result, json_result
 from pub::incan_platform.error_text import io_result
 from pub::incan_registry_contract.declared_supply import RegistryOffer
@@ -34,6 +35,25 @@ def configuration() -> TargetConfiguration:
         triple="x86_64-unknown-linux-gnu",
         cfg=Some(CfgSnapshot(flags=["unix"], values={"target_os": ["linux"]})),
     )
+
+
+pub def test_an_installed_support_macro_is_the_facet_a_build_of_its_loaf_selects() -> Result[None, str]:
+    """
+    The toolchain installs a support procedural macro, like the compiler's derive macro, as the facet a build or lint
+    of that Loaf selects, a host build, so the installed copy's unit context is the one they look for.
+    """
+    project = io_result(Path("tests/fixtures/local-test-graph/macro").resolve())?.0
+    installed = [facet for facet in select_support_facets([project], configuration())? if facet.project == project]
+    assert len(installed) == 1, f"the support generation selects {len(installed)} macro facets"
+    demand = LocalDemand(project=project, domain=DependencyDomain.Target, features=[], defaults=true)
+    built = [facet for facet in local_facets(demand, configuration())? if facet.project == project]
+    assert len(built) == 1, f"a build of the macro Loaf selects {len(built)} macro facets"
+    assert installed[0].domain == DependencyDomain.Host, "the support generation selects the macro for the target"
+    installed_key = installed[0].key()
+    built_key = built[0].key()
+    assert installed_key == built_key, f"the support generation installs {installed_key}, a build selects {built_key}"
+    assert installed[0].features == built[0].features, "the installed macro facet's features differ from a build's"
+    return Ok(None)
 
 
 pub def test_local_graph_builds_a_root_macro_and_its_links_for_the_host() -> Result[None, str]:

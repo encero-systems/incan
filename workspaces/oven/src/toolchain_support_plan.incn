@@ -2,8 +2,9 @@
 
 from std.fs import Path
 from home import StandardPackage
+from intake import ManifestReader
 from loaf_local_graph import LocalDemand, LocalFacet, local_facet_session
-from rust_activation import DependencyDomain
+from rust_activation import DependencyDomain, TargetConfiguration
 from rust_build import ordered
 from rust_manifest import rust_facet
 from rust_target import target_configuration
@@ -16,17 +17,25 @@ pub def support_runtime(repository: Path) -> Path:
 
 pub def support_facets(repository: Path, rustc: str, packages: list[StandardPackage]) -> Result[list[LocalFacet], str]:
     """Select the native support facets and compiler-owned derives once, refusing divergent feature demands."""
-    configuration = target_configuration(rustc)?
-    mut session = local_facet_session(configuration)
-    mut facets: Dict[str, LocalFacet] = {}
-    mut native: Dict[str, bool] = {}
     # Native lowering loads this host macro directly. Keeping it out of the primitives Rust facet lets the
     # installed runtime and a rebuilt standard facade share the same primitives carrier across Apple SDKs.
     derives = repository.joinpath("loaves/stdlib/derive/incan_derive")
     roots = [package.root for package in packages] + [support_runtime(repository).0, derives.0]
+    return select_support_facets(roots, target_configuration(rustc)?)
+
+
+pub def select_support_facets(roots: list[str], configuration: TargetConfiguration) -> Result[list[LocalFacet], str]:
+    """
+    The native facets of the support roots for one target configuration. Each root is selected in the domain a build
+    of that Loaf compiles it for, so a procedural macro is a host facet and builds look for the copy installed here.
+    """
+    reader = ManifestReader()
+    mut session = local_facet_session(configuration, {}, reader)
+    mut facets: Dict[str, LocalFacet] = {}
+    mut native: Dict[str, bool] = {}
     for root in roots:
         demand = LocalDemand(project=root, domain=DependencyDomain.Target, features=[], defaults=true)
-        for facet in session.facets(demand)?:
+        for facet in session.facets(demand.compiled_domain(reader)?)?:
             if not native_support_owner(native, facet.project)?:
                 continue
             retain_support_facet(facets, facet)?
