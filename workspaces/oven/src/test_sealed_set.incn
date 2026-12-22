@@ -58,7 +58,7 @@ def prove_collection_limits(base: Path, home: Path, retained: str) -> Result[Non
     before = inventory(home.joinpath("payloads"))?
     match collect_records(store_path(home), payload_references, working_bytes=32768):
         Ok(_) => return Err("collection crossed its 32,768-byte working limit")
-        Err(error) => assert error.kind == StoreFailure.Busy, error.message()
+        Err(error) => assert error.kind == StoreFailure.Resource, error.message()
     assert inventory(home.joinpath("payloads"))? == before
 
     report = store_result(collect_records(store_path(home), payload_references, working_bytes=1048576))?
