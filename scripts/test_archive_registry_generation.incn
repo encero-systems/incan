@@ -1,0 +1,42 @@
+"""A registry generation admits a producer's compiled payload by the file it selected, wherever its output lives."""
+
+from std.fs import Path
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from archive_registry_generation import RegistryEntry, require_new_payload
+from check_support import io_result, make_directory, write
+from release_support import digest
+
+
+def entry(directory: Path, artifact: Path, payload: str) -> RegistryEntry:
+    """A selected unit whose producer recorded `payload` for `artifact`."""
+    external = JsonValue.object({"payload_digest": JsonValue.string(payload)})
+    return RegistryEntry(row=JsonValue.object({}), external=external, directory=directory, artifact=artifact)
+
+
+pub def test_a_payload_reached_through_a_linked_directory_is_admitted() -> Result[None, str]:
+    """
+    A producer's output may sit below a linked directory, as a temporary directory below `/var` does on macOS: its
+    payload is admitted by its digest. A linked payload file, or one whose bytes differ, is refused.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    real = temporary.path().joinpath("real")
+    artifacts = real.joinpath("entries/sha256-aa/artifacts")
+    make_directory(artifacts)?
+    write(artifacts.joinpath("libunit.rlib"), "compiled")?
+    linked = temporary.path().joinpath("linked")
+    io_result(linked.symlink_to(real))?
+    directory = linked.joinpath("entries/sha256-aa")
+    artifact = directory.joinpath("artifacts/libunit.rlib")
+    payload = digest(artifact)?
+    require_new_payload(entry(directory, artifact, payload))?
+    # The selected file itself is never a link.
+    alias = artifacts.joinpath("libalias.rlib")
+    io_result(alias.symlink_to(artifacts.joinpath("libunit.rlib")))?
+    match require_new_payload(entry(directory, directory.joinpath("artifacts/libalias.rlib"), payload)):
+        Ok(_) => return Err("a linked payload file was admitted")
+        Err(reason) => assert "disagrees with its producer" in reason, reason
+    match require_new_payload(entry(directory, artifact, "a digest of other bytes")):
+        Ok(_) => return Err("a payload whose bytes differ from its producer's record was admitted")
+        Err(reason) => assert "disagrees with its producer" in reason, reason
+    return Ok(None)
