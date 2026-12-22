@@ -1,4 +1,9 @@
-"""Read Git's stored source objects and validate a native seed revision."""
+"""
+Read Git's stored source objects and validate a native seed revision.
+
+`SEED_GENERATION_SOURCES`, `command_text` and `require_commit` are copies of their definitions in
+`scripts/release_helpers.incn`; `scripts/check_launcher_copies.incn` compares them.
+"""
 
 from rust::std::process import Command
 from rust::std::string import String as RustString

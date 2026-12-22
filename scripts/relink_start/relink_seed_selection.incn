@@ -1,4 +1,8 @@
-"""Bind the common seed selection to this release entry's admitted inputs."""
+"""
+Bind the common seed selection to this release entry's admitted inputs.
+
+A copy of `scripts/relink_seed_selection.incn` after the imports; `scripts/check_launcher_copies.incn` compares them.
+"""
 
 from std.fs import Path
 from native_source_evidence import (
