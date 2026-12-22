@@ -1,0 +1,70 @@
+"""Publish multiple checked indexes through one transaction."""
+
+from pub::incan_platform.store import begin_compared, commit, snapshot, stage_put
+from pub::incan_platform.store.memory import root
+from loaf.db import DbError, DbFailure, IndexKey, memory
+from loaf.errors import store_error
+from loaf.field_index import IndexDefinition, family_definitions
+from loaf.projections import BinarySelector
+from std.data import BatchLimits
+
+
+model IndexedRow:
+    """Two independent index keys in one durable row."""
+
+    pub name: str
+    pub tag: bytes
+
+
+def test_index_publication_keeps_all_memberships() -> Result[None, DbError]:
+    """Keep both memberships while preserving a conflicting transaction's unpublished writes."""
+    database = memory()
+    store = database.acquire()?
+    family = store.family[IndexedRow]("indexed")?
+    writer = database.write().acquire()?
+    _ = writer.declare(family)?
+    limits = BatchLimits(records=8, bytes=65536)
+    _ = writer.create_index(family, "by-name", "name", limits, unique=true)?
+    _ = writer.create_bytes_index(family, "by-tag", "tag", limits)?
+
+    mut batch = database.transaction().acquire()?
+    first = batch.insert(family, IndexedRow(name="first", tag=b"same"))?
+    second = batch.insert(family, IndexedRow(name="second", tag=b"same"))?
+    snapshot = batch.commit()?.snapshot()
+    names = snapshot.field_index(family, "by-name")?
+    assert names.find_key(IndexKey.Text("first"), limits)? == [first.identity()]
+    tags = snapshot.field_index(family, "by-tag")?
+    assert sorted(tags.find(b"same", limits)?) == sorted([first.identity(), second.identity()])
+
+    mut conflict = database.transaction().acquire()?
+    duplicate = conflict.insert(family, IndexedRow(name="first", tag=b"new"))?
+    match conflict.commit():
+        Err(error) => assert error.kind == DbFailure.Conflict
+        Ok(_) => assert false, "duplicate unique membership published"
+    assert conflict.get(family, duplicate).is_ok()
+    conflict.abort()
+    current = database.read().acquire()?
+    assert len(current.field_index(family, "by-tag")?.find(b"new", limits)?) == 0
+
+    declaration = IndexDefinition(
+        family="indexed", name="by-tag",
+        selector=BinarySelector(selector=b"record\x00", field=b"field1", name="tag"),
+    )
+    assert declaration.encode()?[0:4] == b"CRMB"
+    assert_legacy_definition(declaration)?
+    return Ok(None)
+
+
+def assert_legacy_definition(declaration: IndexDefinition) -> Result[None, DbError]:
+    """Admit a previous-format definition through the authenticated family cursor."""
+    empty = snapshot(root()).map_err((error) => store_error("legacy index fixture", error))?
+    mut writes = begin_compared(empty)
+    legacy = declaration.profile() + "\n62792d746167\n746167\n7265636f726400\n6669656c6431\nfalse"
+    stage_put(writes, declaration.key(), legacy.encode("utf-8"))
+    selected = commit(writes).map_err((error) => store_error("legacy index fixture", error))?
+    definitions = family_definitions(selected, declaration.family)?
+    assert len(definitions) == 1
+    assert definitions[0].name == declaration.name
+    assert definitions[0].selector.field == declaration.selector.field
+    assert definitions[0].selector.selector == declaration.selector.selector
+    return Ok(None)

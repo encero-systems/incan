@@ -78,7 +78,7 @@ from release_residents import ReleaseResidents
 from release_registry_supply import complete_registry_supply
 from rust_std_dispatch import build_rust_std_dispatch
 from relink_source import record_oven_source, require_oven_sources
-from relink_seed_selection import SEED_SOURCE_OPTION
+from relink_seed_search import SEED_SOURCE_OPTION
 from release_helpers import (
     command_text,
     host_target,
@@ -124,8 +124,7 @@ from release_verification import (
     verified_installation,
 )
 from release_verifier_teardown import finish_installed_verifier
-from relink_driver import DriverBuild, Relink, release_relink
-from relink_seed import SEED_SOURCE_OPTION
+from relink import DriverBuild, Relink, release_relink
 from verify_fixed_point import prove_fixed_point
 from verification_options import RECLAIM_VERIFICATION_WORK
 

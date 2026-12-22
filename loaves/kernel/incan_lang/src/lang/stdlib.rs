@@ -45,8 +45,89 @@ pub const STDLIB_WEB_INTO_RESPONSE_TRAIT: &str = "IntoResponse";
 /// `std.web.macros.FromRequestParts`, the derive that makes a wrapper type usable as a route handler parameter.
 pub const STDLIB_WEB_FROM_REQUEST_PARTS_TRAIT: &str = "FromRequestParts";
 
+/// The optional application database namespace.
+pub const STDLIB_DB: &str = "db";
+
+/// The typed record source and consumption namespace.
+pub const STDLIB_DATA: &str = "data";
+
 /// `std.reflection` module name.
 pub const STDLIB_REFLECTION: &str = "reflection";
+
+/// Owning Loaf of the primitive reflection protocols and carriers.
+pub const STDLIB_PRIMITIVES_LOAF: &str = "incan_stdlib_primitives";
+
+/// Declaring module of the primitive reflection protocols and carriers, without the standard import root.
+pub const PRIMITIVE_REFLECTION_MODULE: &[&str] = &["primitives", STDLIB_REFLECTION];
+
+/// The typed stored-value traversal trait.
+pub const WALK_TRAIT: &str = "Walk";
+
+/// The stored-state reconstruction trait.
+pub const RECONSTRUCT_TRAIT: &str = "Reconstruct";
+
+/// Declaring module and member spellings for the primitive Crumb conversion trait.
+pub const PRIMITIVE_CRUMB_VALUE_MODULE: &[&str] = &["primitives", "crumb", "typed_value"];
+/// The automatic typed Crumb codec trait.
+pub const CRUMB_TRAIT: &str = "Crumb";
+/// Encode a checked stored value.
+pub const CRUMBLE_METHOD: &str = "crumble";
+/// Reconstruct the selected checked type from a retained Crumb value.
+pub const FROM_CRUMB_METHOD: &str = "from_crumb";
+
+/// Primitive reflection carrier returned by the generated stored shape member.
+pub const SHAPE_INFO: &str = "ShapeInfo";
+
+/// Native accessor prefix for one closed, immutable stored shape.
+pub const STORED_SHAPE_ACCESSOR_PREFIX: &str = "__incan_stored_shape_";
+
+/// Standard facade that exports RFC 103 secret types.
+pub const STDLIB_SECRETS: &str = "secrets";
+
+/// Standard secret string and byte declarations that never participate in stored-value protocols.
+pub const NEVER_WALKABLE_SECRET_TYPES: &[&str] = &["SecretStr", "SecretBytes"];
+
+/// Primitive-owned stored-value codec slots used by generated bodies.
+pub mod stored_value {
+    pub const WALKER: &str = "Walker";
+    pub const SOURCE: &str = "Source";
+
+    /// Module that declares the standard database's inert reference carriers.
+    pub const DB_REFERENCE_MODULE: &[&str] = &["retained_refs"];
+    /// Carrier whose checked type argument names the retained record.
+    pub const RETAINING_REVISION: &str = "RetainingRevision";
+    /// Carrier whose referent is one retained binary payload.
+    pub const PAYLOAD_REF: &str = "PayloadRef";
+
+    pub const BEGIN_MODEL: &str = "begin_model";
+    pub const END_MODEL: &str = "end_model";
+    pub const FIELD: &str = "field";
+    pub const BEGIN_VARIANT: &str = "begin_variant";
+    pub const END_VARIANT: &str = "end_variant";
+    pub const BOOL: &str = "bool";
+    pub const STR: &str = "str";
+    pub const BYTES: &str = "bytes";
+    pub const INTEGER: &str = "integer";
+    pub const UNSIGNED: &str = "unsigned";
+    pub const FLOAT: &str = "float";
+    pub const DECIMAL: &str = "decimal";
+    pub const NONE: &str = "none";
+    pub const SOME: &str = "some";
+    pub const BEGIN_SEQUENCE: &str = "begin_sequence";
+    pub const END_SEQUENCE: &str = "end_sequence";
+    pub const ELEMENT: &str = "element";
+    pub const BEGIN_DICT: &str = "begin_dict";
+    pub const END_DICT: &str = "end_dict";
+    pub const ENTRY: &str = "entry";
+    pub const MEMBER: &str = "member";
+    pub const MISSING: &str = "missing";
+    pub const TAKES_DEFAULT: &str = "takes_default";
+    pub const INVALID: &str = "invalid";
+    pub const COLLECTS: &str = "collects";
+    pub const COLLECTED: &str = "collected";
+    pub const MALFORMED: &str = "malformed";
+    pub const NUMERIC_RANGE: &str = "numeric_range";
+}
 
 /// `std::this` module name (`import this`).
 pub const STDLIB_THIS: &str = "this";

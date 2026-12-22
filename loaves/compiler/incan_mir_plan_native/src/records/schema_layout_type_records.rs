@@ -872,3 +872,16 @@ pub(crate) const EXCLUSIVE_TYPE_VARIANTS: &[ShapeVariant] = &[
         &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],
     ),
 ];
+
+/// The native iterator carrier for a shared set or dictionary traversal.
+pub(crate) const HASHED_ITERATOR: &[u8] = b"<k8~\xb6\x7f";
+/// A separate revision admits the new carrier while retaining the original and exclusive-closure digests.
+pub(crate) const HASHED_TYPE_VARIANTS: &[ShapeVariant] = &[
+    EXCLUSIVE_TYPE_VARIANTS[0],
+    EXCLUSIVE_TYPE_VARIANTS[1],
+    variant(
+        HASHED_ITERATOR,
+        "HashedIterator",
+        &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@bf18bf9e46ed>")],
+    ),
+];

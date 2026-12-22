@@ -46,8 +46,7 @@ from release_run import Candidate, ReleaseRun, release_step, require_release_ste
 from release_pin import C_TOOLCHAIN_PINS, RELEASE_TRUST
 from release_programs import bundle_programs
 from release_receipts import phase
-from relink_seed_standard import seed_standard_context
-from relink_driver import bind_seed_version, seed_candidate_toolchain, withdraw_seed_providers
+from relink import bind_seed_version, seed_candidate_toolchain, seed_standard_context, withdraw_seed_providers
 
 const SEED_BRIDGE_SOURCES: FrozenList[str] = [
     "loaves/compiler/internal_models/src/checker_records.incn",
@@ -192,7 +191,10 @@ def source_providers(run: ReleaseRun, context: NativeContext, helper: Path) -> R
     readmit_build_home(context, helper, "source-home-readmit")?
     publish_support(context, helper)?
     require_unique_runtime_root(context)?
-    return build_standard_packages(context, helper, "", standard_profiles(StandardGeneration.SourceClosure))
+    installed = Path(seed_stdlib(run)?)
+    standards = seed_standard_context(context, run.options.seed_source, installed)?
+    build_standard_packages(standards, helper, "", standard_profiles(StandardGeneration.SourceClosure), bootstrap=true)?
+    return Ok(standards.stdlib)
 
 
 def seed_tool_context(run: ReleaseRun) -> Result[NativeContext, str]:

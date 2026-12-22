@@ -1,6 +1,7 @@
 """Segment store contracts: validated transactions, durable publication, damage told apart from absence, compaction."""
 
 from rust::std::env import current_exe
+from rust::std::mem import drop
 from rust::std::process import Command, exit as native_exit
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
@@ -14,6 +15,7 @@ from pub::incan_platform.store.index import (
 )
 from pub::incan_platform.store.index import write_index, entries as index_entries, pages_written, copied_index_bytes
 from store_path_conversion import collect_layouts, store_path
+from pub::incan_platform.store.compaction import compact_bounded
 from std.fs import Path
 from pub::incan_platform.durability import sync_ordered
 from pub::incan_platform.trace import Clock, Operation, WorkObserver, begin as begin_span
@@ -45,6 +47,7 @@ from pub::incan_platform.store import (
     fork,
     read_counts,
     lease,
+    lease_token,
     view_snapshot,
     durable_syncs,
     graph_barriers,
@@ -165,16 +168,20 @@ pub def test_a_snapshot_keeps_its_generation_and_reads_tell_values_tombstones_an
     # Repeated pins of one exact snapshot share one descriptor, without another file publication.
     held = store_result(lease(first))?
     leases = root.joinpath("leases")
+    entry = leases.joinpath(f".{lease_token(first)}.incan.lock")
+    assert entry.is_file(), "the active execution pin has no registration"
     before = len(io_result(leases.iterdir())?)
-    assert before == deleted.generation + 1, "an execution pin published a duplicate durable descriptor"
     another = store_result(lease(first))?
-    assert len(io_result(leases.iterdir())?) == before
+    assert len(io_result(leases.iterdir())?) == before, "a second pin created another descriptor"
+    drop(another)
+    assert entry.is_file(), "ending the second pin retired the first reader's descriptor"
     unbound = store_result(snapshot(root, "unbound"))?
     unbound_lease = store_result(lease(unbound))?
     store_result(collect_layouts(root))?
     assert text(lookup(empty, "a")) == "<absent>"
     assert text(lookup(unbound, "a")) == "<absent>"
     prove_snapshot_collection(scratch.path().joinpath("collection"))?
+    drop(held)
     return Ok(None)
 
 
@@ -330,6 +337,19 @@ pub def test_compaction_preserves_contents_and_gives_a_byte_identical_base() -> 
     println(f"S2 canonical compaction: equal_base={left_segments[0]} equal_index={left.index}")
     assert text(lookup(right, "b")) == "y"
     assert text(lookup(right, "c")) == "<deleted>"
+    narrow = store_result(compact_bounded(store_path(one), 15000))?
+    assert narrow.frames == 3 and narrow.segments == 3
+    assert narrow.peak_working_bytes <= narrow.working_bytes
+    assert text(lookup(narrow.snapshot, "a")) == "x"
+    assert text(lookup(narrow.snapshot, "b")) == "y"
+    assert text(lookup(narrow.snapshot, "c")) == "<deleted>"
+    empty = store_result(fork(narrow.snapshot, "empty"))?
+    _ = store_result(commit(put(begin(empty), "c", b"")))?
+    branched = store_result(compact(one))?
+    assert text(lookup(branched, "c")) == "<deleted>"
+    match store_result(lookup(store_result(view_snapshot(branched, "empty"))?, "c"))?:
+        Lookup.Found(value) => assert value.view.len() == 0
+        _ => return Err("compaction lost an empty value with the same digest as a tombstone")
     source = scratch.path().joinpath("artifact")
     io_result(source.write_bytes(b"program"))?
     digest = store_result(put_payload(two, source))?

@@ -1,0 +1,199 @@
+"""Reconstruct files and names according to the disk placement's synchronization requests."""
+
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.store.disk import root as disk_root
+from storage_fault_placement import DiskAction, DiskStep
+
+
+pub enum UncoveredBytes(str):
+    """Ways data outside the selected sync coverage can survive."""
+    Lost = "lost"
+    Complete = "complete"
+    Prefix = "prefix"
+
+
+@derive(Clone)
+model DiskImage:
+    """Directory entry identities and paths to immutable copies of file contents."""
+    entries: dict[str, int] = {"": 0}
+    contents: dict[int, str] = {}
+
+    pub def materialize(
+        self, target: Path, live: DiskImage, uncovered: UncoveredBytes,
+    ) -> Result[None, str]:
+        """Place only reachable entries while treating uncovered inode contents independently."""
+        io_result(target.mkdir(false, false))?
+        for name in sorted([name for name in self.entries.keys()]):
+            if name == "" or self.entries[name] < 0 or not self.reachable(name):
+                continue
+            path = target.joinpath(name)
+            inode = self.entries[name]
+            match self.contents.get(inode):
+                Some(data) => copy_payload(path, data)?
+                None =>
+                    match live.contents.get(inode):
+                        None => io_result(path.mkdir(false, false))?
+                        Some(pending) => write_uncovered(path, pending, uncovered)?
+        return Ok(None)
+
+    def reachable(self, name: str) -> bool:
+        """A child directory entry does not publish an ancestor's name."""
+        mut parent = parent_name(name)
+        while parent != "":
+            if self.entries.get(parent).unwrap_or(-1) < 0:
+                return false
+            parent = parent_name(parent)
+        return true
+
+
+def copy_payload(path: Path, data: str) -> Result[None, str]:
+    """Materialize one file from the baseline or the recorder's private payload."""
+    _ = disk_root(data).store_copy(disk_root(path.0), false, false).map_err(
+        (error) => f"copy {data} to {path.0}: {error.detail}",
+    )?
+    return Ok(None)
+
+
+def write_uncovered(path: Path, data: str, uncovered: UncoveredBytes) -> Result[None, str]:
+    """Build the absent, whole or torn version of a file whose data was never synchronized."""
+    match uncovered:
+        UncoveredBytes.Lost => return io_result(path.write_bytes(b""))
+        UncoveredBytes.Complete => return copy_payload(path, data)
+        UncoveredBytes.Prefix =>
+            prefix = io_result(Path(data).read_bytes())?
+            return io_result(path.write_bytes(prefix[:len(prefix) // 2]))
+
+
+def parent_name(name: str) -> str:
+    """Find a parent within the placement's relative names."""
+    return Path(name).parent().0
+
+
+pub class LossModel:
+    """Track writeback per inode and per directory, with a separate stable device image."""
+
+    live: DiskImage = DiskImage()
+    ordered: DiskImage = DiskImage()
+    stable: DiskImage = DiskImage()
+    fenced: DiskImage = DiskImage()
+    next_inode: int = 0
+
+    @staticmethod
+    pub def capture(baseline: Path) -> Result[LossModel, str]:
+        """Start all images from the same acknowledged, closed baseline."""
+        mut loss = LossModel()
+        loss.inventory(baseline, "")?
+        loss.ordered = loss.live.clone()
+        loss.stable = loss.live.clone()
+        loss.fenced = loss.live.clone()
+        return Ok(loss)
+
+    pub def process_copy(self, destination: Path) -> Result[None, str]:
+        """Clone the baseline bytes and entries for a fresh child process."""
+        return self.live.materialize(destination, self.live, UncoveredBytes.Complete)
+
+    pub def loss_copy(self, destination: Path, device_only: bool, uncovered: UncoveredBytes) -> Result[None, str]:
+        """Materialize synchronized names with either device-flushed or opportunistically written data."""
+        if device_only:
+            return self.stable.materialize(destination, self.live, uncovered)
+        return self.ordered.materialize(destination, self.live, uncovered)
+
+    pub def has_inflight_name(self, name: str) -> bool:
+        """Only an ordered entry that differs from the stable image can reveal a reordering."""
+        return self.ordered.entries.get(name).unwrap_or(-1) != self.stable.entries.get(name).unwrap_or(-1)
+
+    pub def reordered_copy(self, destination: Path, selection: str, uncovered: UncoveredBytes) -> Result[None, str]:
+        """Allow the ordered selection name to survive as soon as the preceding device barrier permits."""
+        inode = self.ordered.entries.get(selection).unwrap_or(-1)
+        mut image = self.fenced.clone()
+        image.entries[selection] = inode
+        # A synchronized root directory cannot keep the removal of PENDING without its replacement CURRENT.
+        if selection == "FORMAT" or selection == "CURRENT":
+            image.entries["PENDING"] = self.ordered.entries.get("PENDING").unwrap_or(-1)
+            image.entries["CURRENT"] = self.ordered.entries.get("CURRENT").unwrap_or(-1)
+        return image.materialize(destination, self.live, uncovered)
+
+    pub def apply(mut self, step: DiskStep, device_cache: bool) -> Result[None, str]:
+        """Apply one successful operation without inferring any sync the store did not request."""
+        match step.action:
+            DiskAction.Directory => self.add_directories(step.path)
+            DiskAction.Write =>
+                if step.data == "":
+                    return Err(f"recorder lost the submitted data for {step.path}")
+                self.write(step.path, step.data)
+            DiskAction.Rename =>
+                inode = self.live.entries.get(step.path).unwrap_or(-1)
+                if inode >= 0:
+                    self.live.entries[step.path] = -1
+                    self.live.entries[step.target] = inode
+                else:
+                    return Err(f"recorder never saw the source of {step.label()}")
+            DiskAction.Unlink => self.live.entries[step.path] = -1
+            DiskAction.RemoveTree =>
+                for name in [name for name in self.live.entries.keys() if name.startswith(step.path + "/")]:
+                    self.live.entries[name] = -1
+                self.live.entries[step.path] = -1
+            DiskAction.Order =>
+                self.order(step.path)?
+                if not device_cache:
+                    self.stable = self.ordered.clone()
+            DiskAction.Barrier =>
+                self.order(step.path)?
+                self.fenced = self.ordered.clone()
+                if not device_cache:
+                    self.stable = self.ordered.clone()
+            DiskAction.Flush =>
+                self.order(step.path)?
+                self.stable = self.ordered.clone()
+                self.fenced = self.stable.clone()
+        return Ok(None)
+
+    def inventory(mut self, directory: Path, relative: str) -> Result[None, str]:
+        """Reuse the closed baseline's files as the initial immutable inode contents."""
+        for child in io_result(directory.iterdir())?:
+            name = child.name()
+            path = match relative == "":
+                true => name
+                false => f"{relative}/{name}"
+            if child.is_dir():
+                self.add_directories(path)
+                self.inventory(child, path)?
+            else:
+                self.write(path, child.0)
+        return Ok(None)
+
+    def write(mut self, name: str, data: str) -> None:
+        """Replace an existing inode's contents or allocate an identity for a newly created file."""
+        mut inode = self.live.entries.get(name).unwrap_or(-1)
+        if inode < 0:
+            self.next_inode += 1
+            inode = self.next_inode
+            self.live.entries[name] = inode
+        self.live.contents[inode] = data
+
+    def add_directories(mut self, name: str) -> None:
+        """Account for each new directory created by a recursive mkdir request."""
+        if self.live.entries.get(name).unwrap_or(-1) >= 0:
+            return
+        self.add_directories(parent_name(name))
+        self.next_inode += 1
+        self.live.entries[name] = self.next_inode
+
+    def order(mut self, name: str) -> Result[None, str]:
+        """Synchronize this inode or this directory's immediate names, including replacements and removals."""
+        if name == "..":
+            return Ok(None)
+        match self.live.entries.get(name):
+            Some(inode) =>
+                if let Some(data) = self.live.contents.get(inode):
+                    self.ordered.contents[inode] = data
+                    return Ok(None)
+            None => return Err(f"recorder never saw the synchronized path {name}")
+        removed = [entry for entry in self.ordered.entries.keys() if entry != "" and parent_name(entry) == name]
+        for entry in removed:
+            self.ordered.entries[entry] = -1
+        for entry in self.live.entries.keys():
+            if entry != "" and parent_name(entry) == name:
+                self.ordered.entries[entry] = self.live.entries[entry]
+        return Ok(None)

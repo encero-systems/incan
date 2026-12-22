@@ -114,7 +114,7 @@ impl TypeChecker {
         }
         self.type_info
             .declarations
-            .authored_standard_implementations
+            .checked_standard_implementations
             .extend(implementations);
     }
 

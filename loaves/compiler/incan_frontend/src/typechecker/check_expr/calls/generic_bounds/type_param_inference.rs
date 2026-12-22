@@ -515,8 +515,9 @@ impl TypeChecker {
                                     call_span,
                                 )
                             });
+                        let error = self.explain_comparison_bound(error, actual_ty, &bound.name);
                         self.errors
-                            .push(self.explain_comparison_bound(error, actual_ty, &bound.name));
+                            .push(self.explain_stored_protocol_bound(error, actual_ty, bound));
                     }
                 }
                 continue;

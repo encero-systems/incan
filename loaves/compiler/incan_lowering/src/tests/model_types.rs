@@ -71,6 +71,8 @@ pub(super) fn nominal(
     NominalDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,
+        record_identity_absence: None,
+        renamed_from: None,
         trait_adoptions: Vec::new(),
         native_item: String::new(),
         class_inheritance: None,
@@ -94,6 +96,7 @@ pub(super) fn nominal(
         method_partial_defaults: Vec::new(),
         display_method: None,
         newtype_deserialize: NewtypeDeserialize::Unselected,
+        newtype_predicates: None,
         newtype_string_conversion: NewtypeStringConversion::Unselected,
         derives: Vec::new(),
         named_type_identities: incan_semantics_core::body_ir::IdentityScope::share(named),

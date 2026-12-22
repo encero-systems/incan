@@ -7,8 +7,24 @@ from rust::std::rc import Rc
 from rust::std::vec import Vec
 from std.primitives.hash import Sha256Hasher, sha256
 from std.primitives.hex import hexlify
+from std.primitives.views import MappedView
+
+# Canonical fixed-width segment directory, shared by encoding and independent frame evacuation.
+pub const LOCATOR_BYTES: int = 32
+pub const COORDINATE_BYTES: int = 8
+pub const DIGEST_BYTES: int = 32
+pub const DIRECTORY_HEADER_BYTES: int = 2 * COORDINATE_BYTES
+pub const FRAME_OFFSET: int = LOCATOR_BYTES
+pub const FRAME_LENGTH: int = FRAME_OFFSET + COORDINATE_BYTES
+pub const FRAME_DIGEST: int = FRAME_LENGTH + COORDINATE_BYTES
+pub const DIRECTORY_ROW_BYTES: int = FRAME_DIGEST + DIGEST_BYTES + COORDINATE_BYTES
 
 const SEGMENT_BUFFER_BYTES: usize = 1048576
+
+
+pub def segment_magic() -> bytes:
+    """Return the common canonical segment directory signature."""
+    return b"INCSEG\x00\x03"
 
 
 pub model Write:
@@ -18,6 +34,14 @@ pub model Write:
     pub kind: int
     pub value: bytes
     pub expect: int
+    pub mapped: Option[MappedView] = None
+    pub shared: bool = false
+
+    pub def payload_length(self) -> int:
+        """Return the encoded payload length without reading or copying its contents."""
+        match self.mapped:
+            Some(view) => return view.len()
+            None => return len(self.value)
 
 
 pub model SegmentFrame:
@@ -33,6 +57,7 @@ pub model SegmentData:
     pub directory: bytes
     pub frames: list[SegmentFrame]
     pub length: int
+    pub buffer_bytes: usize = SEGMENT_BUFFER_BYTES
 
     pub def write_file(self, file: File) -> Result[str, str]:
         """
@@ -40,7 +65,7 @@ pub model SegmentData:
         2. Flush the file buffer before returning the content name.
         """
         # 1. Keep only the current frame and the buffered writes in addition to the staged writes.
-        output = Rc.new(RefCell.new(BufWriter.with_capacity(SEGMENT_BUFFER_BYTES, file)))
+        output = Rc.new(RefCell.new(BufWriter.with_capacity(self.buffer_bytes, file)))
         mut writer = SegmentWriter(file=Some(output.clone()), digest=sha256.new(), hash_bytes=true)
         self.write_to(writer)?
 
@@ -63,7 +88,7 @@ pub model SegmentData:
         for frame in self.frames:
             writer.append(frame.prefix)?
             if let Some(payload) = frame.payload:
-                writer.append(payload.as_ref().value)?
+                writer.append_payload(payload.as_ref())?
         return Ok(None)
 
 
@@ -85,6 +110,20 @@ class SegmentWriter:
         if self.hash_bytes:
             self.digest.update(data)
         return Ok(None)
+
+    pub def append_payload(mut self, payload: Borrowed[Write]) -> Result[None, str]:
+        """Stream a staged mapping directly into the segment instead of materializing it."""
+        match payload.mapped:
+            None => return self.append(payload.value)
+            Some(view) =>
+                match self.file:
+                    Some(file) =>
+                        mut output = file.borrow_mut()
+                        output.write_all(view.0.as_bytes()).map_err((error) => str(error))?
+                    None => Vec.extend_from_slice(self.image, view.0.as_bytes())
+                if self.hash_bytes:
+                    self.digest.update_view(view)
+                return Ok(None)
 
     pub def content_name(mut self) -> str:
         """Finish the requested digest after all segment parts were written."""

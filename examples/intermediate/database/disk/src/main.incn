@@ -1,0 +1,88 @@
+from std import db
+from std.datetime.runtime import Duration
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+
+
+model Note:
+    """A note whose text is stored in the notes family and remains available after reopening the database."""
+
+    pub text: str
+
+
+def main() -> Result[None, str]:
+    """Publish a row, reopen the database, and read and release its history."""
+    directory = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    path = directory.path().joinpath("notes")
+    identity = publish_note(path).map_err(db_error)?
+    return reopen_note(path, identity).map_err(db_error)
+
+
+def publish_note(path: Path) -> Result[str, db.DbError]:
+    """Declare a family and publish one note through an independent writer."""
+    database = db.open(path)
+    mut store = database.acquire()?
+    family = store.family[Note]("notes")?
+    mut writer = database.write().acquire()?
+    _ = writer.declare(family)?
+    identity = writer.insert(family, Note(text="draft"))?.identity()
+    writer.close()
+    store.close()
+    return Ok(identity)
+
+
+def reopen_note(path: Path, identity: str) -> Result[None, db.DbError]:
+    """Reopen by path and keep an old read usable through compaction."""
+    database = db.open(path)
+    mut store = database.acquire()?
+    view = store.view("home")?
+    view.set_history(db.HistoryPolicy(expire_after=None))?
+    mut first = database.read().acquire()?
+    family = first.family[Note]("notes")?
+    note = first.record_id(family, identity)?
+    revision = first.revision()?
+    assert_text(first.get(family, note)?, "draft")
+
+    publish_edit(database, family, note)?
+    mut historical = view.snapshot_at(revision)?
+    assert_text(historical.get(family, note)?, "draft")
+    assert_text(database.read().acquire()?.get(family, note)?, "published")
+
+    view.set_history(db.HistoryPolicy(expire_after=Some(Duration.seconds(0))))?
+    match view.snapshot_at(revision):
+        Err(error) => assert error.kind == db.DbFailure.Unavailable
+        Ok(_) => assert false
+    _ = store.compact()?
+    assert_text(historical.get(family, note)?, "draft")
+    historical.close()
+    first.close()
+    _ = store.compact()?
+    store.close()
+    return Ok(None)
+
+
+def publish_edit(database: db.Database, family: db.Family[Note], note: db.RecordId[Note]) -> Result[None, db.DbError]:
+    """Publish an edit and discard a later staged deletion."""
+    mut edit = database.transaction().acquire()?
+    edit.put(family, note, Note(text="published"))?
+    assert_text(edit.get(family, note)?, "published")
+    _ = edit.commit()?
+    mut discarded = database.transaction().acquire()?
+    discarded.delete(family, note)?
+    discarded.abort()
+    return Ok(None)
+
+
+def assert_text(row: db.RecordState[Note], expected: str) -> None:
+    """Check that the requested selection contains the expected note."""
+    match row:
+        db.RecordState.Present(note) => assert note.value.text == expected
+        _ => assert false
+
+
+def db_error(error: db.DbError) -> str:
+    """Report a refused database operation."""
+    operation = f"{error.kind.value()} {error.operation} {error.object}"
+    return match error.cause:
+        Some(cause) => operation + ": " + cause.message()
+        None => operation

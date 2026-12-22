@@ -1,39 +1,112 @@
-"""Compose the release scripts with the seed Platform in a private workspace."""
+"""Compose the release scripts and seed-native helper in one Oven workspace."""
 
 from std.fs import Path
 from std.tempfile import NamedTemporaryFile, TemporaryDirectory
 from bootstrap_io import io_result, make_directory, read, write
+from options import RelinkLocation
 from release_git import command_text
 from seed_projection_inputs import LiveSources
 from seed_projection_witness import ProjectionWitness
+from support_closure import PLATFORM, support_paths
+
+# The seed tool predates this entry point. Its main is exposed only inside the projected bootstrap program.
+const NATIVE_MAIN: str = "def main() -> Result[None, str]:"
+pub const BOOTSTRAP_PACKAGE: str = "incan_relink_bootstrap"
+
+
+pub def prepare_bootstrap(location: RelinkLocation, platform: Path, seed: str) -> Result[Path, str]:
+    """
+    1. Materialize the native helper's source view without a Git checkout.
+    2. Bind its platform dependency to the shipped source Loaf and add the calling checkout's scripts.
+    3. Expose both entry points under a private package identity in the staged manifest.
+    """
+    # 1. Use the same native helper source that the support build would have used.
+    root = location.lane.joinpath("relink-bootstrap")
+    make_directory(root)?
+    project = root.joinpath("workspaces/oven")
+    shipped_platform = platform.joinpath("loaf.toml").is_file()
+    if shipped_platform:
+        archive_support(location.repo, root, seed, Some(platform))?
+    else:
+        archive_support(location.repo, root, seed, None)?
+    # 2. Every relative Platform edge selects the seed's sources.
+    bind_seed_platform(root, platform, seed, shipped_platform)?
+    sources = project.joinpath("src")
+    stage_scripts(location.repo.joinpath("scripts"), sources)?
+    # 3. Give this helper its own compiler graph origin in the same Bakery as the shipped Oven.
+    name_bootstrap_package(project.joinpath("loaf.toml"))?
+    native = sources.joinpath("toolchain_native.incn")
+    original = read(native)?
+    if len(original.split(NATIVE_MAIN)) != 2:
+        return Err(f"{native.0}: expected one native support entry")
+    write(native, original.replace(NATIVE_MAIN, "pub def run_native_support() -> Result[None, str]:"))?
+    entry = location.repo.joinpath("scripts/relink_bootstrap/main.incn.in")
+    write(sources.joinpath("main.incn"), read(entry)?)?
+    return Ok(project)
+
+
+def name_bootstrap_package(manifest: Path) -> Result[None, str]:
+    """Keep the helper's checked records under its own package while reusing the seed workspace's dependencies."""
+    document = read(manifest)?
+    original = "[project]\nname = \"oven\"\n"
+    if len(document.split(original)) != 2:
+        return Err(f"{manifest.0}: expected one Oven project name")
+    return write(manifest, document.replace(original, f"[project]\nname = \"{BOOTSTRAP_PACKAGE}\"\n"))
+
 
 pub def prepare_seed_scripts(repo: Path, root: Path, platform: Path, seed: str) -> Result[None, str]:
     """Keep the one project locator while the launcher holds the projection lock."""
     paths = ["scripts", "loaves/kernel/incan_loaf_names", "loaves/toolchain/incan_registry_contract"]
-    for path in paths + ["loaves/platform"]:
-        projected = root.joinpath(path)
-        if projected.is_symlink():
-            io_result(projected.unlink())?
-        elif projected.is_dir():
-            io_result(projected.remove_tree())?
-    archive_paths(repo, root, "HEAD", paths)?
-    apply_working_sources(repo, root, paths)?
-    if not platform.joinpath("loaf.toml").is_file():
+    git = ["-C", repo.0, "rev-parse"]
+    objects = command_text("git", git + ["HEAD"] + [f"HEAD:{path}" for path in paths])?.strip().split("\n")
+    head = objects[0]
+    live = LiveSources.capture(repo, head, paths)?
+    shipped = platform.joinpath("loaf.toml").is_file()
+    mut physical = ""
+    mut legacy = ""
+    if shipped:
+        physical = io_result(platform.resolve())?.0
+    else:
         if seed == "":
             return Err(f"the installed toolchain at {platform.parent().0} has no selected Platform sources")
         archive_paths(repo, root, seed, ["loaves/platform"])?
-    return bind_seed_platform(root, platform, seed)
+    return bind_seed_platform(root, platform, seed, shipped_platform)
 
 
-def bind_seed_platform(root: Path, platform: Path, seed: str) -> Result[None, str]:
+def bind_seed_platform(root: Path, platform: Path, seed: str, shipped_platform: bool) -> Result[None, str]:
     """Select shipped Platform sources or the matching commit for a legacy bundle without those sources."""
-    projected = root.joinpath("loaves/platform")
-    if platform.joinpath("loaf.toml").is_file():
-        if projected.is_dir():
-            io_result(projected.remove_tree())?
+    projected = root.joinpath(PLATFORM)
+    if shipped_platform:
+        make_directory(projected.parent())?
         return io_result(projected.symlink_to(platform))
     if seed == "" or not projected.joinpath("loaf.toml").is_file():
         return Err(f"the installed toolchain at {platform.parent().0} has no selected Platform sources")
+    return Ok(None)
+
+
+def archive_support(repo: Path, root: Path, seed: str, shipped_platform: Option[Path]) -> Result[None, str]:
+    """Export the helper's selected local Loaves and overlay any live source edits."""
+    closure = support_paths(repo, seed, shipped_platform)?
+    paths = closure.paths
+    children = ["loaves", "workspaces/oven/src"]
+    for child in children:
+        projected = root.joinpath(child)
+        if projected.is_dir():
+            io_result(projected.remove_tree())?
+    if seed != "":
+        return archive_paths(repo, root, seed, paths)
+    head = command_text("git", ["-C", repo.0, "rev-parse", "HEAD"])?.strip()
+    remaining = paths + [f":(exclude,literal){name}" for name in closure.live_manifests.keys()]
+    live = LiveSources.capture(repo, head, remaining)?
+    committed = command_text(
+        "git", ["-C", repo.0, "ls-tree", "--name-only", "-z", head, "--"] + paths,
+    )?
+    archive_paths(repo, root, head, [path for path in committed.split("\u{0}") if path != ""])?
+    live.place(root)?
+    for name in closure.live_manifests.keys():
+        manifest = root.joinpath(name)
+        make_directory(manifest.parent())?
+        write(manifest, closure.live_manifests[name])?
     return Ok(None)
 
 
@@ -45,19 +118,14 @@ def archive_paths(repo: Path, root: Path, revision: str, paths: list[str]) -> Re
     return Ok(None)
 
 
-def apply_working_sources(repo: Path, root: Path, paths: list[str]) -> Result[None, str]:
-    """Replace committed helper files with the checkout's modified and untracked source inputs."""
-    scope = ["--"] + paths
-    edited = command_text("git", ["-C", repo.0, "diff", "--name-only", "--no-renames", "-z", "HEAD"] + scope)?
-    added = command_text("git", ["-C", repo.0, "ls-files", "--others", "--exclude-standard", "-z"] + scope)?
-    for relative in (edited + added).split("\u{0}"):
-        if relative == "":
-            continue
-        source = repo.joinpath(relative)
-        destination = root.joinpath(relative)
-        if destination.is_file() or destination.is_symlink():
-            io_result(destination.unlink())?
-        if source.is_file() or source.is_symlink():
-            make_directory(destination.parent())?
-            _ = io_result(source.copy(destination, false, false))?
+def stage_scripts(scripts: Path, sources: Path) -> Result[None, str]:
+    """Add current script modules beside the seed modules, refusing a name collision."""
+    for script in io_result(scripts.iterdir())?:
+        name = script.name()
+        shared_seed_source = name == "relink_seed_search.incn"
+        if name.endswith(".incn") and not name.startswith("test_") and (shared_seed_source or not script.is_symlink()):
+            destination = sources.joinpath(name)
+            if destination.exists():
+                return Err(f"{name} names both a relink script and a native support module")
+            _ = io_result(script.copy(destination, true, false))?
     return Ok(None)

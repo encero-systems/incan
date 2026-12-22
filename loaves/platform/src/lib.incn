@@ -5,16 +5,24 @@ Consumers import a facility through its module, for example `from pub::incan_pla
 """
 
 import store
+import store.age_clock
 import store.bytes
 import store.codec
 import store.collection
 import store.compaction
 import store.failure_kind
 import store.files
+import store.history
+import store.history_state
 import store.index
 import store.path
 import store.payloads
+import store.public_views
 import store.repair
+import store.releases
+import store.retention_roots
+import store.work_budget
+import durability
 import probes
 import file_limits
 import heap

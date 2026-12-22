@@ -9,6 +9,9 @@ pub enum CrumbFailure(str):
     Nonminimal = "nonminimal Crumb integer at byte "
     Overflow = "Crumb length exceeds u64 at byte "
     Limit = "Crumb request limit exceeded: "
+    MissingModelIdentity = "missing Crumb model identity: "
+    ModelIdentityMismatch = "Crumb model identity mismatch: "
+    UnsupportedStoredField = "unsupported Crumb field "
 
 
 pub model CrumbError:
@@ -41,6 +44,11 @@ pub model CrumbError:
     pub def limit(detail: str) -> Self:
         """Create a caller-limit failure naming the exhausted resource."""
         return CrumbError(kind=CrumbFailure.Limit, detail=detail)
+
+    @staticmethod
+    pub def unsupported_field(path: str, kind: str) -> Self:
+        """Identify the declared field and its checked type without including any data."""
+        return CrumbError(kind=CrumbFailure.UnsupportedStoredField, detail=f"{path} of type {kind}")
 
     pub def message(self) -> str:
         """Describe the failure category and boundary, without reproducing input contents."""

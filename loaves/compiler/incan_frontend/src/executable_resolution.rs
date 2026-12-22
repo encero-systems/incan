@@ -516,6 +516,54 @@ fn required_refusal(
     }
 }
 
+/// Identify a direct root whose restored namespace can refer to an older dependency binding or declaration
+/// position. The caller reopens only restored readers of that root. A refusal from current source still applies.
+pub fn stale_namespace_requirement<'a>(
+    error: &'a ExecutableResolutionError,
+    loaves: &LoafIndex,
+) -> Option<&'a CanonicalSymbolId> {
+    let ExecutableResolutionError::Required {
+        declaration,
+        root,
+        source,
+    } = error
+    else {
+        return None;
+    };
+    if declaration != root {
+        return None;
+    }
+    let SymbolOrigin::Package { library, .. } = &root.origin else {
+        return None;
+    };
+    if matches!(source.as_ref(), ExecutableResolutionError::UnknownPackage { .. }) {
+        return (!loaves.package_names().any(|(_, name)| name == library)).then_some(root.as_ref());
+    }
+    if !matches!(
+        source.as_ref(),
+        ExecutableResolutionError::UnusableRepresentation {
+            source: ExecutableRepresentationError::DeclarationNotCovered { .. },
+            ..
+        }
+    ) {
+        return None;
+    }
+    let mut artifacts = loaves
+        .package_names()
+        .filter(|(_, name)| *name == library)
+        .filter_map(|(key, _)| loaves.entry(key).map(|entry| &entry.artifact));
+    let artifact = artifacts.next()?;
+    if artifacts.any(|other| other.identity != artifact.identity) {
+        return None;
+    }
+    let current = artifact
+        .manifest
+        .contract_metadata
+        .identity_graph
+        .retained_type_declaration(root)?;
+    (!current.represents(root)).then_some(root.as_ref())
+}
+
 /// Name the checked package and authored declaration even if artifact admission failed before yielding a version.
 fn required_message(declaration: &CanonicalSymbolId, source: &ExecutableResolutionError) -> String {
     match (source, &declaration.origin) {
