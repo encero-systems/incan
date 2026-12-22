@@ -1,5 +1,6 @@
 """Collection bounds manifest, physical-name and backing ownership during mark traversal."""
 
+from rust::std::time import Instant
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from loaf.error_text import io_result, store_io_result, store_result
@@ -10,6 +11,7 @@ from loaf.store.collection import collect_layouts, collect_records, inspect_payl
 from loaf.store.collection_manifests import CollectionManifests
 from loaf.store.collection_names import CollectionNames, collection_marks_written
 from loaf.store.disk import root as disk_root
+from loaf.store.repacking import Repacking
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, failure, observe_work
 from loaf.store.index import page_mappings, page_reads
@@ -198,12 +200,15 @@ def collection_opens_each_pack_once(build: StorePath, store: StorePath) -> Resul
     opened = page_mappings()
     read = page_reads()
     written = collection_marks_written()
+    clock = Instant.now()
     collected = store_result(collect_layouts(store))?
+    elapsed = int(clock.elapsed().as_micros())
     opens = page_mappings() - opened
     packs = len(set(before + pack_names(store)?))
     marks = collection_marks_written() - written
-    println(f"collection pack mappings={opens}; packs={packs}; pages read={page_reads() - read}; mark files={marks}")
+    println(f"collection pack mappings={opens}; packs={packs}; pages read={page_reads() - read}; mark files={marks}; microseconds={elapsed}")
     assert marks == 0, f"a small collection wrote {marks} mark files"
+    census_keeps_no_file_per_page(store)?
     assert opens <= packs, f"collection mapped its {packs} packs {opens} times"
     assert collected.mark_peak_bytes <= COLLECTION_WORK_BYTES
     return Ok(None)
@@ -284,3 +289,29 @@ def count_manifest(operation: Operation, key: str, clock: Option[Clock], _bytes:
     """Count authenticated manifests by their exact physical filename."""
     if operation == Operation.StoreManifestRead and clock is not None:
         manifests[key] = manifests.get(key, 0) + 1
+
+
+
+def census_keeps_no_file_per_page(store: StorePath) -> Result[None, str]:
+    """A repack census within its allowance keeps each page's level and each pack's live bytes in memory."""
+    scratch = store.joinpath("census")
+    mut census = store_result(Repacking.open(store, scratch, 64 * 1024 * 1024))?
+    for entry in store_result(snapshot(store))?.views.as_ref():
+        store_result(census.count(entry.root))?
+    files = scratch_files(Path(scratch.value))?
+    println(f"repack census scratch files={files}")
+    assert files == 0, f"the repack census wrote {files} scratch files"
+    return Ok(None)
+
+
+def scratch_files(directory: Path) -> Result[int, str]:
+    """Count the files below a scratch directory."""
+    if not directory.is_dir():
+        return Ok(0)
+    mut total = 0
+    for child in io_result(directory.iterdir())?:
+        if child.is_dir():
+            total += scratch_files(child)?
+        else:
+            total += 1
+    return Ok(total)
