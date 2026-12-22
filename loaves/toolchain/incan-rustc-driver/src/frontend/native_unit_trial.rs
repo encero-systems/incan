@@ -106,12 +106,28 @@ impl CheckedUnit<'_> {
                 module,
                 source,
                 keep_resident: retained.next_if_eq(&offset).is_some(),
+                retained_meanings: self.dependencies.namespace_pages.as_ref().and_then(|pages| {
+                    let file = std::path::Path::new(&program.files[program.own + offset]);
+                    let source = file.strip_prefix(&self.project_root).ok()?.to_str()?;
+                    pages.native_meanings(source)
+                }),
             });
         let custody = match fragments {
             Some(_) => BodyCustody::Publication,
             None => BodyCustody::Lowering,
         };
         let bodies = Arc::make_mut(&mut recorded).admit_authored_modules(outgoing, custody)?;
+        if let Some(pages) = &self.dependencies.namespace_pages {
+            for retained in &program.retained_namespaces {
+                let offset = program.own + retained.authored_offset();
+                if let Some(meanings) = recorded.authored_frame_meanings(program.modules[offset].module_id.path())
+                    && let Ok(source) = std::path::Path::new(&program.files[offset]).strip_prefix(&self.project_root)
+                    && let Some(source) = source.to_str()
+                {
+                    pages.retain_native_meanings(source, meanings);
+                }
+            }
+        }
         self.prepare_settled_native(arguments, recorded, bodies.as_deref(), fragments)
     }
 

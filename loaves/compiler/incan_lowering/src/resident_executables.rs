@@ -1,8 +1,8 @@
 //! Checked bodies that left their declarations, held in memory for the frames that lower them.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault, DefaultComputation};
@@ -200,6 +200,44 @@ pub struct AuthoredModule<'a> {
     pub source: &'a str,
     /// Whether a resident caller keeps the module, bodies included, after this unit.
     pub keep_resident: bool,
+    /// Meanings held by this exact authenticated resident namespace, never another source revision.
+    pub retained_meanings: Option<Arc<AuthoredFrameMeanings>>,
+}
+
+/// The meanings produced at native preparation, held with their unchanged resident namespace and exact prepared
+/// nominal scopes. Runtime preparation can extend a scope differently on another request, which then computes a new
+/// meaning rather than reusing one for different inputs. No body or payload bytes are copied into this owner.
+#[derive(Debug)]
+pub struct AuthoredFrameMeanings {
+    pub(crate) frames: Vec<PlanFrameWitness>,
+    scopes: Vec<incan_semantics_core::body_ir::SharedIdentities>,
+}
+
+impl AuthoredFrameMeanings {
+    /// Match the exact prepared scopes of every role in the unchanged authenticated source owner. One comparison per
+    /// distinct immutable scope pair is enough; both source modules keep the pointer identities alive throughout it.
+    fn matches_module(&self, module: &BodyIrModule) -> bool {
+        let mut compared = HashMap::new();
+        let mut count = 0;
+        let same = module.executable_roles().all(|(frame, role)| {
+            count += 1;
+            let owner = role.record_node(&frame.direct_call_id);
+            let Ok(index) = self
+                .frames
+                .binary_search_by(|prior| prior.owner.as_str().cmp(owner.path()))
+            else {
+                return false;
+            };
+            let Some(previous) = self.scopes.get(index) else {
+                return false;
+            };
+            let current = &frame.named_type_identities;
+            *compared
+                .entry((Arc::as_ptr(current).addr(), Arc::as_ptr(previous).addr()))
+                .or_insert_with(|| Arc::ptr_eq(current, previous) || current == previous)
+        });
+        same && count == self.frames.len()
+    }
 }
 
 impl RecordedLayouts {
@@ -219,9 +257,16 @@ impl RecordedLayouts {
             self.admit_authored_frames(authored.module);
         }
         let mut resident = ResidentExecutables::new(custody);
-        let mut plan_frames = BTreeMap::<String, Vec<PlanFrameWitness>>::new();
+        let mut plan_frames =
+            BTreeMap::<String, Vec<(PlanFrameWitness, incan_semantics_core::body_ir::SharedIdentities)>>::new();
+        let mut retained_frames = BTreeMap::new();
         for authored in modules {
             let mut lines = None;
+            let retained = authored
+                .retained_meanings
+                .as_ref()
+                .filter(|_| authored.keep_resident)
+                .filter(|meanings| meanings.matches_module(authored.module));
             for (frame, role) in authored.module.executable_roles_mut() {
                 let module = body_module_identity(frame)?;
                 let sources = self.executables.get(&module);
@@ -243,10 +288,17 @@ impl RecordedLayouts {
                 }
                 let owner = role.record_node(&frame.direct_call_id);
                 let known = self.plan_frame(&module, owner.as_ref())?.is_some();
+                if let Some(meanings) = retained {
+                    retained_frames.insert(module.clone(), Arc::clone(meanings));
+                }
                 let plan_frames = plan_frames.entry(module).or_default();
                 if !known {
-                    let lines = lines.get_or_insert_with(|| line_starts(authored.source));
-                    plan_frames.extend(plan_frame(frame, owner.path(), lines));
+                    if retained.is_none() {
+                        let lines = lines.get_or_insert_with(|| line_starts(authored.source));
+                        if let Some(witness) = plan_frame(frame, owner.path(), lines) {
+                            plan_frames.push((witness, Arc::clone(&frame.named_type_identities)));
+                        }
+                    }
                 }
                 let execution = if authored.keep_resident {
                     BodyExecution::copy(frame)
@@ -260,12 +312,21 @@ impl RecordedLayouts {
             return Ok(None);
         }
         for (module, mut frames) in plan_frames {
-            frames.sort_unstable_by(|left, right| left.owner.cmp(&right.owner));
-            Arc::make_mut(&mut self.authored_plan_frames).insert(module, frames);
+            let meanings = retained_frames.remove(&module).unwrap_or_else(|| {
+                frames.sort_unstable_by(|left, right| left.0.owner.cmp(&right.0.owner));
+                let (frames, scopes) = frames.into_iter().unzip();
+                Arc::new(AuthoredFrameMeanings { frames, scopes })
+            });
+            Arc::make_mut(&mut self.authored_plan_frames).insert(module, meanings);
         }
         let resident = Arc::new(resident);
         self.supply_authored(resident.clone());
         Ok(Some(resident))
+    }
+
+    /// Share the completed preparation facts with the exact namespace owner that will keep its source bodies.
+    pub fn authored_frame_meanings(&self, module: &str) -> Option<Arc<AuthoredFrameMeanings>> {
+        self.authored_plan_frames.get(module).map(Arc::clone)
     }
 
     /// Answer for the unit's own bodies from `source`, in every module whose bodies the unit admitted.

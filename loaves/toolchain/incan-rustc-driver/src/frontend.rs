@@ -548,7 +548,7 @@ fn graph_body_inputs(
         path,
         bakery,
         &unit.project_root,
-        output.is_some() && unit.kind == UnitKind::Program && lowers,
+        output.is_some() && unit.kind.is_executable() && lowers,
     )?;
     Ok((records, Some(pages)))
 }

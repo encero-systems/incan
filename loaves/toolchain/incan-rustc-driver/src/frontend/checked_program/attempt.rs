@@ -152,7 +152,7 @@ fn finish_checked_attempt(
         &restored,
         &namespace_plan.rebindings,
         graph_body_records,
-        request.resident && unit.kind == UnitKind::Program && !request.inspection,
+        request.resident && unit.kind.is_executable() && !request.inspection,
     )?;
     let authored_declaration_sources = program.complete_entry(
         unit,
