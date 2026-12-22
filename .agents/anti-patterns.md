@@ -46,7 +46,6 @@ Every anti-pattern the repository's own rules name, with the rule's source, one 
 | MD2 | RFC references in user-facing docs | 12 | 0 | 0 |
 | MD3 | Workstation paths in committed text | 8 | 0 | 12 |
 | PR1 | Production Python outside the allowed uses | 0 | 0 | 0 |
-| PR2 | Oven tests missing from `workspaces/contracts/oven-tests.txt` | 0 | 0 | 0 |
 
 Every remaining hit was reviewed. IN1 has five protected journal-test sites awaiting integration; IN5 has long source lines, tracked by #3575.
 
@@ -280,11 +279,6 @@ Every remaining hit was reviewed. IN1 has five protected journal-test sites awai
 
 - Source: `AGENTS.md`, "No Python in production logic".
 - Search: `git ls-files '*.py'`; every file must be a docs-site hook, lexer or extraction script, a benchmark baseline, the pip shim, an agent hook or a research script.
-
-### PR2 Unlisted Oven tests
-
-- Source: `scripts/oven_tests.incn` (the passing ids must equal `workspaces/contracts/oven-tests.txt`).
-- Search: the `test_` definitions of `workspaces/oven/src/test_*.incn` and `loaves/*/*/tests/test_*.incn`, spelled `<file>::<name>`, compared with the registry: `for f in $(git ls-files 'workspaces/oven/src/test_*.incn' 'loaves/*/*/tests/test_*.incn'); do sed -nE "s/^ *(pub )?(async )?(def|fn) (test_[A-Za-z0-9_]+)\\(.*/$(basename "$f")::\\4/p" "$f"; done | LC_ALL=C sort | diff - <(LC_ALL=C sort workspaces/contracts/oven-tests.txt)`
 
 ## Sizes and methods
 

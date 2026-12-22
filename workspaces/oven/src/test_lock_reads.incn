@@ -11,7 +11,11 @@ from dependency_commands import DependencyRequest, DependencyVerb, dependency_co
 from files import make_directory, read, write
 from git_fixtures import GitFixture, route
 from incan_units import make_unit
-from intake import ManifestReader, resolved_lock_text
+from intake import ManifestReader, read_project, resolved_lock
+from error_text import intake_result
+from registry_units import RegistryUnits
+from rust_registry import project_registry
+from trace_adapter import count_work, finish_counting
 from lock_format import (
     LockLoaf,
     OvenLock,
@@ -19,7 +23,6 @@ from lock_format import (
     lock_path,
     published_lock,
     read_lock,
-    read_lock_text,
     write_lock,
 )
 from project_lock import LockCommand, ensure_project_lock, lock_project, locked_report, parse_lock_command
@@ -57,9 +60,9 @@ def root_version(lock: OvenLock) -> str:
 def resolved_version(reader: ManifestReader, root: Path) -> Result[str, str]:
     """The root version of the closure a command resolved in memory for `root`, or a refusal when it resolved none."""
     path = lock_path(physical(root)?)
-    match resolved_lock_text(reader, path.0):
+    match resolved_lock(reader, path.0):
         None => return Err("the command resolved no closure in memory")
-        Some(text) => return Ok(root_version(read_lock_text(text, path.0)?))
+        Some(lock) => return Ok(root_version(lock))
 
 
 def reread(root: Path) -> Result[None, str]:
@@ -141,17 +144,18 @@ pub def test_a_lock_from_another_compiler_build_keeps_its_bytes_and_still_select
     reader = ManifestReader()
     if let Some(notice) = ensure_project_lock(root, "debug", FeatureRequest(), {}, reader, false)?:
         return Err(f"the compiler build made a current lock stale: {notice}")
-    current = read_lock_text(resolved_lock_text(reader, lock_path(physical(root)?).0).unwrap_or(""), path.0)?
+    current = match resolved_lock(reader, lock_path(physical(root)?).0):
+        Some(selected) => selected
+        None => return Err("the command resolved no closure in memory")
     assert current.toolchain.identity != lock.toolchain.identity, "the old identity entered the in-memory lock"
     assert read(path)? == before, "a command rewrote a lock from another compiler build"
     # The next command finds the lock settled under the same question and still selects the active build.
     settled = ManifestReader()
     if let Some(notice) = ensure_project_lock(root, "debug", FeatureRequest(), {}, settled, false)?:
         return Err(f"a settled lock from another compiler build was reported: {notice}")
-    match resolved_lock_text(settled, lock_path(physical(root)?).0):
+    match resolved_lock(settled, lock_path(physical(root)?).0):
         None => return Err("a settled command selected the lock of another compiler build")
-        Some(text) =>
-            again = read_lock_text(text, path.0)?
+        Some(again) =>
             assert again.toolchain.identity == current.toolchain.identity, "a settled command left the active build"
             assert again.graph == current.graph, "a settled command sealed another producer graph"
     assert read(path)? == before, "a settled command rewrote a lock from another compiler build"
@@ -171,6 +175,38 @@ pub def test_a_lock_from_another_compiler_build_keeps_its_bytes_and_still_select
     refreshed = lock_project(LockCommand(path=root.0))?
     assert refreshed.changed and build_change in locked_report(refreshed), refreshed.difference
     _ = ensure_project_lock(root, "debug", FeatureRequest(), {}, ManifestReader(), true)?
+    return Ok(None)
+
+
+pub def test_a_command_on_a_settled_lock_parses_it_once() -> Result[None, str]:
+    """
+    A command on a settled lock parses oven.lock once: its selection, the root's Git pins and the registry constraint
+    share that parse, for a lock of the active compiler build and for one resealed from another build.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("app")
+    app(root, "0.1.0")?
+    _ = lock_project(LockCommand(path=root.0))?
+    physical_root = physical(root)?
+    path = lock_path(physical_root)
+    for build in ["active", "another"]:
+        if build == "another":
+            mut lock = read_lock(path)?
+            lock.toolchain.identity = "another-compiler-build"
+            lock.graph = graph_identity(lock)?
+            write_lock(path, lock)?
+        # The first command reconciles and settles the lock; the next finds it settled.
+        reread(root)?
+        reader = ManifestReader()
+        count_work(path.0)
+        notice = ensure_project_lock(root, "debug", FeatureRequest(), {}, reader, false)
+        project = intake_result(read_project(physical_root, reader))
+        registry = project_registry(RegistryUnits(units=[], search=[]), physical_root.0, reader)
+        parses = finish_counting().parses
+        assert notice?.is_none(), f"the {build} build's settled lock was reported"
+        _ = project?
+        _ = registry?
+        assert parses == 1, f"a command on the {build} build's settled lock parsed it {parses} times"
     return Ok(None)
 
 
