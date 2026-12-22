@@ -120,7 +120,7 @@ pub(super) fn native_alias_type<'tcx>(
         Err(error) => tcx.dcx().fatal(error.to_string()),
     };
     // Track the alias declaration even when the ordinary provider handles this name.
-    tcx.hir_attr_map(rustc_hir::OwnerId { def_id: def });
+    let _ = tcx.hir_attr_map(rustc_hir::OwnerId { def_id: def });
     let name = tcx.item_name(def.to_def_id());
     if let Some(carrier) = plan
         .enums
@@ -339,17 +339,6 @@ fn record_main_signature<'tcx>(
         incan_frontend::trace_flags::Category::NativeTiming,
         &format!("native-fn-sig: {record}"),
     );
-}
-
-/// A planned callable is declared at the crate root or in one of the root's callable partition modules.
-pub(super) fn declared_at_root(tcx: TyCtxt<'_>, def: LocalDefId) -> bool {
-    let parent = tcx.parent(def.to_def_id());
-    parent.is_crate_root()
-        || (tcx.def_kind(parent) == rustc_hir::def::DefKind::Mod
-            && tcx.parent(parent).is_crate_root()
-            && tcx
-                .opt_item_name(parent)
-                .is_some_and(|name| name.as_str().starts_with(declarations::PARTITION_MODULE_PREFIX)))
 }
 
 /// Select the admitted mixed owner or the exact declaration of an ordinary native partition.

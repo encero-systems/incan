@@ -1,5 +1,9 @@
 //! What a lowered frame declares to the native session.
 
+use std::collections::BTreeMap;
+
+use incan_semantics_core::wire_digest::WireDigest;
+
 use incan_mir_plan_native::{Callee, ExternalFunction, Function, FunctionSlot, NativeBodyUse, PlanType};
 
 use super::staged_products::{NativeProduct, ProductExtent};
@@ -80,7 +84,7 @@ impl DeclaredFrame {
         externals: Vec<ExternalFunction>,
         helpers: &[Function],
         record: Option<ProductExtent>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let declared = |(position, function): (usize, &Function)| DeclaredFunction {
             header: FrameHeader::from(function),
             product: record.map(|record| NativeProduct::Retained {
@@ -88,29 +92,56 @@ impl DeclaredFrame {
                 function: position,
             }),
         };
-        Self {
+        Ok(Self {
             function: declared((0, function)),
-            externals: distinct_calls(externals),
+            externals: distinct_calls(externals)?,
             helpers: (1..).zip(helpers).map(declared).collect(),
-        }
+        })
     }
 }
 
-/// Keep each native call's first declaration. A frame that calls one function many times declares it once.
-pub(super) fn distinct_calls(externals: Vec<ExternalFunction>) -> Vec<ExternalFunction> {
+/// Keep each native call's first declaration. Hash each complete ABI once and compare only its collision bucket;
+/// the request-local index retains fixed-size digests and declaration positions, never copied type trees.
+pub(super) fn distinct_calls(externals: Vec<ExternalFunction>) -> Result<Vec<ExternalFunction>, String> {
     let mut distinct: Vec<ExternalFunction> = Vec::new();
+    let mut signatures: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
     for external in externals {
-        let declared = distinct.iter().any(|first| {
-            first.path == external.path
-                && first.type_arguments == external.type_arguments
-                && first.parameters == external.parameters
-                && first.return_type == external.return_type
-        });
-        if !declared {
+        let signature = (
+            &external.path,
+            &external.type_arguments,
+            &external.parameters,
+            &external.return_type,
+        );
+        let digest = postcard::to_io(&signature, WireDigest::new(std::io::sink()))
+            .map_err(|why| format!("cannot index native call signature: {why}"))?
+            .finish()
+            .1;
+        let positions = signatures.entry(digest).or_default();
+        if !positions
+            .iter()
+            .any(|&position| same_call(&distinct[position], &external))
+        {
+            positions.push(distinct.len());
             distinct.push(external);
         }
     }
-    distinct
+    Ok(distinct)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Equality checks made by one test's call deduplication.
+    static CALL_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Compare the complete call contract; source positions do not distinguish declarations.
+fn same_call(first: &ExternalFunction, other: &ExternalFunction) -> bool {
+    #[cfg(test)]
+    CALL_COMPARISONS.with(|count| count.set(count.get() + 1));
+    first.path == other.path
+        && first.type_arguments == other.type_arguments
+        && first.parameters == other.parameters
+        && first.return_type == other.return_type
 }
 
 /// One declared function, and where its product lies once it is settled.
@@ -128,5 +159,43 @@ impl DeclaredFunction {
     /// Name the declared native symbol.
     pub(super) fn name(&self) -> &str {
         &self.header.declaration().name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CALL_COMPARISONS, distinct_calls};
+    use incan_mir_plan_native::{ExternalFunction, PlanType, source_span};
+
+    /// Distinct generic applications need no pairwise scan; duplicates retain their first span and full ABI.
+    #[test]
+    fn external_calls_are_indexed_by_the_complete_signature() -> Result<(), String> {
+        let mut calls = Vec::new();
+        for size in 0..64 {
+            let first = ExternalFunction {
+                path: "crate::read".into(),
+                type_arguments: vec![PlanType::NativeArray(vec![PlanType::Int], size)],
+                parameters: vec![PlanType::StringRef],
+                return_type: PlanType::Int,
+                span: source_span("calls.incn", size + 1, 1),
+            };
+            calls.push(first.clone());
+            let mut repeated = first;
+            repeated.span.line += 100;
+            calls.push(repeated);
+        }
+        let mut changed = calls.first().ok_or("no fixture calls")?.clone();
+        changed.return_type = PlanType::Bool;
+        calls.push(changed);
+        let count = calls.len();
+        CALL_COMPARISONS.with(|checks| checks.set(0));
+        let distinct = distinct_calls(calls)?;
+        let checks = CALL_COMPARISONS.with(std::cell::Cell::get);
+        assert_eq!(distinct.len(), 65);
+        assert_eq!(distinct[0].span.line, 1);
+        assert_eq!(distinct[63].span.line, 64);
+        assert_eq!(distinct[64].return_type, PlanType::Bool);
+        assert!(checks <= count, "{checks} comparisons for {count} calls");
+        Ok(())
     }
 }

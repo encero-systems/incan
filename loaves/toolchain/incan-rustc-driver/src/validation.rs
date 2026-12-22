@@ -435,6 +435,7 @@ impl BodyValidation {
 }
 
 /// Validate the complete eager producer's records in declaration order before invoking rustc.
+#[cfg(test)]
 pub(crate) fn validate(
     plan: &DeclarationInputs<'_>,
     bodies: &[incan_mir_plan_native::FunctionSlot],
@@ -446,6 +447,7 @@ pub(crate) fn validate(
 
 /// Collect each function's first adapter refusal after the shared declaration context has passed validation.
 /// A declaration failure is returned alone because individual function checks require that context.
+#[cfg(test)]
 pub(crate) fn refusals(
     plan: &DeclarationInputs<'_>,
     bodies: &[incan_mir_plan_native::FunctionSlot],

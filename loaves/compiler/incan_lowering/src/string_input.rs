@@ -129,7 +129,7 @@ pub fn synthetic_builder(program: ProgramContext, frame: SyntheticFrame) -> Buil
         materialized_closures: Vec::new(),
         step_element: None,
         anchor: None,
-        iteration_locals: Vec::new(),
+        iteration_locals: Default::default(),
         step_bindings: Vec::new(),
         step_clauses: Vec::new(),
         scoped_locals: Vec::new(),

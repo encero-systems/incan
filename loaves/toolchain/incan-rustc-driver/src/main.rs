@@ -641,7 +641,7 @@ fn checked_bodies_report(
 /// certification and uses the ordinary text result.
 pub(crate) fn check(arguments: &[String], resident: bool) -> Result<i32, Box<dyn std::error::Error>> {
     native_timing::observe_frontend(false);
-    let [path, sysroot, rest @ ..] = arguments else {
+    let [path, _sysroot, rest @ ..] = arguments else {
         return Err(USAGE.into());
     };
     let (format, rest) = match rest {

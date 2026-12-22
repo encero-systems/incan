@@ -1,5 +1,6 @@
 //! Choose the cursor and pair storage of a frame's locals from its checked statements.
 
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 
 use incan_mir_plan_native::PlanType;
@@ -14,17 +15,17 @@ use crate::tuple_iterators::zip_shape;
 #[derive(Default)]
 pub(crate) struct FrameStorage {
     /// Slots a builtin iteration polls.
-    pub(crate) polls: Vec<i64>,
+    pub(crate) polls: BTreeSet<i64>,
     /// Polled slots whose checked initializer moves an owned source.
-    pub(crate) taking: Vec<i64>,
+    pub(crate) taking: BTreeSet<i64>,
     /// Slots whose producer or alias lends a generator of pairs.
-    pub(crate) pairs: Vec<i64>,
+    pub(crate) pairs: BTreeSet<i64>,
 }
 
 impl FrameStorage {
     /// Read every storage choice of one frame. Nested callables have their own storage.
     pub(crate) fn of(body: &Body) -> Self {
-        let mut pairs = Vec::new();
+        let mut pairs = BTreeSet::new();
         let mut storage = Self::cursors(&body.block.stmts, |statement| {
             observe_pair_slot(body, &statement.kind, &mut pairs);
         });
@@ -38,7 +39,7 @@ impl FrameStorage {
     }
 
     /// Read only the slots a consuming cursor takes, for a caller that lays out no pair storage.
-    pub(crate) fn taking_slots(body: &Body) -> Vec<i64> {
+    pub(crate) fn taking_slots(body: &Body) -> BTreeSet<i64> {
         Self::cursors(&body.block.stmts, |_| {}).taking
     }
 
@@ -51,7 +52,7 @@ impl FrameStorage {
                     if let Operand::Place(read) = iterator
                         && let Some(local) = read.place.local_id()
                     {
-                        storage.polls.push(i64::from(local.0) + 1);
+                        storage.polls.insert(i64::from(local.0) + 1);
                     }
                 }
                 StatementKind::Assign {

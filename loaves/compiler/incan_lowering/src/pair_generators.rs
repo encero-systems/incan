@@ -1,5 +1,7 @@
 //! Lazy generators of pairs: pair adapters, builtin `zip` over iterators, and loop iterators reading them.
 
+use std::collections::BTreeSet;
+
 use incan_lang::lang::surface::iterator_methods::IteratorMethodId;
 use incan_mir_plan_native::{ListLeaf, PlanType};
 use incan_semantics_core::IncanType;
@@ -18,7 +20,7 @@ pub fn pair_generator_type(ty: PlanType) -> PlanType {
 }
 
 /// Close the storage of a checked pair-producing slot using the frame's recorded classification.
-pub(crate) fn selected_pair_storage(ty: PlanType, native_slot: i64, pairs: &[i64]) -> PlanType {
+pub(crate) fn selected_pair_storage(ty: PlanType, native_slot: i64, pairs: &BTreeSet<i64>) -> PlanType {
     if pairs.contains(&native_slot) {
         pair_generator_type(ty)
     } else {
@@ -30,7 +32,7 @@ pub(crate) fn selected_pair_storage(ty: PlanType, native_slot: i64, pairs: &[i64
 ///
 /// The checker types a pair adapter and `zip` over lists as `Iterator[tuple[A, B]]`. The latter keeps its
 /// list-snapshot layout. A pair adapter or a `zip` over two iterators draws its elements lazily.
-pub(crate) fn observe_pair_slot(body: &Body, kind: &StatementKind, pairs: &mut Vec<i64>) {
+pub(crate) fn observe_pair_slot(body: &Body, kind: &StatementKind, pairs: &mut BTreeSet<i64>) {
     match kind {
         StatementKind::Call {
             destination,
@@ -103,7 +105,7 @@ fn is_iterator_type(ty: &IncanType) -> bool {
 }
 
 /// Recognize a loop iterator initialized from a whole pair slot.
-fn reads_pair_slot(value: &Rvalue, pairs: &[i64]) -> bool {
+fn reads_pair_slot(value: &Rvalue, pairs: &BTreeSet<i64>) -> bool {
     match value {
         Rvalue::Use(Operand::Place(read)) => {
             if !read.place.projection.is_empty() {
@@ -119,14 +121,12 @@ fn reads_pair_slot(value: &Rvalue, pairs: &[i64]) -> bool {
 }
 
 /// Record a whole local's frame slot once.
-fn add_slot(place: &Place, pairs: &mut Vec<i64>) {
+fn add_slot(place: &Place, pairs: &mut BTreeSet<i64>) {
     if !place.projection.is_empty() {
         return;
     }
     if let Some(local) = place.local_id() {
         let slot = i64::from(local.0) + 1;
-        if !pairs.contains(&slot) {
-            pairs.push(slot);
-        }
+        pairs.insert(slot);
     }
 }

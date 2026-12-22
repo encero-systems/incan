@@ -316,14 +316,6 @@ fn read_positions(value: &Wire) -> Result<Vec<EventPosition>, String> {
         .collect()
 }
 
-/// Require a binary field.
-fn binary(value: &Wire, refusal: &str) -> Result<Vec<u8>, String> {
-    match value {
-        Wire::Binary(data) => Ok(data.clone()),
-        _ => Err(refusal.to_owned()),
-    }
-}
-
 /// Transport the authenticated plan-function record without reconstructing or transcoding it.
 pub fn encode_lowering_event(event: &LoweringEvent) -> Result<Vec<u8>, String> {
     encode_graph_row(

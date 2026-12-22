@@ -1,6 +1,8 @@
 //! Run native compilation once its declaration and body readers have been selected.
 
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,7 +19,9 @@ use super::{
 use crate::identity::DriverIdentity;
 use crate::library_exports::LibraryFacade;
 use crate::native_macro_reach::NativeMacroReach;
-use crate::native_requirements::{InjectedBody, NativeRequirements};
+#[cfg(test)]
+use crate::native_requirements::InjectedBody;
+use crate::native_requirements::NativeRequirements;
 use crate::native_shared::InstalledNative;
 use crate::native_timing::Timing;
 
@@ -120,31 +124,6 @@ impl<'a> NativePlacement<'a> {
 }
 
 impl CompilationSession<'_> {
-    /// Run rustc with checked declarations and a role-aware body source that claims only the requested owner.
-    pub(super) fn compile_checked(
-        self,
-        roster: CheckedNativeRoster,
-        bodies: Arc<dyn NativeBodySource>,
-    ) -> Result<(), DriverError> {
-        self.compile_checked_products(roster, bodies, None)
-    }
-
-    /// Run the checked session and commit the explicitly selected keyed products in declaration order.
-    pub(super) fn compile_checked_products(
-        self,
-        roster: CheckedNativeRoster,
-        bodies: Arc<dyn NativeBodySource>,
-        products: Option<&Path>,
-    ) -> Result<(), DriverError> {
-        let deferred = self.compile_at(&roster, bodies, products, NativePlacement::Local)?;
-        if deferred.is_some() {
-            return Err(DriverError::Invocation(
-                "native compilation requires a governed checked handoff".into(),
-            ));
-        }
-        Ok(())
-    }
-
     /// Run both process placements through one checked declaration and executable provider.
     pub(super) fn compile_at(
         self,
@@ -184,6 +163,7 @@ impl CompilationSession<'_> {
     }
 
     /// Start rustc from the same declaration reader and preserve native publication order after code generation.
+    #[cfg(test)]
     pub(super) fn compile(
         self,
         mut requirements: NativeRequirements,

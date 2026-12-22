@@ -386,7 +386,7 @@ impl SettledFrames {
                     keyed.refuse(&demand, &function.name)?;
                 }
                 enqueue_instances(&mut self.requests, &mut requests.instances);
-                return Ok(DeclaredFrame::retained(&function, externals, &helpers, record));
+                return DeclaredFrame::retained(&function, externals, &helpers, record).map_err(Into::into);
             }
         }
         let demand = match (&self.keyed, callable) {
@@ -401,7 +401,7 @@ impl SettledFrames {
         };
         let (frame, whole, mut requests, encoded) = match held {
             Some(((function, externals, requests, helpers), record)) => {
-                let frame = DeclaredFrame::retained(&function, externals, &helpers, Some(record));
+                let frame = DeclaredFrame::retained(&function, externals, &helpers, Some(record))?;
                 let encoded = key.is_some().then(|| requests.encode(scope.context, scope.program));
                 (frame, None, requests, encoded)
             }

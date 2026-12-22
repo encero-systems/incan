@@ -462,7 +462,7 @@ impl RustcCallbacks for CheckedQueries {
             } else {
                 owner
             };
-            tcx.mir_built(body);
+            let _ = tcx.mir_built(body);
             let opened = self
                 .checked
                 .executables
@@ -474,7 +474,7 @@ impl RustcCallbacks for CheckedQueries {
             .item(tcx, OWNERS[2])
             .and_then(|owner| owner.as_local())
             .unwrap_or_else(|| tcx.dcx().fatal("async export constructor is not declared"));
-        tcx.mir_built(boxed);
+        let _ = tcx.mir_built(boxed);
         let observed = self
             .checked
             .requested
@@ -880,9 +880,8 @@ fn callback_symbols_use_checked_sites_instead_of_local_slots() -> Result<(), Box
     Ok(())
 }
 
-/// Declare the exact verified foreign call that the frame's own lowering selected.
-#[test]
-fn checked_foreign_preflight_selects_the_authorized_literal_branch() -> Result<(), Box<dyn std::error::Error>> {
+/// Build the same checked literal branch for the retained and eager foreign-call oracles.
+fn checked_foreign_fixture(source: &str) -> Result<BodyIrModule, Box<dyn std::error::Error>> {
     use incan_semantics_core::IncanPrimitiveType;
     use incan_semantics_core::body_ir::{
         ArgumentElement, Block, Callee, CheckedForeignCall, Constant, Operand, Statement, StatementKind,
@@ -890,82 +889,85 @@ fn checked_foreign_preflight_selects_the_authorized_literal_branch() -> Result<(
     };
     use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanType, SemanticSourceTargetKind};
 
-    let source = "def answer() -> None:\n    return None\n";
-    let checked = || -> Result<BodyIrModule, Box<dyn std::error::Error>> {
-        let mut module = check_fixture_for(source, Some("probe"))?;
-        let body = module
-            .bodies
-            .first_mut()
-            .ok_or("missing checked foreign fixture callable")?;
-        let owner = body
-            .canonical
-            .as_ref()
-            .and_then(incan_semantics_core::canonical_module_identity)
-            .ok_or("missing checked foreign fixture module owner")?;
-        let ty = IncanType::Primitive(IncanPrimitiveType::Float);
-        let scope = body.block.scope;
-        let call = |member: &str, position| Statement {
-            kind: StatementKind::Call {
-                callee: Callee::CheckedForeign(Box::new(CheckedForeignCall {
-                    binding: CanonicalSymbolId::module_declaration(
-                        vec!["lease".into()],
-                        "Arithmetic",
-                        SemanticSourceTargetKind::Function,
-                        HirSourceSpan::new(0, 3),
-                    ),
-                    member: member.into(),
-                    symbol: member.into(),
-                    library: "m".into(),
-                    configuration: String::new(),
-                    clove: String::new(),
-                    framework: false,
-                    header: "math.h".into(),
-                    parameters: vec![ty.clone()],
-                    return_type: ty.clone(),
-                })),
-                args: vec![ArgumentElement::One(Operand::Constant(Constant::Float("3.0".into())))],
-                destination: None,
-                may_panic: false,
+    let mut module = check_fixture_for(source, Some("probe"))?;
+    let body = module
+        .bodies
+        .first_mut()
+        .ok_or("missing checked foreign fixture callable")?;
+    let owner = body
+        .canonical
+        .as_ref()
+        .and_then(incan_semantics_core::canonical_module_identity)
+        .ok_or("missing checked foreign fixture module owner")?;
+    let ty = IncanType::Primitive(IncanPrimitiveType::Float);
+    let scope = body.block.scope;
+    let call = |member: &str, position| Statement {
+        kind: StatementKind::Call {
+            callee: Callee::CheckedForeign(Box::new(CheckedForeignCall {
+                binding: CanonicalSymbolId::module_declaration(
+                    vec!["lease".into()],
+                    "Arithmetic",
+                    SemanticSourceTargetKind::Function,
+                    HirSourceSpan::new(0, 3),
+                ),
+                member: member.into(),
+                symbol: member.into(),
+                library: "m".into(),
+                configuration: String::new(),
+                clove: String::new(),
+                framework: false,
+                header: "math.h".into(),
+                parameters: vec![ty.clone()],
+                return_type: ty.clone(),
+            })),
+            args: vec![ArgumentElement::One(Operand::Constant(Constant::Float("3.0".into())))],
+            destination: None,
+            may_panic: false,
+        },
+        span: HirSourceSpan::new(position, position + 1),
+    };
+    let span = HirSourceSpan::new(6, 18);
+    let branch = Statement {
+        kind: StatementKind::If {
+            cond: Operand::Constant(Constant::Bool(false)),
+            then_block: Block {
+                scope,
+                stmts: vec![call("ceil", 10)],
             },
-            span: HirSourceSpan::new(position, position + 1),
-        };
-        let span = HirSourceSpan::new(6, 18);
-        let branch = Statement {
-            kind: StatementKind::If {
-                cond: Operand::Constant(Constant::Bool(false)),
-                then_block: Block {
+            else_block: Some(Block {
+                scope,
+                stmts: vec![call("fabs", 15)],
+            }),
+        },
+        span,
+    };
+    Arc::make_mut(&mut body.block).stmts.insert(
+        0,
+        Statement {
+            kind: StatementKind::UnsafeRegion {
+                acknowledgment: UnsafeAcknowledgment {
+                    receipt: CompilerNodeId::statement_at(&owner, span),
+                    span,
                     scope,
-                    stmts: vec![call("ceil", 10)],
                 },
-                else_block: Some(Block {
+                body: Block {
                     scope,
-                    stmts: vec![call("fabs", 15)],
-                }),
+                    stmts: vec![branch],
+                },
             },
             span,
-        };
-        Arc::make_mut(&mut body.block).stmts.insert(
-            0,
-            Statement {
-                kind: StatementKind::UnsafeRegion {
-                    acknowledgment: UnsafeAcknowledgment {
-                        receipt: CompilerNodeId::statement_at(&owner, span),
-                        span,
-                        scope,
-                    },
-                    body: Block {
-                        scope,
-                        stmts: vec![branch],
-                    },
-                },
-                span,
-            },
-        );
-        Ok(module)
-    };
+        },
+    );
+    Ok(module)
+}
+
+/// Declare the exact verified foreign call that the frame's own lowering selected.
+#[test]
+fn checked_foreign_preflight_selects_the_authorized_literal_branch() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def answer() -> None:\n    return None\n";
     let directory = tempfile::tempdir()?;
     let directory = directory.path();
-    issue_fixture_module(directory, source, checked()?)?;
+    issue_fixture_module(directory, source, checked_foreign_fixture(source)?)?;
     let (plan, headers, checked_frames) = prepare_frames(directory, "library", &[])?;
     assert_eq!(checked_frames.executables.opened()?, 1);
     let requirements = NativeRequirements::from_declarations(
@@ -979,7 +981,7 @@ fn checked_foreign_preflight_selects_the_authorized_literal_branch() -> Result<(
         return Err("preflight did not retain the single selected foreign call".into());
     };
     assert_eq!(foreign.declaration.symbol, "fabs");
-    let eager = eager_fixture_plan_for(directory, source, "library", &[], checked()?)?;
+    let eager = eager_fixture_plan_for(directory, source, "library", &[], checked_foreign_fixture(source)?)?;
     assert_eq!(
         postcard::to_allocvec(&requirements)?,
         postcard::to_allocvec(&NativeRequirements::from_plan(&eager))?

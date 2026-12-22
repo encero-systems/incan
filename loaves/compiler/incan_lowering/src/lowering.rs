@@ -697,7 +697,8 @@ struct RetrySnapshot {
     externals: Vec<ExternalFunction>,
     instances: Vec<Instance>,
     #[cfg(test)]
-    held: retry_snapshots::HeldSnapshot,
+    /// Keep the test snapshot counter live until this retry snapshot drops.
+    _held: retry_snapshots::HeldSnapshot,
 }
 
 impl RetrySnapshot {
@@ -716,7 +717,7 @@ impl RetrySnapshot {
             externals: inventories.externals.clone(),
             instances: inventories.instances.clone(),
             #[cfg(test)]
-            held: retry_snapshots::HeldSnapshot::take(),
+            _held: retry_snapshots::HeldSnapshot::take(),
         }
     }
 

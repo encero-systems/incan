@@ -76,7 +76,7 @@ pub fn resolve(tcx: TyCtxt<'_>, callee: &Callee) -> Result<DefId, PlanError> {
     }?;
     // MIR calls depend on the callable's signature, independently of the selected definition's body record.
     if definition.is_local() && tcx.def_kind(definition) == DefKind::Fn {
-        tcx.fn_sig(definition);
+        let _ = tcx.fn_sig(definition);
     }
     Ok(definition)
 }
@@ -492,11 +492,6 @@ fn object_inherent_function(
 }
 
 /// Select one public inherent associated function from the exact nominal owner. The caller instantiates the owner's
-/// type parameters separately before validating the signature.
-fn inherent_function(tcx: TyCtxt<'_>, owner: DefId, name: &str) -> Option<DefId> {
-    inherent_function_in(tcx, &owner_inherent_impls(tcx, owner), name)
-}
-
 /// Select one inherent function, specializing a genuinely ambiguous method set by the complete checked external
 /// signature. This preserves the adapter's unique-callee rule without guessing from method names or impl order.
 fn inherent_function_for_external(

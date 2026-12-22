@@ -64,9 +64,9 @@ impl RuntimeDeclarations {
                 Entry::Occupied(mut slot) => {
                     if let Ok(previous) = *slot.get() {
                         if !owned {
-                            slot.insert(Err(FacadeConflict::Owner));
+                            let _ = slot.insert(Err(FacadeConflict::Owner));
                         } else if module.runtime_callable_bindings[previous].canonical != binding.canonical {
-                            slot.insert(Err(FacadeConflict::Ambiguous));
+                            let _ = slot.insert(Err(FacadeConflict::Ambiguous));
                         }
                     }
                 }

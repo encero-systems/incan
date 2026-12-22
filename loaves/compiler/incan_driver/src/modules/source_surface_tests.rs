@@ -1,33 +1,15 @@
 //! Source graph receipt tests exercise the compiler’s ordinary module collection.
 
-use std::collections::HashMap;
-use std::fs;
-use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-use tracing::Subscriber;
-use tracing::span::{Attributes, Id};
-use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
-
 use super::{
     SourceFileSurface, collect_document_modules, collect_source_graph_reads, source_file_surface, source_identity_key,
 };
 use crate::session::CompilationSession;
 use crate::unit::UnitDescription;
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-/// Count actual physical source-identity lookups in just this collection.
-struct SourceIdentityQueries(Arc<AtomicUsize>);
-
-impl<S: Subscriber> Layer<S> for SourceIdentityQueries {
-    fn on_new_span(&self, attributes: &Attributes<'_>, _: &Id, _: Context<'_, S>) {
-        if attributes.metadata().name() == "incan_driver::source_identity_key" {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
 
 /// A program unit whose entry is `src/main.incn` under `project`, reaching no Loaf.
 pub(crate) fn unit(project: &Path) -> Result<UnitDescription, Box<dyn std::error::Error>> {
@@ -75,10 +57,8 @@ fn a_file_s_surface_is_what_its_collection_found_and_survives_a_body_edit() -> T
     fs::write(sources.join("other.incn"), "def thing() -> int:\n    return 0\n")?;
     let unit = unit(root.path())?;
     let session = CompilationSession::for_formatting(&unit).map_err(|error| error.message)?;
-    let identity_queries = Arc::new(AtomicUsize::new(0));
-    let observer = tracing_subscriber::registry().with(SourceIdentityQueries(Arc::clone(&identity_queries)));
-    let (reads, collected) =
-        tracing::subscriber::with_default(observer, || collect_source_graph_reads(unit.source.clone(), &session));
+    super::SOURCE_IDENTITY_QUERIES.with(|queries| queries.set(0));
+    let (reads, collected) = collect_source_graph_reads(unit.source.clone(), &session);
     collected.map_err(|failure| failure.render_human())?;
     assert_eq!(reads.surfaces.len(), reads.read.len());
     let helper = recorded(&reads.surfaces, "helper.incn")?.clone();
@@ -87,7 +67,7 @@ fn a_file_s_surface_is_what_its_collection_found_and_survives_a_body_edit() -> T
     assert!(entry.modules[0].ends_with("helper.incn"));
     assert_eq!(entry.modules[0], entry.modules[1]);
     assert!(helper.modules.is_empty());
-    let lookups = identity_queries.load(Ordering::Relaxed);
+    let lookups = super::SOURCE_IDENTITY_QUERIES.with(std::cell::Cell::get);
     assert!(
         (1..=reads.read.len()).contains(&lookups),
         "collection read {} distinct sources and queried {lookups} physical identities",

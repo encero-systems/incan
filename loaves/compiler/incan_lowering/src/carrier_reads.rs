@@ -1,5 +1,6 @@
 //! Ordered carrier requirements of statements, independent of executable lowering.
 
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 
 use incan_semantics_core::body_ir::{
@@ -27,7 +28,7 @@ pub(crate) enum CarrierRead<'a> {
 #[derive(Clone, Copy)]
 struct CarrierFrame<'a> {
     /// Slots whose iterator consumes its list.
-    taking: &'a [i64],
+    taking: &'a BTreeSet<i64>,
     locals: &'a [LocalDecl],
 }
 

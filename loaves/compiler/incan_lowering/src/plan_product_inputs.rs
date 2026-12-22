@@ -9,7 +9,6 @@ use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::native_positions::SourceCoordinate;
 use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::stable_identity::StableDeclarationId;
-use incan_semantics_core::wire_digest::WireDigest;
 use incan_semantics_core::{
     CompilerNodeId, SemanticSourceTargetKind, SymbolNamespace, encode_checked_declaration_identity,
 };

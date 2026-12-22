@@ -179,7 +179,7 @@ impl StagedProducts {
                 .iter()
                 .map(|helper| declared(helper, &[]))
                 .collect::<Result<_, _>>()?,
-            externals: distinct_calls(externals),
+            externals: distinct_calls(externals)?,
         })
     }
 

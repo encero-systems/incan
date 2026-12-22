@@ -1,7 +1,9 @@
 //! Indexed declarations shared by compact preflight and the rustc adapter.
 
+#[cfg(test)]
+use incan_mir_plan_native::Local;
 use incan_mir_plan_native::{
-    FunctionSlot, GenericLoan, Local, NativeBodyUse, OpenOwner, OpenParameter, PositionedFunction, ZipCarrier,
+    FunctionSlot, GenericLoan, NativeBodyUse, OpenOwner, OpenParameter, PositionedFunction, ZipCarrier,
     fold_native_callee, fold_native_type,
 };
 use serde::{Deserialize, Serialize};
@@ -402,6 +404,7 @@ pub(crate) struct NativeBodyDeclarations<'a> {
 /// Effects issued by the source declaration or indexed on its immutable placed product.
 enum DeclaredUses<'a> {
     Header(&'a CallableHeader),
+    #[cfg(test)]
     Positioned(&'a FunctionSlot),
 }
 
@@ -409,6 +412,7 @@ enum DeclaredUses<'a> {
 enum DeclaredLocals<'a> {
     Checked(&'a [PlanType]),
     Header,
+    #[cfg(test)]
     Positioned(&'a [Local]),
 }
 
@@ -436,6 +440,7 @@ impl<'a> NativeBodyDeclarations<'a> {
                     visit(local);
                 }
             }
+            #[cfg(test)]
             DeclaredLocals::Positioned(locals) => {
                 for local in locals {
                     visit(&local.ty);
@@ -455,11 +460,13 @@ impl<'a> NativeBodyDeclarations<'a> {
                     visit(NativeBodyUse::Call(callee));
                 }
             }
+            #[cfg(test)]
             DeclaredUses::Positioned(function) => function.native_uses().for_each(visit),
         }
     }
 
     /// Use the preflight index issued when the current eager producer places its product.
+    #[cfg(test)]
     pub(crate) fn from_product(function: &'a FunctionSlot) -> Self {
         Self {
             callable: CallableDeclaration::from(&**function),

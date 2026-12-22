@@ -85,6 +85,21 @@ pub(crate) struct OpenTraitBody {
     pub(crate) names: (String, String),
 }
 
+/// Prepare source-trait declarations and their checked adoptions together before open-callable reachability starts.
+/// Both phases share the same source-body index, so publication never selects a second body for an adoption.
+fn prepared_source_traits(
+    declarations: &BTreeMap<CanonicalSymbolId, crate::OpenSourceTrait>,
+    constructors: &crate::native_type_identity::ConstructorIndex,
+    templates: &Arc<BodyIrModule>,
+    modules: &[BodyIrModule],
+    bodies: &BTreeMap<&CanonicalSymbolId, Option<SourceBody<'_>>>,
+) -> Result<crate::open_source_traits::SourceTraitItems, String> {
+    let mut traits =
+        crate::open_source_traits::SourceTraitItems::checked(declarations, constructors, templates, bodies)?;
+    crate::open_trait_adoptions::retain(&mut traits, declarations, constructors, templates, modules, bodies)?;
+    Ok(traits)
+}
+
 /// Read each selected declaration once. Missing or unsupported native shapes stay available as checked bodies
 /// to Incan consumers and carry a separate refusal for the Rust projection.
 #[allow(clippy::too_many_arguments)]
@@ -102,20 +117,7 @@ pub(crate) fn publish(
     inventories: &mut Inventories,
 ) -> Result<BTreeMap<CanonicalSymbolId, String>, String> {
     let source_bodies = checked_open_bodies(modules, sources, files);
-    let mut traits = crate::open_source_traits::SourceTraitItems::checked(
-        source_traits,
-        template_constructors,
-        templates,
-        &source_bodies,
-    )?;
-    crate::open_trait_adoptions::retain(
-        &mut traits,
-        source_traits,
-        template_constructors,
-        templates,
-        modules,
-        &source_bodies,
-    )?;
+    let mut traits = prepared_source_traits(source_traits, template_constructors, templates, modules, &source_bodies)?;
     let private = private_helpers(declarations, &source_bodies, templates);
     let required = &traits.required;
     let OpenBindings {

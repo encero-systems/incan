@@ -118,7 +118,7 @@ pub struct Builder {
     pub materialized_closures: Vec<i64>,
     pub step_element: Option<PlanType>,
     pub anchor: Option<SourceSpan>,
-    pub iteration_locals: Vec<i64>,
+    pub iteration_locals: BTreeSet<i64>,
     pub step_bindings: Vec<i64>,
     pub step_clauses: Vec<(i64, i64, Vec<i64>)>,
     pub scoped_locals: Vec<(i64, i64)>,
