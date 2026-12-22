@@ -406,9 +406,6 @@ impl rustc_driver::Callbacks for Callbacks {
         if let Err(error) = plan.observe_checked_report(tcx) {
             tcx.dcx().fatal(error);
         }
-        if let Err(error) = super::query_report::write(tcx, &plan) {
-            tcx.dcx().fatal(format!("cannot write native query report: {error}"));
-        }
         incan_platform_clock::release_free_heap();
         if self.development {
             self.loaded = match crate::native_shared::loaded(tcx) {
