@@ -10,7 +10,8 @@ from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, ensure_directory, failure, index_failure, publication_staging, remove_tree
 from loaf.store.history_index import history_int, history_integer
 from loaf.store.history_policy import ViewHistory
-from loaf.store.index import Entry, IndexCursor, PageWriter, insert, install_pack, installed_reference, page_directory
+from loaf.store.index import Entry, IndexCursor, insert, installed_reference, page_directory
+from loaf.store.index_packs import PageWriter, install_pack
 from loaf.store.path import StorePath
 from loaf.store.record_rows import StoreRow
 

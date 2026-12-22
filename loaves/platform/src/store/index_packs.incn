@@ -1,0 +1,97 @@
+"""
+The pack one index write gathers: each new page placed once at its own offset, then installed as one immutable file in
+the index directory named by its content digest. The index module reads and builds pages; this module packs them.
+"""
+
+from rust::std::cell import RefCell
+from rust::std::ops import Deref, DerefMut
+from rust::std::rc import Rc
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from loaf.store.bytes import append_bytes
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.index import IndexError, pack_path, record_written_page
+from loaf.store.path import StoreIoError, StorePath as Path
+
+
+pub model PageWriter:
+    """
+    The pages one commit writes, gathered for one pack: each new page lies at its own offset, and equal pages are placed
+    once. `install_pack` makes the pack one file in the index directory.
+    """
+
+    pub state: Rc[RefCell[PackState]] = Rc.new(RefCell.new(PackState()))
+    pub byte_limit: Option[int] = None
+
+    pub def place(self, data: bytes) -> Result[str, IndexError]:
+        """Place one encoded page and return its reference inside the pack, `:offset:length:digest`."""
+        mut held = self.state.as_ref().borrow_mut()
+        return placed_page(data, held.deref_mut(), self.byte_limit)
+
+    pub def bytes(self) -> int:
+        """Return the bytes retained by the pack before installation."""
+        held = self.state.as_ref().borrow()
+        return held.deref().size
+
+
+model PackState:
+    """The pages of a pack being written, its size so far, and each placed page's reference by digest."""
+
+    pages: list[bytes] = []
+    size: int = 0
+    placed: Dict[str, str] = {}
+
+
+def placed_page(data: bytes, mut state: BorrowedMut[PackState], limit: Option[int]) -> Result[str, IndexError]:
+    """Append a page to the pack unless equal bytes already lie in it; returns its reference inside the pack."""
+    digest = hexlify(sha256.digest(data))
+    if digest in state.placed:
+        return Ok(state.placed[digest])
+    if let Some(ceiling) = limit:
+        if len(data) > ceiling - state.size:
+            return Err(IndexError(
+                kind=StoreFailure.Resource, object="index pack",
+                detail="compaction pack budget exceeded; retain the store and report this pack",
+            ))
+    reference = f":{state.size}:{len(data)}:{digest}"
+    state.pages.append(data)
+    state.size += len(data)
+    state.placed[digest] = reference
+    record_written_page()
+    return Ok(reference)
+
+
+pub def install_pack(root: Path, writer: PageWriter, staged: Path) -> Result[str, IndexError]:
+    """
+    Install the pages `writer` gathered as one pack in the index directory, named by its content digest: written in
+    `staged`, its bytes synchronized before the name appears, so an installed pack always holds its complete content.
+    An installed pack of that name already holds these bytes and is kept. Returns the pack's name, or an empty name
+    when no page was written. The index directory must exist.
+    """
+    held = writer.state.as_ref().borrow()
+    data = pack_bytes(held.deref())
+    if len(data) == 0:
+        return Ok("")
+    name = hexlify(sha256.digest(data))
+    target = pack_path(root, name)
+    if target.is_file():
+        return Ok(name)
+    staged.store_mkdir(true, true).map_err((error) => not_installed(staged, error))?
+    written = staged.joinpath(f"{name}.pack")
+    written.store_write_bytes(data).map_err((error) => not_installed(written, error))?
+    written.store_sync_ordered().map_err((error) => not_installed(written, error))?
+    written.store_replace(target).map_err((error) => not_installed(target, error))?
+    return Ok(name)
+
+
+def not_installed(path: Path, error: StoreIoError) -> IndexError:
+    """A pack the host could not write, order or rename into place: an I/O failure, which damages no page."""
+    return IndexError(kind=StoreFailure.Io, object=path.value, detail=error.message())
+
+
+def pack_bytes(state: Borrowed[PackState]) -> bytes:
+    """The pages of a pack, in the order they were placed."""
+    mut data: list[u8] = []
+    for page in state.pages:
+        append_bytes(data, page)
+    return data

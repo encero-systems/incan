@@ -21,11 +21,8 @@ Cached layouts own a copy of the checked page, so a warm page need not map or ha
 Streaming cursors share bounded span proofs while their request already owns the original immutable mapping.
 """
 
-from rust::std::cell import RefCell
 from rust::std::collections import BTreeMap, HashMap
 from rust::std::str import from_utf8
-from rust::std::ops import Deref, DerefMut
-from rust::std::rc import Rc
 from rust::std::sync import Arc
 from rust::std::string import String as RustString
 from std.primitives.hash import sha256
@@ -36,6 +33,7 @@ from loaf.store.failure_kind import StoreFailure
 from loaf.store.path import StoreIoError, StorePath as Path
 from loaf.store.page_request import PageRequest, page_request
 from loaf.store.page_proofs import PageProof, RequestPages, Span
+from loaf.store.index_packs import PageWriter, install_pack
 from loaf.store.segment_data import COORDINATE_BYTES, INLINE_VALUE_DIGEST_KIND
 
 const FANOUT: int = 32
@@ -142,34 +140,6 @@ model PageLocation:
     digest: str
 
 
-pub model PageWriter:
-    """
-    The pages one commit writes, gathered for one pack: each new page lies at its own offset, and equal pages are placed
-    once. `install_pack` makes the pack one file in the index directory.
-    """
-
-    pub state: Rc[RefCell[PackState]] = Rc.new(RefCell.new(PackState()))
-    pub byte_limit: Option[int] = None
-
-    pub def place(self, data: bytes) -> Result[str, IndexError]:
-        """Place one encoded page and return its reference inside the pack, `:offset:length:digest`."""
-        mut held = self.state.as_ref().borrow_mut()
-        return placed_page(data, held.deref_mut(), self.byte_limit)
-
-    pub def bytes(self) -> int:
-        """Return the bytes retained by the pack before installation."""
-        held = self.state.as_ref().borrow()
-        return held.deref().size
-
-
-model PackState:
-    """The pages of a pack being written, its size so far, and each placed page's reference by digest."""
-
-    pages: list[bytes] = []
-    size: int = 0
-    placed: Dict[str, str] = {}
-
-
 pub model PageCacheUsage:
     """The retained mapping extents, decoded spans and metadata charged to checked pages."""
 
@@ -268,6 +238,11 @@ pub def pages_checked() -> int:
 pub def copied_index_bytes() -> int:
     """Count bytes copied from mapped index pages to return decoded keys, child references, and frame locations."""
     return pages_read.get("copied", 0)
+
+
+pub def record_written_page() -> None:
+    """Count one page placed in a pack being written."""
+    pages_read["written"] = pages_read.get("written", 0) + 1
 
 
 pub def pages_written() -> int:
@@ -1161,61 +1136,6 @@ def write_page(writer: PageWriter, page: Page) -> Result[str, IndexError]:
         (detail) => IndexError(kind=StoreFailure.Format, object="index page", detail=detail),
     )?
     return writer.place(data)
-
-
-def placed_page(data: bytes, mut state: BorrowedMut[PackState], limit: Option[int]) -> Result[str, IndexError]:
-    """Append a page to the pack unless equal bytes already lie in it; returns its reference inside the pack."""
-    digest = hexlify(sha256.digest(data))
-    if digest in state.placed:
-        return Ok(state.placed[digest])
-    if let Some(ceiling) = limit:
-        if len(data) > ceiling - state.size:
-            return Err(IndexError(
-                kind=StoreFailure.Resource, object="index pack",
-                detail="compaction pack budget exceeded; retain the store and report this pack",
-            ))
-    reference = f":{state.size}:{len(data)}:{digest}"
-    state.pages.append(data)
-    state.size += len(data)
-    state.placed[digest] = reference
-    pages_read["written"] = pages_read.get("written", 0) + 1
-    return Ok(reference)
-
-
-pub def install_pack(root: Path, writer: PageWriter, staged: Path) -> Result[str, IndexError]:
-    """
-    Install the pages `writer` gathered as one pack in the index directory, named by its content digest: written in
-    `staged`, its bytes synchronized before the name appears, so an installed pack always holds its complete content.
-    An installed pack of that name already holds these bytes and is kept. Returns the pack's name, or an empty name
-    when no page was written. The index directory must exist.
-    """
-    held = writer.state.as_ref().borrow()
-    data = pack_bytes(held.deref())
-    if len(data) == 0:
-        return Ok("")
-    name = hexlify(sha256.digest(data))
-    target = pack_path(root, name)
-    if target.is_file():
-        return Ok(name)
-    staged.store_mkdir(true, true).map_err((error) => not_installed(staged, error))?
-    written = staged.joinpath(f"{name}.pack")
-    written.store_write_bytes(data).map_err((error) => not_installed(written, error))?
-    written.store_sync_ordered().map_err((error) => not_installed(written, error))?
-    written.store_replace(target).map_err((error) => not_installed(target, error))?
-    return Ok(name)
-
-
-def not_installed(path: Path, error: StoreIoError) -> IndexError:
-    """A pack the host could not write, order or rename into place: an I/O failure, which damages no page."""
-    return IndexError(kind=StoreFailure.Io, object=path.value, detail=error.message())
-
-
-def pack_bytes(state: Borrowed[PackState]) -> bytes:
-    """The pages of a pack, in the order they were placed."""
-    mut data: list[u8] = []
-    for page in state.pages:
-        append_bytes(data, page)
-    return data
 
 
 pub def packed_page(root: Path, reference: str) -> Result[tuple[str, int], IndexError]:

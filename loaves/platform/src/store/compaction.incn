@@ -4,7 +4,8 @@ from rust::std::process import id
 from rust::std::rc import Rc
 from loaf.store import EXPECT_ANY, Lookup, Snapshot, ViewRoot, install_segment, owned, read_frame, snapshot, switch
 from loaf.store import sync_pages
-from loaf.store.index import Entry, IndexCursor, Location, PageWriter, insert, install_pack
+from loaf.store.index import Entry, IndexCursor, Location, insert
+from loaf.store.index_packs import PageWriter, install_pack
 from loaf.store.index import installed_reference, page_directory
 from loaf.store.files import (
     StoreError, ensure_directory, failure, index_failure, io_failure, publication_staging, remove_tree,

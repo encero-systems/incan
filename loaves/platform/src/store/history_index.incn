@@ -8,7 +8,8 @@ from loaf.store.codec import EXPECT_ANY, KIND_VALUE, Write, encoded_frames, leaf
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, ensure_directory, failure, index_failure, publication_staging, remove_tree
 from loaf.store.history_policy import HistoricalRevision, HistoryPolicy, ViewHistory, available, time_left
-from loaf.store.index import Entry, IndexCursor, Location, PageWriter, find, insert, install_pack
+from loaf.store.index import Entry, IndexCursor, Location, find, insert
+from loaf.store.index_packs import PageWriter, install_pack
 from loaf.store.index import installed_reference, page_directory
 from loaf.store.path import StorePath
 from loaf.store.record_rows import StoreRow
