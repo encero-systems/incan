@@ -202,7 +202,7 @@ fn checked_expression_nominal_admits_its_record_identity() -> Result<(), Box<dyn
     local
         .expressions
         .expression_type_identities
-        .insert(owner, BTreeMap::from([(Vec::new(), identity.clone())]));
+        .insert(owner, BTreeMap::from([(Vec::new(), identity.clone())]).into());
     let expected = incan_semantics_core::stable_identity::StableDeclarationId::from_canonical(&identity, None, None)
         .ok_or("missing stable package identity")?
         .render_compact();

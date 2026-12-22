@@ -332,7 +332,8 @@ fn read_ident_kind(values: &mut Values<'_>) -> Result<super::super::super::type_
 }
 
 /// Restore the identity of one type component of the expression at `span`. A stable identity the record positions do
-/// not hold may still name an unbound Rust item the current ABI validates. Each component is restored once.
+/// not hold may still name an unbound Rust item the current ABI validates. Each component is restored once into the
+/// fresh local map, which is immutable after publication; restoration does not mutate a shared checker snapshot.
 fn restore_type_identity(
     checker: &TypeChecker,
     positions: &Positions,

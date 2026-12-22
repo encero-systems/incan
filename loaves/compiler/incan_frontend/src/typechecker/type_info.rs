@@ -77,6 +77,7 @@ mod binding_facts;
 mod c_abi_facts;
 mod call_facts;
 mod declaration_artifacts;
+mod expression_type_identities;
 mod fact_accessors;
 mod owned_facts;
 mod registry_and_layout_facts;
@@ -108,6 +109,7 @@ pub use declaration_artifacts::{
     BodyIrDerivedMethod, CapabilityDeclarationInfo, CheckedSourceBinding, DeclarationArtifacts,
     MethodDecoratorReceiverRole, MethodDecoratorReceiverSlot, ProviderOperationDeclarationInfo,
 };
+pub use expression_type_identities::ExpressionTypeIdentities;
 pub(in crate::typechecker) use owned_facts::{OwnedFact, OwnedFacts};
 pub use registry_and_layout_facts::{
     ClassFieldDefaultInfo, ClassFieldLayoutInfo, ClassLayoutInfo, ImportedRegistryDefinitionInfo,

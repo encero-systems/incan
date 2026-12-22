@@ -812,6 +812,43 @@ fn records_of_one_owner_share_its_syntax_inventory() -> Result<(), Box<dyn std::
     assert!(header.physical_nodes().len() < one.physical_nodes().len());
     assert!(!std::ptr::eq(one.physical_nodes(), other.physical_nodes()));
     assert_eq!(&SemanticNodeBindings::identity(&checker, &program, first)?, one.owner());
+    assert_expression_identity_publication_shares_its_payload()?;
+    Ok(())
+}
+
+/// A body's immutable component identities reach the module view without a second payload allocation.
+fn assert_expression_identity_publication_shares_its_payload() -> Result<(), Box<dyn std::error::Error>> {
+    let program = parsed("model Item:\n    value: int\ndef keep(item: Item) -> Item:\n    return item\n")?;
+    let mut checker = TypeChecker::new();
+    checker
+        .check_test_program(&program)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let mut observed = 0;
+    for body in &checker.checked_bodies {
+        for (span, identities) in &body.local.expressions.expression_type_identities {
+            let published = checker
+                .type_info
+                .expressions
+                .expression_type_identities
+                .get(span)
+                .ok_or("the module lost an expression's component identities")?;
+            assert!(
+                identities
+                    .values()
+                    .zip(published.values())
+                    .all(|(local, module)| std::ptr::eq(local, module)),
+                "body publication duplicated immutable identities"
+            );
+            assert!(!identities.is_empty());
+            assert_eq!(
+                postcard::to_stdvec(identities)?,
+                postcard::to_stdvec(&identities.to_map())?,
+                "compact identities changed the physical-input map encoding"
+            );
+            observed += 1;
+        }
+    }
+    assert!(observed > 0, "the nominal fixture must publish component identities");
     Ok(())
 }
 

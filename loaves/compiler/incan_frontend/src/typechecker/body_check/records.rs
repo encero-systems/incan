@@ -976,6 +976,7 @@ fn restore_pending(
     if !pending {
         return Err(NodeBindingError::InvalidField("missing pending status".into()));
     }
+    compact_expression_identities(&mut restored.local);
     held_values::finish(&restored.local, &fields.held)?;
     restore_reflections(positions, &mut restored.local, &fields.reflections)?;
     native_demands::restore_artifacts(positions.checker, fields, &mut restored.local.rust)?;
@@ -1169,6 +1170,7 @@ impl Rebinding {
 
     /// Finish one independently settled owner; pending producer values are never decoded by this adapter.
     fn finish(mut self, stage: &str) -> Result<RestoredOwner, NodeBindingError> {
+        compact_expression_identities(&mut self.local);
         mutation::ordered_arguments(&mut self.mutation)?;
         self.local.mutation =
             super::super::ownership_contracts::mutation::MutationLocal::from_record_projection(self.mutation);
@@ -1198,6 +1200,14 @@ impl Rebinding {
             final_types: self.final_types,
             ownership: self.ownership,
         })
+    }
+}
+
+/// Consume each restored expression's component builder once before its owner is published. Source-produced maps are
+/// already compact, and no field is parsed or resolved again.
+fn compact_expression_identities(local: &mut BodyLocal) {
+    for identities in local.expressions.expression_type_identities.values_mut() {
+        identities.compact();
     }
 }
 
