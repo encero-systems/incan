@@ -23,10 +23,21 @@ def test_seed_projection_reuses_the_locator_and_admits_changed_inputs() -> Resul
         fixture_file(repo.joinpath(path), path)?
     for selected in [platform, newer]:
         fixture_file(selected.joinpath("loaf.toml"), selected.0)?
+    fixture_file(repo.joinpath("scripts/relink_start/relink_seed_search.incn"), "shared search")?
+    link_fixture(repo, "relink_seed_search.incn", "relink_start/relink_seed_search.incn")?
+    link_fixture(repo, "rust_release_pin.incn", "../workspaces/oven/src/rust_release_pin.incn")?
     git(repo, ["init", "-q"])?
     git(repo, ["add", "."])?
     git(repo, ["commit", "--quiet", "-m", "committed fixture"])?
     prepare_seed_scripts(repo, project, platform, "")?
+    # The seed reads the modules the scripts link to as files of their own.
+    for name, contents in [
+        ("relink_seed_search.incn", "shared search"),
+        ("rust_release_pin.incn", "workspaces/oven/src/rust_release_pin.incn"),
+    ]:
+        projected = project.joinpath("scripts").joinpath(name)
+        assert not projected.is_symlink(), f"the seed projection kept scripts/{name} as a link"
+        assert read(projected)? == contents
     witness = project.joinpath("projection.comic")
     original = read(witness).unwrap_or("")
     marker = project.joinpath("scripts/source-identity")
@@ -52,6 +63,13 @@ def test_seed_projection_reuses_the_locator_and_admits_changed_inputs() -> Resul
     assert io_result(project.joinpath("loaves/platform").resolve())? == io_result(newer.resolve())?
     assert read(witness)? != edited
     assert read(target)? == "reusable unit"
+
+    # A projection that still links a shared module, as one made before they were copied, is made again.
+    stale = project.joinpath("scripts/rust_release_pin.incn")
+    io_result(stale.unlink())?
+    io_result(stale.symlink_to(Path("../workspaces/oven/src/rust_release_pin.incn")))?
+    prepare_seed_scripts(repo, project, newer, "")?
+    assert not stale.is_symlink(), "an identical request kept a projection that links a shared module"
     return Ok(None)
 
 
@@ -106,6 +124,11 @@ def fixture_file(path: Path, contents: str) -> Result[None, str]:
     """Create one file in the fixture's Git view or projected output."""
     make_directory(path.parent())?
     return write(path, contents)
+
+
+def link_fixture(repo: Path, name: str, target: str) -> Result[None, str]:
+    """Link one script to a module elsewhere in the fixture, as the checkout links its shared modules."""
+    return io_result(repo.joinpath("scripts").joinpath(name).symlink_to(Path(target)))
 
 
 def git(repo: Path, arguments: list[str]) -> Result[None, str]:
