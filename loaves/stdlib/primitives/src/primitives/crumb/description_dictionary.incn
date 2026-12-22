@@ -43,11 +43,23 @@ pub def admit_dictionary(
         order.append((key, index))
         parsed.append(description)
     mut entries: list[StoredDescription] = []
-    mut slots: dict[str, int] = {}
+    mut keys: list[str] = []
     for pair in sorted(order):
-        charge_copy(parsed[pair[1]].source.metadata, budget)?
-        slots[pair[0]] = len(entries)
+        keys.append(pair[0])
         entries.append(parsed[pair[1]])
+    return settle_dictionary(entries, keys, budget)
+
+
+pub def settle_dictionary(
+    entries: list[StoredDescription],
+    keys: list[str],
+    mut budget: Budget,
+) -> Result[Dictionary, CrumbError]:
+    """Retain admitted descriptions in selector order once, then follow their nominal dependencies."""
+    mut slots: dict[str, int] = {}
+    for index in range(len(entries)):
+        charge_copy(entries[index].source.metadata, budget)?
+        slots[keys[index]] = index
     dictionary = Dictionary(entries=entries, slots=slots)
     for description in dictionary.entries:
         check_references(description.selector, dictionary, budget)?

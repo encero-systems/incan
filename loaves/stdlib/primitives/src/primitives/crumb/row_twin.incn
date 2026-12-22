@@ -1,4 +1,9 @@
-"""The retained Incan twin of the native row reader; only the conformance harness and benchmarks call it."""
+"""
+The retained Incan twin of the native row reader; only the conformance harness and benchmarks call it.
+
+Both readers charge the same work and refuse every short allowance at the same offset with the same cause. With
+supplied descriptions, the public native route also charges for D-encoding them and reads them in canonical key order.
+"""
 
 from rust::incan_std_primitives::crumb import count_twin_row_read
 from loaf.primitives.crumb.budget import Budget
