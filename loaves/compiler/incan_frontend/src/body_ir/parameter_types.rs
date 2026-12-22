@@ -1,10 +1,10 @@
 //! Preserve declaration-bound placeholders while projecting checked types into Body IR.
 
+use super::visible_declarations::VisibleDeclarations;
 use super::{
     BodyBuilder, IncanType, SemanticSourceTargetKind, TypeCheckInfo, ast, bir, decorated_bindings,
     semantic_type_from_resolved,
 };
-use crate::body_ir::ContextModules;
 use crate::resolved_type_subst::{map_resolved_type_leaves, substitute_resolved_type, type_param_subst_map};
 use crate::symbols::ResolvedType;
 use incan_lang::lang::derives::{self, DeriveId};
@@ -85,7 +85,7 @@ pub(super) fn checked_context_type(
     ty: &crate::symbols::ResolvedType,
     facts: &TypeCheckInfo,
     parameters: &[String],
-    conflicts: &std::collections::BTreeSet<String>,
+    conflicts: &VisibleDeclarations<'_>,
 ) -> IncanType {
     refuse_runtime_conflicts(checked_parameter_type(ty, facts, parameters), conflicts)
 }
@@ -132,70 +132,64 @@ pub(super) fn physical_type_argument(ty: IncanType) -> IncanType {
 }
 
 /// Collect same-spelled source types from checked provider declarations, including compiled function-only imports.
-pub(super) fn runtime_name_conflicts(context: ContextModules<'_>) -> std::collections::BTreeSet<String> {
-    context
+pub(super) fn runtime_name_conflicts_for_module(module: &bir::BodyIrModule) -> bool {
+    module
+        .nominal_declarations
         .iter()
-        .flat_map(|module| {
+        .map(|declaration| &declaration.canonical)
+        .chain(
+            module
+                .enum_declarations
+                .iter()
+                .map(|declaration| &declaration.canonical),
+        )
+        .chain(
+            module
+                .fieldless_enum_declarations
+                .iter()
+                .map(|declaration| &declaration.canonical),
+        )
+        .chain(
+            module
+                .value_enum_declarations
+                .iter()
+                .map(|declaration| &declaration.canonical),
+        )
+        .chain(
+            module
+                .type_alias_declarations
+                .iter()
+                .map(|declaration| &declaration.canonical),
+        )
+        .chain(module.trait_declarations.iter())
+        .chain(
+            module
+                .callable_declaration_frames()
+                .flat_map(|body| body.named_type_identities.values()),
+        )
+        .chain(
             module
                 .nominal_declarations
                 .iter()
-                .map(|declaration| &declaration.canonical)
-                .chain(
-                    module
-                        .enum_declarations
-                        .iter()
-                        .map(|declaration| &declaration.canonical),
-                )
-                .chain(
-                    module
-                        .fieldless_enum_declarations
-                        .iter()
-                        .map(|declaration| &declaration.canonical),
-                )
-                .chain(
-                    module
-                        .value_enum_declarations
-                        .iter()
-                        .map(|declaration| &declaration.canonical),
-                )
-                .chain(
-                    module
-                        .type_alias_declarations
-                        .iter()
-                        .map(|declaration| &declaration.canonical),
-                )
-                .chain(module.trait_declarations.iter())
-                .chain(
-                    module
-                        .callable_declaration_frames()
-                        .flat_map(|body| body.named_type_identities.values()),
-                )
-                .chain(
-                    module
-                        .nominal_declarations
-                        .iter()
-                        .flat_map(|declaration| declaration.named_type_identities.values()),
-                )
-                .chain(
-                    module
-                        .type_alias_declarations
-                        .iter()
-                        .flat_map(|declaration| declaration.named_type_identities.values()),
-                )
-        })
-        .filter(|identity| {
+                .flat_map(|declaration| declaration.named_type_identities.values()),
+        )
+        .chain(
+            module
+                .type_alias_declarations
+                .iter()
+                .flat_map(|declaration| declaration.named_type_identities.values()),
+        )
+        .any(|identity| {
             identity.declaration_name == incan_semantics_core::RuntimeBuiltinType::ValidationError.binding_name()
                 && incan_semantics_core::RuntimeBuiltinType::from_identity(identity).is_none()
         })
-        .map(|identity| identity.declaration_name.clone())
-        .collect()
 }
 
 /// Refuse an unresolved runtime-name collision in every nested storage position; source nominal aliases stay source
 /// types.
-fn refuse_runtime_conflicts(ty: IncanType, conflicts: &std::collections::BTreeSet<String>) -> IncanType {
+fn refuse_runtime_conflicts(ty: IncanType, conflicts: &VisibleDeclarations<'_>) -> IncanType {
     match ty {
-        IncanType::NativeBuiltin(ref builtin) if conflicts.contains(builtin.binding_name()) => {
+        IncanType::NativeBuiltin(ref builtin) if conflicts.runtime_name_conflicts(builtin.binding_name()) => {
             IncanType::Unsupported(format!("ambiguous builtin {} type provenance", builtin.binding_name()))
         }
         IncanType::Generic { base, args } => IncanType::Generic {
@@ -505,7 +499,7 @@ impl BodyBuilder<'_, '_> {
     /// Retain active declaration binders and the exact checked project carrier before normalized aliases lose their
     /// owner.
     pub(super) fn checked_type(&self, ty: &crate::symbols::ResolvedType) -> IncanType {
-        let projected = checked_context_type(ty, self.type_info, &self.type_parameters, self.runtime_type_conflicts);
+        let projected = checked_context_type(ty, self.type_info, &self.type_parameters, self.declarations);
         let mut projected = if self.shared_method_chain {
             decorated_bindings::planned_type(projected, self.type_info)
         } else {
@@ -566,17 +560,15 @@ impl BodyBuilder<'_, '_> {
         let Some(identity) = retained_nominal_identity(name, self.type_info) else {
             return false;
         };
-        self.local_nominal_declarations.values().any(|declaration| {
-            declaration.canonical == *identity
-                && matches!(
-                    declaration.canonical.kind,
-                    SemanticSourceTargetKind::Model | SemanticSourceTargetKind::Class
-                )
-                && declaration
-                    .derives
-                    .iter()
-                    .any(|derive| derives::from_str(derive) == Some(DeriveId::Clone))
-        }) || self.local_enum_declarations.get(identity).is_some_and(|declaration| {
+        self.declarations.nominal(identity).is_some_and(|declaration| {
+            matches!(
+                declaration.canonical.kind,
+                SemanticSourceTargetKind::Model | SemanticSourceTargetKind::Class
+            ) && declaration
+                .derives
+                .iter()
+                .any(|derive| derives::from_str(derive) == Some(DeriveId::Clone))
+        }) || self.declarations.enumeration(identity).is_some_and(|declaration| {
             declaration
                 .derives
                 .iter()

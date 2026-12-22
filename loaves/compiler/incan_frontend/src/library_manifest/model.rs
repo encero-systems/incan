@@ -33,16 +33,20 @@ use super::{OWNERSHIP_MANIFEST_FORMAT, ownership, type_projection, with_checked_
 
 mod checked_conversion;
 mod declaration_exports;
+mod export_identities;
 mod identity_graph;
 mod manifest_impls;
 mod provider_metadata;
 mod type_exports;
 
-pub(crate) use checked_conversion::{ParameterDefaults, function_export_from_checked};
+pub(crate) use checked_conversion::{
+    ParameterDefaults, function_export_from_checked, partial_export_from_checked, type_bound_from_checked,
+    type_param_from_checked,
+};
 use checked_conversion::{
     alias_export_from_checked, class_export_from_checked, const_export_from_checked, enum_export_from_checked,
-    export_identity_from_checked, model_export_from_checked, newtype_export_from_checked, partial_export_from_checked,
-    rewrite_type_ref_names, static_export_from_checked, trait_export_from_checked, type_alias_export_from_checked,
+    export_identity_from_checked, model_export_from_checked, newtype_export_from_checked, rewrite_type_ref_names,
+    static_export_from_checked, trait_export_from_checked, type_alias_export_from_checked,
 };
 pub use checked_conversion::{param_default_from_checked, params_from_checked};
 pub use declaration_exports::{
@@ -52,6 +56,7 @@ pub use declaration_exports::{
     ParamDefaultCallSignatureExport, ParamDefaultDictEntryExport, ParamDefaultExport, ParamExport, ParamKindExport,
     StaticExport, TraitExport, TypeAliasExport,
 };
+pub use export_identities::ExportIdentities;
 pub(in crate::library_manifest) use identity_graph::legacy_library_contract_metadata;
 use identity_graph::legacy_library_identity_graph;
 pub(crate) use identity_graph::validate_source_signature;

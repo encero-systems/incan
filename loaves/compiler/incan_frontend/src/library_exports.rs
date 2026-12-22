@@ -3,7 +3,7 @@
 //! These types represent the public API surface extracted from typechecked symbols, so later stages (like `.incnlib`
 //! manifest writing) can consume a stable, semantic model.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::ast::{
@@ -14,6 +14,7 @@ use crate::ast::{
 use crate::decorator_resolution;
 use crate::diagnostics::{CompileError, errors};
 use crate::module::{canonicalize_library_declaration_module_path, canonicalize_source_module_segments};
+use crate::ownership_metadata::StoredBorrows;
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
 use crate::symbols::{
     BindingRegistration, CallableParam, ClassInfo, FieldInfo, FunctionInfo, ImplementationTypeParamInfo, MethodInfo,
@@ -27,6 +28,8 @@ pub(crate) mod declaration_exports;
 mod members;
 mod partials_and_defaults;
 mod public_exports;
+mod type_origins;
+pub use type_origins::{CheckedTypeOriginPool, CheckedTypeOrigins};
 
 pub(crate) use declaration_exports::checked_function_export;
 #[cfg(test)]
@@ -47,7 +50,9 @@ use partials_and_defaults::checked_preset_value;
 use partials_and_defaults::{checked_param_default, checked_partial_export};
 #[cfg(test)]
 use public_exports::checked_projected_function_export;
-pub use public_exports::{collect_checked_made_private_types, collect_checked_public_exports};
+pub use public_exports::{
+    collect_checked_made_private_types, collect_checked_public_exports, collect_checked_public_exports_with_origin_pool,
+};
 
 /// Retain feature requirements for public names before projection removes inactive declarations. These records
 /// explain an unavailable export; they grant no declaration identity or executable body to an inactive item.
@@ -345,8 +350,8 @@ pub struct CheckedExportIdentity {
     pub canonical: Option<CanonicalSymbolId>,
     /// The declaring checker's source signature for this exact callable.
     pub source_signature: Option<incan_semantics_core::stable_identity::DeclarationSignature>,
-    /// The checked module's shared foreign nominal bindings. Publication serializes only the leaves this export uses.
-    pub type_origins: Arc<BTreeMap<String, crate::library_manifest::NominalTypeOriginExport>>,
+    /// The checked module's accepted foreign origins, with immutable rows shared across its publication's modules.
+    pub type_origins: Arc<CheckedTypeOrigins>,
 }
 
 impl CheckedExportIdentity {
@@ -537,6 +542,13 @@ pub struct CheckedModelExport {
     pub trait_adoptions: Vec<CheckedTypeBound>,
     /// `@derive(...)` names that must remain available to `pub::` consumers.
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, private storage included.
+    pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them: written in `@derive(...)`,
+    /// under its own name or an import alias, adopted as a trait, or selected by `@rust.derive(...)`.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    pub derive_list_complete: bool,
     pub fields: Vec<CheckedField>,
     pub properties: Vec<CheckedProperty>,
     pub methods: Vec<CheckedMethod>,
@@ -551,6 +563,13 @@ pub struct CheckedClassExport {
     pub trait_adoptions: Vec<CheckedTypeBound>,
     /// `@derive(...)` names that must remain available to `pub::` consumers.
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, private storage included.
+    pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them: written in `@derive(...)`,
+    /// under its own name or an import alias, adopted as a trait, or selected by `@rust.derive(...)`.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    pub derive_list_complete: bool,
     pub fields: Vec<CheckedField>,
     pub properties: Vec<CheckedProperty>,
     pub methods: Vec<CheckedMethod>,
@@ -592,6 +611,13 @@ pub struct CheckedEnumExport {
     pub variant_aliases: Vec<CheckedEnumVariantAlias>,
     pub methods: Vec<CheckedMethod>,
     pub derives: Vec<String>,
+    /// Whether its values hold a borrow, private storage included.
+    pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them: written in `@derive(...)`,
+    /// under its own name or an import alias, adopted as a trait, or selected by `@rust.derive(...)`.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
+    pub derive_list_complete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -602,10 +628,15 @@ pub struct CheckedNewtypeExport {
     pub trait_adoptions: Vec<CheckedTypeBound>,
     /// `@derive(...)` names that must remain available to `pub::` consumers.
     pub derives: Vec<String>,
-    /// Builtin derives selected by the declaring module's Rust derive checker.
-    pub rust_builtin_derives: Vec<String>,
-    /// Whether the checked declaration can prove the absence of an unlisted derive.
+    /// Whether its values hold a borrow, private storage included.
+    pub stored_borrows: Option<StoredBorrows>,
+    /// Every builtin derive this declaration provides, as its own module resolved them: written in `@derive(...)`,
+    /// under its own name or an import alias, adopted as a trait, or selected by `@rust.derive(...)`.
+    pub builtin_derives: Vec<String>,
+    /// Whether an unlisted builtin derive is known to be absent.
     pub derive_list_complete: bool,
+    /// Whether `builtin_derives` also lists the derives that the compiler adds.
+    pub automatic_derives_listed: bool,
     pub is_rusttype: bool,
     pub underlying: ResolvedType,
     pub checked_constructor: Option<String>,

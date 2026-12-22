@@ -15,7 +15,7 @@
 //! plain assignments over them, and comprehension targets. A use it cannot type is not a requirement, so it never
 //! refuses a call the build would accept.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use super::TypeChecker;
 use crate::ast::{
@@ -96,45 +96,64 @@ struct HashKeyInfluences {
 #[derive(Debug, Default)]
 struct HashKeyInfluenceCounters {
     body_scans: usize,
-    iterations: usize,
     member_visits: usize,
+    requirement_visits: usize,
+    forwarding_visits: usize,
 }
 
-/// Apply the existing source-order growing fixed point to extracted facts. This preserves the original ordering and
-/// empty-entry behavior; SCC scheduling and durable publication belong to the record producer, not this adapter.
+/// Propagate each newly required binder to its readers. Cycles settle because each binder enters the queue once.
+/// Scratch borrows the extracted facts and only the closed requirement sets leave this pass.
 fn resolve_influences(
     influences: &HashKeyInfluences,
 ) -> (HashMap<HashKeyCallable, BTreeSet<String>>, HashKeyInfluenceCounters) {
-    let mut requirements = HashMap::<HashKeyCallable, BTreeSet<String>>::new();
+    type Binder<'a> = (&'a HashKeyCallable, &'a str);
+    let mut readers: HashMap<Binder<'_>, Vec<Binder<'_>>> = HashMap::new();
+    let mut seen: HashSet<Binder<'_>> = HashSet::new();
+    let mut pending = VecDeque::new();
     let mut counters = HashKeyInfluenceCounters {
         body_scans: influences.body_scans,
         ..HashKeyInfluenceCounters::default()
     };
-    loop {
-        counters.iterations += 1;
-        let mut changed = false;
-        for influence in &influences.rows {
-            counters.member_visits += 1;
-            let mut propagated = influence.direct.clone();
-            for forward in &influence.forwards {
-                if requirements
-                    .get(&forward.callee)
-                    .is_some_and(|params| params.contains(&forward.callee_parameter))
-                {
-                    propagated.extend(forward.parameters.iter().cloned());
-                }
-            }
-            for parameter in propagated {
-                changed |= requirements
-                    .entry(influence.callable.clone())
-                    .or_default()
-                    .insert(parameter);
+    for influence in &influences.rows {
+        counters.member_visits += 1;
+        for parameter in &influence.direct {
+            let binder = (&influence.callable, parameter.as_str());
+            if seen.insert(binder) {
+                pending.push_back(binder);
             }
         }
-        if !changed {
-            return (requirements, counters);
+        for forward in &influence.forwards {
+            readers
+                .entry((&forward.callee, forward.callee_parameter.as_str()))
+                .or_default()
+                .extend(
+                    forward
+                        .parameters
+                        .iter()
+                        .map(|parameter| (&influence.callable, parameter.as_str())),
+                );
         }
     }
+    let mut requirements: HashMap<&HashKeyCallable, BTreeSet<String>> = HashMap::new();
+    while let Some(binder @ (callable, parameter)) = pending.pop_front() {
+        counters.requirement_visits += 1;
+        requirements.entry(callable).or_default().insert(parameter.to_owned());
+        if let Some(dependents) = readers.get(&binder) {
+            for &dependent in dependents {
+                counters.forwarding_visits += 1;
+                if seen.insert(dependent) {
+                    pending.push_back(dependent);
+                }
+            }
+        }
+    }
+    (
+        requirements
+            .into_iter()
+            .map(|(callable, parameters)| (callable.clone(), parameters))
+            .collect(),
+        counters,
+    )
 }
 
 impl TypeChecker {

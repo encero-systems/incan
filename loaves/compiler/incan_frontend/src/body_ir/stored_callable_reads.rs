@@ -8,7 +8,7 @@ use incan_semantics_core::{CanonicalSymbolId, IncanType, MUTABLE_CALLABLE_STORAG
 use super::{SettledCallRead, bir};
 use crate::typechecker::{StoredCallableContracts, TypeCheckInfo};
 
-/// Exact storage identities and their settled receiver digests for a single lowering activation.
+/// Exact storage identities and their settled receiver and signature digests for a single lowering activation.
 #[derive(Default)]
 pub(super) struct StoredCallableReads {
     by_slot: BTreeMap<CanonicalSymbolId, String>,
@@ -25,9 +25,6 @@ impl StoredCallableReads {
     ) -> Result<(), incan_semantics_core::semantic_digest::DigestError> {
         use incan_semantics_core::semantic_digest::semantic_digest;
 
-        let shared = semantic_digest(&false)?;
-        let exclusive = semantic_digest(&true)?;
-        let owned_shared = semantic_digest(&2_u8)?;
         for module in modules {
             for owner in &module.nominal_declarations {
                 let Some(stable) = StableDeclarationId::from_canonical(&owner.canonical, None, None) else {
@@ -44,12 +41,8 @@ impl StoredCallableReads {
                     let Some(key) = StableDeclarationId::from_canonical(field, None, Some(context)) else {
                         continue;
                     };
-                    let digest = if contracts.permits_mutation(field) {
-                        &exclusive
-                    } else {
-                        &shared
-                    };
-                    self.insert(field, &key.render_compact(), digest);
+                    let digest = semantic_digest(&(contracts.permits_mutation(field), ty))?;
+                    self.insert(field, &key.render_compact(), &digest);
                 }
             }
             for body in &module.bodies {
@@ -60,14 +53,15 @@ impl StoredCallableReads {
                 let Some(key) = body_keys.get(owner) else {
                     continue;
                 };
-                let digest = if contracts.returns_mutable_view(owner) {
-                    &exclusive
+                let receiver = if contracts.returns_mutable_view(owner) {
+                    1_u8
                 } else if contracts.returns_owned_view(owner) {
-                    &owned_shared
+                    2
                 } else {
-                    &shared
+                    0
                 };
-                self.insert(owner, key, digest);
+                let digest = semantic_digest(&(receiver, &body.return_type))?;
+                self.insert(owner, key, &digest);
             }
         }
         Ok(())
@@ -80,7 +74,7 @@ impl StoredCallableReads {
         self.contracts.insert(key, digest.to_owned());
     }
 
-    /// Resolve a retained storage read to the current checked mode.
+    /// Resolve a retained storage read to its complete current receiver and callable input contract.
     pub(super) fn contract(&self, key: &str) -> Option<&str> {
         self.contracts.get(key).map(String::as_str)
     }

@@ -55,6 +55,7 @@ fn carrier_fixture_module(selected: &CanonicalSymbolId, text: &IncanType, boolea
         default: CallableParamDefault::Required,
         mutable: false,
         native_owned: false,
+        native_vector: false,
         input_access: IncanInputAccess::Inferred,
     });
     let mut second = empty_body("select");

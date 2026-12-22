@@ -3,7 +3,7 @@
 //! This keeps decorator path resolution and validation logic out of the main collection flow while preserving RFC 022
 //! semantics.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::{
     CallArg, ClassDecl, Decorator, DecoratorArg, DecoratorArgValue, Expr, ImportPath, ListEntry, Literal, Span,
@@ -11,7 +11,7 @@ use crate::ast::{
 };
 use crate::decorator_resolution;
 use crate::diagnostics::{CompileError, errors};
-use crate::symbols::{ResolvedType, SymbolKind, SymbolTable, TypeInfo};
+use crate::symbols::{ResolvedType, SymbolId, SymbolKind, SymbolTable, TypeInfo};
 use crate::typechecker::derive_requirements::LocalDeriveFacts;
 use crate::typechecker::type_info::{
     CBindingBuffer, CBindingDescriptor, CBindingEnum, CBindingEnumVariant, CBindingOutcome, CBindingParameter,
@@ -23,7 +23,7 @@ use incan_lang::lang::c_abi::{
     SymbolArgumentId, SymbolOutcomeArgumentId,
 };
 use incan_lang::lang::decorators::{self, DecoratorId};
-use incan_lang::lang::derives;
+use incan_lang::lang::derives::{self, DeriveId};
 use incan_semantics_core::body_ir::{NativeAttribute, NativeAttributeArgument, NativeAttributeValue};
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
 

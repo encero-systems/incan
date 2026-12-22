@@ -109,7 +109,7 @@ impl GraphBodyRecordPages {
                 .namespaces
                 .scope_access
                 .resolve(&frame.source, &digest, "reused checked owner")
-                .map_err(RecordAdapterFault::InvalidField)?;
+                .map_err(|error| RecordAdapterFault::InvalidField(error.to_string()))?;
         }
         Ok(record)
     }

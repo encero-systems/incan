@@ -1,8 +1,8 @@
 //! Call checking entry points and direct calls to compiler-known, field-constructor, module, class and builtin callees.
 
 use super::{
-    CallArg, CallableParam, CanonicalSymbolId, DirectCallSite, Expr, FieldInfo, IdentKind, KeywordId, ResolvedType,
-    SemanticSourceTargetKind, Span, Spanned, SymbolKind, Type, TypeChecker, TypeInfo, errors, keywords,
+    CallArg, CallableParam, DirectCallSite, Expr, IdentKind, KeywordId, ResolvedType, SemanticSourceTargetKind, Span,
+    Spanned, SymbolKind, Type, TypeChecker, TypeInfo, errors, keywords,
 };
 
 impl TypeChecker {
@@ -249,20 +249,14 @@ impl TypeChecker {
                 self.current_classmethod_self_ty.clone(),
             )
         {
-            let ctor_fields: Option<(std::collections::HashMap<String, FieldInfo>, Vec<String>)> =
-                self.lookup_type_info(&owner_name).and_then(|info| match info {
-                    TypeInfo::Model(m) => Some((m.fields.clone(), m.field_order.clone())),
-                    TypeInfo::Class(c) => Some((c.fields.clone(), c.field_order.clone())),
-                    _ => None,
-                });
-            if let Some((fields, field_order)) = ctor_fields {
+            if let Some(fields) = self.select_local_constructor_fields(&owner_name, args) {
                 self.type_info.record_resolved_identity(callee.span, identity);
                 self.record_expr_type(callee.span, self_ty.clone());
                 self.type_info
                     .expressions
                     .ident_kinds
                     .insert(callee.span, IdentKind::TypeName);
-                self.check_model_or_class_constructor_call(&owner_name, &owner_name, &fields, &field_order, args, span);
+                self.check_model_or_class_constructor_call(&owner_name, &owner_name, fields, None, args, span);
                 return Some(self_ty);
             }
         }

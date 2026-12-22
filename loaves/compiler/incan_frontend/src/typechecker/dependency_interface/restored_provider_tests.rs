@@ -97,7 +97,7 @@ fn a_reopened_namespace_admits_compiled_types_under_this_builds_instance() -> Re
             selected_provider: Some(earlier.clone()),
         },
     );
-    checker.cached_pub_libraries.insert("compiled".into());
+    checker.cached_pub_libraries.insert("compiled".into(), ());
     let recorded = CheckedNamespaceInterface::from_checked("facade", &path, &program, &checker)?
         .ok_or("the facade namespace was not captured")?;
     let reopened = CheckedNamespaceInterface::from_wire_value(recorded.wire_value()?)?.installable()?;
@@ -113,5 +113,59 @@ fn a_reopened_namespace_admits_compiled_types_under_this_builds_instance() -> Re
     );
     assert!(Arc::ptr_eq(&rebound.rebound_to(&index), &rebound));
     assert!(Arc::ptr_eq(&reopened.rebound_to(&LoafIndex::default()), &reopened));
+    Ok(())
+}
+
+/// Replay a provider chain whose link inventory visits the consumer before its target. Each pass over that
+/// order can only fill one more alias, but the selected declaration is independent of the order links were stored.
+#[test]
+fn restored_provider_settles_long_source_facades() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::ast::{ImportPath, Span};
+    use crate::symbols::{ResolvedType, SymbolKind, VariableInfo};
+    use crate::typechecker::DependencyMemberReexport;
+    use incan_semantics_core::SymbolOrigin;
+    use std::collections::HashMap;
+
+    let mut checker = TypeChecker::new();
+    for index in 0..24 {
+        let module = format!("facade{index}");
+        checker.dependency_member_symbols.insert(module.clone(), Arc::default());
+        checker.dependency_member_reexports.insert(module, Arc::default());
+    }
+    let modules = checker.dependency_member_reexports.keys().cloned().collect::<Vec<_>>();
+    let head = modules.first().ok_or("missing source facade head")?;
+    for (module, target) in modules
+        .iter()
+        .zip(modules.iter().skip(1).map(String::as_str).chain(["provider"]))
+    {
+        let links = checker
+            .dependency_member_reexports
+            .get_mut(module)
+            .ok_or("missing facade")?;
+        Arc::make_mut(links).insert(
+            "value".into(),
+            DependencyMemberReexport {
+                target_module: ImportPath::simple(vec![target.into()]),
+                target_name: "value".into(),
+                declaration_origin: SymbolOrigin::Module(vec![module.clone()]),
+                declaration_span: Span::new(0, 10),
+            },
+        );
+    }
+    checker.dependency_member_symbols.insert(
+        "provider".into(),
+        Arc::new(HashMap::from([(
+            "value".to_owned(),
+            SymbolKind::Variable(VariableInfo {
+                ty: ResolvedType::Int,
+                is_mutable: false,
+                is_used: false,
+            }),
+        )])),
+    );
+
+    checker.refresh_installed_dependency_reexports();
+    let result = checker.dependency_member_symbol_for_path(&ImportPath::simple(vec![head.clone()]), "value");
+    assert!(matches!(result, Some(SymbolKind::Variable(info)) if info.ty == ResolvedType::Int));
     Ok(())
 }

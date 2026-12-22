@@ -8,7 +8,7 @@ use super::{
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Borrow the providing declaration's closed return when published under this exact identity.
     pub(super) fn published_callable_return(&self, identity: &CanonicalSymbolId) -> Option<&IncanType> {
-        self.published_callables.get(identity)?.return_type
+        self.declarations.published_return(identity)
     }
 
     /// Start a fresh builder for one function body, with no locals, scopes, or accumulated facts yet.
@@ -16,15 +16,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         Self {
             lowering_facts: *lowering_facts,
             native_enum_payload_bindings: HashSet::new(),
-            published_methods: lowering_facts.published_methods,
             model_constants: lowering_facts.model_constants,
-            local_enum_declarations: lowering_facts.local_enum_declarations,
-            published_callables: lowering_facts.published_callables,
-            published_newtype_returns: lowering_facts.published_newtype_returns,
-            published_storage_types: lowering_facts.published_storage_types,
+            declarations: lowering_facts.declarations,
             type_info: lowering_facts.type_info,
             input_body: Ok(None),
             input_transfer_subjects: std::collections::BTreeSet::new(),
+            vector_view_sources: Vec::new(),
             input_paths_checked: false,
             input_owned_initializers: Vec::new(),
             nested_input_requirements: None,
@@ -39,17 +36,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             retained_statement_temporaries: HashSet::new(),
             input_if_scopes: Vec::new(),
             input_loops: Vec::new(),
-            runtime_type_conflicts: lowering_facts.runtime_type_conflicts,
             retain_nominal_carriers: lowering_facts.retain_nominal_carriers,
             function_default_sources: lowering_facts.function_default_sources,
             local_function_declarations: lowering_facts.local_function_declarations,
             local_nongeneric_functions: lowering_facts.local_nongeneric_functions,
             local_receiver_methods: lowering_facts.local_receiver_methods,
             local_trait_partials: lowering_facts.local_trait_partials,
-            local_nominal_declarations: lowering_facts.local_nominal_declarations,
-            local_fieldless_enum_declarations: lowering_facts.local_fieldless_enum_declarations,
-            local_value_enum_declarations: lowering_facts.local_value_enum_declarations,
-            published_constants: lowering_facts.published_constants,
             module_identity: lowering_facts.module_identity,
             registry_package: lowering_facts.registry_package,
             provider_operations: lowering_facts.provider_operations,
@@ -66,6 +58,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             static_binding_locals: HashSet::new(),
             external_locals: HashMap::new(),
             compound_place_target: None,
+            borrowed_iteration_items: HashSet::new(),
             loop_scopes: Vec::new(),
             conditional_scopes: Vec::new(),
             function_pointer_locals: Vec::new(),

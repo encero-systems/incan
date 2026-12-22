@@ -1,7 +1,7 @@
 //! Builtin, surface-function, and stdlib-module call dispatch.
 
 use super::TypeChecker;
-use crate::ast::{CallArg, Expr, Span, Spanned, Type};
+use crate::ast::{CallArg, Expr, Span, Spanned};
 use crate::diagnostics::errors::{self, HashedCollectionRole};
 use crate::symbols::{CallableParam, ResolvedType};
 use crate::typechecker::derive_requirements::DeriveSupport;
@@ -472,8 +472,13 @@ impl TypeChecker {
             return ResolvedType::Int;
         };
         let arg_ty = self.check_expr(arg_expr);
-        if self.is_user_operator_receiver(&arg_ty) {
-            let _ = self.resolve_len_dunder(&arg_ty, call_span);
+        // A borrowed receiver is measured by the length hook of the value it borrows, as indexing selects its hook.
+        let mut receiver_ty = &arg_ty;
+        while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = receiver_ty {
+            receiver_ty = inner.as_ref();
+        }
+        if self.is_user_operator_receiver(receiver_ty) {
+            let _ = self.resolve_len_dunder(receiver_ty, call_span);
         } else if self.retain_native_length_call(arg_expr, &arg_ty, call_span) {
             self.retain_open_rust_length_use(arg_expr, call_span);
             return ResolvedType::Int;

@@ -4,9 +4,8 @@ use super::{
     BTreeMap, BodyLocal, CanonicalSymbolId, NodeBindingError, Positions, SemanticSourceTargetKind, Span,
     StableDeclarationId, TypeChecker, call_artifacts_generated, inputs, next, protocol_artifacts_generated,
     read_number, read_parameters, read_type, read_type_identity_path, restore_identity_context, restored_identity,
-    retain_builtin_method_identity, retain_registry_identity, rust_artifacts_generated, span_of,
+    retain_builtin_method_identity, retain_registry_identity, rust_artifacts_generated, rust_members, span_of,
 };
-use crate::symbols::ResolvedType;
 
 /// The remaining typed fields of one local record row, after its kind, span and subkind.
 type Values<'row> = std::slice::Iter<'row, String>;
@@ -18,11 +17,12 @@ pub(super) fn restore_local(
     local: &mut BodyLocal,
     record_identities: &mut BTreeMap<String, CanonicalSymbolId>,
     row: &[String],
+    held: &[internal_models_native::CheckedHeldStore],
 ) -> Result<(), NodeBindingError> {
     if row[0] == "native-read" {
         return local.rust_record_reads.restore(row);
     }
-    if restore_delegated_row(positions, local, row)? {
+    if restore_delegated_row(positions, local, row, held)? {
         return Ok(());
     }
     let span = positions.span(&row[1])?;
@@ -37,6 +37,9 @@ pub(super) fn restore_local(
                 Some(canonical) => canonical,
                 None => restored_identity(positions, record_identities, identity)?,
             };
+            if let Some((path, layout)) = rust_members::layout(checker, &canonical) {
+                local.rust.checked_enums.insert(path, layout);
+            }
             local.references.resolved_identities.insert(span, canonical);
         }
         "return-value" => {
@@ -99,24 +102,6 @@ pub(super) fn restore_local(
             retain_builtin_method_identity(record_identities, builtin)?;
             local.calls.resolved_builtin_method_calls.insert(span, builtin);
         }
-        "signature-reflection" if matches!(row[2].as_str(), "checked" | "typed") => {
-            let value = next(&mut values)?;
-            let description = if row[2] == "typed" {
-                let bytes = hex::decode(value).map_err(|error| NodeBindingError::InvalidField(error.to_string()))?;
-                crate::typechecker::signature_reflection::CheckedSignatureReflection::decode_record(&bytes)
-                    .map_err(NodeBindingError::InvalidField)?
-            } else {
-                serde_json::from_str(value).map_err(|error| NodeBindingError::InvalidField(error.to_string()))?
-            };
-            if local
-                .expressions
-                .signature_reflections
-                .insert(span, description)
-                .is_some()
-            {
-                return Err(NodeBindingError::InvalidField("duplicate signature reflection".into()));
-            }
-        }
         "type" | "binding-type" | "parameter" | "native-value" | "native-call" | "signature" => {
             restore_type_fact(positions, local, span, row, &mut values)?;
         }
@@ -137,6 +122,29 @@ pub(super) fn restore_local(
     }
     if values.next().is_some() {
         return Err(NodeBindingError::MissingNode);
+    }
+    Ok(())
+}
+
+/// Restore each typed signature reflection at its current source expression and refuse duplicate facts.
+pub(super) fn restore_reflections(
+    positions: &Positions,
+    local: &mut BodyLocal,
+    reflections: &[internal_models_native::CheckedReflection],
+) -> Result<(), NodeBindingError> {
+    for reflection in reflections {
+        let span = positions.span(&reflection.node)?;
+        let description =
+            crate::typechecker::signature_reflection::CheckedSignatureReflection::decode_record(&reflection.record)
+                .map_err(NodeBindingError::InvalidField)?;
+        if local
+            .expressions
+            .signature_reflections
+            .insert(span, description)
+            .is_some()
+        {
+            return Err(NodeBindingError::InvalidField("duplicate signature reflection".into()));
+        }
     }
     Ok(())
 }
@@ -163,6 +171,7 @@ fn restore_type_fact(
                 "assignment" => &mut local.expressions.assignment_binding_types,
                 "destination" => &mut local.expressions.value_destination_types,
                 "nominal-callable" => &mut local.expressions.nominal_callable_projections,
+                "numeric-conversion" => &mut local.expressions.numeric_conversion_destinations,
                 _ => return Err(NodeBindingError::MissingNode),
             };
             if map.insert(span, ty).is_some() {
@@ -226,6 +235,7 @@ fn restore_delegated_row(
     positions: &Positions,
     local: &mut BodyLocal,
     row: &[String],
+    held: &[internal_models_native::CheckedHeldStore],
 ) -> Result<bool, NodeBindingError> {
     if call_artifacts_generated::restore(positions, &mut local.calls, row)? {
         return Ok(true);
@@ -240,7 +250,7 @@ fn restore_delegated_row(
         row[0].as_str(),
         "input-call" | "input-local" | "input-flow" | "input-copy"
     ) {
-        inputs::restore(positions, local, row)?;
+        inputs::restore(positions, local, row, held)?;
         return Ok(true);
     }
     if row[0] == "scope" {
@@ -322,7 +332,8 @@ fn read_ident_kind(values: &mut Values<'_>) -> Result<super::super::super::type_
 }
 
 /// Restore the identity of one type component of the expression at `span`. A stable identity the record positions do
-/// not hold may still name an unbound Rust item the current ABI validates. Each component is restored once.
+/// not hold may still name an unbound Rust item the current ABI validates. Each component is restored once into the
+/// fresh local map, which is immutable after publication; restoration does not mutate a shared checker snapshot.
 fn restore_type_identity(
     checker: &TypeChecker,
     positions: &Positions,
@@ -463,19 +474,13 @@ fn restore_rust_field_reference(
 ) -> Option<CanonicalSymbolId> {
     use incan_lang::interop::RustItemKind;
 
-    let (path, name) = identity.strip_prefix("member/field:rust::")?.rsplit_once("::")?;
     local.rust.field_values.get(&span)?;
-    let owner = incan_semantics_core::body_ir::rust_item_identity(path)?;
+    let field = rust_members::bound_field(checker, identity)?;
+    let (path, _) = identity.strip_prefix("member/field:rust::")?.rsplit_once("::")?;
     let metadata = checker.rust_item_metadata_for_path(path)?;
     let RustItemKind::Type(info) = &metadata.kind else {
         return None;
     };
-    let field = TypeChecker::rust_field_for_source_name(info, name)?;
-    let canonical = owner.generated_member(&field.name, SemanticSourceTargetKind::Field);
-    let stable = StableDeclarationId::from_canonical(&canonical, None, None)?;
-    if stable.render_compact() != identity {
-        return None;
-    }
     let existing = local
         .rust
         .checked_layouts
@@ -484,11 +489,12 @@ fn restore_rust_field_reference(
     if let Some(layout) = checker.rust_layout_from_metadata(path, info, existing) {
         local.rust.checked_layouts.insert(path.to_owned(), layout);
     }
-    Some(canonical)
+    Some(field)
 }
 
-/// Restore an unbound Rust item only at the decoded expression's exact type component. The current ABI must
-/// validate its identity. The root of a checked native call can also use the result item that the call witnessed.
+/// Restore an unbound Rust item only at the decoded expression's exact type component, in the native storage that
+/// checking gives the type. The current ABI must validate its identity. The root of a checked native call can also
+/// use the result item that the call witnessed.
 fn restore_native_expression_identity(
     checker: &TypeChecker,
     local: &BodyLocal,
@@ -513,22 +519,5 @@ fn restore_native_expression_identity(
     }
 
     let ty = local.expressions.expr_types.get(&span)?;
-    let leaf = path.iter().try_fold(ty, |ty, &component| match ty {
-        ResolvedType::Generic(_, arguments) | ResolvedType::Tuple(arguments) => arguments.get(component),
-        ResolvedType::Ref(inner)
-        | ResolvedType::RefMut(inner)
-        | ResolvedType::TypeToken(inner)
-        | ResolvedType::FrozenList(inner)
-        | ResolvedType::FrozenSet(inner)
-            if component == 0 =>
-        {
-            Some(inner.as_ref())
-        }
-        ResolvedType::FrozenDict(key, value) => [key.as_ref(), value.as_ref()].get(component).copied(),
-        _ => None,
-    })?;
-    let ResolvedType::RustPath(native) = leaf else {
-        return None;
-    };
-    checker.native_expression_leaf_identity(native).filter(agrees)
+    checker.expression_type_identities(ty).remove(path).filter(agrees)
 }

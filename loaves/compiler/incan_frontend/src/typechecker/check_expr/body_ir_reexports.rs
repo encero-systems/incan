@@ -9,6 +9,7 @@ use crate::ast::{
 };
 use crate::diagnostics::CompileError;
 use crate::symbols::{ResolvedType, SymbolKind};
+use crate::typechecker::dependency_members::DependencyMemberDestination;
 use crate::typechecker::type_info::BodyIrReexportCallInfo;
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
 
@@ -110,7 +111,7 @@ impl TypeChecker {
         let (member, segments) = path.split_last()?;
         let import = ImportPath::simple(segments.to_vec());
         let base = self.current_module_path.as_deref().unwrap_or_default();
-        self.body_ir_reexport_target(base, &import, member, 0)
+        self.body_ir_reexport_target(base, &import, member)
     }
 
     /// Retain public-library endpoints once during dependency-member collection. These explicit links supplement
@@ -219,72 +220,35 @@ impl TypeChecker {
             .insert(key, signature.return_type);
     }
 
-    /// Follow existing explicit re-export links in source candidate order, stopping at direct declarations and
-    /// retaining the facade's resolution base. Only a loaded manifest with published callable facts ends this walk;
-    /// cycles, ambiguous or absent targets, and source-owned same-name declarations grant no fallback contract.
-    fn body_ir_reexport_target(
-        &self,
-        base: &[String],
-        module: &ImportPath,
-        member: &str,
-        depth: usize,
-    ) -> Option<PublishedReexport> {
-        if depth >= Self::MAX_REEXPORT_DEPTH {
+    /// Lend the published callable at the end of a checked source facade chain. Authored source declarations and
+    /// unresolved paths without a published compiled root contribute no callable receipt.
+    fn body_ir_reexport_target(&self, base: &[String], module: &ImportPath, member: &str) -> Option<PublishedReexport> {
+        let DependencyMemberDestination::External {
+            module,
+            member,
+            through_facade: true,
+        } = self.walk_dependency_member_links(base, module, member, true).ok()?
+        else {
+            return None;
+        };
+        let [root, library] = module.segments.as_slice() else {
+            return None;
+        };
+        if module.parent_levels != 0 || module.is_absolute || root != crate::typechecker::PUBLIC_LIBRARY_NAMESPACE {
             return None;
         }
-        // ---- Published declaration endpoint ----
-        if depth > 0
-            && module.parent_levels == 0
-            && !module.is_absolute
-            && let [root, library] = module.segments.as_slice()
-            && root == crate::typechecker::PUBLIC_LIBRARY_NAMESPACE
-        {
-            let manifest = self.loaves.manifest(library)?;
-            let kind = self.pub_library_function_symbol(manifest, member)?;
-            let identities = manifest
-                .contract_metadata
-                .identity_graph
-                .function_identities_for_public_name(member);
-            return Some(PublishedReexport {
-                library: library.clone(),
-                member: member.to_owned(),
-                kind,
-                identities,
-            });
-        }
-        // ---- Source facade candidate order ----
-        for owner in self.dependency_source_import_candidates(base, module) {
-            let key = owner.join("_");
-            if self
-                .dependency_direct_member_symbols
-                .get(&key)
-                .is_some_and(|members| members.contains_key(member))
-            {
-                return None;
-            }
-            if let Some(link) = self
-                .dependency_member_reexports
-                .get(&key)
-                .and_then(|links| links.get(member))
-            {
-                return self.body_ir_reexport_target(&owner, &link.target_module, &link.target_name, depth + 1);
-            }
-            if let Some((target_module, target_name)) = self
-                .body_ir_dependency_pub_reexports
-                .get(&key)
-                .and_then(|links| links.get(member))
-            {
-                return self.body_ir_reexport_target(&owner, target_module, target_name, depth + 1);
-            }
-            if self
-                .dependency_member_symbols
-                .get(&key)
-                .is_some_and(|members| members.contains_key(member))
-            {
-                return None;
-            }
-        }
-        None
+        let manifest = self.loaves.manifest(library)?;
+        let kind = self.pub_library_function_symbol(manifest, member)?;
+        let identities = manifest
+            .contract_metadata
+            .identity_graph
+            .function_identities_for_public_name(member);
+        Some(PublishedReexport {
+            library: library.clone(),
+            member: member.to_owned(),
+            kind,
+            identities,
+        })
     }
 }
 
@@ -294,4 +258,66 @@ fn fixed_scalar(ty: &ResolvedType) -> bool {
         ty,
         ResolvedType::Int | ResolvedType::Float | ResolvedType::Bool | ResolvedType::Str | ResolvedType::Unit
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arc, ImportPath, Program, TypeChecker};
+    use crate::library_manifest::LibraryManifest;
+    use crate::loaf_index::LoafIndex;
+
+    /// A finite chain can reach the same published callable regardless of its length. A loop supplies no callable.
+    #[test]
+    fn published_call_through_long_source_facade() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let source = program("pub def value() -> int:\n    return 17\n")?;
+        let mut provider = TypeChecker::new();
+        provider.set_current_package_identity(Some("provider".into()));
+        provider.set_current_module_path(Some(vec!["lib".into()]));
+        provider
+            .check_test_program(&source)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let exports = crate::library_exports::collect_checked_public_exports(&source, &provider);
+        let manifest = LibraryManifest::from_checked_exports("provider", "0.1.0", &exports);
+        manifest.write_checked_interface(&directory.path().join("provider.incnlib"))?;
+
+        let mut checker = TypeChecker::new();
+        checker.set_loaves(Arc::new(LoafIndex::new([LoafIndex::dependency(
+            "provider",
+            "provider",
+            directory.path(),
+        )?])?));
+        let terminal = program("pub from pub::provider import value\n")?;
+        checker.cache_dependency_member_symbols("terminal", &terminal, true);
+        let head = add_facade_chain(&mut checker, "terminal")?;
+
+        let target = checker
+            .body_ir_reexport_target(&[], &head, "value")
+            .ok_or("the long facade did not preserve its published callable")?;
+        assert_eq!(target.library, "provider");
+        assert_eq!(target.member, "value");
+
+        let loop_program = program(&format!("pub from {} import value\n", head.segments[0]))?;
+        checker.cache_dependency_member_symbols("terminal", &loop_program, true);
+        assert!(checker.body_ir_reexport_target(&[], &head, "value").is_none());
+        Ok(())
+    }
+
+    /// Collect each facade through the normal source dependency collector and return the head's import path.
+    fn add_facade_chain(checker: &mut TypeChecker, terminal: &str) -> Result<ImportPath, Box<dyn std::error::Error>> {
+        let mut next = terminal.to_owned();
+        for index in (0..24).rev() {
+            let name = format!("facade{index}");
+            let source = program(&format!("pub from {next} import value\n"))?;
+            checker.cache_dependency_member_symbols(&name, &source, true);
+            next = name;
+        }
+        Ok(ImportPath::simple(vec![next]))
+    }
+
+    /// Parse the same source syntax collected by an ordinary dependency activation.
+    fn program(source: &str) -> Result<Program, Box<dyn std::error::Error>> {
+        let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+        crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}").into())
+    }
 }

@@ -41,6 +41,7 @@ use incan_lang::lang::field_metadata::{self, FieldMetadataKey, FieldMetadataValu
 use incan_lang::lang::keywords::{KeywordId, KeywordSurfaceKind, LOAF_IMPORT_ROOT};
 use incan_lang::lang::operators::OperatorId;
 use incan_lang::lang::punctuation::PunctuationId;
+use incan_lang::lang::surface::scoped_dsl;
 use incan_semantics_core::SurfaceFeatureKey;
 
 // NOTE: This module is split across multiple files using `include!` to keep all parser methods in the same Rust module

@@ -1,0 +1,48 @@
+# behavior: A view a method returns of a plain parameter's storage passes one element's field to a plain function, as a local's view does
+# expect-stdout:
+#   local=2
+#   parameter=2
+
+"""Index a returned view of a parameter and pass an element's field to a plain function."""
+
+
+model Entry:
+    """One keyed value."""
+
+    pub key: str
+    pub value: int
+
+
+model Table:
+    """Entries behind a read-only view."""
+
+    entries: list[Entry]
+
+    pub def entry_view(self) -> Borrowed[list[Entry]] from self.entries:
+        """Lend the entries without copying them."""
+        return self.entries
+
+
+def key_length(key: str) -> int:
+    """Return the length of a key the function receives as a plain value."""
+    return len(key)
+
+
+def local_key_length() -> int:
+    """Read an element's key through the view of a local table."""
+    table = Table(entries=[Entry(key="a", value=1), Entry(key="bb", value=2)])
+    view = table.entry_view()
+    return key_length(view[1].key)
+
+
+def second_key_length(table: Table) -> int:
+    """Read an element's key through the view of a table parameter."""
+    view = table.entry_view()
+    return key_length(view[1].key)
+
+
+def main() -> None:
+    """Print the key length each route reads."""
+    table = Table(entries=[Entry(key="a", value=1), Entry(key="bb", value=2)])
+    println(f"local={local_key_length()}")
+    println(f"parameter={second_key_length(table)}")

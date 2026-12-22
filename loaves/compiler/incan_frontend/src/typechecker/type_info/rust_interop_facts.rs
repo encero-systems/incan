@@ -1,13 +1,17 @@
 //! Checked Rust interop artifacts: layouts, enums, conversions, calls, signatures and iteration hooks.
 
 use super::{
-    BTreeMap, CallableParam, CanonicalSymbolId, HashMap, HashSet, IncanType, ResolvedType, RustArgCoercionInfo,
-    RustTraitImportInfo, Span,
+    BTreeMap, BTreeSet, CallableParam, CanonicalSymbolId, HashMap, HashSet, IncanType, ResolvedType,
+    RustArgCoercionInfo, RustTraitImportInfo,
 };
 
 /// Rust interop decisions that must be preserved exactly across lowering.
 #[derive(Debug, Default, Clone)]
 pub struct RustInteropArtifacts {
+    /// Native storage requested by this lexical owner, including hits in the module's shared layout tables.
+    /// Checker records transport these typed demands; replay uses the same admitted metadata projector.
+    pub(crate) layout_demands: HashMap<String, internal_models_native::NativeLayoutKind>,
+
     /// Structural native storage keyed by the original checked type. Diagnostic displays are opaque RustInteropPath
     /// keys; consumers never parse or complete them.
     pub storage_types: HashMap<IncanType, IncanType>,
@@ -81,8 +85,9 @@ pub struct RustInteropArtifacts {
     ///
     /// Body IR keeps such a rusttype a transparent alias (`is_direct_native_rusttype_alias`): Rust coherence treats
     /// the alias as the foreign backing type, which already implements the trait. The typechecker records only
-    /// non-generic trait paths that metadata proved.
-    pub rusttype_forwarded_trait_adoptions: HashSet<(String, String)>,
+    /// non-generic trait paths that metadata proved. Ordered by source name and trait path because short-circuit
+    /// native proofs observe candidate metadata.
+    pub rusttype_forwarded_trait_adoptions: BTreeSet<(String, String)>,
     /// Rust-boundary coercion decisions for method return values, keyed by the call expression span.
     ///
     /// Checker working state: recorded when metadata shows a `rusttype` method's actual Rust return type requires
@@ -176,8 +181,6 @@ pub(crate) struct RustDeclaredConversion {
     pub(crate) source: ResolvedType,
     /// Exact destination selected by this edge.
     pub(crate) destination: ResolvedType,
-    /// The authored edge's span, used to admit only declarations whose complete native edges were checked.
-    pub(crate) span: Span,
     /// The authored method identity, when source calls can reach this adapter through the wrapper.
     pub(crate) adapter: Option<CanonicalSymbolId>,
     /// Whether this edge can be applied without an explicit method call.

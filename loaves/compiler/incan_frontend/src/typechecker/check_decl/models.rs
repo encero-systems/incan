@@ -1,9 +1,11 @@
 //! Model declaration checking.
 
 use super::native_trait_adoptions::NativeTraitOwner;
+use crate::typechecker::diagnostic_values::DiagnosticPositions;
+
 use super::{
     CallableMarkerOwner, CollectionTypeId, CompileError, DeriveId, DerivedKind, DerivedMember, FieldDecl, HashSet,
-    ModelDecl, Program, Receiver, ResolvedTraitAdoption, ResolvedType, ScopeKind, Span, Spanned, SymbolKind, TraitInfo,
+    ModelDecl, Receiver, ResolvedTraitAdoption, ResolvedType, ScopeKind, Span, Spanned, SymbolKind, TraitInfo,
     TypeChecker, TypeInfo, UNION_TYPE_NAME, Visibility, collection_type_id, derives, errors, substitute_resolved_type,
     type_param_subst_map,
 };
@@ -134,14 +136,19 @@ impl TypeChecker {
 
     /// Check model members only after its declaration producer has returned final field and default inputs. Keep
     /// post-member derive validation in its legacy position without enclosing a body in the declaration producer.
-    pub(super) fn check_model(&mut self, model: &ModelDecl, span: Span, program: Option<&Program>) {
+    pub(super) fn check_model(
+        &mut self,
+        model: &ModelDecl,
+        span: Span,
+        positions: Option<&mut DiagnosticPositions<'_>>,
+    ) {
         let index = self.body_checks.len();
         let (scope, has_validate) = self.check_declaration_owner(span, |checker| {
             checker.validate_protected_type_param_bindings(&model.type_params, span);
             checker.prepare_model_declaration(model)
         });
         self.symbols.resume_scope(scope);
-        self.check_model_members(model, index, program);
+        self.check_model_members(model, index, positions);
         self.continue_declaration_owner(index, |checker| {
             checker.complete_model_declaration(model, has_validate);
             checker.symbols.exit_scope();
@@ -150,7 +157,12 @@ impl TypeChecker {
     }
 
     /// Check each model member in source order against the same prepared nominal scope used by its declaration.
-    pub(super) fn check_model_members(&mut self, model: &ModelDecl, declaration: usize, program: Option<&Program>) {
+    pub(super) fn check_model_members(
+        &mut self,
+        model: &ModelDecl,
+        declaration: usize,
+        mut positions: Option<&mut DiagnosticPositions<'_>>,
+    ) {
         // Check methods
         let active_model_methods = model
             .methods
@@ -163,7 +175,7 @@ impl TypeChecker {
                 method.span,
                 &model.name,
                 &model.type_params,
-                program,
+                positions.as_deref_mut(),
             );
         }
         self.continue_declaration_owner(declaration, |checker| {

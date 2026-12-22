@@ -74,6 +74,7 @@ mod tests {
             default: bir::CallableParamDefault::Required,
             mutable: true,
             native_owned: true,
+            native_vector: false,
             input_access: IncanInputAccess::Inferred,
         }
     }

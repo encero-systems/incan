@@ -3,10 +3,12 @@
 #[cfg(test)]
 use super::HashSet;
 use super::{
-    DecoratorFeature, HashMap, Ident, ImportItem, ImportPath, LibraryManifest, LoafImport, ResolvedType, Span,
-    SurfaceFeatureKey, Symbol, SymbolKind, SymbolOrigin, TraitInfo, TypeChecker, VariableInfo, errors,
-    is_rust_capability_bound, stdlib, surface_functions, surface_types, testing_marker_semantics_from_manifest,
+    CanonicalSymbolId, DecoratorFeature, HashMap, Ident, ImportItem, ImportPath, LibraryManifest, LoafImport,
+    ResolvedType, SemanticSourceTargetKind, Span, SurfaceFeatureKey, Symbol, SymbolKind, SymbolOrigin, TraitInfo,
+    TypeChecker, VariableInfo, errors, is_rust_capability_bound, stdlib, surface_functions, surface_types,
+    testing_marker_semantics_from_manifest,
 };
+use incan_lang::interop::capability_trait_module;
 
 impl TypeChecker {
     /// Bind a compiled module while preserving its written source root for reserved-name validation. A `pub::` import
@@ -67,50 +69,61 @@ impl TypeChecker {
         if let Some(entry) = self.loaves.entry(library) {
             let manifest = std::sync::Arc::clone(&entry.artifact.manifest);
             // A provider's checked contracts govern calls to its callables exactly as a local declaration's do.
-            if manifest.manifest_format == crate::library_manifest::OWNERSHIP_MANIFEST_FORMAT {
-                match crate::library_manifest::ownership::exported_contracts(&manifest) {
-                    Ok(contracts) => {
-                        let root_remapping = self.public_library_canonical_type_remapping(library);
-                        self.register_pub_library_declarations(library, &root_remapping);
-                        for (identity, mut contract) in contracts {
-                            let mut type_remapping = root_remapping.clone();
-                            if let SymbolOrigin::Package { module_path, .. } = &identity.origin {
-                                type_remapping.extend(self.pub_library_declaration_scope(
-                                    library,
-                                    &manifest,
-                                    module_path,
-                                ));
-                            }
-                            for mode in &mut contract.modes {
-                                Self::remap_resolved_type_with_import_aliases(&mut mode.underlying, &type_remapping);
-                            }
-                            self.type_info
-                                .declarations
-                                .ownership_contracts
-                                .entry(identity)
-                                .or_insert(contract);
-                        }
-                    }
-                    Err(error) => {
-                        self.errors.push(
-                            crate::diagnostics::CompileError::type_error(
-                                format!(
-                                    "Provider '{library}' publishes an ownership contract this compiler cannot read"
-                                ),
-                                span,
-                            )
-                            .with_stable_code("INCAN-T0123")
-                            .with_note(error.to_string()),
-                        );
-                        return None;
-                    }
-                }
+            if manifest.manifest_format == crate::library_manifest::OWNERSHIP_MANIFEST_FORMAT
+                && let Err(error) = self.install_exported_contracts(library, &manifest)
+            {
+                self.errors.push(
+                    crate::diagnostics::CompileError::type_error(
+                        format!("Provider '{library}' publishes an ownership contract this compiler cannot read"),
+                        span,
+                    )
+                    .with_stable_code("INCAN-T0123")
+                    .with_note(error),
+                );
+                return None;
             }
             return Some(manifest);
         }
         let known = self.loaves.keys().map(str::to_owned).collect::<Vec<_>>();
         self.errors.push(errors::unknown_pub_library(library, &known, span));
         None
+    }
+
+    /// Add a provider's ownership contracts to the checked facts that its callables' calls read. The checkers of a
+    /// build read them from the manifest once, and each table of declarations receives them once.
+    fn install_exported_contracts(&mut self, library: &str, manifest: &LibraryManifest) -> Result<(), String> {
+        let root_remapping = self.public_library_canonical_type_remapping(library);
+        self.register_pub_library_declarations(library, &root_remapping);
+        if self.type_info.declarations.libraries_with_contracts.contains(library) {
+            return Ok(());
+        }
+        let published = crate::typechecker::dependency_interface::prepare_loaf_value(
+            &self.dependency_interface_preparation_cache.exported_contracts,
+            library,
+            || {
+                let contracts = crate::library_manifest::ownership::exported_contracts(manifest);
+                std::sync::Arc::new(contracts.map_err(|error| error.to_string()))
+            },
+        );
+        for (identity, contract) in published.as_ref().as_ref().map_err(Clone::clone)? {
+            if self.type_info.declarations.ownership_contracts.contains_key(identity) {
+                continue;
+            }
+            let mut type_remapping = root_remapping.clone();
+            if let SymbolOrigin::Package { module_path, .. } = &identity.origin {
+                let scope = self.pub_library_declaration_scope(library, manifest, module_path);
+                type_remapping = type_remapping.with_spelling(scope);
+            }
+            let mut contract = contract.clone();
+            for mode in &mut contract.modes {
+                Self::remap_resolved_type_with_import_aliases(&mut mode.underlying, &type_remapping);
+            }
+            let contracts = &mut self.type_info.declarations.ownership_contracts;
+            contracts.insert(identity.clone(), contract);
+        }
+        let libraries = &mut self.type_info.declarations.libraries_with_contracts;
+        libraries.insert(library.to_owned());
+        Ok(())
     }
 
     /// Whether unattended preparation explicitly withheld this dependency's compiled interface.
@@ -280,7 +293,7 @@ impl TypeChecker {
         manifest: &LibraryManifest,
         item: &ImportItem,
         local_name: String,
-        imported_type_aliases: &HashMap<String, String>,
+        imported_type_aliases: &impl super::import_aliases::ImportAliases,
         span: Span,
     ) {
         let library = import.key.as_str();
@@ -505,7 +518,11 @@ impl TypeChecker {
         }
     }
 
-    /// Bind `from std.rust import <bound>`: the typechecker-only capability bounds, which no Loaf declares.
+    /// Bind `from std.rust import <bound>`.
+    ///
+    /// A bound the standard capability module declares binds that declaration under this spelling, so `Send` from
+    /// `std.rust` and `Send` from `std.primitives.async` are one capability (RFC 168). The other bounds are
+    /// typechecker-only, and no Loaf declares them.
     pub(in crate::typechecker) fn collect_capability_bound_import(
         &mut self,
         module: &ImportPath,
@@ -520,19 +537,37 @@ impl TypeChecker {
             ));
             return;
         }
-        self.define_from_import_symbol(
-            module,
-            item,
-            SymbolKind::Trait(TraitInfo {
-                type_params: vec![],
-                methods: HashMap::new(),
-                method_aliases: HashMap::new(),
-                properties: HashMap::new(),
-                requires: vec![],
-                supertraits: vec![],
-            }),
-            span,
-        );
+        let declaration = self.capability_trait_declaration(&item.name);
+        let local_name = Self::import_item_local_name(item);
+        let kind = SymbolKind::Trait(TraitInfo {
+            type_params: vec![],
+            methods: HashMap::new(),
+            method_aliases: HashMap::new(),
+            properties: HashMap::new(),
+            requires: vec![],
+            supertraits: vec![],
+        });
+        let symbol = self.define_named_import_symbol(module, item, local_name.clone(), kind, declaration.clone(), span);
+        if let Some(identity) = declaration
+            && self.symbols.is_active_lookup_binding(symbol)
+        {
+            self.type_info
+                .declarations
+                .resolved_import_identities
+                .insert(local_name, identity);
+        }
+    }
+
+    /// The trait declaration of the capability bound `name` in the standard capability module, when this program
+    /// reads that module as a dependency.
+    fn capability_trait_declaration(&self, name: &str) -> Option<CanonicalSymbolId> {
+        let module = capability_trait_module(name)?
+            .iter()
+            .map(|segment| (*segment).to_owned())
+            .collect::<Vec<_>>();
+        self.loaf_member_identity(&module, name)
+            .or_else(|| self.dependency_member_identity(&ImportPath::simple(module), name))
+            .filter(|identity| identity.kind == SemanticSourceTargetKind::Trait)
     }
 }
 

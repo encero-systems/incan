@@ -108,10 +108,10 @@ fn stored_parameter_at_result(
 }
 
 /// Whether an immutable list in this slot is lent as a slice: a required, ordinary input of a synchronous frame
-/// whose source names no exclusive or owned access and that the result cannot borrow from. A future keeps the vector
-/// reference its captured frame holds, a default keeps the vector it materializes for the call, and an input the result
-/// may borrow keeps the caller's vector, since a construct without a slice route reads a copy the result cannot
-/// outlive.
+/// whose source names no exclusive or owned access, that the result cannot borrow from and that the body does not view
+/// as a native vector. A future keeps the vector reference its captured frame holds, a default keeps the vector it
+/// materializes for the call, an input the result may borrow keeps the caller's vector, since a construct without a
+/// slice route reads a copy the result cannot outlive, and a vector view keeps the caller's vector it views.
 pub fn lends_list_slice(body: &Body, parameter: &CallableParam, generator: bool) -> bool {
     lends_list_slice_at_result(body, parameter, &body.return_type, generator)
 }
@@ -122,6 +122,7 @@ fn lends_list_slice_at_result(body: &Body, parameter: &CallableParam, result: &I
         && !generator
         && !parameter.mutable
         && !parameter.native_owned
+        && !parameter.native_vector
         && parameter.kind == IncanCallableParamKind::Normal
         && matches!(parameter.default, CallableParamDefault::Required)
         && matches!(

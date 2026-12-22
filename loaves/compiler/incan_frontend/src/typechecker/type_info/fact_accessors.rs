@@ -573,35 +573,17 @@ impl TypeCheckInfo {
     /// reconciliation exists for receiver-free defaults, which retain no resolved receiver dispatch.
     pub fn resolved_adopted_default_identity(&self, span: Span) -> Option<&CanonicalSymbolId> {
         let selected = self.resolved_identity(span)?;
-        let owner = self
-            .calls
-            .compiler_generated_member_identities
-            .get(selected)
-            .or_else(|| {
-                self.declarations.named_type_identities.values().find(|owner| {
-                    owner.origin == selected.origin
-                        && owner.scope_discriminant == selected.scope_discriminant
-                        && owner.declaration_span == selected.declaration_span
-                })
-            })?;
-        let owner_name = self
-            .declarations
-            .named_type_identities
-            .iter()
-            .find_map(|(name, identity)| (identity == owner).then_some(name))?;
-        let mut matches = self
-            .declarations
-            .body_ir_trait_adoptions
-            .get(owner_name)?
-            .iter()
-            .filter_map(|adoption| adoption.methods.as_ref())
-            .flatten()
-            .filter(|identity| {
-                identity.declaration_name == selected.declaration_name
-                    && self.traits.default_method_identities.contains(identity)
-            });
-        let selected = matches.next()?;
-        matches.all(|identity| identity == selected).then_some(selected)
+        let owner = self.calls.compiler_generated_member_identities.get(selected);
+        self.declarations.adopted_defaults.resolve(owner, selected)
+    }
+
+    /// Publish the exact default slot index once canonical adopters and their checked adoptions are both complete.
+    pub(in crate::typechecker) fn publish_adopted_defaults(&mut self) {
+        self.declarations.adopted_defaults = super::declaration_artifacts::AdoptedDefaults::from_checked(
+            &self.declarations.body_ir_trait_adoptions,
+            &self.declarations.named_type_identities,
+            &self.traits.default_method_identities,
+        );
     }
 
     /// Return custom iteration protocol metadata for `span`, if any.
@@ -729,14 +711,7 @@ impl TypeCheckInfo {
             }
         }
         let key = span;
-        self.protocols.explicit_input_calls.remove(&key);
-        if let Some(call) = facts.explicit_input_call {
-            self.protocols.explicit_input_calls.insert(key, call);
-        }
-        self.protocols.call_input_overlaps.remove(&key);
-        if let Some(overlaps) = facts.call_input_overlaps {
-            self.protocols.call_input_overlaps.insert(key, overlaps);
-        }
+        self.restore_call_input_protocols(key, facts.explicit_input_call, facts.call_input_overlaps);
         put(&mut self.rust.checked_calls, key, facts.checked_rust_call);
         put(
             &mut self.rust.checked_function_values,
@@ -837,6 +812,25 @@ impl TypeCheckInfo {
             key,
             facts.body_ir_inferred_method_identity,
         );
+    }
+
+    /// Restore the selected input protocol and overlap obligations together at their original call slot.
+    fn restore_call_input_protocols(
+        &mut self,
+        span: Span,
+        input: Option<crate::typechecker::ownership_contracts::InputCall>,
+        overlaps: Option<crate::typechecker::ownership_contracts::CallInputOverlaps>,
+    ) {
+        if let Some(input) = input {
+            self.protocols.explicit_input_calls.insert(span, input);
+        } else {
+            self.protocols.explicit_input_calls.remove(&span);
+        }
+        if let Some(overlaps) = overlaps {
+            self.protocols.call_input_overlaps.insert(span, overlaps);
+        } else {
+            self.protocols.call_input_overlaps.remove(&span);
+        }
     }
 
     /// Preserve a resolved trait's defining module across an adapter chain that returns the same trait.

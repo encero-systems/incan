@@ -19,6 +19,24 @@ pub const EXECUTABLE_SCOPE_FAMILY: str = "executable-scope"
 pub const EXECUTABLE_SCOPE_DIRECTORY: str = "executable-scopes"
 
 
+pub enum ExecutableScopeFault:
+    """Distinguish a missing scope, a refused frame, invalid projection, and a mismatched source owner."""
+
+    Missing
+    Admission(str)
+    Projection(str)
+    Owner(str)
+
+
+def scope_fault_text(fault: ExecutableScopeFault) -> str:
+    """Render a typed scope failure for the unpositioned executable codec."""
+    match fault:
+        ExecutableScopeFault.Missing => return "selected executable scope is missing"
+        ExecutableScopeFault.Admission(reason) => return reason
+        ExecutableScopeFault.Projection(reason) => return reason
+        ExecutableScopeFault.Owner(reason) => return reason
+
+
 pub def complete_scope_digest(digest: Borrowed[str]) -> bool:
     """Check the canonical complete SHA-256 spelling shared by scope and snapshot addresses."""
     if len(digest) != 64:
@@ -62,19 +80,23 @@ pub def decode_executable_scope(encoded: Borrowed[bytes], module: Borrowed[str])
     """Restore a scope after its graph key and content digest have been authenticated."""
     root = decode_checked_projection(copy_frozen_bytes(ROOT), scope_descriptions(), encoded)?
     match root:
-        NamespaceAtom.Fields(fields) => return scope_bindings(fields, module)
+        NamespaceAtom.Fields(fields) => return scope_bindings(fields, module).map_err(scope_fault_text)
         _ => return Err("executable scope requires a record root")
 
 
-pub def decode_executable_scope_view(reader: Borrowed[PreparedWireReader], view: Borrowed[MappedView], module: Borrowed[str]) -> Result[list[NamespaceEntry], str]:
+pub def decode_executable_scope_view(
+    reader: Borrowed[PreparedWireReader], view: Borrowed[MappedView], module: Borrowed[str],
+) -> Result[list[NamespaceEntry], ExecutableScopeFault]:
     """Restore selected scope entries directly from their immutable store view."""
-    root = decode_checked_projection_view(reader, view)?
+    root = decode_checked_projection_view(reader, view).map_err((reason) => ExecutableScopeFault.Admission(reason))?
     match root:
         NamespaceAtom.Fields(fields) => return scope_bindings(fields, module)
-        _ => return Err("executable scope requires a record root")
+        _ => return Err(ExecutableScopeFault.Projection("executable scope requires a record root"))
 
 
-def scope_bindings(fields: list[NamespaceField], module: Borrowed[str]) -> Result[list[NamespaceEntry], str]:
+def scope_bindings(
+    fields: list[NamespaceField], module: Borrowed[str],
+) -> Result[list[NamespaceEntry], ExecutableScopeFault]:
     """Read the verified module and bindings using their stable identities."""
     mut source = ""
     mut bindings: list[NamespaceEntry] = []
@@ -84,13 +106,13 @@ def scope_bindings(fields: list[NamespaceField], module: Borrowed[str]) -> Resul
         if member.identity == module_field:
             match member.value:
                 NamespaceAtom.Text(name) => source = name
-                _ => return Err("executable scope has an invalid source module")
+                _ => return Err(ExecutableScopeFault.Projection("executable scope has an invalid source module"))
         elif member.identity == bindings_field:
             match member.value:
                 NamespaceAtom.Mapping(entries) => bindings = entries
-                _ => return Err("executable scope has invalid nominal bindings")
+                _ => return Err(ExecutableScopeFault.Projection("executable scope has invalid nominal bindings"))
     if source == "" or source != module:
-        return Err("executable scope belongs to another source module")
+        return Err(ExecutableScopeFault.Owner("executable scope belongs to another source module"))
     return Ok(bindings)
 
 

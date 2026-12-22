@@ -7,10 +7,10 @@
 //! candidates into transfers and leaves explicit transfers intact. A writable pattern loan can become a transfer
 //! when its arm has exclusive use of the carrier and no later path needs it.
 //!
-//! The pass is the one source of last-use facts for fields read out of a local model. The builder records
-//! which owner and field may part ([`BodyBuilder::source_place_operand`]) and always copies; the copy becomes a
-//! transfer here when nothing reads the owner afterward. Inside a loop the owner must be declared in that loop, so
-//! each round reads a value of its own.
+//! The pass is the one source of last-use facts for fields read out of a local model, by a read or by a nominal
+//! pattern's field binding. The builder records which owner and field may part ([`BodyBuilder::source_place_operand`])
+//! and always copies; the copy becomes a transfer here when nothing reads the owner afterward. Inside a loop the owner
+//! must be declared in that loop, so each round reads a value of its own.
 
 use super::{BodyBuilder, CanonicalSymbolId, HashMap, HashSet, IncanType, TypeCheckInfo, bir, shared_reads};
 
@@ -19,6 +19,12 @@ type Live = HashSet<bir::LocalId>;
 
 /// Live sets a `Break` and a `Continue` of one enclosing loop continue with.
 struct LoopExits {
+    after: Live,
+    head: Live,
+}
+
+/// The most recent non-mutating transfer for a loop block inside another loop.
+struct LoopTransfer {
     after: Live,
     head: Live,
 }
@@ -48,6 +54,8 @@ struct Liveness<'a> {
     facts: &'a TypeCheckInfo,
     /// Enclosing loops of the statement being visited, innermost last.
     loops: Vec<LoopExits>,
+    /// Frame-local block addresses, valid while the structured statements remain in this frame.
+    loop_transfers: HashMap<*const bir::Block, LoopTransfer>,
     /// Loans of enclosing arms that might transfer their writable pattern's single payload.
     pattern_loans: Vec<PatternLoan>,
     /// Locals still read after the frame returns: a closure's captures, since it may run again.
@@ -60,8 +68,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Transfer each owner at the read no later statement follows on any path, instead of copying it there.
     ///
     /// An owner is a non-Copy value this frame holds by value in a source binding, an owned parameter or a temporary:
-    /// never a receiver, caller-owned parameter storage, a capture or an unresolved reference. Its scope-exit drop
-    /// stays, and rustc elaborates it to the paths that still own the value (DD-0018).
+    /// never a receiver, caller-owned parameter storage, a borrowed iteration item, a capture or an unresolved
+    /// reference. Its scope-exit drop stays, and rustc elaborates it to the paths that still own the value
+    /// (DD-0018).
     pub(in crate::body_ir) fn transfer_at_last_reads(&mut self, statements: &mut [bir::Statement]) {
         let cursor_payloads = self.settle_derived_cursors(statements);
         let owners = self
@@ -74,7 +83,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 )
             })
             .filter(|local| !matches!(local.ty, IncanType::Ref(_)) && !self.reads_as_copy(&local.ty))
-            .filter(|local| !self.is_borrowed_parameter(local.id))
+            .filter(|local| !self.is_borrowed_parameter(local.id) && !self.borrowed_iteration_items.contains(&local.id))
             .map(|local| local.id)
             .collect::<HashSet<_>>();
         if owners.is_empty() {
@@ -89,6 +98,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             indexed_alias_sources: &self.indexed_alias_sources,
             facts: self.type_info,
             loops: Vec::new(),
+            loop_transfers: HashMap::new(),
             pattern_loans: Vec::new(),
             exit: Live::new(),
             apply: true,
@@ -229,6 +239,7 @@ impl Liveness<'_> {
             indexed_alias_sources: self.indexed_alias_sources,
             facts: self.facts,
             loops: Vec::new(),
+            loop_transfers: HashMap::new(),
             pattern_loans: Vec::new(),
             exit,
             apply: self.apply,
@@ -303,6 +314,13 @@ impl Liveness<'_> {
                     binding.last_use = true;
                 }
             }
+            // A nominal pattern's field bindings take their fields when nothing reads the model after the pattern.
+            if carrier.is_some_and(|owner| self.apply && arm.guard.is_none() && !selected.contains(&owner)) {
+                for binding in self.field_candidates(&mut arm.pattern) {
+                    binding.fact = bir::OwnershipFact::Move;
+                    binding.last_use = true;
+                }
+            }
             selected.extend(following.iter().copied());
             if let Some(guard) = &mut arm.guard {
                 self.read(guard, &mut selected, &Live::new());
@@ -332,23 +350,64 @@ impl Liveness<'_> {
         }
     }
 
-    /// Iterate a loop body until the set live at its head stops growing, then rewrite its facts once from that set.
+    /// The field bindings of a nominal pattern the builder recorded as candidates to take their field.
+    fn field_candidates<'pattern>(
+        &self,
+        pattern: &'pattern mut bir::Pattern,
+    ) -> Vec<&'pattern mut bir::PatternBinding> {
+        let bir::Pattern::Nominal { fields, .. } = pattern else {
+            return Vec::new();
+        };
+        fields
+            .iter_mut()
+            .filter_map(|(_, field)| match field {
+                bir::Pattern::Var(binding) if self.patterns.contains(&binding.local) => Some(binding),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Reuse a nested loop's analysis at the same live-after input. Pattern loan observation still
+    /// runs when its owning arm is active, and the final rewrite always uses the settled head.
     fn repeated(&mut self, body: &mut bir::Block, live: &mut Live) {
-        let after = live.clone();
+        let block = std::ptr::from_ref(&*body);
+        let reusable = !self.loops.is_empty() && self.pattern_loans.is_empty();
+        let after = std::mem::take(live);
         let apply = std::mem::replace(&mut self.apply, false);
-        let mut head = Live::new();
-        loop {
-            let next = self.iteration(body, &after, &head);
-            if next == head {
-                break;
-            }
-            head = next;
-        }
+        let previous = if reusable {
+            self.loop_transfers.remove(&block)
+        } else {
+            None
+        };
+        let head = match previous {
+            Some(transfer) if transfer.after == after => transfer.head,
+            _ => self.settle_loop_head(body, &after),
+        };
         self.apply = apply;
         if apply {
             self.iteration(body, &after, &head);
+        } else if reusable {
+            self.loop_transfers.insert(
+                block,
+                LoopTransfer {
+                    after,
+                    head: head.clone(),
+                },
+            );
         }
         *live = head;
+    }
+
+    /// Propagate loop-back liveness to a fixed point without rewriting the statements.
+    fn settle_loop_head(&mut self, body: &mut bir::Block, after: &Live) -> Live {
+        let mut head = Live::new();
+        loop {
+            let next = self.iteration(body, after, &head);
+            if next == head {
+                return head;
+            }
+            head = next;
+        }
     }
 
     /// The set live before one iteration whose end continues at `head` and whose breaks continue at `after`.

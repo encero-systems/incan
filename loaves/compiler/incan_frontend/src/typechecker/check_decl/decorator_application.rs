@@ -142,7 +142,7 @@ impl TypeChecker {
             return;
         }
 
-        let Some(mut method_info) = self.lookup_method_info_for_update(owner, &method.name) else {
+        let Some(method_info) = self.lookup_method_info_for_update(owner, &method.name) else {
             return;
         };
         let receiver = method
@@ -231,6 +231,26 @@ impl TypeChecker {
             return;
         }
 
+        self.publish_decorated_method_binding(
+            owner,
+            &method.name,
+            receiver,
+            original_binding_ty,
+            binding_ty,
+            method_info,
+        );
+    }
+
+    /// Publish the final decorator's representable method signature using the already checked receiver contract.
+    fn publish_decorated_method_binding(
+        &mut self,
+        owner: &str,
+        method_name: &str,
+        receiver: Option<DecoratedMethodReceiver>,
+        original_binding_ty: ResolvedType,
+        binding_ty: ResolvedType,
+        mut method_info: MethodInfo,
+    ) {
         let ResolvedType::Function(params, ret) = &binding_ty else {
             return;
         };
@@ -247,13 +267,13 @@ impl TypeChecker {
             None => (original_binding_ty, binding_ty),
         };
         self.type_info.declarations.decorated_method_bindings.insert(
-            (owner.to_string(), method.name.clone()),
+            (owner.to_string(), method_name.to_owned()),
             DecoratedMethodBindingInfo {
                 unbound_ty,
                 original_unbound_ty,
             },
         );
-        self.replace_method_info(owner, &method.name, method_info);
+        self.replace_method_info(owner, method_name, method_info);
     }
 
     /// Select a generic decorator of the whole callable whose result has a distinct declared type.

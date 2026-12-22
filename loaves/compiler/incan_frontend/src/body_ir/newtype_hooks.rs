@@ -62,9 +62,7 @@ impl BodyBuilder<'_, '_> {
         // A newtype reached through its module path has no declaration in this lowering context, but its checked
         // construction facts are keyed by the same identity; either one admits the construction.
         let Some(facts) = self.type_info.declarations.newtype_construction.get(identity) else {
-            self.local_nominal_declarations
-                .values()
-                .find(|declaration| &declaration.canonical == identity)?;
+            self.declarations.nominal(identity)?;
             return Some(self.unsupported_typed_operand(
                 "newtype construction without checked ingress metadata".into(),
                 ty.clone(),

@@ -424,15 +424,7 @@ impl TypeChecker {
         match &assert_stmt.kind {
             AssertKind::Condition(condition) => {
                 let cond_ty = self.check_expr(condition);
-                if let Some(error) = self.non_boolean_comparison_condition(&cond_ty, condition) {
-                    self.errors.push(error);
-                } else if !self.types_compatible(&cond_ty, &ResolvedType::Bool) {
-                    self.errors.push(errors::type_mismatch(
-                        "bool",
-                        &self.diagnostic_type(&cond_ty),
-                        condition.span,
-                    ));
-                }
+                self.require_truth_value(&cond_ty, condition, condition.span);
             }
             AssertKind::IsPattern { value, pattern } => {
                 return self.check_assert_is_pattern(value, pattern, assert_stmt.message.as_ref());

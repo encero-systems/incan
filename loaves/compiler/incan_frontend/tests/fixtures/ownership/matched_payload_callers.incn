@@ -1,0 +1,269 @@
+"""Compare duckborrowed and explicit input access across matched-payload callers."""
+
+model Dictionary:
+    values: list[str]
+
+enum Node:
+    Scalar(str)
+    Other
+
+model Holder:
+    node: Node
+    padding: str
+
+enum Wide:
+    Scalar(str, str)
+    Other
+
+model WideHolder:
+    node: Wide
+    padding: str
+
+def take_node_inferred(node: Node, dictionary: Dictionary) -> str:
+    """Return the selected name while only observing the unrelated dictionary."""
+    match node:
+        Node.Scalar(name) =>
+            assert len(dictionary.values) >= 0
+            return name
+        Node.Other => return ""
+    return ""
+
+def inspect_node_inferred(node: Node) -> int:
+    """Read the selected name without transferring it."""
+    match node:
+        Node.Scalar(name) => return len(name)
+        Node.Other => return 0
+    return 0
+
+def dead_node_inferred() -> str:
+    """Give the matched value its last use at the call."""
+    node = Node.Scalar("alpha")
+    return take_node_inferred(node, Dictionary(values=[]))
+
+def retained_node_inferred() -> int:
+    """Read the original node after retrieving its name."""
+    node = Node.Scalar("alpha")
+    name = take_node_inferred(node, Dictionary(values=[]))
+    return len(name) + inspect_node_inferred(node)
+
+def loop_node_inferred(nodes: list[Node]) -> int:
+    """Retrieve each name while retaining the list and its elements."""
+    mut count = 0
+    for node in nodes:
+        count += len(take_node_inferred(node, Dictionary(values=[])))
+    return count + len(nodes)
+
+def field_node_inferred(holder: Holder) -> int:
+    """Read a node field and keep the enclosing value usable."""
+    name = take_node_inferred(holder.node, Dictionary(values=[]))
+    return len(name) + inspect_node_inferred(holder.node) + len(holder.padding)
+
+def take_node_shared(node: Borrowed[Node], dictionary: Dictionary) -> str:
+    """Return the selected name while only observing the unrelated dictionary."""
+    match node:
+        Node.Scalar(name) =>
+            assert len(dictionary.values) >= 0
+            return name
+        Node.Other => return ""
+    return ""
+
+def inspect_node_shared(node: Node) -> int:
+    """Read the selected name without transferring it."""
+    match node:
+        Node.Scalar(name) => return len(name)
+        Node.Other => return 0
+    return 0
+
+def dead_node_shared() -> str:
+    """Give the matched value its last use at the call."""
+    node = Node.Scalar("alpha")
+    return take_node_shared(node, Dictionary(values=[]))
+
+def retained_node_shared() -> int:
+    """Read the original node after retrieving its name."""
+    node = Node.Scalar("alpha")
+    name = take_node_shared(node, Dictionary(values=[]))
+    return len(name) + inspect_node_shared(node)
+
+def loop_node_shared(nodes: list[Node]) -> int:
+    """Retrieve each name while retaining the list and its elements."""
+    mut count = 0
+    for node in nodes:
+        count += len(take_node_shared(node, Dictionary(values=[])))
+    return count + len(nodes)
+
+def field_node_shared(holder: Holder) -> int:
+    """Read a node field and keep the enclosing value usable."""
+    name = take_node_shared(holder.node, Dictionary(values=[]))
+    return len(name) + inspect_node_shared(holder.node) + len(holder.padding)
+
+def take_wide_inferred(node: Wide, dictionary: Dictionary) -> str:
+    """Return the selected name while only observing the unrelated dictionary."""
+    match node:
+        Wide.Scalar(name, _) =>
+            assert len(dictionary.values) >= 0
+            return name
+        Wide.Other => return ""
+    return ""
+
+def inspect_wide_inferred(node: Wide) -> int:
+    """Read the selected name without transferring it."""
+    match node:
+        Wide.Scalar(name, _) => return len(name)
+        Wide.Other => return 0
+    return 0
+
+def dead_wide_inferred() -> str:
+    """Give the matched value its last use at the call."""
+    node = Wide.Scalar("alpha", "paddingpaddingpaddingpadding")
+    return take_wide_inferred(node, Dictionary(values=[]))
+
+def retained_wide_inferred() -> int:
+    """Read the original node after retrieving its name."""
+    node = Wide.Scalar("alpha", "paddingpaddingpaddingpadding")
+    name = take_wide_inferred(node, Dictionary(values=[]))
+    return len(name) + inspect_wide_inferred(node)
+
+def loop_wide_inferred(nodes: list[Wide]) -> int:
+    """Retrieve each name while retaining the list and its elements."""
+    mut count = 0
+    for node in nodes:
+        count += len(take_wide_inferred(node, Dictionary(values=[])))
+    return count + len(nodes)
+
+def field_wide_inferred(holder: WideHolder) -> int:
+    """Read a node field and keep the enclosing value usable."""
+    name = take_wide_inferred(holder.node, Dictionary(values=[]))
+    return len(name) + inspect_wide_inferred(holder.node) + len(holder.padding)
+
+def take_wide_shared(node: Borrowed[Wide], dictionary: Dictionary) -> str:
+    """Return the selected name while only observing the unrelated dictionary."""
+    match node:
+        Wide.Scalar(name, _) =>
+            assert len(dictionary.values) >= 0
+            return name
+        Wide.Other => return ""
+    return ""
+
+def inspect_wide_shared(node: Wide) -> int:
+    """Read the selected name without transferring it."""
+    match node:
+        Wide.Scalar(name, _) => return len(name)
+        Wide.Other => return 0
+    return 0
+
+def dead_wide_shared() -> str:
+    """Give the matched value its last use at the call."""
+    node = Wide.Scalar("alpha", "paddingpaddingpaddingpadding")
+    return take_wide_shared(node, Dictionary(values=[]))
+
+def retained_wide_shared() -> int:
+    """Read the original node after retrieving its name."""
+    node = Wide.Scalar("alpha", "paddingpaddingpaddingpadding")
+    name = take_wide_shared(node, Dictionary(values=[]))
+    return len(name) + inspect_wide_shared(node)
+
+def loop_wide_shared(nodes: list[Wide]) -> int:
+    """Retrieve each name while retaining the list and its elements."""
+    mut count = 0
+    for node in nodes:
+        count += len(take_wide_shared(node, Dictionary(values=[])))
+    return count + len(nodes)
+
+def field_wide_shared(holder: WideHolder) -> int:
+    """Read a node field and keep the enclosing value usable."""
+    name = take_wide_shared(holder.node, Dictionary(values=[]))
+    return len(name) + inspect_wide_shared(holder.node) + len(holder.padding)
+
+def snapshot_wide(node: Wide) -> Wide:
+    """Return a whole owned value, making a retaining caller supply its copy."""
+    return node
+
+
+def take_wide_owned(node: Owned[Wide], dictionary: Dictionary) -> str:
+    """Return the selected name while only observing the unrelated dictionary."""
+    match node:
+        Wide.Scalar(name, _) =>
+            assert len(dictionary.values) >= 0
+            return name
+        Wide.Other => return ""
+    return ""
+
+def inspect_wide_owned(node: Wide) -> int:
+    """Read the selected name without transferring it."""
+    match node:
+        Wide.Scalar(name, _) => return len(name)
+        Wide.Other => return 0
+    return 0
+
+def dead_wide_owned() -> str:
+    """Give the matched value its last use at the call."""
+    node = Wide.Scalar("alpha", "paddingpaddingpaddingpadding")
+    return take_wide_owned(node, Dictionary(values=[]))
+
+def retained_wide_owned() -> int:
+    """Read the original node after retrieving its name."""
+    node = Wide.Scalar("alpha", "paddingpaddingpaddingpadding")
+    name = take_wide_owned(snapshot_wide(node), Dictionary(values=[]))
+    return len(name) + inspect_wide_owned(node)
+
+def loop_wide_owned(nodes: list[Wide]) -> int:
+    """Retrieve each name while retaining the list and its elements."""
+    mut count = 0
+    for node in nodes:
+        count += len(take_wide_owned(snapshot_wide(node), Dictionary(values=[])))
+    return count + len(nodes)
+
+def field_wide_owned(holder: WideHolder) -> int:
+    """Read a node field and keep the enclosing value usable."""
+    name = take_wide_owned(snapshot_wide(holder.node), Dictionary(values=[]))
+    return len(name) + inspect_wide_owned(holder.node) + len(holder.padding)
+
+def main() -> None:
+    """Compare all caller results for identical payloads and both variants."""
+    assert dead_node_inferred() == "alpha"
+    assert retained_node_inferred() == 10
+    nodes_node_inferred = [Node.Scalar("alpha"), Node.Other, Node.Scalar("alpha")]
+    assert loop_node_inferred(nodes_node_inferred) == 13
+    assert field_node_inferred(Holder(node=Node.Scalar("alpha"), padding="keep")) == 14
+    println("node_inferred: alpha 10 13 14")
+    assert dead_node_shared() == "alpha"
+    assert retained_node_shared() == 10
+    nodes_node_shared = [Node.Scalar("alpha"), Node.Other, Node.Scalar("alpha")]
+    assert loop_node_shared(nodes_node_shared) == 13
+    assert field_node_shared(Holder(node=Node.Scalar("alpha"), padding="keep")) == 14
+    println("node_shared: alpha 10 13 14")
+    assert dead_wide_inferred() == "alpha"
+    assert retained_wide_inferred() == 10
+    nodes_wide_inferred = [
+        Wide.Scalar("alpha", "paddingpaddingpaddingpadding"),
+        Wide.Other,
+        Wide.Scalar("alpha", "paddingpaddingpaddingpadding"),
+    ]
+    assert loop_wide_inferred(nodes_wide_inferred) == 13
+    assert field_wide_inferred(
+        WideHolder(node=Wide.Scalar("alpha", "paddingpaddingpaddingpadding"), padding="keep")
+    ) == 14
+    println("wide_inferred: alpha 10 13 14")
+    assert dead_wide_shared() == "alpha"
+    assert retained_wide_shared() == 10
+    nodes_wide_shared = [
+        Wide.Scalar("alpha", "paddingpaddingpaddingpadding"),
+        Wide.Other,
+        Wide.Scalar("alpha", "paddingpaddingpaddingpadding"),
+    ]
+    assert loop_wide_shared(nodes_wide_shared) == 13
+    assert field_wide_shared(
+        WideHolder(node=Wide.Scalar("alpha", "paddingpaddingpaddingpadding"), padding="keep")
+    ) == 14
+    println("wide_shared: alpha 10 13 14")
+    assert dead_wide_owned() == "alpha"
+    assert retained_wide_owned() == 10
+    nodes_wide_owned = [
+        Wide.Scalar("alpha", "paddingpaddingpaddingpadding"),
+        Wide.Other,
+        Wide.Scalar("alpha", "paddingpaddingpaddingpadding"),
+    ]
+    assert loop_wide_owned(nodes_wide_owned) == 13
+    assert field_wide_owned(WideHolder(node=Wide.Scalar("alpha", "paddingpaddingpaddingpadding"), padding="keep")) == 14
+    println("wide_owned: alpha 10 13 14")

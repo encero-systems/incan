@@ -20,6 +20,36 @@ use super::{
 };
 use crate::library_exports::CheckedParamDefaultArg;
 
+/// Publish each method once, keeping a member alias's public defaults within its target's authored contract.
+/// Package-private partial presets are restored only by the same-package section, never by public omission flags.
+fn methods_from_checked(package_name: &str, methods: &[crate::library_exports::CheckedMethod]) -> Vec<MethodExport> {
+    let mut by_name: std::collections::HashMap<&str, Vec<&crate::library_exports::CheckedMethod>> =
+        std::collections::HashMap::new();
+    for method in methods {
+        by_name.entry(&method.name).or_default().push(method);
+    }
+    methods
+        .iter()
+        .map(|method| {
+            let mut projected = method_from_checked(package_name, method);
+            if let Some(target_name) = &method.alias_of {
+                let target = by_name.get(target_name.as_str()).and_then(|targets| {
+                    targets.iter().find(|target| {
+                        target.params.len() == method.params.len()
+                            && target.params.iter().zip(&method.params).all(|(target, alias)| {
+                                target.name == alias.name && target.ty == alias.ty && target.kind == alias.kind
+                            })
+                    })
+                });
+                for (slot, parameter) in projected.params.iter_mut().enumerate() {
+                    parameter.has_default &= target.is_some_and(|target| target.params[slot].has_default);
+                }
+            }
+            projected
+        })
+        .collect()
+}
+
 /// Rewrite source-owned type references to the selected public export names.
 pub(super) fn rewrite_type_ref_names(
     ty: &mut TypeRef,
@@ -150,7 +180,7 @@ pub(super) fn alias_export_from_checked(package_name: &str, export: &CheckedAlia
 }
 
 /// Convert checked partial metadata into manifest partial export metadata.
-pub(super) fn partial_export_from_checked(export: &CheckedPartialExport) -> PartialExport {
+pub(crate) fn partial_export_from_checked(export: &CheckedPartialExport) -> PartialExport {
     PartialExport {
         name: export.name.clone(),
         target_path: export.target_path.clone(),
@@ -309,7 +339,7 @@ pub(super) fn param_default_call_signature_from_checked(
 }
 
 /// Convert a checked type parameter and its bounds into the serialized manifest shape.
-pub(super) fn type_param_from_checked(type_param: &CheckedTypeParam) -> TypeParamExport {
+pub(crate) fn type_param_from_checked(type_param: &CheckedTypeParam) -> TypeParamExport {
     TypeParamExport {
         name: type_param.name.clone(),
         bounds: type_param.bounds.iter().map(type_bound_from_checked).collect(),
@@ -317,7 +347,7 @@ pub(super) fn type_param_from_checked(type_param: &CheckedTypeParam) -> TypePara
 }
 
 /// Convert checked trait-bound metadata into the serialized manifest shape.
-pub(super) fn type_bound_from_checked(bound: &CheckedTypeBound) -> TypeBoundExport {
+pub(crate) fn type_bound_from_checked(bound: &CheckedTypeBound) -> TypeBoundExport {
     TypeBoundExport {
         name: bound.name.clone(),
         source_name: bound.source_name.clone(),
@@ -372,7 +402,7 @@ pub(super) fn implementation_trait_bound_from_info(
 /// Which call contract a checked parameter projection must carry.
 #[derive(Clone, Copy)]
 pub(crate) enum ParameterDefaults {
-    /// External Loaf consumers may omit defaults represented in the public API.
+    /// External Loaf consumers use defaults from the provider's declaration-owned executable frame.
     Public,
     /// Readers of the editable namespace may omit any default declared by the checked callable.
     SourceNamespace,
@@ -395,10 +425,8 @@ impl ParameterDefaults {
                     .get(idx)
                     .and_then(|default| default.as_ref())
                     .and_then(param_default_from_checked);
-                let has_default = match self {
-                    Self::Public if !defaults.is_empty() => default.is_some(),
-                    Self::Public | Self::SourceNamespace => param.has_default,
-                };
+                // The executable frame carries defaults beyond the metadata expression subset, for both readers.
+                let has_default = param.has_default;
                 Some(ParamExport {
                     name: param.name.clone()?,
                     ty: type_ref_from_resolved(&param.ty),
@@ -550,6 +578,9 @@ pub(super) fn model_export_from_checked(package_name: &str, export: &CheckedMode
         traits: export.traits.clone(),
         trait_adoptions: export.trait_adoptions.iter().map(type_bound_from_checked).collect(),
         derives: export.derives.clone(),
+        stored_borrows: export.stored_borrows.clone(),
+        builtin_derives: export.builtin_derives.clone(),
+        derive_list_complete: export.derive_list_complete,
         fields: export
             .fields
             .iter()
@@ -560,11 +591,7 @@ pub(super) fn model_export_from_checked(package_name: &str, export: &CheckedMode
             .iter()
             .map(|property| property_from_checked(package_name, property))
             .collect(),
-        methods: export
-            .methods
-            .iter()
-            .map(|method| method_from_checked(package_name, method))
-            .collect(),
+        methods: methods_from_checked(package_name, &export.methods),
     }
 }
 
@@ -577,6 +604,9 @@ pub(super) fn class_export_from_checked(package_name: &str, export: &CheckedClas
         traits: export.traits.clone(),
         trait_adoptions: export.trait_adoptions.iter().map(type_bound_from_checked).collect(),
         derives: export.derives.clone(),
+        stored_borrows: export.stored_borrows.clone(),
+        builtin_derives: export.builtin_derives.clone(),
+        derive_list_complete: export.derive_list_complete,
         fields: export
             .fields
             .iter()
@@ -587,11 +617,7 @@ pub(super) fn class_export_from_checked(package_name: &str, export: &CheckedClas
             .iter()
             .map(|property| property_from_checked(package_name, property))
             .collect(),
-        methods: export
-            .methods
-            .iter()
-            .map(|method| method_from_checked(package_name, method))
-            .collect(),
+        methods: methods_from_checked(package_name, &export.methods),
     }
 }
 
@@ -610,11 +636,7 @@ pub(super) fn trait_export_from_checked(package_name: &str, export: &CheckedTrai
                 ty: type_ref_from_resolved(ty),
             })
             .collect(),
-        methods: export
-            .methods
-            .iter()
-            .map(|method| method_from_checked(package_name, method))
-            .collect(),
+        methods: methods_from_checked(package_name, &export.methods),
     }
 }
 
@@ -648,12 +670,11 @@ pub(super) fn enum_export_from_checked(package_name: &str, export: &CheckedEnumE
                 target: alias.target.clone(),
             })
             .collect(),
-        methods: export
-            .methods
-            .iter()
-            .map(|method| method_from_checked(package_name, method))
-            .collect(),
+        methods: methods_from_checked(package_name, &export.methods),
         derives: export.derives.clone(),
+        stored_borrows: export.stored_borrows.clone(),
+        builtin_derives: export.builtin_derives.clone(),
+        derive_list_complete: export.derive_list_complete,
     }
 }
 
@@ -681,8 +702,10 @@ pub(super) fn newtype_export_from_checked(package_name: &str, export: &CheckedNe
         traits: export.traits.clone(),
         trait_adoptions: export.trait_adoptions.iter().map(type_bound_from_checked).collect(),
         derives: export.derives.clone(),
-        rust_builtin_derives: export.rust_builtin_derives.clone(),
+        stored_borrows: export.stored_borrows.clone(),
+        builtin_derives: export.builtin_derives.clone(),
         derive_list_complete: export.derive_list_complete,
+        automatic_derives_listed: export.automatic_derives_listed,
         is_rusttype: export.is_rusttype,
         underlying: type_ref_from_resolved(&export.underlying),
         checked_constructor: export.checked_constructor.clone(),
@@ -692,11 +715,7 @@ pub(super) fn newtype_export_from_checked(package_name: &str, export: &CheckedNe
             .map(NewtypeConstraintExport::from_checked)
             .collect(),
         implicit_coercion_enabled: export.implicit_coercion_enabled,
-        methods: export
-            .methods
-            .iter()
-            .map(|method| method_from_checked(package_name, method))
-            .collect(),
+        methods: methods_from_checked(package_name, &export.methods),
     }
 }
 

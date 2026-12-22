@@ -343,16 +343,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             return true;
         }
         parameter_types::retained_nominal_identity(name, self.type_info).is_some_and(|identity| {
-            self.local_nominal_declarations
-                .values()
-                .find(|declaration| &declaration.canonical == identity)
-                .is_some_and(|declaration| {
-                    declaration.fields == ["0"]
-                        && !declaration
-                            .derives
-                            .iter()
-                            .any(|derive| derives::from_str(derive) == Some(DeriveId::Clone))
-                })
+            self.declarations.nominal(identity).is_some_and(|declaration| {
+                declaration.fields == ["0"]
+                    && !declaration
+                        .derives
+                        .iter()
+                        .any(|derive| derives::from_str(derive) == Some(DeriveId::Clone))
+            })
         })
     }
 

@@ -27,10 +27,11 @@ enum StoredBoundary<'a> {
 pub(super) struct StoredCollection {
     span: Span,
     entries: Vec<Span>,
-    supplies: Vec<CollectionSupply>,
+    pub(super) supplies: Vec<CollectionSupply>,
 }
 
-struct CollectionSupply {
+/// One element source checked for a collection's stored-callable boundary.
+pub(super) struct CollectionSupply {
     label: String,
     signature: String,
     carrier: String,
@@ -126,6 +127,10 @@ impl TypeChecker {
             }
             return;
         };
+        self.candidate_map_write(
+            |checker| &mut checker.type_info.calls.stored_callable_places,
+            &collection.span,
+        );
         self.type_info
             .calls
             .stored_callable_places
@@ -426,14 +431,14 @@ impl TypeChecker {
                 format!("Cannot return a callable that borrows '{}'", capture.name),
                 expression.span,
             ));
-            self.capturing_callables.checked_storage_inputs.insert(expression.span);
+            self.note_checked_callable_storage(expression.span);
             return true;
         }
         if matches!(boundary, StoredBoundary::InvocationLoan)
             && receiver != CallableReceiver::Consuming
             && (receiver == CallableReceiver::Shared || self.native_closure_origin(expression).is_some())
         {
-            self.capturing_callables.checked_storage_inputs.insert(expression.span);
+            self.note_checked_callable_storage(expression.span);
             return true;
         }
         self.refuse_unshareable_stored_callable(expression, actual, receiver);
@@ -486,7 +491,7 @@ impl TypeChecker {
                 )),
             );
         }
-        self.capturing_callables.checked_storage_inputs.insert(expression.span);
+        self.note_checked_callable_storage(expression.span);
         true
     }
 
@@ -763,26 +768,29 @@ impl TypeChecker {
         if matches!(actual, ResolvedType::Function(..)) {
             let receiver = self
                 .native_closure_origin(expression)
-                .map_or(CallableReceiver::Shared, |origin| {
-                    // The invocation graph also moves that call's parameters and locals. Only a transfer of an
-                    // outer capture consumes the environment shared by later invocations.
-                    let captures = self.closure_captures(origin).unwrap_or_default();
-                    if self.type_info.closure_transfers(origin).any(|identity| {
-                        captures
-                            .iter()
-                            .any(|capture| capture.identity.as_ref() == Some(identity))
-                    }) {
-                        CallableReceiver::Consuming
-                    } else if captures.iter().any(|capture| capture.writes) {
-                        CallableReceiver::Mutable
-                    } else {
-                        CallableReceiver::Shared
-                    }
-                });
+                .map_or(CallableReceiver::Shared, |origin| self.closure_receiver(origin));
             return Some((Cow::Borrowed(actual), receiver));
         }
         self.adopted_callable_signature(actual)
             .map(|(signature, receiver)| (Cow::Owned(signature), receiver))
+    }
+
+    /// Read how the closure at `origin` uses its environment from its checked captures.
+    pub(super) fn closure_receiver(&self, origin: crate::ast::Span) -> CallableReceiver {
+        // The invocation graph also moves that call's parameters and locals. Only a transfer of an outer capture
+        // consumes the environment shared by later invocations.
+        let captures = self.closure_captures(origin).unwrap_or_default();
+        if self.type_info.closure_transfers(origin).any(|identity| {
+            captures
+                .iter()
+                .any(|capture| capture.identity.as_ref() == Some(identity))
+        }) {
+            CallableReceiver::Consuming
+        } else if captures.iter().any(|capture| capture.writes) {
+            CallableReceiver::Mutable
+        } else {
+            CallableReceiver::Shared
+        }
     }
 
     /// Read the nominal adoption and receiver from the canonical declaration, including imported adopters.

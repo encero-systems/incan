@@ -50,21 +50,7 @@ impl Builder<'_> {
                 .map(|outgoing| ArgumentEvaluation::Selected(outgoing, None)),
             // A selected function item has no caller-owned storage or capture to check. The checked call already
             // validated its signature against the receiving Callable slot.
-            None if ordinary_callee
-                && !parameter.is_mut
-                && matches!(
-                    parameter.ty.stored_callable_signature().unwrap_or(&parameter.ty),
-                    ResolvedType::Function(..)
-                )
-                && self
-                    .checker
-                    .type_info
-                    .resolved_identity(expression.span)
-                    .is_some_and(|identity| {
-                        identity.kind == incan_semantics_core::SemanticSourceTargetKind::Function
-                    })
-                && self.checker.type_info.immutable_ownership_value(expression) =>
-            {
+            None if ordinary_callee && self.is_direct_callable_value(expression, parameter) => {
                 Ok(ArgumentEvaluation::Selected(incoming, None))
             }
             // `Result.map_err` invokes its one checked callback without retaining it. A capture-free closure literal
@@ -131,6 +117,21 @@ impl Builder<'_> {
                 .map(|outgoing| ArgumentEvaluation::Selected(outgoing, None)),
             _ => Ok(ArgumentEvaluation::Inferred(incoming)),
         }
+    }
+
+    /// Admit a selected immutable function item without caller-owned storage or a capture environment.
+    fn is_direct_callable_value(&self, expression: &Spanned<Expr>, parameter: &CallableParam) -> bool {
+        !parameter.is_mut
+            && matches!(
+                parameter.ty.stored_callable_signature().unwrap_or(&parameter.ty),
+                ResolvedType::Function(..)
+            )
+            && self
+                .checker
+                .type_info
+                .resolved_identity(expression.span)
+                .is_some_and(|identity| identity.kind == incan_semantics_core::SemanticSourceTargetKind::Function)
+            && self.checker.type_info.immutable_ownership_value(expression)
     }
 
     /// Whether an immutable slot receives a capture-free closure literal of exactly the parameter's checked type.

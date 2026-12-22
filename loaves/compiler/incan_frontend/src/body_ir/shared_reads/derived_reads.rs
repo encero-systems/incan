@@ -2,15 +2,26 @@
 
 use std::sync::Arc;
 
+use super::call_proofs::{Checks, Conjunction, Proof};
+use super::read_rules::statement_proof;
 use super::{
     Candidate, CollectionTypeId, FieldTypes, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures,
     argument_uses, bir, borrowed_temporary, operand_type, place_type, place_uses, projection_uses, read_only_callee,
     shared_statement, through_payload, uses, walk, walk_mut,
 };
 
+/// Check derived temporaries against a settled call hypothesis before retaining loop item loans.
+pub(super) fn derived_temporaries_are_read_only(statements: &[bir::Statement], context: &ReadContext<'_>) -> bool {
+    derived_temporaries_proof(statements, context, Checks::current(context.candidates)).holds(context.candidates)
+}
+
 /// Follow each compiler temporary initialized from the candidate and every builtin iteration item it yields. Returning,
 /// storing, mutating or capturing a derived value refuses the owner before its initial read is rewritten as a loan.
-pub(super) fn derived_temporaries_are_read_only(statements: &[bir::Statement], context: &ReadContext<'_>) -> bool {
+pub(super) fn derived_temporaries_proof(
+    statements: &[bir::Statement],
+    context: &ReadContext<'_>,
+    checks: Checks<'_>,
+) -> Proof {
     let mut temporaries = Vec::new();
     walk(statements, &mut |statement| {
         let bir::StatementKind::Assign {
@@ -20,10 +31,8 @@ pub(super) fn derived_temporaries_are_read_only(statements: &[bir::Statement], c
         else {
             return;
         };
-        let Some(source_type) = operand_type(source, context.locals, context.field_types) else {
-            return;
-        };
         if uses(source, context)
+            && let Some(source_type) = operand_type(source, context.locals, context.field_types)
             && borrowed_temporary(source, place, &source_type, context.locals)
             && let Some(local) = place.local_id()
         {
@@ -32,9 +41,9 @@ pub(super) fn derived_temporaries_are_read_only(statements: &[bir::Statement], c
             temporaries.push((local, provisional_move));
         }
     });
-    temporaries.into_iter().all(|(temporary, provisional_move)| {
-        derived_temporary_is_read_only(statements, temporary, provisional_move, context)
-    })
+    Proof::all(temporaries.into_iter().map(|(temporary, provisional_move)| {
+        derived_temporary_proof(statements, temporary, provisional_move, context, checks)
+    }))
 }
 
 /// Publish the reference carrier for compiler temporaries that observe a shared text parameter. The source parameter
@@ -227,12 +236,13 @@ fn dictionary_prefix(place: &bir::Place, depth: usize, context: &ReadContext<'_>
 
 /// Prove one derived temporary and every item it yields without counting the temporary initialization or item
 /// production as uses of those derived locals themselves.
-fn derived_temporary_is_read_only(
+fn derived_temporary_proof(
     statements: &[bir::Statement],
     temporary: bir::LocalId,
     provisional_move: bool,
     context: &ReadContext<'_>,
-) -> bool {
+    checks: Checks<'_>,
+) -> Proof {
     let temporary_context = ReadContext {
         locals: context.locals,
         signatures: context.signatures,
@@ -242,42 +252,50 @@ fn derived_temporary_is_read_only(
         cursor: false,
         derived: true,
     };
-    let mut accepted = true;
-    walk(statements, &mut |statement| match &statement.kind {
-        bir::StatementKind::Assign {
-            place,
-            rvalue: bir::Rvalue::Use(source),
-        } if place.local_id() == Some(temporary) && uses(source, context) => {}
-        bir::StatementKind::Assign { place, .. } if place.local_id() == Some(temporary) => accepted = false,
-        bir::StatementKind::IterNext {
-            destination,
-            iterator: source,
-            ..
-        } if uses(source, &temporary_context) => {
-            accepted &= iteration_item_is_read_only(statements, destination.local_id(), context);
+    let mut conditions = Conjunction::default();
+    walk(statements, &mut |statement| {
+        if conditions.refused() {
+            return;
         }
-        bir::StatementKind::Drop { local } if *local == temporary => {}
-        bir::StatementKind::Call { callee, args, .. }
-            if provisional_move && args.iter().any(|argument| argument_uses(argument, &temporary_context)) =>
-        {
-            accepted &= read_only_callee(callee)
-                && args
-                    .iter()
-                    .filter_map(bir::ArgumentElement::as_one)
-                    .all(|value| !uses(value, &temporary_context) || !through_payload(value));
-        }
-        _ => accepted &= shared_statement(statement, &temporary_context),
+        let proof = match &statement.kind {
+            bir::StatementKind::Assign {
+                place,
+                rvalue: bir::Rvalue::Use(source),
+            } if place.local_id() == Some(temporary) && uses(source, context) => true.into(),
+            bir::StatementKind::Assign { place, .. } if place.local_id() == Some(temporary) => false.into(),
+            bir::StatementKind::IterNext {
+                destination,
+                iterator: source,
+                ..
+            } if uses(source, &temporary_context) => {
+                iteration_item_proof(statements, destination.local_id(), context, checks)
+            }
+            bir::StatementKind::Drop { local } if *local == temporary => true.into(),
+            bir::StatementKind::Call { callee, args, .. }
+                if provisional_move && args.iter().any(|argument| argument_uses(argument, &temporary_context)) =>
+            {
+                (read_only_callee(callee)
+                    && args
+                        .iter()
+                        .filter_map(bir::ArgumentElement::as_one)
+                        .all(|value| !uses(value, &temporary_context) || !through_payload(value)))
+                .into()
+            }
+            _ => statement_proof(statement, &temporary_context, checks),
+        };
+        conditions.add(proof);
     });
-    accepted
+    conditions.finish()
 }
 
 /// Prove uses of one builtin loop item while exempting the `IterNext` statement that initializes it.
-fn iteration_item_is_read_only(
+fn iteration_item_proof(
     statements: &[bir::Statement],
     item: Option<bir::LocalId>,
     context: &ReadContext<'_>,
-) -> bool {
-    let Some(item) = item else { return false };
+    checks: Checks<'_>,
+) -> Proof {
+    let Some(item) = item else { return false.into() };
     let item_context = ReadContext {
         locals: context.locals,
         signatures: context.signatures,
@@ -287,10 +305,16 @@ fn iteration_item_is_read_only(
         cursor: false,
         derived: true,
     };
-    let mut accepted = true;
-    walk(statements, &mut |statement| match &statement.kind {
-        bir::StatementKind::IterNext { destination, .. } if destination.local_id() == Some(item) => {}
-        _ => accepted &= shared_statement(statement, &item_context),
+    let mut conditions = Conjunction::default();
+    walk(statements, &mut |statement| {
+        if conditions.refused() {
+            return;
+        }
+        let proof = match &statement.kind {
+            bir::StatementKind::IterNext { destination, .. } if destination.local_id() == Some(item) => true.into(),
+            _ => statement_proof(statement, &item_context, checks),
+        };
+        conditions.add(proof);
     });
-    accepted
+    conditions.finish()
 }

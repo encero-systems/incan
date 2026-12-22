@@ -30,7 +30,8 @@ use incan_frontend::ast::{Declaration, ImportKind, Visibility};
 use incan_frontend::contract_metadata::{CanonicalModelBundle, ContractMetadataPackage};
 use incan_frontend::diagnostics;
 use incan_frontend::library_exports::{
-    CheckedNamedExport, collect_checked_made_private_types, collect_checked_public_exports,
+    CheckedNamedExport, CheckedTypeOriginPool, collect_checked_made_private_types,
+    collect_checked_public_exports_with_origin_pool,
 };
 use incan_frontend::library_manifest::fact_set::FACT_SET_EXTENSION;
 use incan_frontend::library_manifest::install_record::LoafInstallRecord;
@@ -135,6 +136,8 @@ pub struct PublicationFacts {
     package: String,
     /// Checked public exports by source module, in checking order.
     exports_by_source_module: Vec<(Vec<String>, Vec<CheckedNamedExport>)>,
+    /// One immutable payload for each accepted name and provider/declaration value across this publication.
+    type_origins: CheckedTypeOriginPool,
     /// Migration refusals for private nominal types, across every checked source module.
     made_private_types: Vec<MadePrivateTypeExport>,
     /// Checked API metadata, one per module.
@@ -168,6 +171,7 @@ impl PublicationFacts {
         Self {
             package: package.to_string(),
             exports_by_source_module: Vec::new(),
+            type_origins: CheckedTypeOriginPool::default(),
             made_private_types: Vec::new(),
             api_modules: Vec::new(),
             alias_modules: Vec::new(),
@@ -209,7 +213,7 @@ impl PublicationFacts {
         self.collect_native_rust_items(module, checker);
         self.collect_provider_operations(checker.type_info());
         self.collect_capability_declarations(checker.type_info());
-        let exports = collect_checked_public_exports(&module.ast, checker);
+        let exports = collect_checked_public_exports_with_origin_pool(&module.ast, checker, &mut self.type_origins);
         let published_module_path = if entry {
             Vec::new()
         } else {

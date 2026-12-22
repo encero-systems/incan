@@ -9,7 +9,6 @@
 //! from the declaration itself.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
 
 use crate::api_metadata::{
     ApiDeclaration, CheckedApiMetadataPackage, is_package_root_module, resolve_api_alias_target,
@@ -19,10 +18,40 @@ use crate::library_manifest::install_record::{
     InstallDeclaration, InstallDeclarationKind, InstallScopeTarget, LoafInstallRecord,
 };
 use crate::library_manifest::{CanonicalIdentityExport, LibraryManifest, resolved_type_from_manifest_type_ref};
+use crate::nominal_inventory::InventoryRevision;
 use crate::symbols::SymbolKind;
 use crate::typechecker::transitive_layouts::{LayoutDeclaration, LayoutRecipe};
 use crate::typechecker::{TypeChecker, canonical_public_library_type_name};
 use incan_semantics_core::CanonicalSymbolId;
+
+/// The compiled libraries whose recorded declarations are all in the checker's identity, layout and alias tables.
+/// Whatever clears or rolls back one of those tables forgets them, so the next lookup registers the library again.
+#[derive(Clone, Debug, Default)]
+pub(in crate::typechecker) struct RegisteredLibraries {
+    names: HashSet<String>,
+    /// The state of the identity table after each library's canonical type rows were last installed in it.
+    canonical_types: HashMap<String, InventoryRevision>,
+    /// How many recorded declarations registration has read.
+    #[cfg(test)]
+    pub(in crate::typechecker) declarations_read: usize,
+}
+
+impl RegisteredLibraries {
+    /// Register every library again at its next lookup.
+    pub(in crate::typechecker) fn forget(&mut self) {
+        self.names.clear();
+    }
+
+    /// Whether the identity table still is as the last installation of the library's canonical type rows left it.
+    pub(super) fn holds_canonical_types(&self, library: &str, table: &InventoryRevision) -> bool {
+        self.canonical_types.get(library) == Some(table)
+    }
+
+    /// Record the state in which the identity table holds the library's canonical type rows.
+    pub(super) fn installed_canonical_types(&mut self, library: &str, table: InventoryRevision) {
+        self.canonical_types.insert(library.to_owned(), table);
+    }
+}
 
 impl TypeChecker {
     /// The provider-qualified key a consumer uses for the nominal declaration `name` of `module_path` in `library`.
@@ -189,11 +218,11 @@ impl TypeChecker {
         Some(
             scope
                 .names
-                .into_iter()
+                .iter()
                 .filter(|(_, declared)| declared.scoped)
                 .map(|(spelling, declared)| {
                     let key = Self::declaration_type_key(library, &declared.module, &declared.name);
-                    (spelling, key)
+                    (spelling.clone(), key)
                 })
                 .collect(),
         )
@@ -281,18 +310,20 @@ impl TypeChecker {
         library: &str,
         manifest: &LibraryManifest,
         canonical: Option<&CanonicalSymbolId>,
-        remapping: &HashMap<String, String>,
-    ) -> HashMap<String, String> {
+        remapping: &super::loaf_imports::import_aliases::ImportRemapping,
+    ) -> super::loaf_imports::import_aliases::ImportRemapping {
+        use super::loaf_imports::import_aliases::ImportAliases;
         let Some(declaring_module) = canonical.and_then(|canonical| Self::declaring_module_path(manifest, canonical))
         else {
             return remapping.clone();
         };
-        let mut composed = remapping.clone();
-        for (spelling, key) in self.pub_library_declaration_scope(library, manifest, &declaring_module) {
-            let key = remapping.get(&key).cloned().unwrap_or(key);
-            composed.insert(spelling, key);
+        let mut declaring_scope = self.pub_library_declaration_scope(library, manifest, &declaring_module);
+        for key in declaring_scope.values_mut() {
+            if let Some(selected) = remapping.replacement(key) {
+                *key = selected;
+            }
         }
-        composed
+        remapping.clone().with_spelling(declaring_scope)
     }
 
     /// Register every nominal declaration a submodule of `library` publishes under its declaration key: its identity,
@@ -301,26 +332,68 @@ impl TypeChecker {
     /// These keys are what the declaration scopes map spellings to, so a field whose type only a submodule publishes
     /// resolves to that declaration's fields and methods. A key another path registered first keeps its entry.
     ///
-    /// Every member lookup through a public module calls this for the whole library. A registered key is therefore
-    /// skipped before its identity is read: that read scans the library's identity graph several times, and repeating
-    /// it per lookup made this most of a large unit's typecheck.
+    /// Every member lookup through a public module calls this for the whole library, so a library that is already
+    /// registered is skipped.
     pub(super) fn register_pub_library_declarations(
         &mut self,
         library: &str,
-        root_remapping: &HashMap<String, String>,
+        root_remapping: &super::loaf_imports::import_aliases::ImportRemapping,
     ) {
         if let Some(record) = self.prepared_install_record(library) {
             self.register_recorded_declarations(library, &record, root_remapping);
         }
     }
 
-    /// Replay the declaration identities, alias targets and deferred layouts from the admitted install record.
-    /// A root trait's enclosing identity comes from the root export, whose public path omits the physical module.
+    /// Replay the library's recorded declarations once for as long as the tables keep them.
     pub(super) fn register_recorded_declarations(
         &mut self,
         library: &str,
         record: &LoafInstallRecord,
-        root_remapping: &HashMap<String, String>,
+        root_remapping: &super::loaf_imports::import_aliases::ImportRemapping,
+    ) {
+        if self.registered_libraries.names.contains(library) {
+            #[cfg(test)]
+            self.assert_recorded_declarations_kept(library, record, root_remapping);
+            return;
+        }
+        #[cfg(test)]
+        {
+            let declarations = record.modules.iter().map(|module| module.declarations.len());
+            self.registered_libraries.declarations_read += declarations.sum::<usize>();
+        }
+        self.replay_recorded_declarations(library, record, root_remapping);
+        self.registered_libraries.names.insert(library.to_owned());
+    }
+
+    /// Panic when a table lost a declaration of a library that still counts as registered: a second replay adds
+    /// nothing to complete tables.
+    #[cfg(test)]
+    fn assert_recorded_declarations_kept(
+        &mut self,
+        library: &str,
+        record: &LoafInstallRecord,
+        root_remapping: &super::loaf_imports::import_aliases::ImportRemapping,
+    ) {
+        let sizes = |checker: &Self| {
+            [
+                checker.public_library_type_identities.len(),
+                checker.transitive_pub_types.len(),
+                checker.transitive_pub_traits.len(),
+                checker.type_aliases.len(),
+            ]
+        };
+        let before = sizes(self);
+        self.replay_recorded_declarations(library, record, root_remapping);
+        assert_eq!(before, sizes(self), "`{library}` lost a registered declaration");
+    }
+
+    /// Replay the declaration identities, alias targets and deferred layouts from the admitted install record.
+    /// A root trait's enclosing identity comes from the root export, whose public path omits the physical module.
+    fn replay_recorded_declarations(
+        &mut self,
+        library: &str,
+        record: &LoafInstallRecord,
+        root_remapping: &super::loaf_imports::import_aliases::ImportRemapping,
     ) {
         for module in &record.modules {
             let mut scope = None;
@@ -349,7 +422,7 @@ impl TypeChecker {
                         .and_then(|canonical| record.identity_graph.declaration_source_path(canonical));
                     let identity =
                         self.replayed_type_identity(library, declaration_path.unwrap_or(&source_path), canonical);
-                    self.public_library_type_identities.insert(key.clone(), identity);
+                    self.install_library_type(library, &key, &identity);
                 }
                 if self.transitive_pub_types.contains_key(&key)
                     || self.transitive_pub_traits.contains_key(&key)
@@ -358,12 +431,14 @@ impl TypeChecker {
                     continue;
                 }
                 let scope = scope.get_or_insert_with(|| {
-                    let mut module_scope = root_remapping.clone();
-                    module_scope.extend(self.recorded_declaration_scope(library, record, &module.module_path));
-                    Arc::new(module_scope)
+                    root_remapping.clone().with_spelling(self.recorded_declaration_scope(
+                        library,
+                        record,
+                        &module.module_path,
+                    ))
                 });
                 let position = LayoutDeclaration::Api(qualified_name(&module.module_path, &declared.name));
-                let scope = Arc::clone(scope);
+                let scope = scope.clone();
                 self.cache_declared_library_type(library, key, declared, position, scope);
             }
         }
@@ -380,15 +455,15 @@ impl TypeChecker {
         key: String,
         declared: &InstallDeclaration,
         position: LayoutDeclaration,
-        scope: Arc<HashMap<String, String>>,
+        scope: super::loaf_imports::import_aliases::ImportRemapping,
     ) {
         if declared.kind == InstallDeclarationKind::TypeAlias {
             let Some(alias_target) = declared.alias_target.as_ref() else {
                 return;
             };
             let mut target = resolved_type_from_manifest_type_ref(alias_target);
-            Self::remap_resolved_type_with_import_aliases(&mut target, scope.as_ref());
-            self.type_aliases.insert(
+            Self::remap_resolved_type_with_import_aliases(&mut target, &scope);
+            self.set_type_alias_target(
                 key,
                 crate::typechecker::TypeAliasTarget {
                     nominal_identities: Default::default(),
@@ -416,11 +491,11 @@ impl TypeChecker {
                     .cloned();
                 let layout = self.deferred_layout(recipe);
                 self.cache_retained_nominal_layout(declaration.as_ref(), &layout);
-                self.transitive_pub_types.entry(key).or_default().push(layout);
+                self.transitive_type_entry(key).or_default().push(layout);
             }
             InstallDeclarationKind::Trait => {
                 let layout = self.deferred_layout(recipe);
-                self.transitive_pub_traits.entry(key).or_default().push(layout);
+                self.transitive_trait_entry(key).or_default().push(layout);
             }
             InstallDeclarationKind::TypeAlias => {}
         }

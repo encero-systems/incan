@@ -64,6 +64,44 @@ fn admitted_identities_keep_manifests_lazy() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+/// Aliases of the same installed Loaf share its canonical declaration. Distinct generations cannot both own it.
+#[test]
+fn a_canonical_lookup_refuses_distinct_declaring_generations() -> Result<(), Box<dyn std::error::Error>> {
+    let tokens = crate::lexer::lex("pub def quote() -> int:\n    return 1\n").map_err(|why| format!("{why:?}"))?;
+    let program = crate::parser::parse(&tokens).map_err(|why| format!("{why:?}"))?;
+    let mut checker = crate::typechecker::TypeChecker::new();
+    checker.set_current_package_identity(Some("prices".into()));
+    checker.set_current_module_path(Some(vec!["lib".into()]));
+    checker.check_test_program(&program).map_err(|why| format!("{why:?}"))?;
+    let exports = crate::library_exports::collect_checked_public_exports(&program, &checker);
+    let manifest = LibraryManifest::from_checked_exports("prices", "1.0.0", &exports);
+    let identity = manifest
+        .contract_metadata
+        .identity_graph
+        .canonical_for_public_path(&["prices".into(), "quote".into()])
+        .ok_or("missing checked declaration")?;
+    let entry = |key: &str, version: &str| -> Result<super::LoafEntry, super::LoafIndexError> {
+        let mut manifest = manifest.clone();
+        manifest.version = version.into();
+        let artifact = LoafArtifact::from_records(
+            std::path::Path::new(key),
+            "prices",
+            std::sync::Arc::new(manifest),
+            version.into(),
+        )?;
+        Ok(super::LoafEntry {
+            key: key.into(),
+            namespace: LoafNamespace::Dependency { key: key.into() },
+            artifact,
+        })
+    };
+    let aliases = LoafIndex::new([entry("one", "1.0.0")?, entry("two", "1.0.0")?])?;
+    assert!(aliases.declaring_loaf(&identity).is_some());
+    let conflicting = LoafIndex::new([entry("one", "1.0.0")?, entry("two", "2.0.0")?])?;
+    assert!(conflicting.declaring_loaf(&identity).is_none());
+    Ok(())
+}
+
 /// A request's decoded Loaf manifests are released when it ends: a resident worker keeps no owned copy of its
 /// dependency closure between requests, and the next request reads the Loaf again.
 #[test]

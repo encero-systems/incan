@@ -9,6 +9,7 @@
 use incan_lang::lang::decorators;
 use incan_lang::lang::keywords::KeywordId;
 use incan_lang::lang::stdlib;
+use incan_lang::lang::surface::scoped_dsl;
 use incan_semantics_core::{
     AssertShape, DecoratorFeature, SurfaceCallTarget, SurfaceExprLoweringAction, SurfaceExprPayloadKind,
     SurfaceExprTypeCheck, SurfaceFeatureKey, SurfaceModifierKind, SurfaceModifierTypeCheck, SurfaceSemanticsPack,
@@ -97,7 +98,7 @@ impl SurfaceSemanticsPack for StdlibSemanticsPack {
         if matches!(key, SurfaceFeatureKey::SoftKeyword(KeywordId::Await)) {
             return Some(SurfaceExprTypeCheck::AwaitCheck);
         }
-        if is_std_async_race_for_surface(key) {
+        if key.is_scoped_dsl(scoped_dsl::STD_ASYNC_RACE_FOR) {
             return Some(SurfaceExprTypeCheck::RaceForCheck);
         }
         None
@@ -126,20 +127,41 @@ impl SurfaceSemanticsPack for StdlibSemanticsPack {
         if matches!(key, SurfaceFeatureKey::SoftKeyword(KeywordId::Await)) {
             return Some(SurfaceExprLoweringAction::Await);
         }
-        if is_std_async_race_for_surface(key) {
+        if key.is_scoped_dsl(scoped_dsl::STD_ASYNC_RACE_FOR) {
             return Some(SurfaceExprLoweringAction::RaceFor);
         }
         None
     }
 }
 
-/// Return whether a surface key names the `std.async` race expression.
-fn is_std_async_race_for_surface(key: &SurfaceFeatureKey) -> bool {
-    matches!(
-        key,
-        SurfaceFeatureKey::ScopedDslSurface {
-            dependency_key,
-            descriptor_key,
-        } if dependency_key == "std.async" && descriptor_key == "race_for"
-    )
+#[cfg(test)]
+mod tests {
+    use incan_lang::lang::surface::scoped_dsl::{STD_ASYNC_RACE_FOR, ScopedDslSurfaceId};
+    use incan_semantics_core::{
+        SurfaceExprLoweringAction, SurfaceExprTypeCheck, SurfaceFeatureKey, SurfaceSemanticsPack,
+    };
+
+    use super::StdlibSemanticsPack;
+
+    /// The registry's race key reaches the race checks and lowering; another descriptor of the same dependency does
+    /// not.
+    #[test]
+    fn the_registry_race_key_dispatches_the_race_expression() {
+        let pack = StdlibSemanticsPack::new();
+        let race = SurfaceFeatureKey::scoped_dsl(STD_ASYNC_RACE_FOR);
+        assert_eq!(
+            pack.typecheck_surface_expr_action(&race),
+            Some(SurfaceExprTypeCheck::RaceForCheck)
+        );
+        assert_eq!(
+            pack.lower_surface_expr_action(&race),
+            Some(SurfaceExprLoweringAction::RaceFor)
+        );
+        let other = SurfaceFeatureKey::scoped_dsl(ScopedDslSurfaceId {
+            descriptor_key: "race",
+            ..STD_ASYNC_RACE_FOR
+        });
+        assert_eq!(pack.typecheck_surface_expr_action(&other), None);
+        assert_eq!(pack.lower_surface_expr_action(&other), None);
+    }
 }

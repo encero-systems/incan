@@ -6,7 +6,7 @@ use crate::symbols::ResolvedType;
 use super::{
     AnchorFault, AnchoredDiagnostic, Arc, BodyCheckInput, BodyCheckScope, BodyDiagnosticOrder, BodyIrBaselineInputs,
     CallableSource, CheckedBodyView, CompileError, DiagnosticPositions, DiagnosticValueFault, FunctionDecl,
-    LocalOwnerKind, Program, Span, Spanned, Statement, TypeChecker, YieldContext, records,
+    LocalOwnerKind, Span, Spanned, Statement, TypeChecker, YieldContext, records,
 };
 
 impl TypeChecker {
@@ -26,14 +26,14 @@ impl TypeChecker {
     /// the statement producer receives the immutable program view used to bind only this owner's record fields.
     pub(in crate::typechecker) fn check_record_function(
         &mut self,
-        program: &Program,
+        positions: &mut DiagnosticPositions<'_>,
         function: &FunctionDecl,
         span: Span,
     ) {
         let index = self.body_checks.len();
         let prepared =
             self.check_declaration_owner(span, |checker| checker.prepare_function_declaration(function, span));
-        self.check_prepared_function(function, span, prepared, Some(program));
+        self.check_prepared_function(function, span, prepared, Some(&mut *positions));
         self.complete_function_declaration(function, span, index);
         #[cfg(test)]
         self.observe_body_local(span);
@@ -44,7 +44,7 @@ impl TypeChecker {
     /// A refused record falls back before any declaration check is skipped.
     pub(in crate::typechecker) fn check_reused_function(
         &mut self,
-        program: &Program,
+        positions: &mut DiagnosticPositions<'_>,
         function: &FunctionDecl,
         span: Span,
     ) {
@@ -53,13 +53,13 @@ impl TypeChecker {
             self.check_function(function, span);
             return;
         };
-        if !matches!(self.reuse_declaration_record(program, span), Ok(true)) {
+        if !matches!(self.reuse_declaration_record(positions, span), Ok(true)) {
             self.discard_callable_body(span);
             self.check_function(function, span);
             return;
         }
         if self.callable_body_matches_current_scope(span) {
-            if self.select_callable_final_record(program, span).is_ok() {
+            if self.select_callable_final_record(positions.program(), span).is_ok() {
                 let body_trace = self.owner_body_trace(span);
                 let _trace = body_trace.enter();
                 self.symbols.enter_scope(crate::symbols::ScopeKind::Function);
@@ -69,7 +69,7 @@ impl TypeChecker {
             self.discard_callable_body(span);
         }
         let prepared = self.prepare_reused_function_body(function, span, &binding);
-        self.check_prepared_function(function, span, prepared, Some(program));
+        self.check_prepared_function(function, span, prepared, Some(&mut *positions));
         #[cfg(test)]
         self.observe_body_local(span);
     }
@@ -98,6 +98,10 @@ impl TypeChecker {
         local.owner = span;
         local.kind = LocalOwnerKind::Declaration;
         self.body_checks.insert(index, BodyCheckInput::Local(local));
+        for (index, input) in self.body_checks.iter().enumerate().skip(index) {
+            let local = input.local();
+            self.record_positions.pending.insert((local.owner, local.kind), index);
+        }
         prepared
     }
 
@@ -198,7 +202,7 @@ impl TypeChecker {
         let mut local = scope.finish(self);
         local.owner = span;
         let index = self.body_checks.len();
-        self.body_checks.push(BodyCheckInput::Local(local));
+        self.push_body_check(BodyCheckInput::Local(local));
         Some(index)
     }
 
@@ -247,14 +251,16 @@ impl TypeChecker {
         self.record_property_place_bindings(body, span);
         let mut local = scope.finish(self);
         local.owner = span;
-        self.body_checks.push(BodyCheckInput::Local(local));
+        self.push_body_check(BodyCheckInput::Local(local));
     }
 
     /// Apply the property's existing synchronous statement semantics under its prepared receiver and return scope.
     /// Callable-only flow finalization stays outside this property boundary, matching the original checker.
     pub(super) fn check_property_body_in_frame(&mut self, body: &[Spanned<Statement>]) {
         let previous_async = std::mem::replace(&mut self.in_async_body, false);
+        let previous_function_values = self.mutation.replace_function_values(Default::default());
         self.check_statement_block(body);
+        self.mutation.replace_function_values(previous_function_values);
         self.in_async_body = previous_async;
     }
 }
@@ -262,13 +268,17 @@ impl TypeChecker {
 impl TypeChecker {
     /// Close effects from local projections once, finalize each lexical owner, and join its final facts. Recorded
     /// traversal ordinals restore legacy mutation and dictionary diagnostic order independently of completion order.
-    /// `program` is the checked syntax; it binds stored diagnostics to this revision and is never checked again. A
+    /// The shared positions bind diagnostics to the checked revision. A
     /// diagnostic that cannot be stored or published stops the settlement with the compiler's own
     /// [`DiagnosticValueFault`], which the caller reports as an internal compiler error.
-    pub(in crate::typechecker) fn settle_body_checks(&mut self, program: &Program) -> Result<(), DiagnosticValueFault> {
-        let mut positions = DiagnosticPositions::new(program, self.symbols.declaration_origin());
+    pub(in crate::typechecker) fn settle_body_checks(
+        &mut self,
+        positions: &mut DiagnosticPositions<'_>,
+    ) -> Result<(), DiagnosticValueFault> {
+        let before = positions.capture_counts();
         // ---- Final callee effects ----
         let locals = std::mem::take(&mut self.body_checks);
+        self.record_positions.pending.clear();
         let graphs = locals.iter().flat_map(|input| {
             let local = input.local();
             local
@@ -319,18 +329,18 @@ impl TypeChecker {
         // ---- Completed body publication ----
         for local in locals {
             let order = local.order();
-            let checked = local.finalize(self, &effects, &mut positions)?;
+            let checked = local.finalize(self, &effects, positions)?;
             append_ordered_decisions(
                 &mut mutation,
                 &checked.mutation,
                 (checked.local.order.mutation, order.mutation),
-                &mut positions,
+                positions,
             )?;
             append_ordered_decisions(
                 &mut dictionary,
                 &checked.dictionary,
                 (checked.local.order.dictionary, order.dictionary),
-                &mut positions,
+                positions,
             )?;
             for value in &checked.open {
                 self.body_open_diagnostics.push(positions.publish(value)?);
@@ -343,7 +353,7 @@ impl TypeChecker {
             if checked.local.kind == LocalOwnerKind::Declaration {
                 let owner = checked.owner();
                 self.checked_declarations.push(checked);
-                match records::produce_declaration(self, program, owner) {
+                match records::produce_declaration(self, positions, owner) {
                     Ok(fields) => {
                         self.produced_declaration_records.insert(owner, fields);
                     }
@@ -360,7 +370,7 @@ impl TypeChecker {
                         .checked_bodies
                         .last()
                         .ok_or(crate::typechecker::canonical_nodes::NodeBindingError::MissingOwner)
-                        .and_then(|view| records::produce_final(self, program, owner, view));
+                        .and_then(|view| records::produce_final(self, positions, owner, view));
                     match produced {
                         Ok(fields) => {
                             self.produced_final_records.insert(owner, fields);
@@ -377,9 +387,9 @@ impl TypeChecker {
         render_decisions(mutation, &mut self.errors, true);
         render_decisions(dictionary, &mut self.errors, false);
         let counts = positions.capture_counts();
-        self.check_work.stored_diagnostics += counts.stored;
-        self.check_work.node_relative_anchors += counts.within;
-        self.check_work.detached_anchors += counts.detached;
+        self.check_work.stored_diagnostics += counts.stored - before.stored;
+        self.check_work.node_relative_anchors += counts.within - before.within;
+        self.check_work.detached_anchors += counts.detached - before.detached;
         Ok(())
     }
 }
@@ -462,7 +472,7 @@ impl TypeChecker {
         };
         self.check_work.mutation_arguments += checked.local.mutation.argument_count();
         self.check_work.dictionary_lookups += checked.local.dictionary.len();
-        self.body_checks.push(BodyCheckInput::Reuse { checked, order });
+        self.push_body_check(BodyCheckInput::Reuse { checked, order });
         Ok(())
     }
 }

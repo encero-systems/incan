@@ -192,7 +192,7 @@ impl LinkedLayoutAdmissions {
 struct PackageArtifact {
     key: String,
     generation: LoafIdentity,
-    range_head: Option<RangeHead>,
+    range_head: Option<Arc<RangeHead>>,
     surface: Arc<ExecutableSurface>,
     links_native: bool,
     /// The Loaf's `.incnbody`.
@@ -988,15 +988,15 @@ impl OpenSurface {
             })
         })?;
         validate_range(head, identity, &record).map_err(|error| package.unusable(error))?;
-        if let Some(digest) = record.fragment_digest {
-            self.fragment_digests.insert(identity.clone(), digest);
+        if let Some(digest) = &record.fragment_digest {
+            self.fragment_digests.insert(identity.clone(), digest.clone());
         }
         let members = if record.public {
             &mut self.index.declarations
         } else {
             &mut self.index.implementation
         };
-        members.insert(identity.clone(), record.coverage);
+        members.insert(identity.clone(), record.coverage.clone());
         Ok(())
     }
 

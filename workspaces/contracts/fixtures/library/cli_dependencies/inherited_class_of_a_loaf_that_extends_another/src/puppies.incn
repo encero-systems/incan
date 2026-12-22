@@ -1,0 +1,22 @@
+from pub::dogs import Dog, Kennel
+
+
+pub class Puppy extends Dog:
+    pub age: int
+
+    pub def feed(self) -> int:
+        return self.age + 3
+
+
+pub class Den[T] extends Kennel:
+    """Retain the generic middle class's override across a package boundary."""
+
+    pub deep: bool
+
+
+pub class Burrow[T] extends Kennel:
+    """Override a middle class that already overrides its imported ancestor."""
+
+    pub def size(self) -> int:
+        """Select the nearest receiver's count."""
+        return self.rooms + 1

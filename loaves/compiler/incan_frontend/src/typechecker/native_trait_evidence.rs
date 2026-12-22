@@ -63,6 +63,8 @@ impl TypeChecker {
             checker: self,
             value,
             visiting: HashSet::new(),
+            settled: HashMap::new(),
+            cycle_cuts: 0,
             missing: None,
         };
         let proof = evidence.prove_reference(ty, path, arguments, &[]);
@@ -140,6 +142,8 @@ struct TraitEvidence<'checker> {
     checker: &'checker TypeChecker,
     value: Option<&'checker Spanned<Expr>>,
     visiting: HashSet<TraitQuery>,
+    settled: HashMap<TraitQuery, Option<bool>>,
+    cycle_cuts: usize,
     missing: Option<String>,
 }
 
@@ -166,7 +170,8 @@ impl TraitEvidence<'_> {
         self.prove_reference(ty, path, &[], &[])
     }
 
-    /// Guard recursive blanket templates while retaining the outcome for the enclosing predicate.
+    /// Share settled subgoals across templates in this proof. A cycle-dependent unknown may be resolved when
+    /// approached from another branch, so only conclusive answers and cycle-free unknowns can be reused.
     fn prove_reference(
         &mut self,
         ty: &ResolvedType,
@@ -180,11 +185,19 @@ impl TraitEvidence<'_> {
             arguments: arguments.to_vec(),
             equalities: equalities.to_vec(),
         };
+        if let Some(answer) = self.settled.get(&query) {
+            return *answer;
+        }
         if !self.visiting.insert(query.clone()) {
+            self.cycle_cuts += 1;
             return None;
         }
+        let cycle_cuts = self.cycle_cuts;
         let answer = self.prove_type(&query, path);
         self.visiting.remove(&query);
+        if !self.visiting.is_empty() && (answer.is_some() || self.cycle_cuts == cycle_cuts) {
+            self.settled.insert(query, answer);
+        }
         answer
     }
 
@@ -223,7 +236,16 @@ impl TraitEvidence<'_> {
             return None;
         };
         let owner = self.checker.rust_closed_owner(ty, info, &owner_path);
-        self.prove_templates(&owner, query, path, Some(info))
+        let definition = owner_record.definition_path.as_deref().unwrap_or(&owner_path);
+        let native = NativeOwner {
+            info,
+            names: [
+                nominal_name(&owner_path),
+                nominal_name(definition),
+                nominal_name(info.alias_target.as_deref().unwrap_or(definition)),
+            ],
+        };
+        self.prove_templates(&owner, query, path, Some(native))
     }
 
     /// Both nominal and trait records can supply templates. Disproof requires complete template evidence and
@@ -234,7 +256,7 @@ impl TraitEvidence<'_> {
         owner: &ResolvedType,
         query: &TraitQuery,
         path: &str,
-        info: Option<&RustTypeInfo>,
+        native: Option<NativeOwner<'_>>,
     ) -> Option<bool> {
         let trait_record = self.checker.rust_item_metadata_for_path(path);
         let mut trait_templates = &[][..];
@@ -251,9 +273,30 @@ impl TraitEvidence<'_> {
                         || self.checker.rust_trait_matches(path, TraitId::Eq));
             trait_templates = info.implementations.as_slice();
         }
-        let owner_templates = info.map_or(&[][..], |info| info.implemented_traits.as_slice());
+        let owner_templates = native.map_or(&[][..], |native| native.info.implemented_traits.as_slice());
+        // A type's own implementation settles most proofs, so the templates that name the type come first. Only a proof
+        // ends the search, so the order can't change an answer. A template that names another declared type can't match
+        // a type with a native record, nor a primitive, and one that names another primitive can't match a type whose
+        // names are known. A trait such as Clone has thousands of those, so the name is compared before the type is.
+        // Any other type can stand for a native type under another name, so it is compared with all of them.
+        let names = match (native, owner) {
+            (Some(native), _) => Some(native.names),
+            (None, ResolvedType::RustPath(path)) if is_primitive_display(path) => Some([path.as_str(); 3]),
+            (None, _) => None,
+        };
+        let skips_declared = names.is_some() || is_primitive(owner);
+        let names_owner = |implementation: &&RustImplementedTrait| {
+            names.is_some_and(|names| names.contains(&nominal_name(&implementation.self_type)))
+        };
+        let names_other = |display: &str| {
+            (skips_declared && names_nominal(display)) || (names.is_some() && is_primitive_display(display))
+        };
+        let templates = || owner_templates.iter().chain(trait_templates);
+        let own = templates().filter(names_owner);
+        let others = templates()
+            .filter(|implementation| !names_owner(implementation) && !names_other(&implementation.self_type));
         let mut unknown = false;
-        for implementation in owner_templates.iter().chain(trait_templates) {
+        for implementation in own.chain(others) {
             if self.checker.rust_trait_identity(&implementation.path) != query.identity {
                 continue;
             }
@@ -274,14 +317,14 @@ impl TraitEvidence<'_> {
         }
         if unknown
             || !templates_complete
-            || !info.map_or_else(
+            || !native.map_or_else(
                 || {
                     matches!(
                         owner,
                         ResolvedType::Int | ResolvedType::Float | ResolvedType::Numeric(_) | ResolvedType::Bool
                     )
                 },
-                |info| info.metadata_completeness.has_trait_impls(),
+                |native| native.info.metadata_completeness.has_trait_impls(),
             )
             || !self.closed_standard_type(owner)
             || !query
@@ -745,6 +788,62 @@ fn native_predicate_proof(predicate: &RustNativePredicate, bindings: Option<&Has
     }
 }
 
+/// The checked record of a proof's subject, and the names that its implementations can spell it with. A template names
+/// the definition as the record's `definition_path` does, whatever public path or alias the subject came through.
+#[derive(Clone, Copy)]
+struct NativeOwner<'a> {
+    info: &'a RustTypeInfo,
+    names: [&'a str; 3],
+}
+
+/// Whether a type is one of Rust's primitives, which no path names.
+fn is_primitive(ty: &ResolvedType) -> bool {
+    match ty {
+        ResolvedType::Int | ResolvedType::Float | ResolvedType::Numeric(_) | ResolvedType::Bool => true,
+        ResolvedType::RustPath(path) => is_primitive_display(path),
+        _ => false,
+    }
+}
+
+/// Whether a Rust display names one of Rust's primitives.
+fn is_primitive_display(display: &str) -> bool {
+    matches!(
+        display,
+        "bool"
+            | "char"
+            | "str"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "f32"
+            | "f64"
+    )
+}
+
+/// Whether a Rust display is the path of one declared type. A binder, a scalar, a reference, a tuple, a slice, a
+/// callable, an object and a projection are not.
+fn names_nominal(display: &str) -> bool {
+    let head = display.split('<').next().unwrap_or(display).trim_end();
+    head.contains("::")
+        && !display.contains(" as ")
+        && head.chars().all(|ch| ch == ':' || ch == '_' || ch.is_alphanumeric())
+}
+
+/// The last path segment of the nominal type that a Rust display starts with.
+fn nominal_name(display: &str) -> &str {
+    let head = display.split('<').next().unwrap_or(display).trim_end();
+    head.rsplit("::").next().unwrap_or(head)
+}
+
 /// An exact scalar cannot normalize through a projection or name an owner local to a downstream crate.
 fn closed_scalar(ty: &ResolvedType) -> bool {
     matches!(
@@ -756,4 +855,83 @@ fn closed_scalar(ty: &ResolvedType) -> bool {
 /// Whether Rust's standard crates own the identity in this ABI.
 fn standard_native_path(path: &str) -> bool {
     matches!(path.split("::").next(), Some("std" | "core" | "alloc"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use incan_lang::interop::metadata::RustImplPredicateEvidence;
+    use incan_lang::interop::{RustImplTemplate, RustItemMetadata, RustTraitInfo, RustVisibility};
+
+    use super::{RustItemKind, RustTraitBound, TypeChecker};
+    use crate::loaf_index::LoafIndex;
+    use crate::rust_abi_cache::{RustAbiCache, encode_rust_abi_cache};
+
+    /// Each level needs the level below twice, so proving a subgoal again at every use would take 2^40 steps.
+    #[test]
+    fn one_proof_settles_a_shared_subgoal_once() -> Result<(), Box<dyn std::error::Error>> {
+        let level = |index: usize| format!("demo::Level{index}");
+        let complete = RustImplPredicateEvidence {
+            static_types: Vec::new(),
+            native_predicates: Vec::new(),
+            native_reference: None,
+            self_regions: None,
+            complete: true,
+        };
+        let items = (0..=40_usize)
+            .map(|index| {
+                let below = RustTraitBound {
+                    self_type: "u8".into(),
+                    path: level(index.saturating_sub(1)),
+                    type_arguments: Vec::new(),
+                    associated_type_bindings: Vec::new(),
+                };
+                let implementation = RustImplTemplate {
+                    definition: None,
+                    predicate_evidence: Some(complete.clone()),
+                    path: level(index),
+                    mutable_reference: false,
+                    self_type: "u8".into(),
+                    type_params: Vec::new(),
+                    const_params: Vec::new(),
+                    type_arguments: Vec::new(),
+                    bounds: if index == 0 {
+                        Vec::new()
+                    } else {
+                        vec![below.clone(), below]
+                    },
+                    associated_type_bindings: Vec::new(),
+                };
+                let item = RustItemMetadata {
+                    canonical_path: level(index),
+                    definition_path: None,
+                    visibility: RustVisibility::Public,
+                    kind: RustItemKind::Trait(RustTraitInfo {
+                        implementation_templates_complete: true,
+                        is_auto_trait: None,
+                        compiler_provided: false,
+                        is_in_prelude: false,
+                        type_params: Vec::new(),
+                        bounds: Vec::new(),
+                        items: Vec::new(),
+                        implementations: vec![implementation.into()],
+                        derive_macro: None,
+                    }),
+                };
+                (level(index), item)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut loaves = LoafIndex::default();
+        loaves.add_rust_abi_cache(Arc::new(RustAbiCache::decode_owned(encode_rust_abi_cache(&items)?)?));
+        let mut checker = TypeChecker::new();
+        checker.set_loaves(Arc::new(loaves));
+        let subject = checker.native_rust_signature_type("u8", "");
+        for index in [0, 1, 40] {
+            let proof = checker.native_trait_value_proof(&subject, &level(index), &[], None);
+            assert_eq!(proof, Ok(Some(true)), "level {index}");
+        }
+        Ok(())
+    }
 }

@@ -274,6 +274,12 @@ impl TypeChecker {
             if let Some(binder) = source_binder(leaf, parameters) {
                 return Some(binder);
             }
+            if let ResolvedType::Named(path) | ResolvedType::RustPath(path) = leaf
+                && body_ir::rust_item_identity(path).is_some()
+                && let Some(source) = self.resolved_source_from_rust_carrier(path)
+            {
+                return Some(source);
+            }
             if let Some(target) = self.rusttype_native_target(leaf) {
                 return Some(match target {
                     ResolvedType::RustPath(path) if body_ir::rust_item_identity(&path).is_some() => {
@@ -376,6 +382,21 @@ impl TypeChecker {
         parameters: &[String],
     ) -> ResolvedType {
         let base = self.rust_public_type_path(base);
+        if body_ir::rust_item_identity(&base).is_some()
+            && let Some(ResolvedType::Named(source)) = self.resolved_source_from_rust_carrier(&base)
+        {
+            return if arguments.is_empty() {
+                ResolvedType::Named(source)
+            } else {
+                ResolvedType::Generic(
+                    source,
+                    arguments
+                        .iter()
+                        .map(|argument| self.rust_storage_resolved(argument, parameters))
+                        .collect(),
+                )
+            };
+        }
         // These internal constructors retain exact native element storage. Source frozen views additionally freeze
         // text and bytes, so reusing those public constructor names would change FrozenList<String> into a list of
         // static text. The lowering reads this storage decision rather than resolving a native owner again.
@@ -806,6 +827,66 @@ mod storage_demand_tests {
 
     use super::{Program, ResolvedType, TypeChecker, semantic_type_from_resolved};
     use crate::loaf_index::LoafIndex;
+
+    /// A native public alias of a compiled source layout retains the admitted source owner in nested storage.
+    #[test]
+    fn native_public_layout_keeps_its_source_carrier() -> Result<(), Box<dyn std::error::Error>> {
+        let tokens = crate::lexer::lex("model Write:\n    value: int\n").map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let mut checker = TypeChecker::new();
+        checker
+            .check_test_program(&program)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let identity = checker
+            .type_info()
+            .declarations
+            .named_type_identities
+            .get("Write")
+            .ok_or("missing source Write identity")?;
+        let key = incan_semantics_core::body_ir::nominal_carrier_key(identity).ok_or("missing source Write carrier")?;
+        let path = "demo::exports::Write";
+        let mut loaves = LoafIndex::default();
+        loaves.add_rust_facts(
+            &BTreeSet::new(),
+            BTreeMap::from([
+                (
+                    path.to_owned(),
+                    RustItemMetadata {
+                        canonical_path: path.into(),
+                        definition_path: Some(format!("demo::__incan_layout_{key}::Write")),
+                        visibility: RustVisibility::Public,
+                        kind: RustItemKind::Type(RustTypeInfo::default()),
+                    },
+                ),
+                (
+                    "other::Write".into(),
+                    RustItemMetadata {
+                        canonical_path: "other::Write".into(),
+                        definition_path: None,
+                        visibility: RustVisibility::Public,
+                        kind: RustItemKind::Type(RustTypeInfo::default()),
+                    },
+                ),
+            ]),
+        );
+        checker.set_loaves(Arc::new(loaves));
+        let source = ResolvedType::Named("Write".into());
+        assert_eq!(checker.resolved_type_from_rust_display(path), source);
+        assert_eq!(
+            checker.rust_storage_resolved(&ResolvedType::RustPath(path.into()), &[]),
+            source
+        );
+        let nested = ResolvedType::Generic("std::rc::Rc".into(), vec![ResolvedType::RustPath(path.into())]);
+        assert_eq!(
+            checker.rust_storage_resolved(&nested, &[]),
+            ResolvedType::Generic("std::rc::Rc".into(), vec![source])
+        );
+        assert_eq!(
+            checker.rust_storage_resolved(&ResolvedType::RustPath("other::Write".into()), &[]),
+            ResolvedType::Named("other::Write".into())
+        );
+        Ok(())
+    }
 
     /// Freeze only the reachable native applications and leave a private trailing default to the bound owner.
     #[test]

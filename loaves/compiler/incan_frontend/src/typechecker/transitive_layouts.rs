@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+use super::collect::loaf_imports::import_aliases::ImportRemapping;
 use super::{TraitInfo, TypeChecker, TypeInfo};
 use crate::library_manifest::compiler_records::RecordFamily;
 use crate::library_manifest::install_record::InstallExportKind;
@@ -48,7 +49,7 @@ pub(in crate::typechecker) struct LayoutRecipe {
     /// The admitted Loaf whose layout this recipe will read.
     pub(in crate::typechecker) library: String,
     pub(in crate::typechecker) declaration: LayoutDeclaration,
-    pub(in crate::typechecker) remappings: Vec<Arc<HashMap<String, String>>>,
+    pub(in crate::typechecker) remappings: Vec<ImportRemapping>,
     /// The Loaf a compiled class's fields are marked as provided by, when the install marks them.
     pub(in crate::typechecker) field_provider: Option<String>,
 }
@@ -134,7 +135,7 @@ impl<T: LayoutValue> TransitiveLayout<T> {
 
 /// The values of every layout in `table`, each built if it was deferred.
 pub(in crate::typechecker) fn built_table<T: LayoutValue + Clone>(
-    table: &HashMap<String, Vec<TransitiveLayout<T>>>,
+    table: &crate::nominal_inventory::NominalInventory<Vec<TransitiveLayout<T>>>,
     checker: &TypeChecker,
 ) -> HashMap<String, Vec<T>> {
     table
@@ -149,17 +150,79 @@ pub(in crate::typechecker) fn built_table<T: LayoutValue + Clone>(
         .collect()
 }
 
-/// `values` as built layouts.
-pub(in crate::typechecker) fn ready_layouts<T: LayoutValue + Clone>(values: &[T]) -> Vec<TransitiveLayout<T>> {
-    values.iter().cloned().map(TransitiveLayout::ready).collect()
+/// Layout map contributions of one temporary provider. Lookup reads the live table throughout collection.
+#[derive(Default)]
+pub(super) struct LayoutWrites {
+    types: HashMap<String, Option<usize>>,
+    traits: HashMap<String, Option<usize>>,
 }
 
-/// `table` with every value as a built layout.
-pub(in crate::typechecker) fn ready_tables<T: LayoutValue>(
-    table: HashMap<String, Vec<T>>,
-) -> HashMap<String, Vec<TransitiveLayout<T>>> {
-    table
-        .into_iter()
-        .map(|(name, values)| (name, values.into_iter().map(TransitiveLayout::ready).collect()))
-        .collect()
+impl LayoutWrites {
+    /// Restore the exact table occupants that preceded the provider, releasing its appended layouts.
+    pub(super) fn restore(self, checker: &mut TypeChecker) {
+        checker.registered_libraries.forget();
+        restore_layouts(self.types, &mut checker.transitive_pub_types);
+        restore_layouts(self.traits, &mut checker.transitive_pub_traits);
+    }
+}
+
+impl TypeChecker {
+    /// Append or preserve a type layout at the ordinary table entry while tracking active component writes.
+    pub(super) fn transitive_type_entry(
+        &mut self,
+        name: String,
+    ) -> std::collections::hash_map::Entry<'_, String, Vec<TransitiveLayout<TypeInfo>>> {
+        let entry = self.transitive_pub_types.entry(name);
+        if let Some(writes) = &mut self.component_layout_writes {
+            remember_layout_entry(&mut writes.types, &entry);
+        }
+        entry
+    }
+
+    /// Append or preserve a trait layout at the ordinary table entry while tracking active component writes.
+    pub(super) fn transitive_trait_entry(
+        &mut self,
+        name: String,
+    ) -> std::collections::hash_map::Entry<'_, String, Vec<TransitiveLayout<TraitInfo>>> {
+        let entry = self.transitive_pub_traits.entry(name);
+        if let Some(writes) = &mut self.component_layout_writes {
+            remember_layout_entry(&mut writes.traits, &entry);
+        }
+        entry
+    }
+}
+
+/// Keep only the original extent of a touched name. Collection may append to a layout or create it once.
+fn remember_layout_entry<T>(
+    writes: &mut HashMap<String, Option<usize>>,
+    entry: &std::collections::hash_map::Entry<'_, String, Vec<TransitiveLayout<T>>>,
+) {
+    use std::collections::hash_map::Entry;
+    if writes.contains_key(entry.key()) {
+        return;
+    }
+    let previous = match entry {
+        Entry::Occupied(occupied) => Some(occupied.get().len()),
+        Entry::Vacant(_) => None,
+    };
+    writes.insert(entry.key().clone(), previous);
+}
+
+/// Undo one append-only overlay by visiting only its recorded names.
+fn restore_layouts<T>(
+    writes: HashMap<String, Option<usize>>,
+    table: &mut crate::nominal_inventory::NominalInventory<Vec<TransitiveLayout<T>>>,
+) {
+    for (name, previous) in writes {
+        match previous {
+            Some(length) => {
+                if let Some(values) = table.get_mut(&name) {
+                    values.truncate(length);
+                }
+            }
+            None => {
+                table.remove(&name);
+            }
+        }
+    }
 }

@@ -2,11 +2,13 @@
 //!
 //! These facts are private to the native bridge. They never alter checking, legacy inference, or dispatch.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use crate::ast::{Program, Span};
 use crate::symbols::{CallableParam, ResolvedType};
 use incan_semantics_core::CanonicalSymbolId;
+
+use super::type_info::ExpressionTypeIdentities;
 
 use super::type_info::{ConstructorFieldBinding, FunctionBindingInfo, NewtypeConstructionInfo, TypeCheckInfo};
 
@@ -43,7 +45,7 @@ struct NativeBodyFacts {
 enum NativeFactGuard {
     Reference(Span, CanonicalSymbolId),
     Write(Span, String, CanonicalSymbolId, ResolvedType),
-    Expression(Span, ResolvedType, Option<BTreeMap<Vec<usize>, CanonicalSymbolId>>),
+    Expression(Span, ResolvedType, Option<ExpressionTypeIdentities>),
     Assignment(Span, ResolvedType),
     Constructor(Span, ConstructorFieldBinding),
     Method(Span, FunctionBindingInfo),

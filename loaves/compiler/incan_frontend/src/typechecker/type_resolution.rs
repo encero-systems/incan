@@ -693,6 +693,7 @@ impl TypeChecker {
             return;
         }
         let key = (spelling.clone(), span);
+        self.candidate_set_write(|checker| &mut checker.unknown_source_type_names_emitted, &key);
         if !self.unknown_source_type_names_emitted.insert(key) {
             return;
         }
@@ -748,6 +749,7 @@ impl TypeChecker {
     /// it keeps the import-or-define remedy.
     pub(super) fn emit_unknown_source_type_annotation_name(&mut self, name: &str, span: Span) {
         let key = (name.to_string(), span);
+        self.candidate_set_write(|checker| &mut checker.unknown_source_type_names_emitted, &key);
         if !self.unknown_source_type_names_emitted.insert(key) {
             return;
         }

@@ -1,8 +1,8 @@
 //! The public identities a Loaf's executable representation is projected onto.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
-use incan_semantics_core::CanonicalSymbolId;
+use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
 
 use super::{CanonicalIdentityExport, FieldExport, LibraryManifest, MemberVisibilityExport};
 
@@ -26,9 +26,10 @@ pub fn public_executable_identities(manifest: &LibraryManifest) -> BTreeSet<Cano
         .iter()
         .filter_map(|export| export.canonical.as_ref()?.hydrate())
         .collect::<BTreeSet<_>>();
-    let exported_types = identities.clone();
-    add_export_record_members(manifest, &mut identities);
-    add_api_declaration_members(manifest, &exported_types, &mut identities);
+    let mut members = BTreeSet::new();
+    add_api_declaration_members(manifest, &identities, &mut members);
+    add_export_record_members(manifest, &mut members);
+    identities.append(&mut members);
     identities
 }
 
@@ -62,7 +63,7 @@ fn add_export_record_members(manifest: &LibraryManifest, identities: &mut BTreeS
 /// what keeps this from widening the surface: a declaration the graph does not carry contributes nothing.
 fn add_api_declaration_members(
     manifest: &LibraryManifest,
-    exported_types: &BTreeSet<CanonicalSymbolId>,
+    exported: &BTreeSet<CanonicalSymbolId>,
     identities: &mut BTreeSet<CanonicalSymbolId>,
 ) {
     use crate::api_metadata::ApiDeclaration;
@@ -70,12 +71,21 @@ fn add_api_declaration_members(
     let Some(api) = &manifest.contract_metadata.api else {
         return;
     };
+    let exported_types = exported
+        .iter()
+        .filter_map(|identity| {
+            let SymbolOrigin::Package { library, module_path } = &identity.origin else {
+                return None;
+            };
+            (library == &manifest.name).then_some((module_path.as_slice(), &identity.kind, identity.declaration_span))
+        })
+        .collect::<HashSet<_>>();
     for module in &api.modules {
         for declaration in &module.declarations {
             let Some((anchor, kind)) = api_declaration_anchor(declaration) else {
                 continue;
             };
-            if !is_exported_type(exported_types, kind, anchor, &manifest.name, &module.module_path) {
+            if !exported_types.contains(&(module.module_path.as_slice(), &kind, anchor.span)) {
                 continue;
             }
             match declaration {
@@ -111,10 +121,7 @@ fn add_api_declaration_members(
 /// recognizes rather than a kind it skips for a reason.
 fn api_declaration_anchor(
     declaration: &crate::api_metadata::ApiDeclaration,
-) -> Option<(
-    &crate::api_metadata::SourceAnchor,
-    incan_semantics_core::SemanticSourceTargetKind,
-)> {
+) -> Option<(&crate::api_metadata::SourceAnchor, SemanticSourceTargetKind)> {
     use crate::api_metadata::ApiDeclaration;
     use incan_semantics_core::SemanticSourceTargetKind as Kind;
     match declaration {
@@ -132,28 +139,6 @@ fn api_declaration_anchor(
         )),
         _ => None,
     }
-}
-
-/// Return whether the identity graph already carries this declaration as a public type of this package.
-///
-/// Matching is on kind, declaration span and package-scoped origin together. Span alone is not an identity: two
-/// packages can declare at the same offsets, and the same offsets in one package can belong to different kinds.
-fn is_exported_type(
-    exported_types: &BTreeSet<CanonicalSymbolId>,
-    kind: incan_semantics_core::SemanticSourceTargetKind,
-    anchor: &crate::api_metadata::SourceAnchor,
-    manifest_name: &str,
-    module_path: &[String],
-) -> bool {
-    exported_types.iter().any(|identity| {
-        identity.kind == kind
-            && identity.declaration_span == anchor.span
-            && matches!(
-                &identity.origin,
-                incan_semantics_core::SymbolOrigin::Package { library, module_path: path }
-                    if library == manifest_name && path == module_path
-            )
-    })
 }
 
 /// Admit each hydrated identity in a sequence, skipping entries the manifest left unproven.
@@ -257,6 +242,9 @@ mod tests {
             traits: Vec::new(),
             trait_adoptions: Vec::new(),
             derives: Vec::new(),
+            stored_borrows: None,
+            builtin_derives: Vec::new(),
+            derive_list_complete: false,
             fields: vec![
                 field("visible", Some(visible), MemberVisibilityExport::Public),
                 field("secret", Some(private), MemberVisibilityExport::Private),

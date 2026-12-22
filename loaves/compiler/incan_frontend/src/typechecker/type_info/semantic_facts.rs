@@ -281,7 +281,7 @@ impl TypeCheckInfo {
 
         for (&span, identities) in &self.expressions.expression_type_identities {
             let source_span = span;
-            for (indices, identity) in identities {
+            for (indices, identity) in identities.iter() {
                 let subject = CompilerNodeId::expression_type_component_at(module_identity, span, indices);
                 Self::record_semantic_reference(
                     facts,

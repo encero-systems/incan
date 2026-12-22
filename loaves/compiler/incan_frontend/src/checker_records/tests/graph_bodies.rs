@@ -262,7 +262,18 @@ fn per_owner_call_reads_survive_without_a_namespace_and_refuse_another_reader() 
         &[],
         Some(&witness),
     )?);
-    let mut selected = select(record.clone())?;
+    check_reopened_call_reads(&owner.identity, &source, &read.reader, record, &reads)
+}
+
+/// Check owner-only call reads across a current retry and an independently reopened caller.
+fn check_reopened_call_reads(
+    owner: &str,
+    source: &str,
+    reader: &str,
+    record: GraphBodyRecord,
+    reads: &[crate::body_ir::SettledCallRead],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut selected = super::GraphBodyRecords::new(vec![record.clone()])?;
     let mut retry = super::GraphBodyRecords::default();
     retry.retain_current(vec![crate::checker_records::CompletedGraphBody {
         record: record.clone(),
@@ -270,39 +281,21 @@ fn per_owner_call_reads_survive_without_a_namespace_and_refuse_another_reader() 
     }]);
     assert!(
         retry
-            .current_method_reads(&owner.identity)
+            .current_method_reads(owner)
             .ok_or("missing current owner")?
             .is_empty()
     );
-    assert!(
-        retry
-            .get(&owner.identity)?
-            .ok_or("missing current provider")?
-            .body_ir
-            .is_some()
-    );
-    assert_eq!(retry.selected_call_reads(&source)?, reads);
-    assert!(
-        selected
-            .get(&owner.identity)?
-            .ok_or("missing current frame")?
-            .body_ir
-            .is_some()
-    );
-    assert_eq!(selected.selected_call_reads(&source)?, reads);
+    assert!(retry.get(owner)?.ok_or("missing current provider")?.body_ir.is_some());
+    assert_eq!(retry.selected_call_reads(source)?, reads);
+    assert!(selected.get(owner)?.ok_or("missing current frame")?.body_ir.is_some());
+    assert_eq!(selected.selected_call_reads(source)?, reads);
     selected.reopen_callers(
-        [(source.clone(), [read.reader.clone()].into_iter().collect())]
+        [(source.to_owned(), [reader.to_owned()].into_iter().collect())]
             .into_iter()
             .collect(),
     )?;
-    assert!(
-        selected
-            .get(&owner.identity)?
-            .ok_or("missing checked pair")?
-            .body_ir
-            .is_none()
-    );
-    assert!(selected.selected_call_reads(&source)?.is_empty());
+    assert!(selected.get(owner)?.ok_or("missing checked pair")?.body_ir.is_none());
+    assert!(selected.selected_call_reads(source)?.is_empty());
     Ok(())
 }
 
@@ -539,9 +532,23 @@ fn selected_scalar_frames_rebind_comments_and_documentation() -> Result<(), Box<
                     .map(|(_, meaning)| meaning),
                 Some(expected_meaning.as_str())
             );
+            let before = TypeChecker::computed_physical_input_digests();
+            let retained = warm
+                .graph_body_inputs(&after, decl.span, true)
+                .ok_or("missing retained proof")?;
             assert_eq!(
-                warm.completed_graph_body_digest(decl.span),
-                warm.graph_body_physical_inputs(&after, decl.span)
+                TypeChecker::computed_physical_input_digests(),
+                before,
+                "coordinates reuse the admitted digest"
+            );
+            assert_eq!(warm.completed_graph_body_digest(decl.span), Some(retained.0));
+            let independent = fresh
+                .graph_body_inputs(&after, decl.span, true)
+                .ok_or("missing fresh proof")?;
+            assert_eq!(TypeChecker::computed_physical_input_digests() - before, 1);
+            assert_eq!(
+                retained, independent,
+                "stored digest and coordinates must match independent fresh inputs"
             );
         }
         assert_eq!(lower_graph_test_module(&after, &warm).bodies, fresh_module.bodies);
@@ -661,6 +668,7 @@ fn graph_body_republication_with_a_competing_scalar_product() -> Result<(), Box<
                     source: "main.incn",
                     identity: &owner.identity,
                     physical_inputs: Some(physical),
+                    meaning: None,
                     coordinates: &[],
                     call_witness: None,
                     scope_digest: None,
@@ -986,16 +994,19 @@ fn loan_free_match_owner_publishes_reusable_value() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-/// A checked owner whose signature cannot produce a stable identity remains an explicit source fallback. The Rust
-/// carrier `Rc` has no source identity, so the signature publishes no portable key.
+/// A checked owner whose signature cannot produce a stable identity remains an explicit source fallback. Its module
+/// imports an alias of an `Rc` but not `Rc` itself, so nothing in the module identifies that Rust item.
 #[test]
 fn identityless_checked_owner_publishes_fallback_reason() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "from rust::std::rc import Rc\n\nmodel Guard:\n    held: int\n\ndef required_pin(pin: Option[Rc[Guard]]) -> Result[Rc[Guard], str]:\n    return Err(\"missing\")\n";
+    let guards =
+        program("from rust::std::rc import Rc\n\npub model Guard:\n    pub held: int\n\npub type Pin = Rc[Guard]\n")?;
+    let source = "from guards import Pin\n\ndef required_pin(pin: Option[Pin]) -> Result[Pin, str]:\n    return Err(\"missing\")\n";
     let program = program(source)?;
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["main".into()]));
+    checker.register_dependency_module_path_segments("guards", vec!["guards".into()]);
     checker
-        .check_test_program(&program)
+        .check_test_program_with_imports(&program, &[("guards", &guards)])
         .map_err(|errors| format!("{errors:?}"))?;
 
     let outputs = checked_owner_record_outputs(&program, &checker, &["main".into()])?;

@@ -521,14 +521,7 @@ impl TypeChecker {
         }
         if explicit_arity_ok && self.errors.len() == errors_before_call {
             self.retain_body_ir_parameter_requirements(&resolved_params, args, callee_identity.as_ref());
-            let templates =
-                self.contextual_parameter_templates(&resolved_params, callee_identity.as_ref(), &info.params);
-            for ((expression, expected), (_, template)) in Self::arguments_with_parameter_types(&resolved_params, args)
-                .into_iter()
-                .zip(Self::arguments_with_parameter_types(&templates, args))
-            {
-                self.retain_contextual_literal_type(expression, expected, callee_identity.as_ref(), Some(template));
-            }
+            self.retain_checked_parameter_literals(&resolved_params, args, callee_identity.as_ref(), &info.params);
             self.retain_declared_nominal_result(call_span, &info.return_type, &type_bindings, callee_identity.as_ref());
             let source = self.generic_result_source(&info.return_type, &info.params, &[], &type_bindings);
             self.record_explicit_input_call(callee_identity.as_ref(), &resolved_params, None, source, call_span);

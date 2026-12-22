@@ -1,5 +1,7 @@
 //! Conversion of public vocab declarations, decorators, statements and expressions into the internal AST.
 
+use incan_lang::lang::surface::scoped_dsl;
+
 use super::{
     CURRENT_FIELD_SENTINEL_IDENT, SyntheticSpanAllocator, VocabAstBridgeError, ast, internal_expr_to_public,
     map_public_binary_op, public_span,
@@ -432,10 +434,7 @@ pub(super) fn public_race_for_to_internal(
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(ast::Expr::Surface(Box::new(ast::SurfaceExpr {
-        key: incan_semantics_core::SurfaceFeatureKey::ScopedDslSurface {
-            dependency_key: "std.async".to_string(),
-            descriptor_key: "race_for".to_string(),
-        },
+        key: incan_semantics_core::SurfaceFeatureKey::scoped_dsl(scoped_dsl::STD_ASYNC_RACE_FOR),
         payload: ast::SurfaceExprPayload::RaceFor(Box::new(ast::RaceForExpr {
             binding: ast::Spanned::new(race.binding.clone(), spans.next()),
             arms,

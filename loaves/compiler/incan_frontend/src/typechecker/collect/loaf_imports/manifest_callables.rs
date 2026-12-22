@@ -1,11 +1,11 @@
 //! Function and partial infos, partial projections, and preset values from manifests.
 
 use super::{
-    AliasExport, ApiDeclaration, CallArg, DictEntry, Expr, FloatLiteral, FunctionExport, FunctionInfo, HashMap,
-    HashSet, IntLiteral, LibraryManifest, ListEntry, Literal, ManifestExportRef, PartialExport,
-    PartialProjectionAliasContext, PartialProjectionInfo, PartialProjectionPreset, PartialProjectionTargetKind,
-    PartialTargetKindExport, PresetValueExport, Span, Spanned, TypeChecker, manifest_partial_with_target_defaults,
-    partial_export_from_api, resolved_type_from_manifest_type_ref,
+    AliasExport, ApiDeclaration, CallArg, DictEntry, Expr, FloatLiteral, FunctionExport, FunctionInfo, HashSet,
+    IntLiteral, LibraryManifest, ListEntry, Literal, ManifestExportRef, PartialExport, PartialProjectionAliasContext,
+    PartialProjectionInfo, PartialProjectionPreset, PartialProjectionTargetKind, PartialTargetKindExport,
+    PresetValueExport, Span, Spanned, TypeChecker, manifest_partial_with_target_defaults, partial_export_from_api,
+    resolved_type_from_manifest_type_ref,
 };
 
 impl TypeChecker {
@@ -58,7 +58,7 @@ impl TypeChecker {
         manifest: &LibraryManifest,
         local_name: &str,
         export: &ManifestExportRef<'_>,
-        imported_type_aliases: &HashMap<String, String>,
+        imported_type_aliases: &dyn super::import_aliases::ImportAliases,
         span: Span,
     ) -> Option<PartialProjectionInfo> {
         match export {
@@ -120,14 +120,14 @@ impl TypeChecker {
     pub(in crate::typechecker::collect) fn partial_projection_from_manifest_partial(
         export: &PartialExport,
         local_name: &str,
-        imported_type_aliases: &HashMap<String, String>,
+        imported_type_aliases: &dyn super::import_aliases::ImportAliases,
         span: Span,
     ) -> Option<PartialProjectionInfo> {
         let mut target_path = export.target_path.clone();
         if let Some(target_name) = target_path.last_mut()
-            && let Some(local_alias) = imported_type_aliases.get(target_name)
+            && let Some(local_alias) = imported_type_aliases.replacement(target_name)
         {
-            target_name.clone_from(local_alias);
+            *target_name = local_alias;
         }
         Some(PartialProjectionInfo {
             name: local_name.to_string(),
@@ -162,7 +162,7 @@ impl TypeChecker {
     /// Rebuild a metadata-safe preset value as a synthetic AST expression.
     pub(in crate::typechecker::collect) fn manifest_preset_value_expr(
         value: &PresetValueExport,
-        imported_type_aliases: &HashMap<String, String>,
+        imported_type_aliases: &dyn super::import_aliases::ImportAliases,
         span: Span,
     ) -> Option<Spanned<Expr>> {
         let expr = match value {
@@ -209,7 +209,7 @@ impl TypeChecker {
             ),
             PresetValueExport::ConstRef(path) => Self::manifest_const_ref_expr(path, span)?.node,
             PresetValueExport::ModelLiteral { name, fields } => {
-                let constructor = imported_type_aliases.get(name).cloned().unwrap_or_else(|| name.clone());
+                let constructor = imported_type_aliases.replacement(name).unwrap_or_else(|| name.clone());
                 Expr::Call(
                     Box::new(Spanned::new(Expr::Ident(constructor), span)),
                     Vec::new(),

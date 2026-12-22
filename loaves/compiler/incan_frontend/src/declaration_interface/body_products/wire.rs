@@ -249,7 +249,7 @@ impl CallableOwner {
 }
 
 impl CallableBodyProducts {
-    /// Validate the module's callable products and project them into one namespace cell: each header with its
+    /// Project the admitted immutable callable products into one namespace cell: each header with its
     /// signature, and each owner encoded with its checker rows and inline executable frame.
     pub fn crumb_fields(
         &self,
@@ -257,7 +257,6 @@ impl CallableBodyProducts {
         source_path: &str,
         rows: &impl CallableCheckerRows,
     ) -> Result<NamespaceCell, CallableProductsError> {
-        self.validate()?;
         let Self {
             namespace,
             environment,

@@ -101,6 +101,7 @@ fn assert_alias_target_revision(checker: &mut TypeChecker) -> Result<(), Box<dyn
 /// facts.
 #[test]
 fn nominal_scope_inventory_matches_fresh_inputs() -> Result<(), Box<dyn std::error::Error>> {
+    forward_nominal_imports_keep_their_declaration()?;
     // ---- Both constructors initialize the same semantic context ----
     for checker in [TypeChecker::new(), TypeChecker::default()] {
         assert_eq!(checker.current_yield_context, super::YieldContext::Disallowed);
@@ -145,6 +146,33 @@ fn nominal_scope_inventory_matches_fresh_inputs() -> Result<(), Box<dyn std::err
         Some(&fresh_scope(&checker))
     );
     assert_alias_target_revision(&mut checker)?;
+
+    // ---- Temporary provider aliases ----
+    let alias_provider = program("pub type Alias = str\ntype PrivateAlias = bool\npub type ExportedAlias = int\n")?;
+    let original_alias = checker
+        .type_aliases
+        .get("Alias")
+        .ok_or("missing consumer alias")?
+        .target
+        .clone();
+    for public in [true, false] {
+        if public {
+            checker.import_module(&alias_provider, "alias_provider");
+        } else {
+            checker.import_module_all(&alias_provider, "alias_provider");
+        }
+        let current = checker.type_aliases.get("Alias").ok_or("consumer alias was lost")?;
+        assert_eq!(current.target, original_alias);
+        assert!(checker.type_aliases.get("PrivateAlias").is_none());
+        assert!(checker.type_aliases.get("ExportedAlias").is_none());
+        let provider_alias = checker
+            .dependency_member_type_aliases
+            .get("alias_provider")
+            .and_then(|aliases| aliases.get("ExportedAlias"))
+            .ok_or("provider lost its checked alias")?;
+        assert_eq!(provider_alias.target, ResolvedType::Int);
+    }
+    checker.prepare_program_body_facts();
 
     // ---- Lexical alias shadowing and restoration ----
     checker.symbols.enter_scope(ScopeKind::Block);
@@ -440,5 +468,73 @@ fn dependency_interfaces_preserve_decorated_generic_calls() -> Result<(), Box<dy
         &legacy.dependency_interface_snapshot(),
         &shared.dependency_interface_snapshot(),
     );
+    Ok(())
+}
+
+/// Import this many modules, each with its own model and one from a module they all use, and count the entries of the
+/// nominal scope that each import reads or writes.
+fn scope_entries_per_import(modules: usize) -> Result<Vec<usize>, Box<dyn std::error::Error>> {
+    let shared = program("pub model Shared:\n    pub value: int\n\npub type Handle = Shared\n")?;
+    let mut checker = TypeChecker::default();
+    checker.import_module(&shared, "shared");
+    let mut entries = Vec::new();
+    for module in 0..modules {
+        let source = format!(
+            "from shared import Handle, Shared\n\npub model Item{module}:\n    pub held: Shared\n    pub named: Handle\n"
+        );
+        let before = checker.nominal_scope_index.entries_built;
+        checker.import_module(&program(&source)?, &format!("module{module}"));
+        entries.push(checker.nominal_scope_index.entries_built - before);
+    }
+    assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+    assert_current_inventory(&checker);
+    Ok(entries)
+}
+
+/// An import reads the names that it and the import before it bind. The names of earlier imports cost it nothing.
+#[test]
+fn an_import_costs_the_same_after_any_number_of_imports() -> Result<(), Box<dyn std::error::Error>> {
+    let few = scope_entries_per_import(10)?;
+    let many = scope_entries_per_import(20)?;
+    assert_eq!(few, many[..10]);
+    let settled = many[1];
+    assert!(settled > 0);
+    assert_eq!(many[1..], [settled; 19], "every import after the first costs the same");
+    Ok(())
+}
+
+/// Signatures collected before their nominal dependency retain its declaration even when the caller never imports it.
+fn forward_nominal_imports_keep_their_declaration() -> Result<(), Box<dyn std::error::Error>> {
+    let failure = program("pub model Failure:\n    pub detail: str\n")?;
+    let store = program("from errors import Failure\n\npub def result() -> Result[int, Failure]:\n    return Ok(1)\n")?;
+    let convert = program(
+        "from errors import Failure\n\npub def convert[T](value: Result[T, Failure]) -> int:\n    return 1\n\npub def fixed(value: Result[int, Failure]) -> int:\n    return 2\n",
+    )?;
+    let facade = program("pub from store import result\n")?;
+    let consumer = program(
+        "from facade import result\nfrom convert import convert, fixed\n\ndef main() -> int:\n    return convert(result()) + fixed(result())\n",
+    )?;
+    for dependencies in [
+        [
+            ("store", &store),
+            ("errors", &failure),
+            ("convert", &convert),
+            ("facade", &facade),
+        ],
+        [
+            ("errors", &failure),
+            ("convert", &convert),
+            ("store", &store),
+            ("facade", &facade),
+        ],
+    ] {
+        let mut checker = TypeChecker::default();
+        for (name, _) in dependencies {
+            checker.register_dependency_module_path_segments(name, vec![name.to_string()]);
+        }
+        checker
+            .check_test_program_with_imports(&consumer, &dependencies)
+            .map_err(|errors| format!("{} first: {errors:?}", dependencies[0].0))?;
+    }
     Ok(())
 }

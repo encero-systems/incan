@@ -181,23 +181,7 @@ impl TypeChecker {
             }
         }
         self.record_standard_trait_metadata_for_lowering();
-        for (qualified_trait_name, info) in &self.dependency_module_traits {
-            if qualified_trait_name.starts_with("pub::") {
-                self.type_info
-                    .traits
-                    .direct_supertraits
-                    .insert(qualified_trait_name.clone(), info.supertraits.clone());
-                self.type_info
-                    .traits
-                    .type_params
-                    .insert(qualified_trait_name.clone(), info.type_params.clone());
-            }
-            for (method_name, method) in &info.methods {
-                self.type_info
-                    .traits
-                    .record_method(qualified_trait_name, method_name, method);
-            }
-        }
+        self.record_dependency_trait_metadata_for_lowering();
         for adoption in adopted_traits {
             let Some(info) = self.lookup_trait_adoption_info(&adoption).cloned() else {
                 continue;
@@ -221,6 +205,28 @@ impl TypeChecker {
         newtype_construction.extend(self.module_path_newtypes());
         newtype_construction.extend(reached_newtypes);
         self.record_newtype_construction_metadata(newtype_construction);
+    }
+
+    /// Retain the dependency methods and the explicitly published supertrait and binder tables under their
+    /// qualified names, so a lexical alias cannot replace the provider's metadata.
+    fn record_dependency_trait_metadata_for_lowering(&mut self) {
+        for (qualified_trait_name, info) in &self.dependency_module_traits {
+            if qualified_trait_name.starts_with("pub::") {
+                self.type_info
+                    .traits
+                    .direct_supertraits
+                    .insert(qualified_trait_name.clone(), info.supertraits.clone());
+                self.type_info
+                    .traits
+                    .type_params
+                    .insert(qualified_trait_name.clone(), info.type_params.clone());
+            }
+            for (method_name, method) in &info.methods {
+                self.type_info
+                    .traits
+                    .record_method(qualified_trait_name, method_name, method);
+            }
+        }
     }
 
     /// The newtypes this module reaches through a module binding (`import labels`, then `labels.Label("a")`), which
@@ -287,7 +293,6 @@ impl TypeChecker {
             let checked_constructor_identity = checked_constructor_binding
                 .as_ref()
                 .and_then(|binding| binding.identity.clone());
-            let automatic_derives = self.newtype_automatic_derive_names(&name, &info);
             // The selection itself is not retained; whether native derives cover every `@rust.derive` is.
             let mut derives = info.derives;
             Self::append_implied_derives(&mut derives);
@@ -300,7 +305,6 @@ impl TypeChecker {
             self.type_info.declarations.newtype_construction.insert(
                 identity,
                 crate::typechecker::type_info::NewtypeConstructionInfo {
-                    automatic_derives,
                     type_params: info.type_params,
                     underlying: info.underlying,
                     checked_constructor,

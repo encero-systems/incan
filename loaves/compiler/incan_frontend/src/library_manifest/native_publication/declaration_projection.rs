@@ -478,39 +478,31 @@ fn restore_implementations(
     attach_implementations(kind, implementations).map_err(|error| invalid(error.to_string()))
 }
 
-/// Move the selected signature or thread-safety projection and layout into the checked Rust lookup.
-pub(super) fn restore_native(
-    path: &str,
-    key: LibraryDeclarationKey,
-    mut row: LibraryDeclarationRow,
-    exported: bool,
-    alias: Option<NativeAliasBinding>,
-    project: Option<&dyn Fn(&str) -> Option<String>>,
-    keep_signature: bool,
-    templates: impl Fn(
-        &[LibraryDeclarationKey],
-        &dyn Fn(&str) -> Option<String>,
-    ) -> Result<Vec<RustImplementedTrait>, LibraryManifestError>,
-) -> Result<NativeLookup, LibraryManifestError> {
-    let changed = Cell::new(false);
-    let display = |text: &str| {
-        let changed_text = project.and_then(|project| project(text));
-        changed.set(changed.get() || changed_text.is_some());
-        changed_text
-    };
-    let thread_lookup = rust_thread_safety_owner(path).is_some();
-    let mut metadata = match key.kind {
-        LibraryDeclarationKind::Function => {
-            internal_models_native::library_native_function::read_metadata(row.signature)
-        }
+/// The native signature and the implementation references needed to restore its selected view.
+struct SelectedNativeSignature {
+    metadata: Metadata,
+    signature_digest: Option<[u8; 32]>,
+    keys: Vec<LibraryDeclarationKey>,
+    flags: Vec<(bool, bool)>,
+}
+
+/// Select the authored signature or only its thread-safety evidence, retaining the matching implementation slots.
+fn select_native_signature(
+    kind: LibraryDeclarationKind,
+    signature: Vec<u8>,
+    references: &[LibraryDeclarationKey],
+    thread_lookup: bool,
+) -> Result<SelectedNativeSignature, LibraryManifestError> {
+    let mut metadata = match kind {
+        LibraryDeclarationKind::Function => internal_models_native::library_native_function::read_metadata(signature),
         LibraryDeclarationKind::Const | LibraryDeclarationKind::Static => {
-            internal_models_native::library_native_constant::read_metadata(row.signature)
+            internal_models_native::library_native_constant::read_metadata(signature)
         }
         LibraryDeclarationKind::Class | LibraryDeclarationKind::Enum | LibraryDeclarationKind::TypeAlias => {
-            library_native_type::read_metadata(row.signature, key.kind)
+            library_native_type::read_metadata(signature, kind)
         }
-        LibraryDeclarationKind::Trait => library_native_trait::read_metadata(row.signature),
-        _ => read_embedded(row.signature),
+        LibraryDeclarationKind::Trait => library_native_trait::read_metadata(signature),
+        _ => read_embedded(signature),
     }
     .map_err(invalid)?;
     let fields = signature_fields(&mut metadata)?;
@@ -543,10 +535,7 @@ pub(super) fn restore_native(
     } else {
         slots
     };
-    let keys = implementation_references(&row.references, &selecting)?;
-    row.references.retain(|key| {
-        key.kind != LibraryDeclarationKind::TraitImplementation && !implementation_spellings::is_alias(key)
-    });
+    let keys = implementation_references(references, &selecting)?;
     let flags = bindings
         .into_iter()
         .map(|(_, negative, complete)| (negative, complete))
@@ -558,6 +547,41 @@ pub(super) fn restore_native(
     if thread_lookup {
         metadata = evidence.ok_or_else(|| invalid("native declaration has no thread-safety evidence"))?;
     }
+    Ok(SelectedNativeSignature {
+        metadata,
+        signature_digest,
+        keys,
+        flags,
+    })
+}
+
+/// Move the selected signature or thread-safety projection and layout into the checked Rust lookup.
+pub(super) fn restore_native(
+    path: &str,
+    key: LibraryDeclarationKey,
+    mut row: LibraryDeclarationRow,
+    exported: bool,
+    alias: Option<NativeAliasBinding>,
+    project: Option<&dyn Fn(&str) -> Option<String>>,
+    view: RustSignatureView<'_>,
+    read_template: impl Fn(
+        &LibraryDeclarationKey,
+        Option<&dyn Fn(&str) -> Option<String>>,
+    ) -> Result<RustImplementedTrait, LibraryManifestError>,
+) -> Result<NativeLookup, LibraryManifestError> {
+    let names = NameProjection::new(project);
+    let display = |text: &str| names.name(text);
+    let keep_signature = view.keeps_definition();
+    let thread_lookup = rust_thread_safety_owner(path).is_some();
+    let SelectedNativeSignature {
+        mut metadata,
+        signature_digest,
+        keys,
+        flags,
+    } = select_native_signature(key.kind, row.signature, &row.references, thread_lookup)?;
+    row.references.retain(|key| {
+        key.kind != LibraryDeclarationKind::TraitImplementation && !implementation_spellings::is_alias(key)
+    });
     let storage = if thread_lookup {
         None
     } else if key.kind == LibraryDeclarationKind::TypeAlias {

@@ -62,13 +62,8 @@ impl BodyBuilder<'_, '_> {
         identity: &CanonicalSymbolId,
         destination: &IncanType,
     ) -> Option<Vec<IncanType>> {
-        let (owner, variant) = self.local_enum_declarations.values().find_map(|owner| {
-            owner
-                .variants
-                .iter()
-                .find(|variant| variant.canonical == *identity)
-                .map(|variant| (owner, variant))
-        })?;
+        let owner = self.declarations.variant_owner(identity)?;
+        let variant = owner.variants.iter().find(|variant| variant.canonical == *identity)?;
         let arguments = match destination {
             IncanType::Generic { base, args }
                 if self.type_info.declarations.named_type_identities.get(base) == Some(&owner.canonical)

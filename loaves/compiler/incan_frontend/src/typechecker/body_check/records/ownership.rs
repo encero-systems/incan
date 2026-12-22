@@ -5,15 +5,26 @@ use super::{NodeBindingError, Positions, Rows, Span, TypeChecker};
 use crate::ownership_metadata::{
     AccessMode, CheckedOwnershipContract, OwnershipContract, ResultDependency, SourceSlot, TypeComponent,
 };
-use incan_lang::lang::types::ownership;
+use incan_lang::lang::types::ownership::{self, OwnershipMode};
 
-/// Persist the declaration's canonical explicit contract beside both declaration and settled-body records.
+/// Persist the declaration's canonical explicit contract beside both declaration and settled-body records, and the
+/// ownership mode names its module declares for itself.
 pub(super) fn project(
     checker: &TypeChecker,
     owner: Span,
     positions: &Positions,
     fields: &mut Rows,
 ) -> Result<(), NodeBindingError> {
+    let shadowed = positions.nodes.shadowed_modes();
+    if !shadowed.is_empty() {
+        let mut row = vec![
+            "ownership".into(),
+            positions.nodes.anchor(owner)?.path,
+            "shadowed".into(),
+        ];
+        row.extend(shadowed.iter().map(|mode| mode.as_str().to_owned()));
+        fields.push(row);
+    }
     let Some(contract) = checker
         .declaration_view()
         .callable(owner)
@@ -57,6 +68,15 @@ pub(super) fn project(
     }
     fields.push(row);
     Ok(())
+}
+
+/// Read the mode names that were shadowed when the owner was checked.
+pub(super) fn read_shadowed(fields: &[String]) -> Result<Vec<OwnershipMode>, NodeBindingError> {
+    let mode = |name: &String| ownership::from_str(name).filter(|mode| mode.as_str() == name);
+    fields
+        .iter()
+        .map(|name| mode(name).ok_or(NodeBindingError::MissingNode))
+        .collect()
 }
 
 /// Rebuild from checked field primitives and current identity handles; no current semantic contract is consulted.

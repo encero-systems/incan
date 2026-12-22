@@ -127,6 +127,20 @@ pub struct StoredCallableEvidence {
 }
 
 impl StoredCallableEvidence {
+    /// Move one owner's observations into the current namespace, preserving the order in each fact family.
+    pub(super) fn append(&mut self, local: Self) {
+        let Self {
+            calls,
+            supplies,
+            returns,
+            return_invocations,
+        } = local;
+        self.calls.extend(calls);
+        self.supplies.extend(supplies);
+        self.returns.extend(returns);
+        self.return_invocations.extend(return_invocations);
+    }
+
     /// Empty namespaces need no extra record content.
     pub fn is_empty(&self) -> bool {
         self.calls.is_empty()

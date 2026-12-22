@@ -424,8 +424,14 @@ fn owned_target_read(
         OwnershipFact::Move => {
             let transferred_tuple_field = is_tuple_type(&holder) && is_direct_tuple_field(&target);
             let partial = target.projection != Projection::Whole && !transferred_tuple_field;
-            if partial && (selected == PlanType::String || tuple_has_owners(&selected)) {
-                return Err("unsupported Body IR partial model move".into());
+            // An owning tuple stays in its model, since lowering tracks a tuple whose fields move separately
+            // (DD-0018), as does a non-nominal field read through a reference. A type parameter's field that its
+            // instance closes as one of these is copied instead of moved. Text leaves its owner like any field whose
+            // drop only releases storage: rustc drops the owner's other fields.
+            if partial
+                && (tuple_has_owners(&selected) || (reads_through_reference(&target) && !is_nominal_type(&selected)))
+            {
+                return owned_target_read(builder, target, OwnershipFact::Clone, span);
             }
             // The whole tuple stays an owner, so moving an owned element out of it would drop that element twice.
             if partial && is_tuple_type(&holder) && owned_carrier(&selected) {

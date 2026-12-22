@@ -439,8 +439,9 @@ fn signature_block_direct_call_field_identity_tamper_refuses() -> Result<(), Box
     assert_eq!(tampered.kind, incan_semantics_core::SemanticSourceTargetKind::Field);
     tampered.kind = incan_semantics_core::SemanticSourceTargetKind::Function;
     checker.type_info.record_resolved_identity(field_span, tampered);
-    let unavailable = source::build(&checker, CallableSource::Function(function), declaration.span, &owner)
-        .expect_err("tampered field identity retained projected CallResult authority");
+    let Err(unavailable) = source::build(&checker, CallableSource::Function(function), declaration.span, &owner) else {
+        return Err("tampered field identity retained projected CallResult authority".into());
+    };
     assert_eq!(unavailable.reason, "field lacks a checked stored identity");
     assert_eq!(
         source.get(unavailable.span.start..unavailable.span.end),
@@ -518,8 +519,9 @@ fn signature_block_payload_variant_identity_tamper_refuses_fresh_route() -> Resu
         .ok_or("payload call has no resolved Variant identity")?;
     tampered.kind = incan_semantics_core::SemanticSourceTargetKind::Function;
     checker.type_info.record_resolved_identity(payload_span, tampered);
-    let unavailable = source::build(&checker, CallableSource::Function(function), declaration.span, &owner)
-        .expect_err("tampered payload identity retained fresh ordinary admission");
+    let Err(unavailable) = source::build(&checker, CallableSource::Function(function), declaration.span, &owner) else {
+        return Err("tampered payload identity retained fresh ordinary admission".into());
+    };
     assert_eq!(
         unavailable.reason,
         "ordinary argument requires inferred access or mutable binding facts"

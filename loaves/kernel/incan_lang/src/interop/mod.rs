@@ -8,9 +8,9 @@ pub mod coercions;
 pub mod metadata;
 
 pub use capabilities::{
-    RUST_CALLABLE_CAPABILITY_BOUNDS, RUST_CAPABILITY_BOUNDS, RUST_FUTURE_CAPABILITY_BOUNDS,
-    is_rust_callable_capability_bound, is_rust_capability_bound, is_rust_future_capability_bound, rust_auto_trait,
-    rust_callable_trait,
+    CAPABILITY_TRAIT_BOUNDS, CAPABILITY_TRAIT_MODULE, RUST_CALLABLE_CAPABILITY_BOUNDS, RUST_CAPABILITY_BOUNDS,
+    RUST_FUTURE_CAPABILITY_BOUNDS, capability_trait_module, is_rust_callable_capability_bound,
+    is_rust_capability_bound, is_rust_future_capability_bound, rust_auto_trait, rust_callable_trait,
 };
 pub use coercions::{CoercionPolicy, admitted_builtin_coercion};
 pub use metadata::{

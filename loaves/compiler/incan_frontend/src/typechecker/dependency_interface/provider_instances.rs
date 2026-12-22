@@ -34,7 +34,7 @@ impl ModuleDependencyInterface {
         }
         Arc::new(Self {
             public_library_type_identities: Arc::new(identities),
-            snapshot: std::sync::OnceLock::new(),
+            state: Default::default(),
             ..self.as_ref().clone()
         })
     }

@@ -1,4 +1,4 @@
-# behavior: Builtin comparisons agree directly and through type parameters with and without declared bounds (#3980).
+# behavior: Builtin comparisons agree directly and through type parameters; empty operands retain context (#3980, #4151).
 # expect-stdout:
 #   true
 #   true
@@ -351,6 +351,8 @@ def compare_set() -> None:
     assert direct_eq == (true, true)
     assert equality(a, b) == direct_eq
     assert equality_bound(a, b) == direct_eq
+    assert a != set() and set() != a
+    assert not (a == set()) and not (set() == a)
 
 
 def compare_dict() -> None:
@@ -360,6 +362,8 @@ def compare_dict() -> None:
     assert direct_eq == (true, true)
     assert equality(a, b) == direct_eq
     assert equality_bound(a, b) == direct_eq
+    assert a != {} and {} != a
+    assert not (a == ({})) and not (({}) == a)
 
 
 def compare_frozen_list() -> None:

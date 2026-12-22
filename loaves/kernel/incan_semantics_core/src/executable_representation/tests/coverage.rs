@@ -857,6 +857,7 @@ const COVERAGE_BODY_CASES: &[SourceMutRow<Body>] = &[
                 mutable: false,
                 input_access: crate::IncanInputAccess::Inferred,
                 native_owned: false,
+                native_vector: false,
                 kind: crate::IncanCallableParamKind::Normal,
                 local: crate::body_ir::LocalId(0),
                 name: "x".into(),

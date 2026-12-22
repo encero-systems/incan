@@ -94,9 +94,7 @@ impl OwnerRecordContext<'_> {
             ));
         };
         let stable = if method {
-            crate::typechecker::canonical_nodes::SemanticNodeBindings::declaration(checker, self.program, span)
-                .ok()
-                .map(|nodes| nodes.owner().clone())
+            crate::typechecker::canonical_nodes::SemanticNodeBindings::identity(checker, self.program, span).ok()
         } else {
             checker
                 .type_info()

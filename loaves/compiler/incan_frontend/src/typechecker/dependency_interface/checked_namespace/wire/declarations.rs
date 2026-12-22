@@ -24,7 +24,9 @@ use crate::library_manifest::{
     TypeParamExport, TypeRef,
 };
 use crate::loaf_index::LoafIdentity;
-use crate::ownership_metadata::{AccessMode, OwnershipContract, ResultDependency, SourceSlot, TypeComponent};
+use crate::ownership_metadata::{
+    AccessMode, OwnershipContract, ResultDependency, SourceSlot, StoredBorrows, TypeComponent,
+};
 use crate::typechecker::ownership_contracts::defaults::DefaultValue;
 use incan_lang::lang::types::ownership::OwnershipMode;
 use incan_semantics_core::body_ir::LifecycleMetadata;

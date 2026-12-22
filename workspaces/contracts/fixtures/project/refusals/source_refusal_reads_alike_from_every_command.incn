@@ -1,4 +1,4 @@
-# behavior: run and build print source refusals exactly as check does, as rendered diagnostics rather than quoted and escaped debug strings; a transparent alias remains the displayed parameter spelling for ordinary and type-token mismatches while compatibility uses its normalized target (#1033), and an enum constructed through its plain name keeps that source name instead of an internal carrier (#2763)
+# behavior: check, run, and build report source types and written callable ownership in mismatches (#1033, #2763, #3961).
 # cli-commands:
 #   check src/main.incn
 #   run src/main.incn
@@ -10,8 +10,11 @@
 #   Argument 'target' of 'accept_count_token' has type mismatch: expected 'Type[Count]', found 'Type[Str]'
 #   Argument 'text' of 'accept_text' has type mismatch: expected 'Str', found 'Color'
 #   Pass a value of type 'Str' to 'accept_text', or change parameter 'text' to accept 'Color'
+#   Argument 'predicate' of 'call_plain' has type mismatch
 #   count: int = "seven"
 # expect-exit: 1
+
+from rust::std::sync import Mutex
 
 type Count = int
 
@@ -33,10 +36,21 @@ def accept_text(text: str) -> None:
     pass
 
 
+def inspect_owned(item: Owned[Mutex[int]]) -> bool:
+    """Use a native value through the explicitly owned input."""
+    return not item.is_poisoned()
+
+
+def call_plain(predicate: (Mutex[int]) -> bool) -> bool:
+    """Pass a fresh native value through a plain slot."""
+    return predicate(Mutex.new(7))
+
+
 def main() -> None:
     count: int = "seven"
     accept_count("seven")
     accept_count_token(str)
     color = Color.Red(1)
     accept_text(color)
+    println(call_plain(inspect_owned))
     println(count)

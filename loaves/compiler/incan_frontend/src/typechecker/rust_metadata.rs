@@ -21,24 +21,35 @@ impl TypeChecker {
     pub(super) fn record_rust_metadata_query(&self, canonical_path: &str) {
         let canonical_path = Self::normalize_rust_namespace_path(canonical_path);
         if let Some(lookup_path) = Self::rust_metadata_lookup_path(canonical_path) {
-            let mut queries = self.native_queries.rust_metadata_queries.borrow_mut();
-            if !queries.contains(lookup_path) {
-                queries.insert(lookup_path.to_string());
-            }
+            self.record_rust_lookup_path(lookup_path);
+        }
+    }
+
+    /// Retain the item path of a successful lookup, already normalized by [`Self::rust_metadata_lookup_path`].
+    fn record_rust_lookup_path(&self, lookup_path: &str) {
+        let mut queries = self.native_queries.rust_metadata_queries.borrow_mut();
+        if !queries.contains(lookup_path) {
+            queries.insert(lookup_path.to_string());
         }
     }
 
     /// Resolve Rust metadata through the selected shipped ABI or inspection authority and retain successful demand.
     pub fn rust_item_metadata_for_path(&self, canonical_path: &str) -> Option<Arc<RustItemMetadata>> {
-        let metadata = self.lookup_rust_item_metadata_for_path(canonical_path)?;
-        self.record_rust_metadata_query(canonical_path);
+        let lookup_path = Self::rust_metadata_lookup_path(Self::normalize_rust_namespace_path(canonical_path))?;
+        let metadata = self.read_rust_lookup_path(lookup_path)?;
+        self.record_rust_lookup_path(lookup_path);
         Some(metadata)
     }
 
     /// Return Rust item metadata from the shipped ABI of the Loaves the checker reaches.
     pub(super) fn lookup_rust_item_metadata_for_path(&self, canonical_path: &str) -> Option<Arc<RustItemMetadata>> {
-        let canonical_path = Self::normalize_rust_namespace_path(canonical_path);
-        let lookup_path = Self::rust_metadata_lookup_path(canonical_path)?;
+        self.read_rust_lookup_path(Self::rust_metadata_lookup_path(Self::normalize_rust_namespace_path(
+            canonical_path,
+        ))?)
+    }
+
+    /// Read the item at a path already normalized by [`Self::rust_metadata_lookup_path`], and observe the read.
+    fn read_rust_lookup_path(&self, lookup_path: &str) -> Option<Arc<RustItemMetadata>> {
         self.loaves
             .read_rust_abi_item(lookup_path, |found, declaration, witness| {
                 self.observe_rust_record(lookup_path, found, declaration, witness);
@@ -101,7 +112,8 @@ impl TypeChecker {
             return None;
         }
         let principal = base.strip_prefix("dyn ").unwrap_or(base);
-        if principal.is_empty() || principal.contains(['{', '}', '(', ')', '[', ']', ',', ' ']) {
+        let names_no_item = |byte: &u8| matches!(byte, b'{' | b'}' | b'(' | b')' | b'[' | b']' | b',' | b' ');
+        if principal.is_empty() || principal.as_bytes().iter().any(names_no_item) {
             return None;
         }
         Some(base)
@@ -111,7 +123,7 @@ impl TypeChecker {
     ///
     /// Canonical Rust metadata item keys are crate-rooted paths (`crate_name::...`), so compatibility checks and
     /// metadata lookups should normalize away the language surface namespace first.
-    pub(super) fn normalize_rust_namespace_path(path: &str) -> &str {
+    pub(crate) fn normalize_rust_namespace_path(path: &str) -> &str {
         path.strip_prefix("rust::").unwrap_or(path)
     }
 
@@ -246,17 +258,9 @@ impl TypeChecker {
     /// Return already-attached or cache-only metadata for one canonical Rust identity path.
     pub(super) fn known_rust_metadata_for_path(&self, canonical_path: &str) -> Option<Arc<RustItemMetadata>> {
         let canonical_path = Self::normalize_rust_namespace_path(canonical_path);
-        if let Some(metadata) = self.symbols.all_symbols().iter().find_map(|sym| {
-            let SymbolKind::RustItem(info) = &sym.kind else {
-                return None;
-            };
-            if Self::normalize_rust_namespace_path(info.path.as_str()) != canonical_path {
-                return None;
-            }
-            info.metadata.clone()
-        }) {
-            self.observe_attached_rust_metadata(canonical_path, &metadata);
-            return Some(metadata);
+        if let Some(metadata) = self.symbols.attached_rust_metadata(canonical_path) {
+            self.observe_attached_rust_metadata(canonical_path, metadata);
+            return Some(Arc::clone(metadata));
         }
         self.rust_item_metadata_for_path(canonical_path)
     }
@@ -267,15 +271,7 @@ impl TypeChecker {
     /// entire type surface merely to learn whether it has an alias target.
     pub(super) fn known_rust_type_alias_for_path(&self, canonical_path: &str) -> Option<RustTypeAliasLookup> {
         let canonical_path = Self::normalize_rust_namespace_path(canonical_path);
-        if let Some(metadata) = self.symbols.all_symbols().iter().find_map(|sym| {
-            let SymbolKind::RustItem(info) = &sym.kind else {
-                return None;
-            };
-            if Self::normalize_rust_namespace_path(info.path.as_str()) != canonical_path {
-                return None;
-            }
-            info.metadata.as_deref()
-        }) {
+        if let Some(metadata) = self.symbols.attached_rust_metadata(canonical_path) {
             self.observe_attached_rust_metadata(canonical_path, metadata);
             return Some(RustTypeAliasLookup::from_item(metadata));
         }
@@ -452,26 +448,17 @@ impl TypeChecker {
     ) -> std::collections::BTreeMap<String, crate::library_manifest::NominalTypeOriginExport> {
         self.public_library_type_identities
             .iter()
-            .filter_map(|(name, identity)| {
-                let provider = identity.selected_provider.as_ref()?;
-                let canonical = identity.canonical.as_ref()?;
-                let incan_semantics_core::SymbolOrigin::Package { library, .. } = &canonical.origin else {
-                    return None;
-                };
-                if library != &provider.name {
-                    return None;
-                }
-                Some((
-                    name.clone(),
-                    crate::library_manifest::NominalTypeOriginExport {
-                        provider: provider.clone(),
-                        canonical: crate::library_manifest::CanonicalIdentityExport::from_canonical(
-                            library, canonical,
-                        )?,
-                    },
-                ))
-            })
+            .filter_map(|(name, identity)| Some((name.clone(), identity.nominal_origin()?)))
             .collect()
+    }
+
+    /// Share accepted origin rows across the checked modules of one publication. The pool compares complete
+    /// accepted provider/declaration values and retains no state beyond that publication.
+    pub(crate) fn checked_export_type_origins(
+        &self,
+        pool: &mut crate::library_exports::CheckedTypeOriginPool,
+    ) -> crate::library_exports::CheckedTypeOrigins {
+        pool.collect(self.public_library_type_identities.iter())
     }
 
     /// Return the canonical public-library identity and generic arguments carried by one named type or trait spelling.
@@ -502,6 +489,18 @@ impl TypeChecker {
         actual: &ResolvedType,
         expected: &ResolvedType,
     ) -> Option<bool> {
+        self.public_library_type_identities_compatible_with(actual, expected, |actual, expected| {
+            self.types_compatible(actual, expected)
+        })
+    }
+
+    /// Select the exact nominal pair and lend its concrete arguments to the caller's comparison.
+    pub(super) fn public_library_type_identities_compatible_with(
+        &self,
+        actual: &ResolvedType,
+        expected: &ResolvedType,
+        mut compare: impl FnMut(&ResolvedType, &ResolvedType) -> bool,
+    ) -> Option<bool> {
         let (actual_identity, actual_args) = self.public_library_type_identity_for_type(actual)?;
         let (expected_identity, expected_args) = self.public_library_type_identity_for_type(expected)?;
         if actual_identity != expected_identity {
@@ -522,7 +521,7 @@ impl TypeChecker {
             actual_args
                 .iter()
                 .zip(expected_args)
-                .all(|(actual_arg, expected_arg)| self.types_compatible(actual_arg, expected_arg)),
+                .all(|(actual_arg, expected_arg)| compare(actual_arg, expected_arg)),
         )
     }
 

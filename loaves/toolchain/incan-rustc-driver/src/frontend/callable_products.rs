@@ -36,13 +36,14 @@ struct StoredCallableBodies {
 }
 
 impl CallableBodySource for StoredCallableBodies {
+    /// Admit one bounded inventory and its exact current source inputs before lending scalar bodies to checking.
     fn select(&self, module: &ParsedModule) -> Option<ValidatedCallableBodies> {
         let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_driver::select_callable_products",
             file = %module.file_path.display())
         .entered();
         let path = self.directory.join(module_key(module));
         let mut file = std::fs::File::open(path).ok()?;
-        let limit = 64 * 1024 * 1024;
+        let limit = u64::try_from(super::callable_crumb::MAX_INVENTORY_BYTES).ok()?;
         let length = file.metadata().ok()?.len();
         if length > limit {
             return None;
@@ -217,8 +218,8 @@ fn module_key(module: &ParsedModule) -> String {
     format!("{}.incnitems", hex::encode(digest.finalize()))
 }
 
-/// Verify the complete private transport before atomically replacing one module's independent item inventory.
-/// A concurrent writer publishes another complete generation; every reader still validates its own source input.
+/// Encode the admitted immutable producer once and atomically replace its module inventory. The source owner
+/// retires before I/O; incoming readers retain their independent admission and source-input guards.
 fn publish(
     path: &std::path::Path,
     products: CallableBodyProducts,
@@ -226,10 +227,7 @@ fn publish(
     source: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let bytes = super::callable_crumb::encode(&products, module, source)?;
-    let restored = super::callable_crumb::decode(&bytes, module, source)?;
-    if super::callable_crumb::encode(&restored, module, source)? != bytes {
-        return Err("callable products lost facts in their private round trip".into());
-    }
+    drop(products);
     std::fs::create_dir_all(path.parent().ok_or("callable products have no owning directory")?)?;
     let temporary = path.with_extension(format!("{}.pending", std::process::id()));
     let mut output = std::fs::OpenOptions::new()
@@ -242,4 +240,15 @@ fn publish(
     drop(output);
     std::fs::rename(temporary, path)?;
     Ok(())
+}
+
+/// Exercise the production writer with a real producer-owned inventory, without exposing a production constructor.
+#[cfg(test)]
+pub(super) fn verify_producer_publication(
+    path: &Path,
+    products: CallableBodyProducts,
+    module: &CompilerNodeId,
+    source: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    publish(path, products, module, source)
 }

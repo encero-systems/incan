@@ -171,11 +171,20 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
     assert_eq!(published.record_content, converted.digests.record_content);
     assert_eq!(published.semantic_facts, converted.digests.semantic_facts);
     check_schema_refusals(&converted.records)?;
-    let index = open()?;
+    check_named_install_views(&open()?, &manifest, &checked)?;
+    check_install_refusals(&path, &sidecar, &converted.records, &published, open)
+}
+
+/// Check exact named admission and reuse of the compiled install row and scoped declarations.
+fn check_named_install_views(
+    index: &LoafIndex,
+    manifest: &LibraryManifest,
+    checked: &super::super::install_record::LoafInstallRecord,
+) -> Result<(), Box<dyn std::error::Error>> {
     let read = index
         .install_record("pricing")?
         .ok_or("indexed path lost its named row")?;
-    assert_eq!(*read, checked);
+    assert_eq!(read.as_ref(), checked);
     let repeated = index
         .install_record("pricing")?
         .ok_or("indexed path lost its admitted row")?;
@@ -208,13 +217,23 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
         return Err("scoped record restored another declaration kind".into());
     };
     assert_eq!(model.name, "Price");
+    Ok(())
+}
 
+/// A corrupt or missing declared product must refuse even when the publication marker is readable.
+fn check_install_refusals(
+    path: &Path,
+    sidecar: &Path,
+    records: &[super::CompilerRecord],
+    published: &FactSetReceipt,
+    open: impl Fn() -> Result<LoafIndex, crate::loaf_index::LoafIndexError>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let archive_path = path.with_extension(FACT_SET_EXTENSION);
     replace_record_set(
         &archive_path,
-        &sidecar,
-        &converted.records,
-        &published,
+        sidecar,
+        records,
+        published,
         RecordFamily::DeclarationSource,
     )?;
     let fresh = open()?;
@@ -227,13 +246,7 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
         "the named API refusal was not retained"
     );
 
-    replace_record_set(
-        &archive_path,
-        &sidecar,
-        &converted.records,
-        &published,
-        RecordFamily::InstallRecord,
-    )?;
+    replace_record_set(&archive_path, sidecar, records, published, RecordFamily::InstallRecord)?;
     let fresh = open()?;
     assert!(fresh.install_record("pricing").is_err(), "corrupt value was admitted");
     assert!(fresh.validate_demands().is_err(), "the refusal was not retained");

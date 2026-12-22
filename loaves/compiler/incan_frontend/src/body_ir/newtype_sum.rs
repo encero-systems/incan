@@ -34,12 +34,7 @@ impl BodyBuilder<'_, '_> {
         let facts = self.type_info.declarations.newtype_construction.get(identity)?.clone();
         let source_span = super::hir_span(span);
         let target = args[0].clone();
-        let Some(declaration) = self
-            .local_nominal_declarations
-            .values()
-            .find(|declaration| &declaration.canonical == identity)
-            .cloned()
-        else {
+        let Some(declaration) = self.declarations.nominal(identity).cloned() else {
             return Some(self.unsupported_typed_operand(
                 "numeric-newtype sum without retained canonical layout".into(),
                 target,

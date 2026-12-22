@@ -1,0 +1,23 @@
+"""Functions that receive an activating function as a Callable value whose type lends the dictionary."""
+
+from graph_model import Config, Graph, Manifest
+
+
+pub def lock(
+    activate: Callable[(str, Dict[str, Manifest]) -> Result[Graph, str]], manifests: Dict[str, Manifest],
+) -> int:
+    """Activate the manifests through the supplied Callable and count what it kept."""
+    match activate("root", manifests):
+        Ok(graph) => return len(graph.sources)
+        Err(_) => return -1
+
+
+pub def lock_configured(
+    config: Config,
+    activate: Callable[(Borrowed[Config], str, Dict[str, Manifest]) -> Result[Graph, str]],
+    manifests: Dict[str, Manifest],
+) -> int:
+    """Activate the manifests with a shared configuration and count what it kept."""
+    match activate(config, "root", manifests):
+        Ok(graph) => return len(graph.sources)
+        Err(_) => return -1

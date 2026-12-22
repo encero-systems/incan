@@ -19,7 +19,7 @@ use incan_frontend::typechecker::executable_frames::{
     ExecutableOwnerInputs, ExecutableScopeRecords, PreparedExecutableOwner, encode_graph_executable_namespace,
     open_graph_executable_owner, open_graph_executable_scope, prepare_graph_executable_owner,
 };
-use incan_semantics_core::body_ir::BodyIrModule;
+use incan_semantics_core::body_ir::{BodyIrModule, EncodedIdentityScope};
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
 use internal_models::CheckedFamily;
 use sha2::{Digest, Sha256};
@@ -186,7 +186,7 @@ pub(super) struct GraphBodyOutput {
     project_root: PathBuf,
     values: Vec<PendingBodyValue>,
     namespaces: Vec<PendingNamespaceValue>,
-    scope_values: BTreeMap<String, Vec<u8>>,
+    scope_values: BTreeMap<String, Arc<EncodedIdentityScope>>,
     rust_witnesses: BTreeMap<String, Arc<RustLookupWitness>>,
     fallbacks: Vec<PendingBodyFallback>,
     error: Option<String>,
@@ -1154,7 +1154,7 @@ fn publish_rows(
     path: &Path,
     import_order: Option<Vec<u8>>,
     methods: Option<Vec<u8>>,
-    scopes: BTreeMap<String, Vec<u8>>,
+    scopes: BTreeMap<String, Arc<EncodedIdentityScope>>,
     project_source_modules: Option<BTreeMap<String, String>>,
     write_rows: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -1185,7 +1185,8 @@ fn publish_rows(
         std::fs::create_dir(&directory).map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
         for (digest, value) in scopes {
             let page = directory.join(format!("{digest}.crumb"));
-            std::fs::write(&page, value).map_err(|error| format!("cannot write {}: {error}", page.display()))?;
+            std::fs::write(&page, value.as_slice())
+                .map_err(|error| format!("cannot write {}: {error}", page.display()))?;
         }
     }
     write_rows(temporary)?;

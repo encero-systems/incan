@@ -271,6 +271,7 @@ impl TypeChecker {
         let Expr::Ident(name) = &base.node else {
             return;
         };
+        self.candidate_map_write(|checker| &mut checker.consumed_iterator_bindings, name);
         self.consumed_iterator_bindings.insert(name.clone(), span);
     }
 
@@ -454,34 +455,7 @@ impl TypeChecker {
                     iterator_elem,
                 ])))
             }
-            IteratorMethodId::Zip => {
-                if !self.validate_iterator_method_arity(method, 1, args.len(), span) {
-                    return Some(Self::iterator_protocol_ty(ResolvedType::Unknown));
-                }
-                let other_elem = arg_types
-                    .first()
-                    .and_then(|arg_ty| self.iterable_protocol_element_type(arg_ty))
-                    .unwrap_or_else(|| {
-                        if let Some(arg_ty) = arg_types.first()
-                            && !matches!(arg_ty, ResolvedType::Unknown)
-                        {
-                            let expected = ResolvedType::Generic(
-                                Self::iterator_protocol_name().to_string(),
-                                vec![ResolvedType::Unknown],
-                            );
-                            self.errors.push(errors::type_mismatch(
-                                &self.diagnostic_type(&expected),
-                                &self.diagnostic_type(&arg_ty),
-                                span,
-                            ));
-                        }
-                        ResolvedType::Unknown
-                    });
-                Some(Self::iterator_protocol_ty(ResolvedType::Tuple(vec![
-                    iterator_elem,
-                    other_elem,
-                ])))
-            }
+            IteratorMethodId::Zip => Some(self.check_iterator_zip(method, args.len(), arg_types, iterator_elem, span)),
             IteratorMethodId::Batch => {
                 if self.validate_iterator_method_arity(method, 1, args.len(), span)
                     && let Some(arg_ty) = arg_types.first()
@@ -503,6 +477,38 @@ impl TypeChecker {
             | IteratorMethodId::ForEach
             | IteratorMethodId::Sum => None,
         }
+    }
+
+    /// Check the other iterable and return its element paired with the current iterator's element.
+    fn check_iterator_zip(
+        &mut self,
+        method: &str,
+        argument_count: usize,
+        arg_types: &[ResolvedType],
+        iterator_elem: ResolvedType,
+        span: Span,
+    ) -> ResolvedType {
+        if !self.validate_iterator_method_arity(method, 1, argument_count, span) {
+            return Self::iterator_protocol_ty(ResolvedType::Unknown);
+        }
+        let other_elem = arg_types
+            .first()
+            .and_then(|arg_ty| self.iterable_protocol_element_type(arg_ty))
+            .unwrap_or_else(|| {
+                if let Some(arg_ty) = arg_types.first()
+                    && !matches!(arg_ty, ResolvedType::Unknown)
+                {
+                    let expected =
+                        ResolvedType::Generic(Self::iterator_protocol_name().to_string(), vec![ResolvedType::Unknown]);
+                    self.errors.push(errors::type_mismatch(
+                        &self.diagnostic_type(&expected),
+                        &self.diagnostic_type(&arg_ty),
+                        span,
+                    ));
+                }
+                ResolvedType::Unknown
+            });
+        Self::iterator_protocol_ty(ResolvedType::Tuple(vec![iterator_elem, other_elem]))
     }
 
     /// Validate flat-map's callback and require its known return type to expose an iterable element.

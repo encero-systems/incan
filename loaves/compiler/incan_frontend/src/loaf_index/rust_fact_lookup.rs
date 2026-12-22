@@ -9,15 +9,6 @@ use super::{LoafIndex, LoafIndexError, LoafNamespace};
 use crate::rust_abi_cache::{RustAbiCache, RustAbiCacheError, RustTypeAliasLookup};
 
 impl LoafIndex {
-    /// Alias-only Rust metadata for `canonical_path`, following the full-item lookup order without expanding a cache
-    /// record's methods, trait implementations, fields or variants.
-    ///
-    /// A full item already resolved for another purpose remains the authority. Otherwise, encoded caches project the
-    /// two alias fields directly and create no parallel memo or second metadata table.
-    pub(crate) fn rust_type_alias(&self, canonical_path: &str) -> Option<RustTypeAliasLookup> {
-        self.rust_type_alias_with(canonical_path, |path, id| self.preferred_rust_type(path, id))
-    }
-
     /// Read an alias through the same memo and lookup order using a caller-owned type projection.
     pub(super) fn rust_type_alias_with(
         &self,
@@ -62,7 +53,7 @@ impl LoafIndex {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    let _ = self.rust_abi_failure.set(error);
+                    self.demands.rust(error);
                     continue;
                 }
             }
@@ -86,7 +77,7 @@ impl LoafIndex {
                 Ok(Some(cache)) => cache,
                 Ok(None) => continue,
                 Err(error) => {
-                    let _ = self.rust_abi_failure.set(error);
+                    self.demands.rust(error);
                     continue;
                 }
             };
@@ -133,7 +124,7 @@ impl LoafIndex {
         match result {
             Ok(item) => item,
             Err(failure) => {
-                let _ = self.rust_abi_failure.set(LoafIndexError::Unreadable {
+                self.demands.rust(LoafIndexError::Unreadable {
                     path: origin(),
                     reason: failure.to_string(),
                 });

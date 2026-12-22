@@ -155,6 +155,7 @@ impl BodyBuilder<'_, '_> {
                 kind: IncanCallableParamKind::Normal,
                 ty: ty.clone(),
                 is_mut: false,
+                rest_element: None,
             })
             .collect::<Vec<_>>();
         Ok((

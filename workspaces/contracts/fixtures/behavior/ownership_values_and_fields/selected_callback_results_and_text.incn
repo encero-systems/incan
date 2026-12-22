@@ -1,4 +1,4 @@
-# behavior: a selected callback returns its declared value and takes whole local text by value (#3531)
+# behavior: a selected callback returns its declared value, takes whole local text by value and reads a lent element (#3531)
 # expect-stdout:
 
 def pick[T](text: Borrowed[str], select: Callable[(Borrowed[str]) -> Result[T, str]]) -> Result[Option[T], str]:
@@ -11,6 +11,15 @@ def call_with(base: Borrowed[str], select: Callable[(str) -> Result[int, str]], 
     selected = base + "/x"
     return select(selected)
 
+def all_match[T](values: list[T], accepts: Callable[(Borrowed[T]) -> bool]) -> bool:
+    for value in values:
+        if not accepts(value):
+            return False
+    return True
+
+def is_short(text: Borrowed[str]) -> bool:
+    return len(text) < 3
+
 def check_result() -> None:
     match pick[int]("abc", length):
         Ok(Some(count)) => assert count == 3
@@ -22,6 +31,11 @@ def check_text_transfer() -> None:
         Ok(count) => assert count == 5
         _ => assert False
 
+def check_lent_elements() -> None:
+    assert all_match(["a", "bc"], is_short)
+    assert not all_match(["a", "bcd"], is_short)
+
 def main() -> None:
     check_result()
     check_text_transfer()
+    check_lent_elements()

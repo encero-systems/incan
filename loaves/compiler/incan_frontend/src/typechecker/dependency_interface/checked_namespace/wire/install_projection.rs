@@ -7,7 +7,7 @@ use crate::library_manifest::install_record::{
     LoafInstallRecord,
 };
 use crate::library_manifest::{
-    AliasExport, ExportIdentity, ExportIdentityKind, ExportIdentityProjection, LibraryIdentityGraph,
+    AliasExport, ExportIdentities, ExportIdentity, ExportIdentityKind, ExportIdentityProjection, LibraryIdentityGraph,
 };
 use internal_models_native::library_install_record;
 
@@ -108,6 +108,18 @@ model! { LibraryIdentityGraph {
     schema_version: 0x8c08b3c1c990,
     exports: 0x4b4e49dd2de5,
 } }
+
+impl Project for ExportIdentities {
+    /// Project the rows as the list they are; prepared row orders stay with the process.
+    fn project(&self) -> Cell {
+        ExportIdentity::project_list(self)
+    }
+
+    /// Restore the rows, whose orders the first lookups prepare again.
+    fn restore(value: Cell) -> Result<Self, String> {
+        ExportIdentity::restore_list(value).map(Self::from)
+    }
+}
 
 model! { ExportIdentity {
     public_name: 0xac850e0813c8,

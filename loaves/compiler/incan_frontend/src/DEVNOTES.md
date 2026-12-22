@@ -9,7 +9,9 @@ The frontend checks parsed Incan modules, records semantic facts and constructs 
 - `typechecker/` collects declarations, checks bodies and retains accepted semantic facts.
 - `body_ir.rs` and `body_ir/` construct Body IR from those checked facts.
 - `library_manifest/` defines the published Loaf interface.
-- `provider/` owns the vocabulary provider contract; `incan_driver` loads providers.
+- `library_manifest/model/provider_metadata.rs` defines the published provider model.
+- `body_ir/provider_ops.rs` builds the checked provider operation catalog.
+- `vocab_desugar_pass/runtime.rs` owns the native vocabulary worker protocol.
 
 Oven reads project manifests and passes unit descriptions to the native driver. Rust interop facts come from rustc metadata through ABI caches; see DD-0009 in `workspaces/docs-site/docs/design_records/0009_rust_facts_from_rustc_metadata.md`.
 

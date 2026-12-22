@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use super::LibraryManifest;
 use super::compiler_records::{CompilerRecord, RecordFamily};
 use super::executable_surface::own_public_identities;
+use incan_semantics_core::encode_checked_declaration_identity;
 use incan_semantics_core::executable_representation::{DeclarationCoverage, SurfaceReader, representation_version};
 use internal_models_native::library_executable_facts;
 use internal_models_native::library_runtime_facts;
