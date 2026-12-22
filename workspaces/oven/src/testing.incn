@@ -39,6 +39,7 @@ from runner_executables import EXECUTABLE_STORE
 from toolchain import Toolchain
 from unit import UnitDescription
 from error_text import intake_result
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_sources(project: Path) -> Result[list[Path], str]:
@@ -966,8 +967,8 @@ def launch_group(
     output = scratch.joinpath(f"{members[0]}.out")
     errors = scratch.joinpath(f"{members[0]}.err")
     temporary = output.parent().joinpath(output.stem() + ".tmp")
-    temporary.mkdir(true, true).map_err((error) => error.message())?
-    marker = temporary.resolve().map_err((error) => error.message())?.joinpath("stop")
+    io_result(temporary.mkdir(true, true))?
+    marker = io_result(temporary.resolve())?.joinpath("stop")
     mut positions: Dict[str, int] = {}
     mut has_deadline = false
     mut rules = [",".join([selected[member].member for member in members]) + ",", marker.0]

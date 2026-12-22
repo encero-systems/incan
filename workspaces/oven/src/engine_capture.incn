@@ -962,7 +962,7 @@ model Capture:
         exactly those bytes. A file still changing after `READ_ATTEMPTS` reads is unstable.
         """
         if role == InputRole.MacroInput:
-            physical = Path(path).resolve().map_err((error) => error.message())?
+            physical = io_result(Path(path).resolve())?
             if physical.0 != path:
                 return Err(f"{path}: procedural macro input must be an owner-relative regular file without symlinks")
         read = self.reader

@@ -25,7 +25,7 @@ Every anti-pattern the repository's own rules name, with the rule's source, one 
 | RS11 | Builtin trait names as string literals in compiler layers | 3 | 0 | 2 |
 | RS12 | `Err(_) =>` arms that drop the error (Rust) | 47 | 0 | 63 |
 | RS13 | `map_err(\|e\| e.to_string())` that drops the operation | 106 | 0 | 131 |
-| IN1 | Inline `.map_err((error) => error.message())` plumbing | 2589 | 0 | 4 |
+| IN1 | Inline `.map_err((error) => error.message())` plumbing | 2589 | 5 | 18 |
 | IN2 | String-literal `match` arms where an `Enum(str)` belongs | 172 | 0 | 186 |
 | IN3 | Repeated `kind == "a" or kind == "b"` chains | 46 | 0 | 37 |
 | IN4 | Imports after the first declaration | 1 | 0 | 0 |
@@ -48,7 +48,7 @@ Every anti-pattern the repository's own rules name, with the rule's source, one 
 | PR1 | Production Python outside the allowed uses | 0 | 0 | 0 |
 | PR2 | Oven tests missing from `workspaces/contracts/oven-tests.txt` | 0 | 0 | 0 |
 
-Every remaining hit was reviewed. IN5 is the one rule with real hits; #3575 tracks wrapping them.
+Every remaining hit was reviewed. IN1 has five protected journal-test sites awaiting integration; IN5 has long source lines, tracked by #3575.
 
 ## Rust rules
 
@@ -146,7 +146,7 @@ Every remaining hit was reviewed. IN5 is the one rule with real hits; #3575 trac
 
 - Source: `readable-incan.md`, "Helpers" ("Repeated plumbing is written once … not `.map_err((error) => error.message())` at every call"), which `AGENTS.md` makes binding for all Incan code.
 - Search: `rg -n -P 'map_err\(\((\w+)\) => \1\.message\(\)\)' -g '*.incn' -g '!**/fixtures/**'`
-- Review: all 4. Real: none. Each is Incan source that a test or a generated program writes as text (`test_engine_protocol.incn` twice, `vocabulary.incn` and `test_lowering_records.incn`). Code renders typed failures through shared helpers: `io_result`, `store_result` and `store_io_result` in `pub::incan_platform.error_text`, and per-project `error_text` modules elsewhere. `incan run scripts/rewrite_message_plumbing.incn -- --check` reports any site it would still rewrite.
+- Review: all 18 matching lines. Five real sites remain in `loaves/platform/tests/test_store_record_journal.incn`, which is protected during concurrent journal work. The other 13 matching lines are generated program text in the release-verifier, release-script, runner-options, runner-executables, engine-protocol, engine-resources, lowering-records, and vocabulary programs. Executable source outside that protected test uses shared typed converters; the narrow raw search includes source strings and misses wrapped closures. `incan run scripts/rewrite_message_plumbing.incn -- --check` reports zero rewrites and zero kept sites.
 - Fix: Mechanical: the shared helpers, applied by the rewrite tool. No behavior change: each helper renders the message the inline plumbing rendered.
 - `std.fs` errors render `"{operation} {path}: {detail}"`, so the helpers keep that context.
 

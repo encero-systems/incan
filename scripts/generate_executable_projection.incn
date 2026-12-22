@@ -93,8 +93,11 @@ def schema_source(source: str) -> Result[tuple[list[str], Dict[str, str]], str]:
     mut lines: list[str] = []
     mut current: list[str] = []
     mut closing = ""
+    helpers = variant_helpers(source)
     for raw in source.split("\n"):
-        line = raw.strip()
+        mut line = raw.strip()
+        if line in helpers:
+            line = helpers[line]
         if line == "" or line.startswith("#"):
             continue
         if closing == "" and line.startswith(prefix):
@@ -124,6 +127,31 @@ def schema_source(source: str) -> Result[tuple[list[str], Dict[str, str]], str]:
     if closing != "":
         return Err("unclosed executable schema declaration")
     return Ok((lines, names))
+
+
+def variant_helpers(source: str) -> dict[str, str]:
+    """
+    Index complete named variant declarations for the schema's list entries.
+
+    A helper returns one literal `variant_schema` declaration. Its call occupies one list entry, so expansion retains
+    the authored order and the same selector validation as inline variants. The map lives only for this source scan.
+    """
+    mut helpers: dict[str, str] = {}
+    mut name = ""
+    mut declaration: list[str] = []
+    for raw in source.split("\n"):
+        line = raw.strip()
+        if line.startswith("def "):
+            name = line[4:].split("(")[0]
+        if name != "" and line.startswith("return variant_schema("):
+            declaration = [line[len("return "):]]
+        elif len(declaration) > 0:
+            declaration.append(line)
+            if line == "])":
+                helpers[name + "(),"] = " ".join(declaration) + ","
+                declaration = []
+                name = ""
+    return helpers
 
 
 def finish_model(name: str, members: list[str]) -> Result[list[str], str]:

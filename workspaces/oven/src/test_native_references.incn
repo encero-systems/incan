@@ -194,7 +194,7 @@ pub def test_a_compiler_home_anchors_the_installed_trees_it_links() -> Result[No
     assert search == "toolchain:native/d", search
     # 2. A reader finds it through its own toolchain directory.
     resolved = closure_reference(root, search, anchors)?
-    assert Path(resolved).resolve().map_err((error) => error.message())?.0 == installed.joinpath("native/d").0
+    assert io_result(Path(resolved).resolve())?.0 == installed.joinpath("native/d").0
     # 3. The cache's runtime is no toolchain tree.
     outside = anchored_reference(runtime.joinpath("lib").0, anchors)
     assert outside == f"absolute:{runtime.0}/lib", outside

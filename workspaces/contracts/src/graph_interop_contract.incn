@@ -1,5 +1,6 @@
 """Prove the public interop records against two independent native bakes."""
 
+from files import hash_result
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import file_digest
@@ -90,7 +91,7 @@ def check_origin(
         if json_text(required(row, "native_publication")?)? != json_text(proof)?:
             return Err("an artifact edge names another completed receipt")
     binary = project.joinpath("target/incan/debug/bin").joinpath(required_text(proof, "artifact")?)
-    digest = hexlify(file_digest(binary, "sha256").map_err((error) => error.message())?)
+    digest = hexlify(hash_result(file_digest(binary, "sha256"))?)
     if required_text(proof, "payload_digest")? != digest:
         return Err("the generated artifact receipt does not identify the built executable's bytes")
     for field in ["plan", "receipt", "unit", "target"]:

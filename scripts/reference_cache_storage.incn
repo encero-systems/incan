@@ -78,4 +78,6 @@ def prune_entry(entry: Path, now: SystemTime, retention: Duration) -> Result[boo
 
 def io_result[T](result: Result[T, IoError]) -> Result[T, str]:
     """Name the filesystem operation and path on refusal."""
-    return result.map_err((error) => error.message())
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

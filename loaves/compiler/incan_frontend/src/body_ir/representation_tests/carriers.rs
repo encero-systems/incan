@@ -233,57 +233,15 @@ pub(super) fn assert_package_provider_declaration_retains_own_carrier() -> Resul
         stored_callable_contracts: None,
     };
     let consumer = super::build_body_ir_module(&consumer_program, &consumer_path, &consumer_facts, &consumer_context);
-    // A unit's shared indexes supply the same declarations from a loaded Loaf, an imported source module, and a
-    // completed or following member of an import cycle.
-    let source_modules = || {
-        let mut modules = crate::body_ir::SourceModules::default();
-        modules.add(4, &provider);
-        modules.index_declarations();
-        modules
-    };
-    let members = source_modules();
-    let loaded = crate::body_ir::UnitDeclarations::new(&provider_modules);
-    let mut sources = crate::body_ir::UnitDeclarations::new(&[]);
-    *sources.sources_mut() = source_modules();
-    let none = crate::body_ir::SourceContext::default();
-    let imports = crate::body_ir::SourceContext { imports: &[4], ..none };
-    let completed = crate::body_ir::SourceContext {
-        completed: Some(&members),
-        ..none
-    };
-    let following = crate::body_ir::SourceContext {
-        following: Some((&members, 3)),
-        ..none
-    };
-    let contexts = [
-        loaded.context(none),
-        sources.context(imports),
-        sources.context(completed),
-        sources.context(following),
-    ];
-    for modules in contexts {
-        assert_eq!(modules.declarations(None).nominal(&owner.canonical), Some(owner));
-        let context = BodyIrContext {
-            modules,
-            ..consumer_context
-        };
-        let indexed = super::build_body_ir_module(&consumer_program, &consumer_path, &consumer_facts, &context);
-        super::assert_same_module(&consumer, &indexed)?;
-    }
-    let unread = [
-        sources.context(none),
-        sources.context(crate::body_ir::SourceContext {
-            imports: &[3, 5],
-            following: Some((&members, 4)),
-            ..none
-        }),
-    ];
-    assert!(
-        unread
-            .iter()
-            .all(|modules| modules.declarations(None).nominal(&owner.canonical).is_none()),
-        "a module read a source module that it does not import"
-    );
+    assert_provider_declaration_indexes(
+        &provider,
+        owner,
+        &consumer_program,
+        &consumer_path,
+        &consumer_facts,
+        &consumer_context,
+        &consumer,
+    )?;
     let field = consumer
         .nominal_declarations
         .iter()
@@ -312,6 +270,70 @@ pub(super) fn assert_package_provider_declaration_retains_own_carrier() -> Resul
         &provider_context,
         &key,
     )?;
+    Ok(())
+}
+
+/// Compare loaded and source-module indexes while refusing declarations a consumer did not import.
+fn assert_provider_declaration_indexes(
+    provider: &bir::BodyIrModule,
+    owner: &bir::NominalDeclaration,
+    consumer_program: &crate::ast::Program,
+    consumer_path: &[String],
+    consumer_facts: &TypeCheckInfo,
+    consumer_context: &BodyIrContext<'_>,
+    consumer: &bir::BodyIrModule,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // A unit's shared indexes supply the same declarations from a loaded Loaf, an imported source module, and a
+    // completed or following member of an import cycle.
+    let source_modules = || {
+        let mut modules = crate::body_ir::SourceModules::default();
+        modules.add(4, provider);
+        modules.index_declarations();
+        modules
+    };
+    let members = source_modules();
+    let loaded = crate::body_ir::UnitDeclarations::new(std::slice::from_ref(provider));
+    let mut sources = crate::body_ir::UnitDeclarations::new(&[]);
+    *sources.sources_mut() = source_modules();
+    let none = crate::body_ir::SourceContext::default();
+    let imports = crate::body_ir::SourceContext { imports: &[4], ..none };
+    let completed = crate::body_ir::SourceContext {
+        completed: Some(&members),
+        ..none
+    };
+    let following = crate::body_ir::SourceContext {
+        following: Some((&members, 3)),
+        ..none
+    };
+    let contexts = [
+        loaded.context(none),
+        sources.context(imports),
+        sources.context(completed),
+        sources.context(following),
+    ];
+    for modules in contexts {
+        assert_eq!(modules.declarations(None).nominal(&owner.canonical), Some(owner));
+        let context = BodyIrContext {
+            modules,
+            ..*consumer_context
+        };
+        let indexed = super::build_body_ir_module(consumer_program, consumer_path, consumer_facts, &context);
+        super::assert_same_module(consumer, &indexed)?;
+    }
+    let unread = [
+        sources.context(none),
+        sources.context(crate::body_ir::SourceContext {
+            imports: &[3, 5],
+            following: Some((&members, 4)),
+            ..none
+        }),
+    ];
+    assert!(
+        unread
+            .iter()
+            .all(|modules| modules.declarations(None).nominal(&owner.canonical).is_none()),
+        "a module read a source module that it does not import"
+    );
     Ok(())
 }
 

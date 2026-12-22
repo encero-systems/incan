@@ -5,6 +5,7 @@ from rust::std::path import Path as RustPath
 from std import toml
 from std.fs import Path
 from std.toml import TomlKind, TomlValue
+from files import io_result
 
 
 pub model StagedDependency:
@@ -36,7 +37,7 @@ pub def staged_dependencies(
     paths = declared_paths(source)
     if len(paths) == 0:
         return Ok((false, []))
-    root = entry.parent().parent().parent().resolve().map_err((error) => error.message())?
+    root = io_result(entry.parent().parent().parent().resolve())?
     mut staged: list[StagedDependency] = []
     mut seen: set[str] = set()
     mut uses_tree = false

@@ -1,6 +1,7 @@
 """Verify that installed registry declarations constrain both versions and feature supply."""
 
-from declared_supply import RegistryOffer
+from std.json import JsonValue
+from declared_supply import RegistryOffer, read_offer
 from registry_offers import index_offers
 from registry_request import RegistryRequest
 from semver_req import lower_bound, parse_requirement, version_text
@@ -8,6 +9,13 @@ from semver_req import lower_bound, parse_requirement, version_text
 
 pub def test_registry_offer_selection() -> Result[None, str]:
     """Keep authored feature and default evidence separate from version matches and bound reporting."""
+    invalid = JsonValue.int(1)
+    match invalid.require("features").and_then((entry) => entry.expect_array()):
+        Ok(_) => return Err("an integer supplied registry features")
+        Err(expected) =>
+            match read_offer(invalid):
+                Ok(_) => return Err("an invalid registry declaration was read")
+                Err(actual) => assert actual == expected.message()
     offered = RegistryRequest(loaf="crates-io/example", requirement="1", features=["derive"])
     plain = RegistryRequest(
         loaf=offered.loaf, requirement="2", features=["derive", "alloc"], default_features=false,

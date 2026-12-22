@@ -65,8 +65,8 @@ pub def encode_value(
     Encode a value without its envelope, and say what that left of `allowance`. A native projection encodes its values
     itself; this is the encoding, the charges and the refusals it must match.
     """
-    mut budget = allowance.budget().map_err((error) => error.message())?
-    payload = encode(value, budget).map_err((error) => error.message())?
+    mut budget = crumb_result(allowance.budget())?
+    payload = crumb_result(encode(value, budget))?
     return Ok((payload, left_of(budget)))
 
 
@@ -77,14 +77,14 @@ pub def publish_encoded_value(
     Store one encoded value in its model's single-row envelope. `allowance` is what the encoding left of
     `publication_allowance`.
     """
-    mut budget = allowance.budget().map_err((error) => error.message())?
-    registry = KindRegistry.create([], budget).map_err((error) => error.message())?
+    mut budget = crumb_result(allowance.budget())?
+    registry = crumb_result(KindRegistry.create([], budget))?
     row = RowRecord(key=selector, value=Value.Record([
         ValueField(identity=VALUE_FIELD, canonical=true, absent=AbsentPolicy.Required, value=Value.Binary(payload)),
     ]))
-    return write_rows(
+    return crumb_result(write_rows(
         [publication_description(selector, path)], [row], registry, false, budget,
-    ).map_err((error) => error.message())
+    ))
 
 
 pub def refused_publication(rule: str, exhausted: str) -> str:
@@ -197,3 +197,10 @@ pub def publication_description(selector: bytes, path: str) -> Description:
         MetadataEntry(key="properties", value=Metadata.Map([])),
         MetadataEntry(key="fields", value=Metadata.List([field])),
     ]))
+
+
+def crumb_result[T](result: Result[T, CrumbError]) -> Result[T, str]:
+    """Preserve the CrumbError boundary failure as its exact message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

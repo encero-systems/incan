@@ -79,16 +79,13 @@ where
         )
     };
     let value_slot = |annotation: &Type, resolved: ResolvedType, mutable: bool| {
-        if is_callable_view_annotation(annotation, is_callable_annotation) || is_callable_alias_annotation(annotation) {
-            let carrier = if mutable {
-                incan_semantics_core::MUTABLE_CALLABLE_STORAGE
-            } else {
-                incan_semantics_core::OWNED_CALLABLE_STORAGE
-            };
-            ResolvedType::Generic(carrier.to_owned(), vec![resolved])
-        } else {
-            resolved
-        }
+        stored_callable_type(
+            annotation,
+            resolved,
+            mutable,
+            is_callable_annotation,
+            is_callable_alias_annotation,
+        )
     };
     match ty {
         Type::Qualified(segments) => resolve_qualified_rust_type_path(segments, symbols),
@@ -172,6 +169,26 @@ where
         }
         Type::SelfType => ResolvedType::SelfType,
         Type::Infer => ResolvedType::CallSiteInfer,
+    }
+}
+
+/// Retain an owned or mutable carrier only for a checked callable view or its authenticated alias.
+fn stored_callable_type(
+    annotation: &Type,
+    resolved: ResolvedType,
+    mutable: bool,
+    is_callable_annotation: &impl Fn(&str) -> bool,
+    is_callable_alias_annotation: &impl Fn(&Type) -> bool,
+) -> ResolvedType {
+    if is_callable_view_annotation(annotation, is_callable_annotation) || is_callable_alias_annotation(annotation) {
+        let carrier = if mutable {
+            incan_semantics_core::MUTABLE_CALLABLE_STORAGE
+        } else {
+            incan_semantics_core::OWNED_CALLABLE_STORAGE
+        };
+        ResolvedType::Generic(carrier.to_owned(), vec![resolved])
+    } else {
+        resolved
     }
 }
 

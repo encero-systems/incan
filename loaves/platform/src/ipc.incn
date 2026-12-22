@@ -455,7 +455,9 @@ pub class Listener:
 
     pub def poll(mut self) -> Result[Option[Connection], str]:
         """Take a waiting client, reporting any failure as transport text."""
-        return self.poll_connection().map_err((error) => error.message())
+        match self.poll_connection():
+            Ok(connection) => return Ok(connection)
+            Err(error) => return Err(error.message())
 
     pub def poll_connection(mut self) -> Result[Option[Connection], AcceptError]:
         """

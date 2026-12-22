@@ -1,6 +1,7 @@
 """Checked executable descriptions for Body IR operations, types, and values."""
 
 from std.primitives.crumb.descriptions import Description
+from rust::internal_models_native::library_fact_values import Metadata as NativeMetadata
 from crumb_rows import ModelField, model_description
 from plan_wire_rows import enum_schema, variant_schema
 
@@ -904,21 +905,7 @@ pub def describe_statement_kind() -> Description:
                 storage="enum@84b75150d2eb", canonical=true,
             ),
         ]),
-        variant_schema(b"\xd6\xe6\x45\xb7\xd2\xb2", "Call", [
-            ModelField(
-                identity=b"\xb5\xc7\x55\xaa\xab\x10", name="destination",
-                storage="option<record@cd179a1be11a>", canonical=true,
-            ),
-            ModelField(
-                identity=b"\x92\xca\x4c\x0c\xed\x62", name="callee",
-                storage="enum@47810e53eefe", canonical=true,
-            ),
-            ModelField(
-                identity=b"\x09\x07\x72\xcf\x40\x68", name="args",
-                storage="list<enum@0e54dd37ad71>", canonical=true,
-            ),
-            ModelField(identity=b"\x47\xb9\x82\xb9\x0c\xe1", name="may_panic", storage="boolean", canonical=true),
-        ]),
+        call_statement_variant(),
         variant_schema(b"\xc8\xaf\x9a\xe3\x7a\x48", "Drop", [
             ModelField(
                 identity=b"\x25\xbf\x8e\x1a\x23\x93", name="local",
@@ -989,38 +976,68 @@ pub def describe_statement_kind() -> Description:
         variant_schema(b"\x08\x10\x3d\x81\x08\xb8", "Expr", [
             ModelField(identity=b"\xcd\x42\x40\x4d\x52\xad", name="value", storage="enum@ff6ff3cd7413", canonical=true),
         ]),
-        variant_schema(b"\x8c\xca\xf4\xb8\xfe\x59", "TryPropagate", [
-            ModelField(
-                identity=b"\xb5\xc7\x55\xaa\xab\x10", name="destination",
-                storage="record@cd179a1be11a", canonical=true,
-            ),
-            ModelField(
-                identity=b"\x0b\x08\x1d\x24\xf7\xf5", name="operand",
-                storage="enum@ff6ff3cd7413", canonical=true,
-            ),
-            ModelField(
-                identity=b"\xdb\x09\x47\x17\x28\x32", name="error_routing",
-                storage="enum@5f9b4d496e2c", canonical=true,
-            ),
-        ]),
-        variant_schema(b"\xaa\xb9\xa2\x08\x8d\x91", "IterNext", [
-            ModelField(
-                identity=b"\xb5\xc7\x55\xaa\xab\x10", name="destination",
-                storage="record@cd179a1be11a", canonical=true,
-            ),
-            ModelField(
-                identity=b"\xef\x9b\xae\xdf\xf2\xf4", name="iterator",
-                storage="enum@ff6ff3cd7413", canonical=true,
-            ),
-            ModelField(
-                identity=b"\x2e\xa8\x8c\x7a\x30\x35", name="protocol",
-                storage="enum@1a1506bb3840", canonical=true,
-            ),
-        ]),
+        propagation_statement_variant(),
+        iterator_statement_variant(),
         variant_schema(b"\x54\x32\x46\x58\xe2\xeb", "Unsupported", [
             ModelField(identity=b"\xc9\x04\x6f\x7a\x37\xad", name="description", storage="string", canonical=true),
         ]),
     ])
+
+
+def call_statement_variant() -> NativeMetadata:
+    """Describe a checked call and its destination, arguments, and panic contract."""
+    return variant_schema(b"\xd6\xe6\x45\xb7\xd2\xb2", "Call", [
+        ModelField(
+            identity=b"\xb5\xc7\x55\xaa\xab\x10", name="destination",
+            storage="option<record@cd179a1be11a>", canonical=true,
+        ),
+        ModelField(
+            identity=b"\x92\xca\x4c\x0c\xed\x62", name="callee",
+            storage="enum@47810e53eefe", canonical=true,
+        ),
+        ModelField(
+            identity=b"\x09\x07\x72\xcf\x40\x68", name="args",
+            storage="list<enum@0e54dd37ad71>", canonical=true,
+        ),
+        ModelField(identity=b"\x47\xb9\x82\xb9\x0c\xe1", name="may_panic", storage="boolean", canonical=true),
+    ])
+
+
+def propagation_statement_variant() -> NativeMetadata:
+    """Describe the result operand, destination, and checked error route of propagation."""
+    return variant_schema(b"\x8c\xca\xf4\xb8\xfe\x59", "TryPropagate", [
+        ModelField(
+            identity=b"\xb5\xc7\x55\xaa\xab\x10", name="destination",
+            storage="record@cd179a1be11a", canonical=true,
+        ),
+        ModelField(
+            identity=b"\x0b\x08\x1d\x24\xf7\xf5", name="operand",
+            storage="enum@ff6ff3cd7413", canonical=true,
+        ),
+        ModelField(
+            identity=b"\xdb\x09\x47\x17\x28\x32", name="error_routing",
+            storage="enum@5f9b4d496e2c", canonical=true,
+        ),
+    ])
+
+
+def iterator_statement_variant() -> NativeMetadata:
+    """Describe the iterator state, destination, and checked next-operation protocol."""
+    return variant_schema(b"\xaa\xb9\xa2\x08\x8d\x91", "IterNext", [
+        ModelField(
+            identity=b"\xb5\xc7\x55\xaa\xab\x10", name="destination",
+            storage="record@cd179a1be11a", canonical=true,
+        ),
+        ModelField(
+            identity=b"\xef\x9b\xae\xdf\xf2\xf4", name="iterator",
+            storage="enum@ff6ff3cd7413", canonical=true,
+        ),
+        ModelField(
+            identity=b"\x2e\xa8\x8c\x7a\x30\x35", name="protocol",
+            storage="enum@1a1506bb3840", canonical=true,
+        ),
+    ])
+
 
 pub def describe_string_method_id() -> Description:
     """Identify built-in string operations for transformation, search, and inspection."""

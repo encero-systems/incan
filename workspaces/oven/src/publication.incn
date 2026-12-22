@@ -8,6 +8,7 @@ from rust::std::io import ErrorKind
 from rust::std::process import id
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
+from pub::incan_platform.error_text import io_result
 
 
 pub def place(staged: Path, path: Path) -> Result[None, str]:
@@ -24,15 +25,13 @@ pub def place(staged: Path, path: Path) -> Result[None, str]:
 
 def place_across_volumes(source: Path, target: Path) -> Result[None, str]:
     """Keep the original complete object until a sibling copy has reached the destination name."""
-    scratch = TemporaryDirectory.try_new_with(".oven-publish-", "", Some(target.parent())).map_err(
-        (error) => error.message(),
-    )?
+    scratch = io_result(TemporaryDirectory.try_new_with(".oven-publish-", "", Some(target.parent())))?
     staged = scratch.path().joinpath(target.name())
-    _ = source.copy(staged, follow_symlinks=false, preserve_metadata=true).map_err((error) => error.message())?
+    _ = io_result(source.copy(staged, follow_symlinks=false, preserve_metadata=true))?
     rename(staged.0, target.0).map_err((error) => str(error))?
     if source.is_dir() and not source.is_symlink():
-        return source.remove_tree().map_err((error) => error.message())
-    return source.unlink().map_err((error) => error.message())
+        return io_result(source.remove_tree())
+    return io_result(source.unlink())
 
 
 pub def publish(path: Path, text: str) -> Result[None, str]:

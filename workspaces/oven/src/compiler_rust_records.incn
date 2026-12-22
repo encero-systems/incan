@@ -369,7 +369,7 @@ def extract_records(
         options.extend(["--rust-exact-test-demand", asked.0])
     prepare_records(unit, toolchain, staged, options, native_options, macros, macro_inputs)?
     if test_paths is not None:
-        asked.unlink().map_err((error) => error.message())?
+        io_result(asked.unlink())?
     return seal(store, identity, staged, "rust-records", "rust-records", [], "bounded Rust declarations")
 
 
@@ -392,7 +392,7 @@ def prepare_records(
     if let Some(inputs) = macro_inputs:
         if inputs != metadata_macro_inputs(Path(unit.project_root))?:
             return Err("procedural macro inputs changed while extracting Rust records")
-    description.unlink().map_err((error) => error.message())?
+    io_result(description.unlink())?
     return Ok(None)
 
 
