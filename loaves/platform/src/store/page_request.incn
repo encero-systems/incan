@@ -85,6 +85,11 @@ pub def page_request() -> PageRequest:
     """Share the current scope or give an independent traversal its own admission inventory."""
     if depth > 0:
         return PageRequest(shared=true, serial=shared_backings.serial)
+    return isolated_page_request()
+
+
+pub def isolated_page_request() -> PageRequest:
+    """Own one transient page admission without extending an outer request's growing backing inventory."""
     next_request += 1
     return PageRequest(shared=false, serial=next_request)
 

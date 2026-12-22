@@ -5,12 +5,13 @@ from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.views import MappedView
 from loaf.store.index import view_digest
+from loaf.store.collection_names import CollectionNames
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, failure, io_failure, place_synced
 from loaf.store.path import StorePath as Path
 from loaf.store.reader_leases import ReaderLease, ReaderStatus, acquire_reader_with_record, lock_entry, probe_reader
 from loaf.store.record_rows import StoreRow
-from loaf.store.work_budget import WorkBudget, inventory_bytes
+from loaf.store.work_budget import WorkBudget
 
 const GROUP_PREFIX: str = "group-"
 const GROUP_SUFFIX: str = ".crumb"
@@ -55,7 +56,7 @@ pub def acquire_group(directory: Path, gate: Path, digests: list[str]) -> Result
 
 
 pub def retain_payload_groups(
-    directory: Path, mut marked: set[str], work: WorkBudget,
+    directory: Path, marked: CollectionNames, work: WorkBudget,
 ) -> Result[None, StoreError]:
     """
     1. Visit each group lease once while the caller excludes enrollment and retirement.
@@ -81,7 +82,7 @@ pub def retain_payload_groups(
     return Ok(None)
 
 
-def retain_group(directory: Path, name: str, mut marked: set[str], work: WorkBudget) -> Result[None, StoreError]:
+def retain_group(directory: Path, name: str, marked: CollectionNames, work: WorkBudget) -> Result[None, StoreError]:
     """Probe one group without waiting on a producer, retaining only its member names within the work budget."""
     logical = directory.joinpath(name)
     record = group_record(directory, name)
@@ -93,9 +94,7 @@ def retain_group(directory: Path, name: str, mut marked: set[str], work: WorkBud
             names = decode_group(record, name, image)?
             groups_read += 1
             for digest in names:
-                if digest not in marked:
-                    work.reserve(inventory_bytes(digest), "live payload group members")?
-                    marked.add(digest)
+                marked.add(digest)?
             work.release(charge)?
         ReaderStatus.Ended(held) =>
             if record.exists():
