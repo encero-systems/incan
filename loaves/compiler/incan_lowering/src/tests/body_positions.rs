@@ -107,6 +107,7 @@ fn native_body_positions_keep_nested_order_and_utf8_offsets() -> Result<(), Stri
         module: &mut producer,
         source: text,
         keep_resident: false,
+        retained_meanings: None,
     };
     admitted
         .admit_authored_modules([authored], crate::BodyCustody::Lowering)?
@@ -123,5 +124,99 @@ fn native_body_positions_keep_nested_order_and_utf8_offsets() -> Result<(), Stri
         .ok_or("the unit forgot its own frame")?;
     assert_eq!(frame.positions, direct.positions.as_ref());
     assert_eq!((frame.line, frame.column), (direct.span.line, direct.span.column));
+    Ok(())
+}
+
+/// An unchanged resident source owns its prepared meanings; a different native scope needs new meanings.
+#[test]
+fn resident_source_retains_exact_prepared_frame_meanings() -> Result<(), String> {
+    use crate::plan_product_inputs::computed_frame_digests;
+    use crate::{AuthoredModule, BodyCustody};
+    use incan_semantics_core::body_ir::{BodyIrModule, IdentityScope};
+    use incan_semantics_core::semantic_digest::semantic_digest;
+    use incan_semantics_core::{CompilerNodeId, SymbolNamespace};
+
+    let mut module = BodyIrModule::declarations_only("app".into());
+    for (name, namespace) in [
+        ("free", SymbolNamespace::OrdinaryLexical),
+        ("method", SymbolNamespace::Member),
+    ] {
+        let mut body = empty_body(name);
+        body.direct_call_id = CompilerNodeId::declaration("app", name);
+        let mut canonical = CanonicalSymbolId::module_declaration(
+            vec!["app".into()],
+            name,
+            SemanticSourceTargetKind::Function,
+            body.span,
+        );
+        canonical.namespace = namespace;
+        body.canonical = Some(canonical);
+        module.bodies.push(body);
+    }
+    let before = computed_frame_digests();
+    let mut first = RecordedLayouts::default();
+    first.admit_authored_modules(
+        [AuthoredModule {
+            module: &mut module,
+            source: "abcdefghij",
+            keep_resident: true,
+            retained_meanings: None,
+        }],
+        BodyCustody::Lowering,
+    )?;
+    let meanings = first
+        .authored_frame_meanings("app")
+        .ok_or("missing prepared meanings")?;
+    assert_eq!(computed_frame_digests() - before, 2);
+    let mut warm = RecordedLayouts::default();
+    warm.admit_authored_modules(
+        [AuthoredModule {
+            module: &mut module,
+            source: "abcdefghij",
+            keep_resident: true,
+            retained_meanings: Some(Arc::clone(&meanings)),
+        }],
+        BodyCustody::Lowering,
+    )?;
+    assert_eq!(
+        computed_frame_digests() - before,
+        2,
+        "warm admission must hash neither unchanged frame"
+    );
+    assert!(Arc::ptr_eq(
+        &meanings,
+        &warm.authored_frame_meanings("app").ok_or("missing shared meanings")?
+    ));
+    for body in &module.bodies {
+        let frames = warm.positioned_plan_frames("app")?;
+        let frame = frames.get(&body.direct_call_id).ok_or("missing retained frame")?;
+        assert_eq!(frame.meaning, semantic_digest(body).map_err(|error| error.to_string())?);
+    }
+    let mut bindings = module.bodies[0].named_type_identities.to_owned_bindings();
+    bindings.insert(
+        "Native".into(),
+        module.bodies[0].canonical.clone().ok_or("missing canonical owner")?,
+    );
+    module.bodies[0].named_type_identities = IdentityScope::share(bindings);
+    let mut changed = RecordedLayouts::default();
+    changed.admit_authored_modules(
+        [AuthoredModule {
+            module: &mut module,
+            source: "abcdefghij",
+            keep_resident: true,
+            retained_meanings: Some(meanings),
+        }],
+        BodyCustody::Lowering,
+    )?;
+    assert_eq!(
+        computed_frame_digests() - before,
+        4,
+        "different native inputs use the ordinary producer"
+    );
+    for body in &module.bodies {
+        let frames = changed.positioned_plan_frames("app")?;
+        let frame = frames.get(&body.direct_call_id).ok_or("missing recomputed frame")?;
+        assert_eq!(frame.meaning, semantic_digest(body).map_err(|error| error.to_string())?);
+    }
     Ok(())
 }

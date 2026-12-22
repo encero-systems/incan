@@ -28,14 +28,14 @@ use crate::decorator_caches::validate_instance_binding;
 use crate::display_methods::display_functions;
 use crate::enum_instances::{specialize_enums, specialized_enum_layouts};
 use crate::enums::lower_enum_declarations;
-use crate::frame_instances::{lower_instances, merge_externals};
+use crate::frame_instances::lower_instances;
 use crate::generic_enums::generic_enums;
 use crate::generic_layouts::{generic_models, referenced_templates};
 use crate::instance_products::{InstanceProducts, instance_transport};
 use crate::library_exports::loaf_exports;
 use crate::native_type_identity::{
     ConstructorIndex, constructor_index_with_packages as index_constructors, extend_constructor_authority,
-    extend_constructor_index, extend_generic_constructor_arities, with_generic_constructor_arities,
+    extend_constructor_index, extend_enum_index, extend_generic_constructor_arities, with_generic_constructor_arities,
 };
 use crate::nominal_instances::{NominalInstance, specialize_nominals_with_instances};
 use crate::options::{ClosedCarrierSignatures, intrinsic_declarations};
@@ -54,7 +54,7 @@ use crate::static_link_exports::publish_static_accessors;
 use crate::static_storage::lower_computed_statics;
 use crate::string_conversion_contracts::validate_conversion_placement;
 use crate::trace_channel::{emit, planning_stage, trace_lowering_footprint, traced};
-use crate::trait_links::{has_open_trait_arguments, validate_project_implementation};
+use crate::trait_links::{ProjectTraitLinks, has_open_trait_arguments};
 use crate::type_parameters::{Instance, merge_instance_requests};
 use crate::unions::{collect_unions, extend_unions, publish_unions, trace_union_selection, union_index};
 
@@ -140,11 +140,11 @@ impl UnitAttempt {
 fn validate_project_module(
     module: &BodyIrModule,
     modules: &[BodyIrModule],
-    retained: &BodyIrModule,
+    trait_links: &ProjectTraitLinks<'_>,
 ) -> Result<usize, String> {
     let count = validate_declarations_and_bodies(module, modules)?;
     for implementation in &module.trait_implementations {
-        if let Err(reason) = validate_project_implementation(module, implementation, modules, retained) {
+        if let Err(reason) = trait_links.validate(module, implementation) {
             if has_open_trait_arguments(implementation) {
                 return Err("unsupported Body IR open trait default type arguments".into());
             }
@@ -240,6 +240,7 @@ pub fn start_unit_plan(
     inputs: &UnitInputs<'_>,
     admissions: &mut PlanAdmissions,
 ) -> Result<UnitAttempt, crate::LoweringError> {
+    admissions.begin_activation();
     let kind = inputs.kind;
     if kind != "program" && kind != "library" && kind != "test" {
         return Err(format!("unsupported unit kind {kind}").into());
@@ -306,11 +307,27 @@ pub struct Inventories {
     pub enums: Vec<EnumDeclaration>,
     pub functions: Vec<FunctionSlot>,
     pub externals: Vec<ExternalFunction>,
+    pub(crate) external_index: crate::frame_instances::ExternalIndex,
     pub instances: Vec<Instance>,
     /// Canonical native aliases for the defining library's open declarations.
     pub open_exports: Vec<PlanExport>,
     /// Checked traits and implementations the selected native caller bodies use.
     pub open_traits: Vec<incan_mir_plan_native::OpenTrait>,
+}
+
+impl Inventories {
+    /// Lend the ordered declarations and its positional index to the next linkage producer.
+    pub(crate) fn external_declarations(&mut self) -> crate::frame_instances::ExternalBatch<'_> {
+        crate::frame_instances::ExternalBatch {
+            values: &mut self.externals,
+            index: &mut self.external_index,
+        }
+    }
+
+    /// Merge additional linkage into the shared append-only inventory.
+    pub(crate) fn merge_externals(&mut self, additions: Vec<ExternalFunction>) -> Result<(), String> {
+        self.external_declarations().merge(additions)
+    }
 }
 
 /// Lower a checked unit in declaration order, resolving declaration-owned runtime demands before ordinary frames.
@@ -767,7 +784,7 @@ pub(crate) fn initial_plan_roots(
     inventories.enums.extend(prepared_enums);
     inventories.functions.extend(roots.functions);
     inventories.externals.extend(roots.checked_runtime);
-    merge_externals(&mut inventories.externals, roots.conversion_runtime)?;
+    inventories.merge_externals(roots.conversion_runtime)?;
     merge_instance_requests(&mut inventories.instances, roots.instances);
     let bridges = comparison_bridge_instances(context, &inventories.models, &inventories.enums);
     merge_instance_requests(&mut inventories.instances, bridges);
@@ -821,7 +838,7 @@ fn resume_plan_roots(
     extend_program_context(program, context, constructors, new_unions)?;
     inventories.functions.extend(roots.functions);
     inventories.externals.extend(roots.checked_runtime);
-    merge_externals(&mut inventories.externals, roots.conversion_runtime)?;
+    inventories.merge_externals(roots.conversion_runtime)?;
     merge_instance_requests(&mut inventories.instances, roots.instances);
     let bridges = comparison_bridge_instances(context, &new_models, &[]);
     merge_instance_requests(&mut inventories.instances, bridges);
@@ -889,7 +906,8 @@ pub(crate) fn layout_tables(
     closed_carrier_signatures: Option<&mut ClosedCarrierSignatures>,
     recorded: &crate::RecordedLayouts,
 ) -> Result<(ConstructorIndex, BodyIndex, Vec<IncanType>, Vec<EnumDeclaration>), String> {
-    let constructors = index_constructors(&context.nominal_declarations, source_files, package_versions);
+    let mut constructors = index_constructors(&context.nominal_declarations, source_files, package_versions);
+    extend_enum_index(&mut constructors, &context.enum_declarations);
     let body_indices = body_index(context);
     let unions = collect_unions(context);
     let intrinsics = intrinsic_declarations(
@@ -1056,10 +1074,11 @@ fn specialize_plan_context(
     let mut source_context = BodyIrModule::declarations_only(context.module_id.path().to_owned());
     source_context.nominal_declarations = context.nominal_declarations.clone();
     source_context.enum_declarations = context.enum_declarations.clone();
-    let constructors = with_generic_constructor_arities(
+    let mut constructors = with_generic_constructor_arities(
         index_constructors(&source_context.nominal_declarations, source_files, package_versions),
         retained_templates,
     );
+    extend_enum_index(&mut constructors, &source_context.enum_declarations);
     let template_references = referenced_templates(context);
     trace_lowering_footprint(footprint_trace, "retained source templates");
     // A closed enum payload can name a nominal instance no frame uses, and a closed nominal field or method frame can
@@ -1115,8 +1134,9 @@ pub fn validate_plan_inputs(
     }
     validate_program_entry_selection(modules.iter(), &modules[entry], retained)?;
     validate_conversion_placement(modules.iter(), entry)?;
+    let trait_links = ProjectTraitLinks::new(modules, retained);
     for module in modules {
-        validate_project_module(module, modules, retained)?;
+        validate_project_module(module, modules, &trait_links)?;
     }
     Ok(entry)
 }

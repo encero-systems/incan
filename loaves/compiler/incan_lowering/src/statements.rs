@@ -144,6 +144,7 @@ pub fn lower_block(module: &BodyIrModule, builder: &mut Builder, block: &Block) 
     if !block.unsafe_acknowledgments_valid(&builder.module_identity) {
         return Err("unsupported Body IR invalid unsafe acknowledgment receipt or enclosing scope".into());
     }
+    crate::static_loop_loans::prepare(module, builder, block)?;
     // Borrow each statement: a copied statement would copy every block nested inside it.
     for (index, statement) in block.stmts.iter().enumerate() {
         if let Err(reason) = lower_statement(module, builder, statement, index) {
@@ -175,6 +176,9 @@ fn emit_statement(module: &BodyIrModule, builder: &mut Builder, statement: &Sour
         Some(site) => site.clone(),
         None => builder_location(builder, &statement.span),
     };
+    if crate::static_loop_loans::elides(builder, statement) {
+        return Ok(());
+    }
     match &statement.kind {
         SourceStatementKind::Assign { place, rvalue } => {
             // A later clause's iterator is never materialized: the clause's own chain draws from the source.
@@ -480,6 +484,7 @@ fn lower_loop(module: &BodyIrModule, builder: &mut Builder, body: &Block, span: 
             if let PlanType::ListIntoIter(..) = place_type(&builder.locals, &receiver) {
                 drop_owned(builder, receiver.local, span);
             }
+            crate::static_loop_loans::release(builder, receiver.local, span);
         }
     }
     // A loop nothing leaves (`loop:` or `while true:` without `break`) never falls through to what follows it.

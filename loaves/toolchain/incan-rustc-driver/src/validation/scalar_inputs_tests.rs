@@ -3,7 +3,8 @@
 use super::{Scalar, source_parameter_type, source_return_type};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 
-/// Exclusive scalar parameters and returned reborrows preserve one supported scalar or reference value.
+/// Scalar parameters and returned reborrows preserve their exact referents; callable objects admit the same numeric
+/// values.
 #[test]
 fn exclusive_scalar_inputs_keep_exact_referents() {
     for referent in [
@@ -20,6 +21,9 @@ fn exclusive_scalar_inputs_keep_exact_referents() {
         assert!(source_parameter_type(&borrowed));
         assert!(source_return_type(&borrowed));
     }
+    let callable = Scalar::Closure(vec![Scalar::Decimal, Scalar::Decimal]);
+    assert!(source_parameter_type(&callable));
+    assert!(source_return_type(&callable));
 }
 
 /// Malformed arity and owned text cannot acquire scalar-input admission.

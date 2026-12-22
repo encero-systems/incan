@@ -1,4 +1,4 @@
-//! Freshness evidence for frame lists and the segment ranges they name.
+//! Freshness evidence for authenticated segment ranges.
 
 use std::fs::File;
 use std::path::Path;
@@ -16,21 +16,6 @@ pub(super) struct FileStamp {
 }
 
 impl FileStamp {
-    /// Observe the current binding of a name before looking in the parsed frame-list cache.
-    pub(super) fn at_path(path: &Path) -> Option<Self> {
-        let ((device, inode, length, mode, modified, changed), volume) =
-            incan_platform_clock::read_followed_status(path.to_str()?).ok()?;
-        Some(Self {
-            device,
-            inode,
-            length,
-            mode,
-            modified,
-            changed,
-            volume,
-        })
-    }
-
     /// Observe the handle the reader will actually read, even if its pathname has since been replaced.
     pub(super) fn opened(file: &File) -> Option<Self> {
         let ((device, inode, length, mode, modified, changed), volume) =

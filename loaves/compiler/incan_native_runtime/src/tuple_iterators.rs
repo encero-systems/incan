@@ -1,7 +1,6 @@
-//! Zip list snapshots, enumerate lists, bytes and text, and materialize Unicode scalar strings.
+//! Zip list snapshots, enumerate lists, bytes and text, and draw Unicode scalars from borrowed text one at a time.
 
 use incan_std_primitives::iter::{Generator, nonnegative_count};
-use incan_std_primitives::strings::{str_len, str_split};
 
 use crate::integer_helpers::int_length;
 
@@ -69,19 +68,53 @@ pub fn enumerate_bytes(values: &Vec<u8>) -> Vec<(i64, i64)> {
         .collect()
 }
 
-/// Unicode scalar strings with their zero-based positions.
+/// Unicode scalar strings with their zero-based positions, built in one pass over the text.
 pub fn enumerate_text(values: &String) -> Vec<(i64, String)> {
-    text_items(values)
-        .into_iter()
+    values
+        .chars()
         .enumerate()
-        .map(|(index, item)| (int_length(index), item))
+        .map(|(index, item)| (int_length(index), String::from(item)))
         .collect()
 }
 
-/// Materialize Unicode scalars by splitting at native boundaries and keeping the nonempty pieces.
-pub fn text_items(values: &String) -> Vec<String> {
-    str_split(values, Some(""))
-        .into_iter()
-        .filter(|part| str_len(part) != 0)
-        .collect()
+/// The Unicode scalar that starts at a text cursor's byte offset, if one does.
+fn scalar_at(values: &str, offset: i64) -> Option<char> {
+    values.get(nonnegative_count(offset)..)?.chars().next()
+}
+
+/// The byte width of the Unicode scalar at a text cursor's offset, or 0 once the cursor has passed the last one.
+pub fn text_scalar_width(values: &String, offset: i64) -> i64 {
+    scalar_at(values, offset).map_or(0, |item| int_length(item.len_utf8()))
+}
+
+/// The Unicode scalar at a text cursor's offset as its own string, drawn when the loop reaches it.
+pub fn text_scalar_at(values: &String, offset: i64) -> String {
+    scalar_at(values, offset).map(String::from).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{enumerate_text, text_scalar_at, text_scalar_width};
+
+    /// Each Unicode scalar is its own item: a combining mark stays separate and a supplementary-plane scalar whole.
+    #[test]
+    fn text_scalars_are_drawn_one_at_a_time() {
+        let text = String::from("e\u{301}😀a");
+        let (mut offset, mut items) = (0, Vec::new());
+        loop {
+            let width = text_scalar_width(&text, offset);
+            if width == 0 {
+                break;
+            }
+            items.push(text_scalar_at(&text, offset));
+            offset += width;
+        }
+        assert_eq!(items, ["e", "\u{301}", "😀", "a"]);
+        assert_eq!(text_scalar_width(&String::new(), 0), 0);
+        assert_eq!(
+            enumerate_text(&text),
+            [(0, "e"), (1, "\u{301}"), (2, "😀"), (3, "a")].map(|(index, item)| (index, String::from(item)))
+        );
+        assert!(enumerate_text(&String::new()).is_empty());
+    }
 }

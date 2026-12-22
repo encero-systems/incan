@@ -146,6 +146,8 @@ fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan
                 | PlanType::String
                 | PlanType::StringRef
                 | PlanType::StrRef
+                | PlanType::StaticText
+                | PlanType::FrozenStr
         )
         || structural_debug_type(&ty)
     {

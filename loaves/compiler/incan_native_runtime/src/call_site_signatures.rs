@@ -79,6 +79,7 @@ fn pin_functions_a_to_h() {
     let _: for<'a, 'b> fn(&'a std::string::String, &'b std::string::String) -> (bool, bool) =
         crate::decode_replacement_policy;
     let _: fn(u64, i64) = crate::end_unit_module_initialization;
+    let _: fn(u64, i64) = crate::fail_unit_module_initialization;
     let _: for<'a, 'b> fn(&'a std::string::String, &'b std::string::String) -> bool = crate::ends_text;
     let _: for<'a> fn(&'a std::vec::Vec<u8>) -> std::vec::Vec<(i64, i64)> = crate::enumerate_bytes;
     let _: for<'a> fn(&'a std::string::String) -> std::vec::Vec<(i64, std::string::String)> = crate::enumerate_text;

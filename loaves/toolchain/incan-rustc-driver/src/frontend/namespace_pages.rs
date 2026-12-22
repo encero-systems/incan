@@ -63,6 +63,8 @@ struct SelectedBody {
     /// Exact authored bytes held only until the backend returns a reusable decoded body.
     authored: Option<MappedView>,
     preparation: Option<NamespacePlanningProjection>,
+    /// Native meanings belong to this exact selected source generation, alongside its reusable decoded body.
+    native_meanings: Option<Arc<incan_lowering::AuthoredFrameMeanings>>,
 }
 
 struct ResidentBody {
@@ -340,6 +342,7 @@ impl NamespacePages {
                 executable_scopes,
                 authored: None,
                 preparation: None,
+                native_meanings: None,
             },
         );
         Ok(Some(record))
@@ -387,6 +390,7 @@ impl NamespacePages {
                 executable_scopes,
                 authored: None,
                 preparation: None,
+                native_meanings: None,
             },
         );
         Ok(Some(GraphNamespaceRecord { header, body_ir }))
@@ -518,8 +522,29 @@ impl NamespacePages {
                 executable_scopes,
                 authored: Some(body_ir),
                 preparation,
+                native_meanings: None,
             },
         );
+    }
+
+    /// Lend prepared native meanings only from the same authenticated source selection that supplied its body.
+    pub(super) fn native_meanings(&self, source: &str) -> Option<Arc<incan_lowering::AuthoredFrameMeanings>> {
+        self.checked
+            .lock()
+            .ok()?
+            .get(source)?
+            .native_meanings
+            .as_ref()
+            .map(Arc::clone)
+    }
+
+    /// Keep a completed native preparation with the source owner that returns its decoded bodies after lowering.
+    pub(super) fn retain_native_meanings(&self, source: &str, meanings: Arc<incan_lowering::AuthoredFrameMeanings>) {
+        if let Ok(mut checked) = self.checked.lock()
+            && let Some(selected) = checked.get_mut(source)
+        {
+            selected.native_meanings = Some(meanings);
+        }
     }
 
     /// Resolve the layout companion for each reached project module. Only a module freshly produced in this request

@@ -19,6 +19,7 @@ use crate::native_type_identity::ConstructorIndex;
 use crate::program_context::synthetic_program_context;
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 
+/// Mint complete source identities for the selected method and its owner.
 fn app_symbol(
     name: &str,
     kind: SemanticSourceTargetKind,
@@ -35,6 +36,7 @@ fn app_symbol(
     }
 }
 
+/// Describe the test's fieldless owner without granting it extra implementation facts.
 fn point(canonical: CanonicalSymbolId) -> NominalDeclaration {
     NominalDeclaration {
         linked_layout_witness: None,
@@ -81,6 +83,7 @@ fn candidate(implementation: &CanonicalSymbolId, locals: Vec<LocalDecl>) -> inca
     body
 }
 
+/// Missing receiver candidates refuse, while an exact declaration projection may accompany its executable.
 #[test]
 fn a_method_without_a_receiver_frame_names_the_method() {
     let owner_identity = app_symbol(
@@ -141,6 +144,32 @@ fn a_method_without_a_receiver_frame_names_the_method() {
         refusal,
         "cannot execute method `render`: no executable body matches its checked receiver",
     );
+    let mut executable = empty_body("render");
+    Arc::make_mut(&mut executable.block)
+        .stmts
+        .push(incan_semantics_core::body_ir::Statement {
+            span: executable.span,
+            kind: incan_semantics_core::body_ir::StatementKind::Return { value: None },
+        });
+    let declaration = executable.declaration_view();
+    assert_eq!(
+        crate::method_calls::prefer_method_body(&declaration, &executable),
+        Ok(true)
+    );
+    assert_eq!(
+        crate::method_calls::prefer_method_body(&executable, &declaration),
+        Ok(false)
+    );
+    assert_eq!(
+        crate::method_calls::prefer_method_body(&executable, &executable),
+        Ok(false)
+    );
+    let mut conflicting = executable.clone();
+    Arc::make_mut(&mut conflicting.block).stmts.clear();
+    conflicting.return_type = IncanType::Primitive(IncanPrimitiveType::Int);
+    assert!(crate::method_calls::prefer_method_body(&declaration, &conflicting).is_err());
+    Arc::make_mut(&mut conflicting.block).stmts = executable.block.stmts.clone();
+    assert!(crate::method_calls::prefer_method_body(&executable, &conflicting).is_err());
 }
 
 /// A producer-recorded coverage reason is used when the call needs an unavailable implementation.

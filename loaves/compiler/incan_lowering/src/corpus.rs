@@ -5,7 +5,8 @@
 //! lowering call in order, with its inputs by digest and the reference answer. The record shapes here are the
 //! capture's own; postcard is positional, so their field order is the format.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use incan_mir_plan_native::{
@@ -21,7 +22,7 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, IncanType};
 use serde::{Deserialize, Serialize};
 
-use crate::file_access::{self, FileAccessError};
+use crate::file_access::{self, FileAccessError, FileOperation};
 use crate::plan_indices::plan_index;
 
 /// The serde-skipped facts of one Body.
@@ -174,9 +175,6 @@ pub fn inject(module: &mut BodyIrModule, extras: ModuleExtras) {
 /// Why a corpus or a recording of one cannot be read or written.
 #[derive(Debug, thiserror::Error)]
 pub enum CorpusError {
-    /// The corpus's `cases/` directory cannot be listed.
-    #[error("cannot list cases: {0}")]
-    ListCases(std::io::Error),
     /// A case or publication file holds no postcard encoding of its record.
     #[error("cannot decode {}: {source}", path.display())]
     Decode { path: PathBuf, source: postcard::Error },
@@ -244,12 +242,8 @@ impl Corpus {
 
     /// Every case file, in name order.
     pub fn cases(&self) -> Result<Vec<PathBuf>, CorpusError> {
-        let mut cases: Vec<PathBuf> = std::fs::read_dir(self.root.join("cases"))
-            .map_err(CorpusError::ListCases)?
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().is_some_and(|extension| extension == "case"))
-            .collect();
+        let mut cases = file_access::read_dir(self.root.join("cases"))?;
+        cases.retain(|path| path.extension().is_some_and(|extension| extension == "case"));
         cases.sort();
         Ok(cases)
     }
@@ -314,11 +308,14 @@ impl Corpus {
         self.reset_renamed(files, directory, &BTreeMap::new())
     }
 
-    /// The report files the driver published for the plan with this digest, by name, when the capture holds them.
+    /// Read the report for the captured Plan digest. A missing capture is optional and any other read failure
+    /// identifies the selection path that failed.
     pub fn publication(&self, digest: &str) -> Result<Option<Vec<(String, Vec<u8>)>>, CorpusError> {
         let path = self.root.join("publications").join(format!("{digest}.publication"));
-        let Ok(bytes) = std::fs::read(&path) else {
-            return Ok(None);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(FileAccessError::new(FileOperation::Read, &path, error).into()),
         };
         postcard::from_bytes(&bytes)
             .map(Some)
@@ -327,6 +324,7 @@ impl Corpus {
 
     /// Write each captured file into `directory` as the reference wrote it, leaving every other file in place.
     pub fn restore(&self, files: &[(String, String)], directory: &Path) -> Result<(), CorpusError> {
+        file_access::create_dir(directory)?;
         self.restore_renamed(files, directory, &BTreeMap::new())
     }
 
@@ -339,9 +337,12 @@ impl Corpus {
         names: &BTreeMap<i64, String>,
     ) -> Result<(), CorpusError> {
         file_access::create_dir(directory)?;
+        let expected: HashSet<_> = files.iter().map(|(name, _)| name.as_str()).collect();
         for path in file_access::read_dir(directory)? {
-            let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
-            if path.is_file() && !files.iter().any(|(file, _)| Some(file) == name.as_ref()) {
+            let retained = path
+                .file_name()
+                .is_some_and(|name| expected.contains(name.to_string_lossy().as_ref()));
+            if path.is_file() && !retained {
                 file_access::remove_file(&path)?;
             }
         }
@@ -356,7 +357,6 @@ impl Corpus {
         directory: &Path,
         names: &BTreeMap<i64, String>,
     ) -> Result<(), CorpusError> {
-        file_access::create_dir(directory)?;
         for (name, digest) in files {
             let mut bytes = self.blob(digest)?;
             if name.ends_with(".incnfunction")
@@ -462,7 +462,7 @@ fn slot_name(name: &str, names: &BTreeMap<i64, String>) -> Option<String> {
 }
 
 /// Each produced module initializer by the slot its completion probe checks.
-fn initializer_names(plan: &Plan) -> BTreeMap<i64, String> {
+pub fn initializer_names(plan: &Plan) -> BTreeMap<i64, String> {
     let mut names = BTreeMap::new();
     for function in &plan.functions {
         if !function.name.starts_with(MODULE_INITIALIZER) {
@@ -597,6 +597,20 @@ pub fn renamed_product(encoded: &[u8], names: &BTreeMap<i64, String>) -> Option<
 
 #[cfg(test)]
 mod tests {
+    /// Optional captures may be absent, but an unreadable publication must fail comparison.
+    #[test]
+    fn publication_distinguishes_missing_from_unreadable() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::env::temp_dir().join(format!("incan-corpus-publication-{}", std::process::id()));
+        let corpus = super::Corpus::open(&root);
+        assert_eq!(corpus.publication("plan")?, None);
+        let path = root.join("publications/plan.publication");
+        std::fs::create_dir_all(&path)?;
+        let result = corpus.publication("plan");
+        std::fs::remove_dir_all(&root)?;
+        assert!(matches!(result, Err(super::CorpusError::FileAccess(error)) if error.path == path));
+        Ok(())
+    }
+
     /// Bytes that are not a produced plan are refused with the decode error, never read as a plan without module
     /// initializers.
     #[test]

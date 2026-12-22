@@ -1,46 +1,39 @@
-//! Declare direct generic applications discovered with the checked nominal layout closure.
+//! Close the generic applications a unit's products request, and identify each one's exact template.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use incan_mir_plan_native::{ExternalFunction, StaticCell};
+use incan_mir_plan_native::EnumDeclaration;
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::semantic_digest::semantic_digest;
 
-use super::{OrdinaryRecipe, PendingFrame, PreparedOrdinaryFrames};
+use super::settling::{FrameScope, UnitScope};
 use crate::LoweringError;
-use crate::checked_values::SourcePositions;
-use crate::classes::body_module_identity;
-use crate::decorator_caches::{BindingFrame, CachedBinding, CachedBindingFrame, DecoratorFrame};
-use crate::frame_instances::{InstanceSignature, merge_externals};
-use crate::function_frames::{FrameDeclaration, FrameSelection, LoweredFrame};
-use crate::generators::{GeneratorConstructor, declare_generator_constructor};
+use crate::decorator_caches::DecoratorFrame;
+use crate::frame_instances::{InstanceAbi, InstanceSignature};
+use crate::function_frames::{FrameSelection, LoweredFrame};
 use crate::generic_callable_defaults::{GenericCallableDefault, name_default_instance};
 use crate::namespace_executable::NamespaceBodyDemand;
-use crate::native_type_identity::ConstructorIndex;
-use crate::nominal_frames::ClosedCallable;
 use crate::options::retain_instance_carriers;
-use crate::plan_indices::plan_index;
-use crate::plan_product_inputs::native_executable_input;
+use crate::plan_product_inputs::NativeExecutableInput;
 use crate::program_context::ProgramContext;
 use crate::type_parameters::{Instance, callable_storage_arguments, instantiate_declaration};
 
-/// A checked template's closed declaration and the exact slot that supplies its executable.
-#[derive(serde::Serialize, serde::Deserialize)]
+/// A checked template closed for one exact application, and the ABI its arguments select.
 pub(super) struct ClosedInstanceFrame {
     template: usize,
     role: InstanceRole,
     application: InstanceApplication,
     storage_arguments: Option<Vec<IncanType>>,
-    #[serde(with = "crate::native_recipe_context::body")]
     body: Body,
-    pub(super) declaration: FrameDeclaration,
+    abi: Option<InstanceAbi>,
 }
 
 /// One executable role of a closed instance and the binding that supplies its checked source.
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy)]
 pub(super) enum InstanceRole {
     Callable,
     Original(usize),
@@ -75,473 +68,268 @@ impl InstanceRole {
 }
 
 /// The complete generic application key shared by frame placement and executable admission.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone)]
 pub(super) struct InstanceApplication {
-    #[serde(with = "crate::receipt_fields")]
     arguments: Arc<[IncanType]>,
-    #[serde(with = "crate::receipt_fields")]
     owned_callable_slots: Arc<[i64]>,
     callable_defaults: Vec<GenericCallableDefault>,
 }
 
-impl InstanceApplication {
-    /// Require the declared concrete types and callable storage together.
-    fn matches(
-        &self,
-        arguments: &[IncanType],
-        owned_callable_slots: &[i64],
-        defaults: &[GenericCallableDefault],
-    ) -> bool {
-        self.arguments.as_ref() == arguments
-            && self.owned_callable_slots.as_ref() == owned_callable_slots
-            && self
-                .callable_defaults
-                .iter()
-                .filter(|binding| binding.demanded())
-                .map(GenericCallableDefault::recipe_key)
-                .eq(defaults
-                    .iter()
-                    .filter(|binding| binding.demanded())
-                    .map(GenericCallableDefault::recipe_key))
+impl From<Instance> for InstanceApplication {
+    /// Keep one request's closed arguments and let its template go.
+    fn from(request: Instance) -> Self {
+        Self {
+            arguments: request.arguments.into(),
+            owned_callable_slots: request.owned_callable_slots.into(),
+            callable_defaults: request.callable_defaults,
+        }
     }
 }
 
-/// Stable instance authority, including applications whose executable has already been claimed.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+impl InstanceApplication {
+    /// Require the declared concrete types and callable storage together.
+    fn matches(&self, arguments: &[IncanType], slots: &[i64], defaults: &[GenericCallableDefault]) -> bool {
+        #[cfg(test)]
+        APPLICATION_COMPARISONS.with(|count| count.set(count.get() + 1));
+        self.arguments.as_ref() == arguments
+            && self.owned_callable_slots.as_ref() == slots
+            && demanded(&self.callable_defaults).eq(demanded(defaults))
+    }
+
+    /// Whether the application moves a callable argument into the instance.
+    pub(super) fn owns_callables(&self) -> bool {
+        !self.owned_callable_slots.is_empty()
+    }
+}
+
+/// Lend the keys of the callable defaults an application really invokes.
+fn demanded(
+    defaults: &[GenericCallableDefault],
+) -> impl Iterator<Item = impl PartialEq + Hash + serde::Serialize + '_> {
+    defaults
+        .iter()
+        .filter(|binding| binding.demanded())
+        .map(GenericCallableDefault::recipe_key)
+}
+
+/// Select a request-local collision bucket without copying its arguments. Full equality still decides membership;
+/// the standard hasher's format never crosses a storage or process boundary.
+fn application_bucket(arguments: &[IncanType], slots: &[i64], defaults: &[GenericCallableDefault]) -> u64 {
+    let mut bucket = DefaultHasher::new();
+    arguments.hash(&mut bucket);
+    slots.hash(&mut bucket);
+    for key in demanded(defaults) {
+        key.hash(&mut bucket);
+    }
+    bucket.finish()
+}
+
+/// Whether a request names its body as declared, with no argument, owned callable or default to close it for.
+pub(super) fn closes_nothing(request: &Instance) -> bool {
+    request.arguments.is_empty()
+        && request.owned_callable_slots.is_empty()
+        && demanded(&request.callable_defaults).next().is_none()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Complete application comparisons made by this test thread.
+    static APPLICATION_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Every application the unit declares, by the template it closes.
+#[derive(Default)]
 pub(super) struct DeclaredInstances {
-    applications: BTreeMap<usize, Vec<InstanceApplication>>,
-    guarded_methods: BTreeSet<usize>,
+    applications: BTreeMap<usize, HashMap<u64, Vec<InstanceApplication>>>,
+    /// Ordinary callables that another product also requests as they stand.
+    callables: BTreeSet<usize>,
 }
 
 impl DeclaredInstances {
-    /// Admit the exact closed body whose ABI was registered for a static guard.
-    pub(super) fn admit_guarded_method(&mut self, position: usize) {
-        self.guarded_methods.insert(position);
+    /// Record an application once. A repeated request declares nothing new.
+    pub(super) fn admit(&mut self, template: usize, application: &InstanceApplication) -> bool {
+        let key = application_bucket(
+            &application.arguments,
+            &application.owned_callable_slots,
+            &application.callable_defaults,
+        );
+        let applications = self.applications.entry(template).or_default().entry(key).or_default();
+        let declared = applications.iter().any(|admitted| {
+            admitted.matches(
+                &application.arguments,
+                &application.owned_callable_slots,
+                &application.callable_defaults,
+            )
+        });
+        if !declared {
+            applications.push(application.clone());
+        }
+        !declared
+    }
+
+    /// Record an ordinary callable that a product requests without closing it further.
+    pub(super) fn admit_callable(&mut self, position: usize) {
+        self.callables.insert(position);
+    }
+
+    /// Find the one checked body a request closes. Two specializations of one receiver share a declaration
+    /// identity, so its locals and its receiver and adoption bindings select between them.
+    pub(super) fn template(module: &BodyIrModule, program: &ProgramContext, request: &Instance) -> Option<usize> {
+        let identity = request.body.canonical.as_ref()?;
+        program
+            .body_indices
+            .positions(identity)
+            .iter()
+            .copied()
+            .find(|&position| {
+                module.bodies.get(position).is_some_and(|body| {
+                    request.body.direct_call_id == body.direct_call_id
+                        && request.body.locals == body.locals
+                        && request.body.nominal_instantiation == body.nominal_instantiation
+                        && request.body.trait_default_instantiation == body.trait_default_instantiation
+                })
+            })
     }
 
     /// Validate the complete checked template shape and storage role, independently of native symbol spelling.
     pub(super) fn contains(&self, module: &BodyIrModule, program: &ProgramContext, request: &Instance) -> bool {
-        let Some(identity) = &request.body.canonical else {
+        let Some(template) = Self::template(module, program, request).filter(|_| !request.original_callable) else {
             return false;
         };
-        if !request.original_callable
-            && request.arguments.is_empty()
-            && request.owned_callable_slots.is_empty()
-            && program.body_indices.positions(identity).iter().any(|position| {
-                self.guarded_methods.contains(position)
-                    && module.bodies.get(*position).is_some_and(|body| {
-                        request.body.direct_call_id == body.direct_call_id
-                            && request.body.locals == body.locals
-                            && request.body.nominal_instantiation == body.nominal_instantiation
-                            && request.body.trait_default_instantiation == body.trait_default_instantiation
-                    })
-            })
-        {
-            return true;
-        }
-        let role = if request.original_callable {
-            let Some(index) = crate::nominal_frames::per_instantiation_binding_index(module, identity) else {
-                return false;
-            };
-            InstanceRole::Original(index)
-        } else {
-            InstanceRole::Callable
-        };
-        program.body_indices.positions(identity).iter().any(|position| {
-            let Ok(template) = role.body(module, *position) else {
-                return false;
-            };
-            request.body.direct_call_id == template.direct_call_id
-                && request.body.locals == template.locals
-                && request.body.nominal_instantiation == template.nominal_instantiation
-                && request.body.trait_default_instantiation == template.trait_default_instantiation
-                && self.applications.get(position).is_some_and(|arguments| {
-                    arguments.iter().any(|entry| {
-                        entry.matches(
-                            &request.arguments,
-                            &request.owned_callable_slots,
-                            &request.callable_defaults,
-                        )
-                    })
-                })
-        })
+        let declared = self.contains_application(
+            template,
+            &request.arguments,
+            &request.owned_callable_slots,
+            &request.callable_defaults,
+        );
+        declared || (closes_nothing(request) && self.callables.contains(&template))
     }
 
-    /// Keep a decoded generic template only when two distinct declared native instances can read it.
-    fn demand(&self, template: usize) -> NamespaceBodyDemand {
-        if self
-            .applications
+    /// Check the exact application without materializing another copy of its arguments.
+    fn contains_application(
+        &self,
+        template: usize,
+        arguments: &[IncanType],
+        slots: &[i64],
+        defaults: &[GenericCallableDefault],
+    ) -> bool {
+        self.applications
             .get(&template)
-            .is_some_and(|arguments| arguments.len() > 1)
-        {
-            NamespaceBodyDemand::GenericInstance
-        } else {
-            NamespaceBodyDemand::OrdinaryFrame {
-                page_miss: "native generic instance demand",
-            }
-        }
-    }
-}
-
-/// Register the checked generator constructor after the owning instance and its lifted frames.
-fn admit_instance_constructor(
-    constructor: Option<Result<GeneratorConstructor, String>>,
-    source: usize,
-    positions: &mut BTreeMap<Arc<str>, usize>,
-    pending: &mut Vec<PendingFrame>,
-) -> Result<(), String> {
-    if let Some(constructor) = constructor {
-        let constructor = constructor?;
-        PendingFrame {
-            name: Arc::from(constructor.name()),
-            source,
-            runtime_inputs: Vec::new(),
-            declaration: Some(OrdinaryRecipe::GeneratorConstructor(Ok(constructor))),
-        }
-        .admit(positions, pending)?;
-    }
-    Ok(())
-}
-
-impl PreparedOrdinaryFrames {
-    /// Admit each plain generic application under the same template and argument authority used for its layouts.
-    #[allow(clippy::too_many_arguments)] // Preserve the unit's source, layout and output owners while adding recipes.
-    pub(super) fn declare_instances(
-        &mut self,
-        callables: Vec<ClosedCallable>,
-        owners: &[String],
-        locations: &[SourcePositions<'_>],
-        sources: &[String],
-        (templates, constructors): (&BodyIrModule, &ConstructorIndex),
-        externals: &mut Vec<ExternalFunction>,
-        positions: &mut BTreeMap<Arc<str>, usize>,
-        pending: &mut Vec<PendingFrame>,
-        cells: &mut Vec<StaticCell>,
-    ) -> Result<(), String> {
-        if callables.is_empty() {
-            return Ok(());
-        }
-        let provenance: BTreeMap<_, _> = owners.iter().map(String::as_str).zip(0..).collect();
-        for callable in callables {
-            let template = self
-                .program
-                .body_indices
-                .unique(&callable.template)
-                .ok_or("checked instance does not have a unique selected declaration")?;
-            let declaration = &self.context.bodies[template];
-            let owner = body_module_identity(declaration)?;
-            let &source = provenance
-                .get(owner.as_str())
-                .ok_or("unsupported Body IR instance without source provenance")?;
-            self.declare_instance(
-                template,
-                callable.arguments,
-                Vec::new(),
-                Vec::new(),
-                source,
-                locations[source].shared(),
-                &sources[source],
-                (templates, constructors),
-                externals,
-                positions,
-                pending,
-                cells,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Place one closed instance from either the layout schedule or an exact selected call.
-    #[allow(clippy::too_many_arguments)] // The provisional inventory has one owner for each table it extends.
-    pub(super) fn declare_instance(
-        &mut self,
-        template: usize,
-        arguments: Vec<IncanType>,
-        owned_callable_slots: Vec<i64>,
-        callable_defaults: Vec<GenericCallableDefault>,
-        source: usize,
-        line_starts: Arc<[i64]>,
-        source_text: &str,
-        (templates, constructors): (&BodyIrModule, &ConstructorIndex),
-        externals: &mut Vec<ExternalFunction>,
-        positions: &mut BTreeMap<Arc<str>, usize>,
-        pending: &mut Vec<PendingFrame>,
-        cells: &mut Vec<StaticCell>,
-    ) -> Result<(), String> {
-        if self.instances.applications.get(&template).is_some_and(|applications| {
-            applications
-                .iter()
-                .any(|admitted| admitted.matches(&arguments, &owned_callable_slots, &callable_defaults))
-        }) {
-            return Ok(());
-        }
-        let declaration = &self.context.bodies[template];
-        let application = InstanceApplication {
-            arguments: arguments.into(),
-            owned_callable_slots: owned_callable_slots.into(),
-            callable_defaults,
-        };
-        let arguments = application.arguments.as_ref();
-        let owned_callable_slots = application.owned_callable_slots.as_ref();
-        let mut body = instantiate_declaration(declaration, arguments, owned_callable_slots)?;
-        name_default_instance(&mut body, &application.callable_defaults)?;
-        let storage_arguments = (!owned_callable_slots.is_empty())
-            .then(|| callable_storage_arguments(declaration, arguments, owned_callable_slots))
-            .transpose()?;
-        let storage = storage_arguments.as_deref().unwrap_or(arguments);
-        let file = &self.files[source];
-        retain_instance_carriers(
-            &self.program.constructors,
-            &self.context,
-            &mut self.intrinsics,
-            &body,
-            declaration,
-            file,
-            &self.program.recorded,
-            CheckedBodyRole::Callable,
-        )?;
-        let selection = self.instance_selection(&body, storage, source, InstanceRole::Callable);
-        let mut placed = selection.declare(line_starts, &self.intrinsics).map_err(String::from)?;
-        let abi = InstanceSignature::new(templates, constructors, declaration, arguments)?.place(
-            &self.program,
-            &self.context,
-            (declaration, arguments),
-            &self.unions,
-            &self.intrinsics,
-        )?;
-        placed.include_instance_abi(abi);
-        let mut calls = placed.prologue_externals(&self.context, file);
-        calls.extend(selection.declare_selected_inputs_with_defaults(
-            &self.intrinsics,
-            CheckedBodyRole::Callable,
-            &mut placed,
-            &application.callable_defaults,
-        )?);
-        let runtime_inputs = self.runtime_inputs(&calls);
-        merge_externals(externals, calls)?;
-        let constructor = placed.has_generator_constructor().then(|| {
-            declare_generator_constructor(
-                &self.program.constructors,
-                &self.context,
-                &body,
-                source_text,
-                file,
-                &self.intrinsics,
-            )
-        });
-        if let Some(binding) = declaration
-            .canonical
-            .as_ref()
-            .and_then(|identity| crate::nominal_frames::per_instantiation_binding_index(&self.context, identity))
-        {
-            self.declare_decorator_instance(
-                template,
-                binding,
-                &application,
-                (&placed, source),
-                externals,
-                positions,
-                pending,
-                cells,
-            )?;
-        }
-        let name = Arc::from(placed.native_owner());
-        self.instances
-            .applications
-            .entry(template)
-            .or_default()
-            .push(application.clone());
-        let helpers = placed.take_lifted_declarations();
-        let owner = pending.len();
-        let instance = ClosedInstanceFrame {
-            template,
-            role: InstanceRole::Callable,
-            application,
-            storage_arguments,
-            body,
-            declaration: placed,
-        };
-        PendingFrame {
-            name,
-            source,
-            runtime_inputs,
-            declaration: Some(OrdinaryRecipe::Instance(Box::new(instance))),
-        }
-        .admit(positions, pending)?;
-        self.lifted.declare(owner, source, helpers, positions, pending)?;
-        admit_instance_constructor(constructor, source, positions, pending)
-    }
-
-    /// Lend the already closed signature and checked native carriers for this instance's source owner.
-    fn instance_selection<'a>(
-        &'a self,
-        body: &'a Body,
-        arguments: &'a [IncanType],
-        source: usize,
-        role: InstanceRole,
-    ) -> FrameSelection<'a> {
-        FrameSelection {
-            module: &self.context,
-            program: &self.program,
-            body,
-            unions: &self.unions,
-            file: &self.files[source],
-            type_arguments: arguments,
-            role: role.decorator_frame(),
-        }
-    }
-
-    /// Reserve the original, initializer and cached cell of one checked decorated application.
-    #[allow(clippy::too_many_arguments)] // The active placement owns each distinct declaration and output table.
-    fn declare_decorator_instance(
-        &mut self,
-        template: usize,
-        binding: usize,
-        application: &InstanceApplication,
-        (wrapper, source): (&FrameDeclaration, usize),
-        externals: &mut Vec<ExternalFunction>,
-        positions: &mut BTreeMap<Arc<str>, usize>,
-        pending: &mut Vec<PendingFrame>,
-        cells: &mut Vec<StaticCell>,
-    ) -> Result<(), String> {
-        if !application.owned_callable_slots.is_empty() {
-            return Err("unsupported Body IR generic decorated wrapper with owned closure parameters".into());
-        }
-        let original =
-            self.prepare_decorator_role(template, InstanceRole::Original(binding), application, wrapper, source)?;
-        let initializer = self.prepare_decorator_role(
-            template,
-            InstanceRole::Initializer(binding),
-            application,
-            wrapper,
-            source,
-        )?;
-        let checked = &self.context.decorated_bindings[binding];
-        let authored_slots = plan_index(self.program.statics.len());
-        let slot = cells
-            .last()
-            .map_or(authored_slots, |cell| authored_slots.max(cell.slot + 1));
-        let cache = Arc::new(CachedBinding::declare(
-            checked,
-            wrapper.native_owner().to_owned(),
-            original.declaration.ordinary_signature()?,
-            initializer.declaration.ordinary_signature()?,
-            slot,
-            wrapper.span().clone(),
-        )?);
-        cells.push(cache.cell());
-        for mut instance in [original, initializer] {
-            let selected =
-                self.instance_selection(&instance.body, application.arguments.as_ref(), source, instance.role);
-            let role = instance.role.decorator_frame().checked_role();
-            let mut calls = instance.declaration.prologue_externals(&self.context, selected.file);
-            calls.extend(selected.declare_selected_inputs(&self.intrinsics, role, &mut instance.declaration)?);
-            let runtime_inputs = self.runtime_inputs(&calls);
-            merge_externals(externals, calls)?;
-            let name = Arc::from(instance.declaration.native_owner());
-            let helpers = instance.declaration.take_lifted_declarations();
-            let owner = pending.len();
-            PendingFrame {
-                name,
-                source,
-                runtime_inputs,
-                declaration: Some(OrdinaryRecipe::Instance(Box::new(instance))),
-            }
-            .admit(positions, pending)?;
-            self.lifted.declare(owner, source, helpers, positions, pending)?;
-        }
-        for role in BindingFrame::ORDER {
-            let frame = CachedBindingFrame::declare(Arc::clone(&cache), role);
-            let calls = frame.externals();
-            let runtime_inputs = self.runtime_inputs(&calls);
-            merge_externals(externals, calls)?;
-            PendingFrame {
-                name: Arc::from(frame.signature().name),
-                source,
-                runtime_inputs,
-                declaration: Some(OrdinaryRecipe::CachedBinding(Box::new(frame))),
-            }
-            .admit(positions, pending)?;
-        }
-        Ok(())
-    }
-
-    /// Close a decorator's necessary role headers while leaving their source executable unopened.
-    fn prepare_decorator_role(
-        &mut self,
-        template: usize,
-        role: InstanceRole,
-        application: &InstanceApplication,
-        wrapper: &FrameDeclaration,
-        source: usize,
-    ) -> Result<ClosedInstanceFrame, String> {
-        let authored = role.body(&self.context, template)?;
-        let arguments = application.arguments.as_ref();
-        let body = instantiate_declaration(authored, arguments, &[])?;
-        retain_instance_carriers(
-            &self.program.constructors,
-            &self.context,
-            &mut self.intrinsics,
-            &body,
-            authored,
-            &self.files[source],
-            &self.program.recorded,
-            role.decorator_frame().checked_role(),
-        )?;
-        let declaration = self
-            .instance_selection(&body, arguments, source, role)
-            .declare(Arc::clone(wrapper.source_lines()), &self.intrinsics)
-            .map_err(String::from)?;
-        Ok(ClosedInstanceFrame {
-            template,
-            role,
-            application: application.clone(),
-            storage_arguments: None,
-            body,
-            declaration,
-        })
+            .and_then(|applications| applications.get(&application_bucket(arguments, slots, defaults)))
+            .is_some_and(|applications| {
+                applications
+                    .iter()
+                    .any(|entry| entry.matches(arguments, slots, defaults))
+            })
     }
 }
 
 impl ClosedInstanceFrame {
-    /// Identify the selected template position paired with this exact pending closed instance.
-    pub(super) fn operation_origin(&self) -> incan_mir_plan_native::operation_recipe::OperationFrameOrigin {
-        incan_mir_plan_native::operation_recipe::OperationFrameOrigin::ClosedInstance(self.template)
-    }
-
-    /// Bind one instance to the template's executable and the exact arguments that close its declared storage.
-    pub(super) fn input(&self, prepared: &PreparedOrdinaryFrames, source: usize) -> Result<Option<String>, String> {
-        let template = self.role.body(&prepared.context, self.template)?;
-        let role = self.role.decorator_frame().checked_role();
-        let owner = role.record_node(&template.direct_call_id);
-        let witness = prepared.checked_witnesses.get(owner.as_ref()).map(String::as_str);
-        let Some(input) = native_executable_input(
-            &prepared.program.recorded,
+    /// Close one role of a template and retain its carriers. An ABI refusal is returned beside the closed frame, so
+    /// that the body's own refusal comes first.
+    pub(super) fn close(
+        unit: &mut UnitScope<'_>,
+        template: usize,
+        role: InstanceRole,
+        application: InstanceApplication,
+        source: usize,
+    ) -> Result<(Self, Option<String>), String> {
+        let (context, program) = (unit.context, unit.program);
+        let authored = role.body(context, template)?;
+        let arguments = application.arguments.as_ref();
+        let slots = application.owned_callable_slots.as_ref();
+        let mut body = instantiate_declaration(authored, arguments, slots)?;
+        if let InstanceRole::Callable = role {
+            name_default_instance(&mut body, &application.callable_defaults)?;
+        }
+        let storage_arguments = application
+            .owns_callables()
+            .then(|| callable_storage_arguments(authored, arguments, slots))
+            .transpose()?;
+        retain_instance_carriers(
+            &program.constructors,
+            context,
+            unit.intrinsics,
+            &body,
+            authored,
+            &unit.files[source],
+            &program.recorded,
+            role.decorator_frame().checked_role(),
+        )?;
+        let abi = match role {
+            InstanceRole::Callable => {
+                let (templates, constructors) = unit.templates;
+                InstanceSignature::new(templates, constructors, authored, arguments)?
+                    .place(program, context, (authored, arguments), unit.unions, unit.intrinsics)
+                    .map(Some)
+            }
+            InstanceRole::Original(_) | InstanceRole::Initializer(_) => Ok(None),
+        };
+        let (abi, refusal) = match abi {
+            Ok(abi) => (abi, None),
+            Err(refusal) => (None, Some(refusal)),
+        };
+        let closed = Self {
             template,
             role,
-            witness,
-            &prepared.files[source],
-        )?
-        else {
+            application,
+            storage_arguments,
+            body,
+            abi,
+        };
+        Ok((closed, refusal))
+    }
+
+    /// Lend the closed declaration when its evaluator runs as a generator's producer.
+    pub(super) fn generator(&self, scope: FrameScope<'_>) -> Result<Option<&Body>, String> {
+        let InstanceRole::Callable = self.role else {
             return Ok(None);
         };
+        let template = self.role.body(scope.context, self.template)?;
+        let generator = scope
+            .program
+            .recorded
+            .is_generator_for_role(template, CheckedBodyRole::Callable)?;
+        Ok(generator.then_some(&self.body))
+    }
+
+    /// Lend the declaration this instance closes.
+    pub(super) fn declaration(&self) -> &Body {
+        &self.body
+    }
+
+    /// Prove which executable the instance's template lowers from, without opening it.
+    pub(super) fn executable<'a>(
+        &self,
+        scope: FrameScope<'a>,
+        source: usize,
+    ) -> Result<Option<NativeExecutableInput<'a>>, String> {
+        let template = self.role.body(scope.context, self.template)?;
+        let callable = matches!(self.role, InstanceRole::Callable).then_some(self.template);
+        scope.executable_input(callable, template, self.role.decorator_frame().checked_role(), source)
+    }
+
+    /// Bind one instance to the template's executable, the receiver it specializes and the exact arguments that
+    /// close its declared storage.
+    pub(super) fn digest(
+        &self,
+        scope: FrameScope<'_>,
+        source: usize,
+        input: NativeExecutableInput<'_>,
+    ) -> Result<String, String> {
+        let template = self.role.body(scope.context, self.template)?;
+        let role = self.role.decorator_frame().checked_role();
         let input = (
             "incan.checked-native-instance/2",
             &template.canonical,
             input,
             self.application.arguments.as_ref(),
-            &prepared.files[source],
-            prepared.program.overflow_checks,
+            &scope.files[source],
+            scope.program.overflow_checks,
         );
         let slots = self.application.owned_callable_slots.as_ref();
-        let defaults = self
-            .application
-            .callable_defaults
-            .iter()
-            .filter(|binding| binding.demanded())
-            .map(GenericCallableDefault::recipe_key)
-            .collect::<Vec<_>>();
-        let digest = if !defaults.is_empty() {
+        let defaults = demanded(&self.application.callable_defaults).collect::<Vec<_>>();
+        let mut digest = if !defaults.is_empty() {
             semantic_digest(&("incan.checked-native-instance/4", input, slots, defaults))
         } else if slots.is_empty() {
             semantic_digest(&input)
@@ -549,47 +337,94 @@ impl ClosedInstanceFrame {
             semantic_digest(&("incan.checked-native-instance/3", input, slots))
         }
         .map_err(|why| why.to_string())?;
-        let digest = if role == CheckedBodyRole::Callable {
-            digest
-        } else {
-            semantic_digest(&("incan.checked-decorated-instance/1", role, digest)).map_err(|why| why.to_string())?
-        };
-        Ok(Some(digest))
+        let receiver = (&template.nominal_instantiation, &template.trait_default_instantiation);
+        if !receiver.0.is_empty() || receiver.1.is_some() {
+            digest = semantic_digest(&("incan.checked-native-owner-instance/1", digest, receiver))
+                .map_err(|why| why.to_string())?;
+        }
+        if role != CheckedBodyRole::Callable {
+            digest = semantic_digest(&("incan.checked-decorated-instance/1", role, digest))
+                .map_err(|why| why.to_string())?;
+        }
+        Ok(digest)
     }
 
-    /// Open the exact checked template only when its admitted native instance supplies MIR.
+    /// Lower the template's executable under this instance's declaration and ABI.
     pub(super) fn lower(
-        self,
-        prepared: &PreparedOrdinaryFrames,
-        position: usize,
+        &self,
+        scope: FrameScope<'_>,
         source: usize,
+        lines: Arc<[i64]>,
+        intrinsics: &mut Vec<EnumDeclaration>,
     ) -> Result<LoweredFrame, LoweringError> {
-        let Self {
-            template,
-            role,
-            application,
-            storage_arguments,
-            mut body,
-            mut declaration,
-        } = self;
-        prepared.borrow_operation_helpers(position, &mut declaration)?;
-        if !prepared
+        let role = self.role.decorator_frame();
+        let file = scope.files[source].as_str();
+        let mut live = None;
+        if !scope
             .program
             .recorded
-            .is_deferred_role(&body, role.decorator_frame().checked_role())?
+            .is_deferred_role(&self.body, role.checked_role())?
         {
-            let authored = role.body(&prepared.context, template)?;
+            let authored = self.role.body(scope.context, self.template)?;
+            let mut body = self.body.clone();
             body.block = Arc::clone(&authored.block);
             body.scopes.clone_from(&authored.scopes);
             body.panic_facts.clone_from(&authored.panic_facts);
+            live = Some(body);
         }
-        let arguments = storage_arguments.as_deref().unwrap_or(application.arguments.as_ref());
-        let selected = prepared.instance_selection(&body, arguments, source, role);
-        let file = selected.file;
-        selected
-            .with_declaration(&prepared.intrinsics, Ok(declaration))
-            .open(prepared.instances.demand(template))?
-            .lower_with_defaults(&application.callable_defaults)
-            .map_err(|refusal| refusal.in_frame(&body.name, file))
+        let defaults = &self.application.callable_defaults;
+        FrameSelection {
+            module: scope.context,
+            program: scope.program,
+            body: live.as_ref().unwrap_or(&self.body),
+            unions: scope.unions,
+            file,
+            type_arguments: self.storage_arguments.as_deref().unwrap_or(&self.application.arguments),
+            role,
+        }
+        .prepare_at(lines, intrinsics)
+        .with_instance_abi(self.abi.clone())
+        .open(NamespaceBodyDemand::GenericInstance)?
+        .lower_with_defaults(defaults, intrinsics)
+        .map_err(|refusal| refusal.in_frame(&self.body.name, file))
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::{APPLICATION_COMPARISONS, DeclaredInstances, InstanceApplication};
+    use incan_semantics_core::IncanType;
+
+    /// Distinct applications of one template do not scan each other; repeats retain exactly one application.
+    #[test]
+    fn closed_applications_are_indexed_without_copying_lookup_arguments() {
+        let applications = (0..64)
+            .map(|index| InstanceApplication {
+                arguments: vec![IncanType::TypeVar(format!("T{index}"))].into(),
+                owned_callable_slots: vec![index].into(),
+                callable_defaults: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        let mut declared = DeclaredInstances::default();
+        APPLICATION_COMPARISONS.with(|count| count.set(0));
+        for application in &applications {
+            assert!(declared.admit(0, application));
+        }
+        for application in &applications {
+            assert!(declared.contains_application(
+                0,
+                &application.arguments,
+                &application.owned_callable_slots,
+                &application.callable_defaults,
+            ));
+            assert!(!declared.admit(0, application));
+        }
+        assert!(!declared.contains_application(0, &applications[0].arguments, &[99], &[]));
+        let checks = APPLICATION_COMPARISONS.with(std::cell::Cell::get);
+        assert!(
+            checks <= 3 * applications.len(),
+            "{checks} comparisons for {} applications",
+            applications.len()
+        );
     }
 }

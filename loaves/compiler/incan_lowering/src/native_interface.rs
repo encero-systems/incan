@@ -13,7 +13,7 @@ use incan_mir_plan_native::{
 use sha2::{Digest, Sha256};
 
 use crate::file_access;
-use crate::plan_modules::staged_page;
+use crate::plan_modules::StagedFrames;
 use crate::producer_trace::{enter_producer, finish_producer};
 use crate::record_plan_outputs::PublicationBodies;
 use crate::scalar_store::report_scalar_refusal;
@@ -90,7 +90,8 @@ pub fn publish_whole_plan_record_from(
 
 /// Publish only changed parts of the completed Plan and always bind their exact contents and joined order.
 pub(crate) fn publish_interface_record(plan: &Plan, report: &Path, products: Option<&Path>) -> Result<bool, String> {
-    publish_interface_record_from(plan, &plan.functions[..], report, products)
+    let staged = products.map(StagedFrames::new);
+    publish_interface_record_from(plan, &plan.functions[..], report, staged.as_ref())
 }
 
 /// Publish the declaration tables and ordered module contributions through their immutable product reader.
@@ -98,7 +99,7 @@ pub(crate) fn publish_interface_record_from(
     plan: &Plan,
     bodies: &(impl PublicationBodies + ?Sized),
     report: &Path,
-    products: Option<&Path>,
+    products: Option<&StagedFrames>,
 ) -> Result<bool, String> {
     let report_text = report.to_string_lossy();
     let attempt = enter_producer("compiler", INTERFACE_IDENTITY, &report_text, "encode");
@@ -124,7 +125,7 @@ enum PartError {
 
 struct InterfacePublication<'a> {
     report: &'a Path,
-    products: Option<&'a Path>,
+    products: Option<&'a StagedFrames>,
     previous: BTreeMap<String, String>,
     prior_kept: KeptParts,
     kept: KeptParts,
@@ -136,11 +137,11 @@ struct InterfacePublication<'a> {
 
 impl<'a> InterfacePublication<'a> {
     /// Open the exact bindings selected by Oven for this request. A whole request has no predecessor.
-    fn new(report: &'a Path, products: Option<&'a Path>) -> Result<Self, String> {
+    fn new(report: &'a Path, products: Option<&'a StagedFrames>) -> Result<Self, String> {
         let mut previous = BTreeMap::new();
         let mut prior_kept = KeptParts::default();
         if let Some(products) = products {
-            let path = products.join(INTERFACE_PARTS);
+            let path = products.directory().join(INTERFACE_PARTS);
             if path.is_file() {
                 let index = file_access::read_text(&path)?;
                 for line in index.lines() {
@@ -332,12 +333,16 @@ impl<'a> InterfacePublication<'a> {
         let products = self
             .products
             .ok_or_else(|| PartError::Io("interface part has no selected store".into()))?;
-        let path = products.join(format!("{part}{INTERFACE_PART_SUFFIX}"));
-        let bytes = staged_page(&path).map_err(PartError::Io)?;
-        if self.previous.get(part) != Some(&format!("{:x}", Sha256::digest(&bytes))) {
-            return Err(PartError::Io("interface part differs from its selected binding".into()));
-        }
-        Ok(bytes)
+        let path = products.directory().join(format!("{part}{INTERFACE_PART_SUFFIX}"));
+        let digest = self
+            .previous
+            .get(part)
+            .ok_or_else(|| PartError::Io("interface part has no selected digest".into()))?;
+        let expected = hex::decode(digest)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(|| PartError::Io("interface part has an invalid selected digest".into()))?;
+        products.selected_page(&path, &expected).map_err(PartError::Io)
     }
 
     /// Write one changed part. The report's index becomes visible only after all referenced parts have settled.

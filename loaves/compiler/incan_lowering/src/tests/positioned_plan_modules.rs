@@ -343,7 +343,11 @@ fn settled_positioned_module_emits_one_compact_note() -> Result<(), String> {
     let publish = |request: &mut Request, selection, owner, evidence, unit: &Plan| -> Result<_, String> {
         let empty = !note_path.is_file();
         request.admissions = PlanAdmissions::with_selection(selection);
-        let staged = admitted_page(Some(&request.products), "m", Some("keyed-plan-test"));
+        let staged = admitted_page(
+            Some(request.admissions.staged(Path::new(&request.products))?),
+            "m",
+            Some("keyed-plan-test"),
+        );
         report_admitted(
             &mut request.admissions,
             Some(&request.report),
@@ -460,10 +464,7 @@ fn positioned_module_reopens_without_consulting_its_frames() -> Result<(), Strin
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
 
-    use incan_mir_plan_native::{
-        PLAN_MODULE_REUSE_REPORT, POSITIONED_MODULE_PAGE, PlanModuleFunction, PlanModuleValue,
-        encode_plan_module_with_reuse,
-    };
+    use incan_mir_plan_native::POSITIONED_MODULE_PAGE;
     use incan_semantics_core::body_ir::{BodyIrModule, Constant, Operand, Statement, StatementKind};
     use incan_semantics_core::{
         CanonicalSymbolId, CompilerNodeId, IncanPrimitiveType, IncanType, SemanticSourceTargetKind,
@@ -506,27 +507,7 @@ fn positioned_module_reopens_without_consulting_its_frames() -> Result<(), Strin
 
     let mut fresh = Request::new("durable-module-producer")?;
     let initial = lower_test_module(&mut fresh, &module, &mut program, SOURCE, &witnesses, Some("provider"))?;
-    let events = file_access::read_dir(&fresh.report)?;
-    let path = events
-        .iter()
-        .find(|path| path.extension().is_some_and(|ext| ext == "event"))
-        .ok_or("the ordinary frame did not produce an event")?;
-    let encoded = file_access::read_file(path)?;
-    let event = decode_lowering_event(&encoded)?;
-    let effects = file_access::read_file(&fresh.report(&format!("6d{PLAN_MODULE_REUSE_REPORT}")))?;
-    let page = encode_plan_module_with_reuse(
-        &PlanModuleValue {
-            module: "m".into(),
-            functions: vec![PlanModuleFunction {
-                identity: event.identity.clone(),
-                symbol: event.identity,
-                function: event.function,
-                key: event.key,
-                event: encoded,
-            }],
-        },
-        &effects,
-    )?;
+    let page = reopen_probe_page(&fresh)?;
     let digest = hex::encode(Sha256::digest(&page));
     let output = format!("plan-module\tincan.stable-declaration/1\tprobe\tm.incn\tchecked\t{digest}");
     let mut reopened = Request::new("durable-module-consumer")?;
@@ -593,43 +574,33 @@ fn positioned_module_reopens_without_consulting_its_frames() -> Result<(), Strin
     Ok(())
 }
 
-#[test]
-fn adopted_plan_frames_answer_without_reopening_the_selected_companion() -> Result<(), String> {
-    use std::sync::Arc;
-
-    use internal_models_native::namespace_layout_records::PlanFrameWitness;
-
-    let witness = PlanFrameWitness {
-        owner: "m::f".into(),
-        declaration: "f".into(),
-        meaning: "ab".repeat(32),
-        line: 3,
-        column: 1,
-        positions: vec![(0, 4), (1, 8)],
+/// Repackage the producer's one native event with its complete positioned-reuse evidence.
+fn reopen_probe_page(request: &Request) -> Result<Vec<u8>, String> {
+    use incan_mir_plan_native::{
+        PLAN_MODULE_REUSE_REPORT, PlanModuleFunction, PlanModuleValue, encode_plan_module_with_reuse,
     };
-    let mut layouts = crate::RecordedLayouts::default();
-    layouts.select_plan_frames("m", Arc::new(SealedRoster("2a".repeat(32))), Arc::default())?;
-    assert_eq!(
-        layouts.opened_plan_frames().count(),
-        0,
-        "an unread companion lent a roster"
-    );
-    assert!(
-        layouts
-            .adopt_opened_plan_frames("other", vec![witness.clone()])
-            .is_err(),
-        "a roster was adopted for a module with no selected companion"
-    );
-    layouts.adopt_opened_plan_frames("m", vec![witness.clone()])?;
-    // The sealed companion refuses every read, so this lookup succeeds only from the adopted roster.
-    layouts.positioned_plan_frames("m")?;
-    let lent: Vec<_> = layouts.opened_plan_frames().collect();
-    assert_eq!(lent, vec![("m", std::slice::from_ref(&witness))]);
-    assert!(
-        layouts.adopt_opened_plan_frames("m", vec![witness]).is_err(),
-        "an already read roster was replaced"
-    );
-    Ok(())
+
+    let events = file_access::read_dir(&request.report)?;
+    let path = events
+        .iter()
+        .find(|path| path.extension().is_some_and(|ext| ext == "event"))
+        .ok_or("the ordinary frame did not produce an event")?;
+    let encoded = file_access::read_file(path)?;
+    let event = decode_lowering_event(&encoded)?;
+    let effects = file_access::read_file(&request.report(&format!("6d{PLAN_MODULE_REUSE_REPORT}")))?;
+    encode_plan_module_with_reuse(
+        &PlanModuleValue {
+            module: "m".into(),
+            functions: vec![PlanModuleFunction {
+                identity: event.identity.clone(),
+                symbol: event.identity,
+                function: event.function,
+                key: event.key,
+                event: encoded,
+            }],
+        },
+        &effects,
+    )
 }
 
 /// A selected namespace whose exact companion is enough to authorize whole-module replay.

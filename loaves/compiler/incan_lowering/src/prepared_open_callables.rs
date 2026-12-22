@@ -65,7 +65,7 @@ impl PreparedOrdinaryFrames {
             tables.source_enums,
         )?;
         tables.enums.extend(carriers);
-        crate::frame_instances::merge_externals(&mut tables.externals, inventory.externals)?;
+        crate::frame_instances::merge_indexed(&mut tables.externals, &mut tables.external_index, inventory.externals)?;
         tables.exports.extend(inventory.open_exports);
         tables.open_traits = inventory.open_traits;
         let mut roster = Roster::reopen(std::mem::take(&mut self.pending));

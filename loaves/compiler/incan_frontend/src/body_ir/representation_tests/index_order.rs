@@ -47,12 +47,31 @@ fn an_index_evaluates_the_indexed_value_before_the_index() -> Result<(), Box<dyn
     Ok(())
 }
 
+/// A slice evaluates its bounds once and owns its value before a subsequent index projects through it.
 #[test]
 fn a_slice_evaluates_the_value_before_its_bounds() -> Result<(), Box<dyn std::error::Error>> {
     let rendered = run_body(
         "    part = items(\"a-sliced\")[note(\"b-lower\", 0):note(\"c-upper\", 2):note(\"d-step\", 1)]\n    println(len(part))",
     )?;
     assert_in_order(&rendered, &["a-sliced", "b-lower", "c-upper", "d-step"]);
+    let source = format!(
+        "{NOTES}def run() -> None:\n    value = items(\"a-sliced\")[note(\"b-lower\", 0):note(\"c-upper\", 2)][note(\"d-index\", 0)]\n    println(value)\n"
+    );
+    let (_, _, seed) = checked_seed(&source)?;
+    let run = seed
+        .bodies
+        .iter()
+        .find(|body| body.name == "run")
+        .ok_or("missing run body")?;
+    assert!(
+        run.block.stmts.iter().any(|statement| matches!(
+            &statement.kind,
+            super::bir::StatementKind::Assign {
+                rvalue: super::bir::Rvalue::Use(super::bir::Operand::Place(read)), ..
+            } if read.place.projection.last().is_some_and(|step| matches!(step, super::bir::PlaceElem::Slice { .. }))
+        )),
+        "a value-producing slice must be stored before projecting its element: {run:?}"
+    );
     Ok(())
 }
 

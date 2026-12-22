@@ -842,11 +842,31 @@ pub(crate) struct Dictionary {
 
 /// Admit one complete envelope against `schema`, as `crumb_rows.admit_rows` does, and copy its dictionary modes.
 pub(crate) fn admit_row(encoded: &[u8], schema: &Schema, maximum: i64) -> Result<(AdmittedRow, Dictionary), String> {
-    if record_length(encoded.len()) > maximum {
-        return Err("encoded Crumb rows exceed their byte boundary".to_owned());
+    require_row_length(encoded.len(), maximum)?;
+    admit_request(RowRequest::new(encoded.to_vec(), false, true), schema)
+}
+
+/// Admit owned report bytes without copying them into another request buffer.
+pub(crate) fn admit_owned_row(
+    encoded: Vec<u8>,
+    schema: &Schema,
+    maximum: i64,
+) -> Result<(AdmittedRow, Dictionary), String> {
+    require_row_length(encoded.len(), maximum)?;
+    admit_request(RowRequest::new(encoded, false, true), schema)
+}
+
+/// Reject oversized record input before allocating its backing.
+fn require_row_length(length: usize, maximum: i64) -> Result<(), String> {
+    if record_length(length) > maximum {
+        return Err("encoded Crumb rows exceed their byte boundary".into());
     }
+    Ok(())
+}
+
+/// Admit the request backing and account for its referenced description dictionary.
+fn admit_request(mut request: RowRequest, schema: &Schema) -> Result<(AdmittedRow, Dictionary), String> {
     let mut budget = Budget::graph();
-    let mut request = RowRequest::new(encoded.to_vec(), false, true);
     schema.supply(&mut request);
     request.allow(budget.bytes, budget.elements, budget.depth);
     let admission = request.admit();
@@ -968,20 +988,7 @@ pub(crate) struct MappedAdmittedRow<'a> {
 impl MappedAdmittedRow<'_> {
     /// Project a required binary field's payload without creating a byte buffer.
     pub(crate) fn binary_view(&mut self, identity: &[u8]) -> Result<MappedView, String> {
-        let budget = &mut self.row.budget;
-        let field =
-            self.row
-                .admission
-                .binary_field_cell(0, identity.to_vec(), budget.bytes, budget.elements, budget.depth);
-        settle(
-            budget,
-            (field.bytes_charged, field.elements_charged),
-            &field.category,
-            field.offset,
-        )?;
-        if !field.present {
-            return Err("admitted binary field is absent".into());
-        }
+        let field = self.row.binary_field_extent(identity)?;
         let mut selected = self.view.clone();
         selected.0 = self
             .view
@@ -1041,6 +1048,31 @@ impl AdmittedRow {
             present: read.present,
             origin: read.origin,
             length: read.length,
+        })
+    }
+
+    /// Admit a required binary field's payload extent without materializing its contents.
+    pub(crate) fn binary_field_extent(&mut self, identity: &[u8]) -> Result<FieldCell, String> {
+        let field = self.admission.binary_field_cell(
+            0,
+            identity.to_vec(),
+            self.budget.bytes,
+            self.budget.elements,
+            self.budget.depth,
+        );
+        settle(
+            &mut self.budget,
+            (field.bytes_charged, field.elements_charged),
+            &field.category,
+            field.offset,
+        )?;
+        if !field.present {
+            return Err("admitted binary field is absent".into());
+        }
+        Ok(FieldCell {
+            present: true,
+            origin: field.origin,
+            length: field.length,
         })
     }
 

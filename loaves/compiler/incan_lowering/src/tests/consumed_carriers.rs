@@ -1,0 +1,129 @@
+//! A carrier read for the last time gives its present payload up; any other read copies the payload out of it.
+
+use incan_lang::lang::derives::{self, DeriveId};
+use incan_lang::lang::surface::option_methods::OptionMethodId;
+use std::sync::Arc;
+
+use incan_mir_plan_native::{
+    Carrier, EnumDeclaration, EnumVariant, ListLeaf, Local, OperandKind, Place, PlanType, Projection, RvalueKind,
+    StatementKind, carrier_index, source_span,
+};
+use incan_semantics_core::body_ir::BodyIrModule;
+
+use crate::frame::Builder;
+use crate::native_type_identity::ConstructorIndex;
+use crate::options::{CarrierSource, lower_carrier_method_plan};
+use crate::program_context::synthetic_program_context;
+use crate::string_input::{SyntheticFrame, synthetic_builder};
+
+/// The local holding `Option[bytes]` and the local receiving its payload.
+const CARRIER: i64 = 1;
+const PAYLOAD: i64 = 2;
+
+fn bytes() -> PlanType {
+    PlanType::List(ListLeaf::U8, 1)
+}
+
+/// A frame whose local 1 owns an `Option[bytes]` and whose local 2 receives the unwrapped payload.
+fn option_builder() -> Builder {
+    let span = source_span("consumed_carriers.incn", 1, 1);
+    let mut option = EnumDeclaration::new(
+        "__IncanCarrier0".into(),
+        false,
+        vec![
+            EnumVariant {
+                name: "None".into(),
+                fields: Vec::new(),
+            },
+            EnumVariant {
+                name: "Some".into(),
+                fields: vec![bytes()],
+            },
+        ],
+        vec![derives::as_str(DeriveId::Clone).into()],
+        span.clone(),
+    );
+    option.carrier = Carrier::Option;
+    let locals = [
+        PlanType::Unit,
+        PlanType::Enum(carrier_index(0), "__IncanCarrier0".into()),
+        bytes(),
+    ]
+    .into_iter()
+    .map(|ty| Local { ty, span: span.clone() })
+    .collect();
+    let module = BodyIrModule::declarations_only("test_consumed_carriers".into());
+    let program = synthetic_program_context(&module, Arc::new(ConstructorIndex::default()));
+    let mut builder = synthetic_builder(
+        program,
+        SyntheticFrame {
+            locals,
+            parameter_count: 0,
+            file: span.file.to_string(),
+            module_identity: "test_consumed_carriers".into(),
+            unions: Vec::new(),
+            intrinsics: vec![option],
+            name: "test_consumed_carriers".into(),
+            owned: vec![CARRIER],
+        },
+    );
+    builder.new_block(&span);
+    builder
+}
+
+/// Unwrap local 1 into local 2 and return how the payload store reads it, with the native calls the frame declared.
+fn unwrapped(consumed: bool) -> Result<(OperandKind, Vec<String>), String> {
+    let span = source_span("consumed_carriers.incn", 2, 5);
+    let mut builder = option_builder();
+    let place = |local| Place {
+        local,
+        projection: Projection::Whole,
+        span: span.clone(),
+    };
+    let source = CarrierSource {
+        place: place(CARRIER),
+        consumed,
+    };
+    lower_carrier_method_plan(
+        &mut builder,
+        Some(OptionMethodId::Unwrap),
+        None,
+        source,
+        place(PAYLOAD),
+        None,
+        &span,
+    )?;
+    let stores = builder
+        .blocks
+        .iter()
+        .flat_map(|block| &block.statements)
+        .filter_map(|statement| match &statement.kind {
+            StatementKind::Assign(place, value) if place.local == PAYLOAD => Some(value.kind.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [RvalueKind::Use(operand)] = stores.as_slice() else {
+        return Err(format!("expected one payload store, found {stores:?}"));
+    };
+    let externals = builder.externals.iter().map(|external| external.path.clone()).collect();
+    Ok((operand.kind.clone(), externals))
+}
+
+/// `Some(held()).unwrap()` and an owned local's last `unwrap()` move the payload out; a carrier read again keeps it.
+#[test]
+fn a_consumed_carrier_gives_up_its_payload() -> Result<(), String> {
+    let (moved, externals) = unwrapped(true)?;
+    let OperandKind::Move(payload) = moved else {
+        return Err(format!("a consumed carrier's payload was read as {moved:?}"));
+    };
+    assert_eq!(payload.local, CARRIER);
+    assert!(matches!(payload.projection, Projection::VariantField(1, 0, _)));
+    assert_eq!(externals, ["incan_native_runtime::unwrap_none"]);
+    let (kept, externals) = unwrapped(false)?;
+    let OperandKind::Move(copy) = kept else {
+        return Err(format!("a kept carrier's payload copy was read as {kept:?}"));
+    };
+    assert_ne!(copy.local, CARRIER, "a carrier read again must keep its payload");
+    assert_eq!(externals.len(), 2, "a kept carrier copies its payload: {externals:?}");
+    Ok(())
+}

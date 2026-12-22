@@ -648,7 +648,8 @@ fn frozen_collection_length_declaration(
 }
 
 /// Read string, list, and hashed-collection lengths through the legacy runtime contracts, and a lent slice's through
-/// the native slice length.
+/// the native slice length. A checker-lent terminal list selection observes its bounds and length without copying
+/// elements, including when its root lives behind a static guard.
 pub fn lower_list_builtin(
     builder: &mut Builder,
     arguments: &[ArgumentElement],
@@ -657,6 +658,9 @@ pub fn lower_list_builtin(
 ) -> Result<(), String> {
     if arguments.len() != 1 {
         return Err("unsupported Body IR len arity".into());
+    }
+    if crate::slice_observations::lower_length(builder, arguments, destination, span)? {
+        return Ok(());
     }
     // A lent slice is measured in place.
     if let Some(place) = slice_argument(builder, arguments, 0, span)? {

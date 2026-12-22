@@ -80,7 +80,7 @@ pub struct RecordedLayouts {
     enums: HashMap<CanonicalSymbolId, (String, String)>,
     frames: HashMap<String, Arc<RecordedPlanFrames>>,
     /// The checked meaning and node placements of the unit's own frames that the graph doesn't know, by module.
-    pub(crate) authored_plan_frames: Arc<BTreeMap<String, Vec<PlanFrameWitness>>>,
+    pub(crate) authored_plan_frames: Arc<BTreeMap<String, Arc<crate::resident_executables::AuthoredFrameMeanings>>>,
     dependency_frames: HashMap<String, Arc<RecordedPlanFrames>>,
     pub(crate) executables: HashMap<String, crate::namespace_executable::NamespaceExecutableSources>,
     dependencies: Option<Arc<dyn PlanDependencySource>>,
@@ -324,7 +324,7 @@ impl RecordedLayouts {
             authored: self
                 .authored_plan_frames
                 .get(module)
-                .map(Vec::as_slice)
+                .map(|meanings| meanings.frames.as_slice())
                 .unwrap_or_default(),
         })
     }
@@ -677,7 +677,7 @@ pub fn sync_carriers(unit: &mut UnitNominals, intrinsics: &[EnumDeclaration]) {
 }
 
 /// Retain a fresh product, with the helper frames and generic instance requests its lowering made, naming each model
-/// and enum it uses by declaration; return their current positions.
+/// and enum it uses by declaration. Return their current positions and the exact published bytes.
 #[allow(clippy::too_many_arguments)]
 pub fn retain_named_scalar(
     directory: &str,
@@ -688,10 +688,10 @@ pub fn retain_named_scalar(
     positions: &[(i64, i64)],
     frames: &[Function],
     requests: &[Vec<u8>],
-) -> Result<Vec<NominalReference>, String> {
+) -> Result<(Vec<NominalReference>, Vec<u8>), String> {
     let (references, encoded) = encode_named_scalar(function, runtime, unit, inputs, positions, frames, requests)?;
     crate::scalar_store::publish_record(directory, inputs, &encoded)?;
-    Ok(references)
+    Ok((references, encoded))
 }
 
 /// Encode a function and its named declarations without assuming its selected input directory is writable.

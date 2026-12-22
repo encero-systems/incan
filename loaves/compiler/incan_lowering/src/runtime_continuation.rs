@@ -134,6 +134,7 @@ fn refresh_runtime_inventory(
         enums: std::mem::take(&mut c.enums),
         functions: std::mem::take(&mut c.functions),
         externals: std::mem::take(&mut c.externals),
+        external_index: Default::default(),
         instances: std::mem::take(&mut c.instances),
         open_exports: Vec::new(),
         open_traits: Vec::new(),
@@ -266,6 +267,7 @@ fn refresh_continuation_layouts(
         package_versions,
     );
     extend_constructor_index(Arc::make_mut(&mut c.constructors), &c.context.nominal_declarations);
+    extend_enum_index(Arc::make_mut(&mut c.constructors), &c.context.enum_declarations);
     extend_generic_constructor_arities(Arc::make_mut(&mut c.constructors), &c.template_constructors);
     extend_constructor_authority(Arc::make_mut(&mut c.constructors), source_files, package_versions);
     let retained_union_count = c.unions.len();
