@@ -197,6 +197,18 @@ def kept(slots: list[Option[str]], other: str) -> list[str]:
         found.append(slot.unwrap_or(other))
     return found
 
+def owned_items(text: str) -> list[str]:
+    mut found: list[str] = []
+    for word in text.split(" "):
+        found.append(word)
+    return found
+
+def shared_items(words: list[str]) -> list[str]:
+    mut found: list[str] = []
+    for word in words:
+        found.append(word)
+    return found
+
 def main() -> int:
     assert items([Some("a"), None], "bb") == 4
     assert mapped([Err(Held(name="a")), Ok(1)]) == 1
@@ -207,6 +219,9 @@ def main() -> int:
     held = Some(Held(name="a"))
     assert places(held, Some(None), Holder(slot=held), "bb") == 4
     assert kept([Some("a"), None], "b") == ["a", "b"]
+    assert owned_items("a bb") == ["a", "bb"]
+    words = ["a", "bb"]
+    assert shared_items(words) == words
     return 0
 "#;
 
@@ -732,6 +747,8 @@ fn a_carrier_method_lends_what_it_answers_with() -> Result<(), Box<dyn std::erro
             ("deferred", 1, 0),
             ("places", 1, 0),
             ("kept", 1, 3),
+            ("owned_items", 1, 4),
+            ("shared_items", 1, 2),
         ],
     )
 }
