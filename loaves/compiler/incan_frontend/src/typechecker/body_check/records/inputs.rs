@@ -4,7 +4,7 @@
 use super::input_flow::CaptureLayout;
 use super::input_flow::{self, Reader};
 use super::types::{parameter_fields, read_parameters, read_type, type_fields};
-use super::{BodyLocal, Fields, NodeBindingError, Positions, Span, span_of};
+use super::{BodyLocal, NodeBindingError, Positions, Rows, Span, span_of};
 use crate::ast::Receiver;
 use crate::ownership_metadata::SourceSlot;
 use crate::typechecker::ownership_contracts::place_bindings::{PendingAccess, PendingSlot};
@@ -19,7 +19,7 @@ use std::collections::HashMap;
 mod tests;
 
 /// Persist calls, local modes and whole control-flow graphs independently of declaration ownership metadata.
-pub(super) fn project(positions: &Positions, local: &BodyLocal, fields: &mut Fields) -> Result<(), NodeBindingError> {
+pub(super) fn project(positions: &Positions, local: &BodyLocal, fields: &mut Rows) -> Result<(), NodeBindingError> {
     if local.protocols.explicit_input_flow.values().any(|flow| {
         matches!(flow,
             InputFlow::Checked { graph, .. } | InputFlow::Invalid { graph, .. }

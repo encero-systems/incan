@@ -9,8 +9,8 @@ use crate::identity::loaded_test_sysroot;
 
 const CHILD_TRACE: &str = "INCAN_TEST_PROVIDER_BOUNDARY_TRACE";
 
-/// Exercise the actual provider compilation with and without a concrete callable, proving both the count
-/// companion and the boundary between Plan assembly and releasing the runtime resolver.
+/// Verify that provider compilation reports the actual count and releases checked state after preparing native
+/// declarations.
 #[test]
 fn ordinary_provider_writes_actual_body_counts() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var_os(CHILD_TRACE).is_some() {
@@ -41,16 +41,16 @@ fn ordinary_provider_writes_actual_body_counts() -> Result<(), Box<dyn std::erro
         if let Some(record) = line.strip_prefix("native-time: ") {
             let record: serde_json::Value = serde_json::from_str(record)?;
             match record["boundary"].as_str() {
-                Some("plan_attempt_finished") => boundaries.push("plan_attempt_finished"),
-                Some("runtime_resolution_heap_released") => boundaries.push("runtime_resolution_heap_released"),
+                Some("native_declarations_prepared") => boundaries.push("native_declarations_prepared"),
+                Some("checked_program_released") => boundaries.push("checked_program_released"),
                 _ => {}
             }
         }
     }
     assert_eq!(
         boundaries,
-        ["plan_attempt_finished", "runtime_resolution_heap_released"].repeat(2),
-        "each provider must mark Plan assembly before releasing the runtime resolver"
+        ["native_declarations_prepared", "checked_program_released"].repeat(2),
+        "each provider must prepare native declarations before releasing the checked program"
     );
     Ok(())
 }

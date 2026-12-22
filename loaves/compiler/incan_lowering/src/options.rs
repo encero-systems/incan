@@ -11,14 +11,15 @@ use incan_lang::lang::surface::option_methods::OptionMethodId;
 use incan_lang::lang::surface::result_methods::ResultMethodId;
 use incan_lang::lang::types::collections::{CollectionTypeId, from_str as collection_type};
 use incan_mir_plan_native::{
-    CalleeKind, Carrier, Constant, EnumDeclaration, EnumVariant, ExternalFunction, Operand as PlanOperand, OperandKind,
-    Place, PlanType, Projection, RvalueKind, SourceSpan, TerminatorKind, Unwind, assign as plan_assign,
-    carrier_position, place as plan_place, source_span,
+    CalleeKind, Carrier, Constant, EnumDeclaration, EnumVariant, Operand as PlanOperand, OperandKind, Place, PlanType,
+    Projection, RvalueKind, SourceSpan, TerminatorKind, Unwind, assign as plan_assign, carrier_position,
+    place as plan_place, source_span,
 };
 use incan_semantics_core::body_ir::{
     ArgumentElement, Body, BodyIrModule, LoafCallable, Operand, OwnershipFact, Place as SourcePlace, StaticInitializer,
 };
 use incan_semantics_core::body_ir::{Constant as SourceConstant, Pattern, ResultVariantKind};
+use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, OPTIONAL_CALLABLE_INPUT, SymbolOrigin, generic};
 
 use crate::body_index::BodyIndex;
@@ -33,7 +34,6 @@ use crate::frame::{
     Builder, cleanup_exit, dereferenced_place, drop_all_owned, drop_owned, forget_owned, place_type, read_place,
     temporary, terminate_call, track_rvalue_moves, variant_payload_place,
 };
-use crate::frozen_plan::frozen_observation_type;
 use crate::layout_types::{mutable_receiver_type, native_source_type};
 use crate::native_type_identity::{ConstructorIndex, native_owner};
 use crate::nominal_frames::{closed_arguments, closed_type, declaration_storage};
@@ -42,11 +42,15 @@ use crate::numerics::numeric_carrier;
 use crate::plan_indices::{plan_index, table_position};
 use crate::program_entries::frame_label;
 use crate::static_matches::binding_carrier;
-use crate::text_plan::clone_text;
 use crate::trace_channel::{emit, tracing_products};
-use crate::tuples::{is_tuple_type, tuple_fields, tuple_has_owners};
 use crate::type_parameters::substitute;
 use crate::unions::lower_union_declaration;
+
+#[path = "carrier_payloads.rs"]
+mod payloads;
+pub(crate) use payloads::carrier_payload_clone_declaration;
+use payloads::emit_borrowed_native_value;
+pub use payloads::{borrowed_native_value, carrier_payload_value, clone_tuple_operand};
 
 #[cfg(test)]
 #[path = "tests/carrier_signatures.rs"]
@@ -121,7 +125,7 @@ pub(crate) fn intrinsic_declarations(
         if !body.type_parameters.is_empty() {
             continue;
         }
-        pass.retain_body(body, Some(recorded))?;
+        pass.retain_body(body, recorded)?;
         if tracing {
             bodies.push(body);
         }
@@ -129,7 +133,7 @@ pub(crate) fn intrinsic_declarations(
     for declaration in &module.static_declarations {
         pass.retain(&declaration.ty)?;
         if let StaticInitializer::Computed(body) = &declaration.initial {
-            pass.retain_body(body, None)?;
+            pass.retain_role(body, recorded, CheckedBodyRole::StaticInitializer)?;
         }
     }
     if let Some(started) = started {
@@ -167,7 +171,21 @@ pub fn retain_body_carriers(
     file: &str,
     recorded: &RecordedLayouts,
 ) -> Result<(), String> {
-    CarrierPass::new(constructors, module, declarations, file, None, None).retain_body(body, Some(recorded))
+    CarrierPass::new(constructors, module, declarations, file, None, None).retain_body(body, recorded)
+}
+
+/// Retain a closed frame's carriers, borrowing the original operations if no role record already describes them.
+pub(crate) fn retain_instance_carriers(
+    constructors: &ConstructorIndex,
+    module: &BodyIrModule,
+    declarations: &mut Vec<EnumDeclaration>,
+    body: &Body,
+    template: &Body,
+    file: &str,
+    recorded: &RecordedLayouts,
+    role: CheckedBodyRole,
+) -> Result<(), String> {
+    CarrierPass::new(constructors, module, declarations, file, None, None).retain_frame(body, template, recorded, role)
 }
 
 /// Borrow ordered source positions and the current checked Loaf signatures for a whole declaration pass.
@@ -387,28 +405,58 @@ impl<'a> CarrierPass<'a> {
     }
 
     /// Retain a frame's result, local and statement carrier inputs in their native layout order.
-    fn retain_body(&mut self, body: &'a Body, recorded: Option<&'a RecordedLayouts>) -> Result<(), String> {
+    fn retain_body(&mut self, body: &'a Body, recorded: &'a RecordedLayouts) -> Result<(), String> {
+        self.retain_role(body, recorded, CheckedBodyRole::Callable)
+    }
+
+    /// Retain the checked layout for one frame role without confusing a replacement's carriers with its wrapper.
+    fn retain_role(
+        &mut self,
+        body: &'a Body,
+        recorded: &'a RecordedLayouts,
+        role: CheckedBodyRole,
+    ) -> Result<(), String> {
+        self.retain_frame(body, body, recorded, role)
+    }
+
+    /// Interpret the template's carrier demands against the effective local storage.
+    fn retain_frame(
+        &mut self,
+        body: &'a Body,
+        template: &'a Body,
+        recorded: &'a RecordedLayouts,
+        role: CheckedBodyRole,
+    ) -> Result<(), String> {
         self.retain(&body.return_type)
             .map_err(|reason| format!("{reason} in {} return carrier", body.name))?;
         for (index, local) in body.locals.iter().enumerate() {
             self.retain(&local.ty)
                 .map_err(|reason| format!("{reason} in {} local {index} carrier", body.name))?;
         }
-        self.retain_body_reads(body, recorded)
+        self.retain_body_reads(body, template, recorded, role)
             .map_err(|reason| format!("{reason} in {} iteration carriers", body.name))
     }
 
     /// Apply authenticated operations to the current frame storage, or read the producer's live statements.
-    fn retain_body_reads(&mut self, body: &'a Body, recorded: Option<&'a RecordedLayouts>) -> Result<(), String> {
-        if let Some(recorded) = recorded
-            && let Some(frame) = recorded.namespace_frame(body)?
-        {
+    fn retain_body_reads(
+        &mut self,
+        body: &'a Body,
+        template: &'a Body,
+        recorded: &'a RecordedLayouts,
+        role: CheckedBodyRole,
+    ) -> Result<(), String> {
+        let frame = if role == CheckedBodyRole::Callable {
+            recorded.namespace_frame(body)?
+        } else {
+            recorded.namespace_role(body, role)?
+        };
+        if let Some(frame) = frame {
             for read in &frame.facts.demands.carriers {
                 self.retain_read(body, read.into(), frame.rebound_calls)?;
             }
             return Ok(());
         }
-        visit_carrier_reads(body, &mut |read| self.retain_read(body, read, None))
+        visit_carrier_reads(template, &mut |read| self.retain_read(body, read, None))
     }
 
     /// Select one carrier using current local types and the checked dispatch locator.
@@ -437,6 +485,10 @@ impl<'a> CarrierPass<'a> {
             CarrierRead::MatchBinding(local) => {
                 let local = body.locals.get(local).ok_or("invalid checked static match binding")?;
                 self.retain(&binding_carrier(&local.ty))
+            }
+            CarrierRead::StoredWalk(local) => {
+                let local = body.locals.get(local).ok_or("invalid checked stored walk receiver")?;
+                crate::stored_collection_abi::retain_walk_carriers(&local.ty, &mut |ty| self.retain(ty))
             }
         }
     }
@@ -747,158 +799,41 @@ pub fn replace_owned_destination(builder: &mut Builder, target: Place, operation
     ));
 }
 
-/// Copy scalar and frozen payloads, including baked text and byte slices in tuples. Clone an active owned payload.
-pub fn carrier_payload_value(builder: &mut Builder, place: Place, span: &SourceSpan) -> Result<PlanOperand, String> {
-    let ty = place_type(&builder.locals, &place);
-    if numeric_carrier(&ty) || matches!(ty, PlanType::Bool | PlanType::Unit) || frozen_observation_type(&ty) {
-        return Ok(read_place(place, false, span));
-    }
-    match &ty {
-        PlanType::FunctionPointer(_)
-        | PlanType::ScalarRef(_)
-        | PlanType::StringRef
-        | PlanType::ListRef(..)
-        | PlanType::SetRef(_)
-        | PlanType::DictRef(..)
-        | PlanType::TupleRef(_)
-        | PlanType::ModelRef(..)
-        | PlanType::EnumRef(..)
-        | PlanType::ValidationErrorRef => return Ok(read_place(place, false, span)),
-        PlanType::Tuple(_) => return clone_tuple_operand(builder, place, span),
-        PlanType::Closure(signature) => return crate::callable_values::cloned_closure(builder, place, signature, span),
-        _ => {}
-    }
-    let reference_type = match &ty {
-        PlanType::Parameter(..) | PlanType::Applied(..) => PlanType::ScalarRef(vec![ty.clone()]),
-        PlanType::String => PlanType::StringRef,
-        PlanType::ValidationError => PlanType::ValidationErrorRef,
-        PlanType::List(leaf, depth) => PlanType::ListRef(leaf.clone(), *depth),
-        PlanType::Set(leaf) => PlanType::SetRef(leaf.clone()),
-        PlanType::Dict(key, value) => PlanType::DictRef(key.clone(), value.clone()),
-        PlanType::Enum(owner, name) => PlanType::EnumRef(*owner, name.clone()),
-        PlanType::Model(owner, name) => PlanType::ModelRef(*owner, name.clone()),
-        _ => {
-            return Err(format!(
-                "unsupported Body IR intrinsic payload clone type {ty:?} in {} at {}",
-                builder.name, span.line
-            ));
-        }
-    };
-    let clone_trait = incan_lang::lang::traits::rust_paths(incan_lang::lang::traits::TraitId::Clone)[0];
-    let output = borrowed_native_value(
-        builder,
-        &format!("{clone_trait}::clone"),
-        place,
-        ty.clone(),
-        reference_type,
-        ty,
-        span,
-    );
-    Ok(read_place(output, true, span))
-}
-
-/// Snapshot tuple elements without partially moving an owned tuple, cloning each owned element in place.
-pub fn clone_tuple_operand(builder: &mut Builder, value: Place, span: &SourceSpan) -> Result<PlanOperand, String> {
-    let ty = place_type(&builder.locals, &value);
-    let mut operands = Vec::new();
-    for field in tuple_fields(&value, &ty, span)? {
-        let field_type = place_type(&builder.locals, &field);
-        if field_type == PlanType::String {
-            operands.push(read_place(clone_text(builder, field, span)?, true, span));
-        } else if is_tuple_type(&field_type) {
-            operands.push(clone_tuple_operand(builder, field, span)?);
-        } else {
-            // Scalars are copied; an owned list or enum carrier is cloned through its real Clone implementation.
-            operands.push(carrier_payload_value(builder, field, span)?);
-        }
-    }
-    // A tuple read through a shared or exclusive reference clones into the owned tuple it names.
-    let owned_type = match ty {
-        PlanType::TupleRef(elements) | PlanType::TupleMutRef(elements) => PlanType::Tuple(elements),
-        other => other,
-    };
-    let result = temporary(builder, owned_type.clone(), span);
-    let operation = RvalueKind::Tuple(operands);
-    track_rvalue_moves(builder, &operation);
-    builder.emit(plan_assign(result.clone(), operation, span));
-    let owned = tuple_has_owners(&owned_type);
-    if owned {
-        builder.owned.push(result.local);
-    }
-    Ok(read_place(result, true, span))
-}
-
-/// Instantiate one native callee against a checked carrier or payload type and its shared reference.
-pub fn borrowed_native_value(
-    builder: &mut Builder,
-    path: &str,
-    source: Place,
-    ty: PlanType,
-    reference_type: PlanType,
-    result_type: PlanType,
-    span: &SourceSpan,
-) -> Place {
-    let reference = temporary(builder, reference_type.clone(), span);
-    builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(source), span));
-    let output = temporary(builder, result_type.clone(), span);
-    builder.externals.push(ExternalFunction {
-        path: path.to_string(),
-        type_arguments: vec![ty.clone()],
-        parameters: vec![reference_type],
-        return_type: result_type,
-        span: span.clone(),
-    });
-    terminate_call(
-        builder,
-        CalleeKind::Instantiated(path.to_string(), vec![ty]),
-        vec![read_place(reference, false, span)],
-        output.clone(),
-        span,
-    );
-    builder.owned.push(output.local);
-    output
-}
-
 /// Match intrinsic Result facts; ordinary source constructor spellings never authorize a standard carrier.
 pub fn intrinsic_pattern(declaration: &EnumDeclaration, pattern: &Pattern) -> Result<i64, String> {
+    if matches!(pattern, Pattern::Wildcard) {
+        return Ok(-1);
+    }
+    if let Some((carrier, slot, fields)) = intrinsic_variant(pattern)
+        && carrier == declaration.carrier
+    {
+        validate_payload_patterns(fields)?;
+        return Ok(slot);
+    }
+    if matches!(pattern, Pattern::Result { .. }) {
+        return Err("invalid Body IR Result pattern".into());
+    }
+    Err("unsupported Body IR intrinsic carrier pattern".into())
+}
+
+/// Select the canonical carrier and slot from checked pattern identity without opening scrutinee storage.
+pub(crate) fn intrinsic_variant(pattern: &Pattern) -> Option<(Carrier, i64, &[Pattern])> {
     match pattern {
-        Pattern::Wildcard => return Ok(-1),
-        Pattern::Literal(value) => {
-            if declaration.carrier == Carrier::Option && *value == SourceConstant::None {
-                return Ok(0);
-            }
-        }
+        Pattern::Literal(SourceConstant::None) => Some((Carrier::Option, 0, &[])),
         Pattern::Enum {
             canonical: Some(canonical),
             fields,
             ..
-        } => {
-            // The checked identity names the builtin constructor; its written spelling decides nothing.
-            if declaration.carrier == Carrier::Option && canonical.origin == SymbolOrigin::Builtin {
-                let constructor = builtin_constructor(&canonical.declaration_name);
-                if constructor == Some(ConstructorId::Some) && fields.len() == 1 {
-                    validate_payload_patterns(fields)?;
-                    return Ok(1);
-                }
-                // A bare `None` constructor, as an `assert value is None` pattern spells it.
-                if constructor == Some(ConstructorId::None) && fields.is_empty() {
-                    return Ok(0);
-                }
-            }
+        } if canonical.origin == SymbolOrigin::Builtin => match builtin_constructor(&canonical.declaration_name) {
+            Some(ConstructorId::Some) if fields.len() == 1 => Some((Carrier::Option, 1, fields)),
+            Some(ConstructorId::None) if fields.is_empty() => Some((Carrier::Option, 0, fields)),
+            _ => None,
+        },
+        Pattern::Result { variant, fields } if fields.len() == 1 => {
+            Some((Carrier::Result, i64::from(*variant == ResultVariantKind::Err), fields))
         }
-        Pattern::Result { variant, fields } => {
-            if declaration.carrier != Carrier::Result || fields.len() != 1 {
-                return Err("invalid Body IR Result pattern".into());
-            }
-            validate_payload_patterns(fields)?;
-            if *variant == ResultVariantKind::Ok {
-                return Ok(0);
-            }
-            return Ok(1);
-        }
-        _ => {}
+        _ => None,
     }
-    Err("unsupported Body IR intrinsic carrier pattern".into())
 }
 
 /// Test a checked variant through the adapter's native discriminant comparison.
@@ -988,15 +923,24 @@ pub fn propagate_result(
 
 /// Resolve only a retained standard carrier, keeping source enums on their existing canonical path.
 pub fn carrier_layout(builder: &Builder, ty: &PlanType) -> Result<(i64, EnumDeclaration), String> {
-    if let PlanType::Enum(owner, _) = ty
-        && *owner >= plan_index(builder.enums().len())
-    {
-        return Ok((
-            *owner,
-            builder.intrinsics[table_position(carrier_position(*owner))].clone(),
-        ));
+    retained_carrier_layout(builder.enums().len(), &builder.intrinsics, ty)
+        .map(|(owner, declaration)| (owner, declaration.clone()))
+        .ok_or_else(|| "unsupported Body IR intrinsic carrier receiver".into())
+}
+
+/// Lend intrinsic carrier metadata independently of the executable frame that uses its payload.
+pub(crate) fn retained_carrier_layout<'a>(
+    source_enum_count: usize,
+    intrinsics: &'a [EnumDeclaration],
+    ty: &PlanType,
+) -> Option<(i64, &'a EnumDeclaration)> {
+    let PlanType::Enum(owner, _) = ty else { return None };
+    if *owner < plan_index(source_enum_count) {
+        return None;
     }
-    Err("unsupported Body IR intrinsic carrier receiver".into())
+    intrinsics
+        .get(table_position(carrier_position(*owner)))
+        .map(|declaration| (*owner, declaration))
 }
 
 /// Materialize None using the checked unit or concrete Option destination contract.
@@ -1019,16 +963,8 @@ pub fn none_operand(builder: &mut Builder, ty: &PlanType, span: &SourceSpan) -> 
 /// Render a retained standard carrier through legacy Debug formatting, without moving the source.
 pub fn format_carrier(builder: &mut Builder, source: Place, span: &SourceSpan) -> Result<Place, String> {
     let (owner, declaration) = carrier_layout(builder, &place_type(&builder.locals, &source))?;
-    let ty = PlanType::Enum(owner, declaration.name.clone());
-    Ok(borrowed_native_value(
-        builder,
-        "incan_native_runtime::format_carrier",
-        source,
-        ty,
-        PlanType::EnumRef(owner, declaration.name),
-        PlanType::String,
-        span,
-    ))
+    let display = crate::frame_format_uses::carrier_display_declaration(owner, &declaration.name, span);
+    Ok(emit_borrowed_native_value(builder, source, display, span))
 }
 
 /// Transfer active payload owners before replacing and tracking one concrete carrier destination.
@@ -1191,20 +1127,14 @@ fn unwrap_failure(
     destination: Place,
     span: &SourceSpan,
 ) {
-    let path = format!("incan_native_runtime::{name}");
-    builder.externals.push(ExternalFunction {
-        path: path.clone(),
-        type_arguments: type_arguments.clone(),
-        parameters: type_arguments.clone(),
-        return_type: PlanType::Unit,
-        span: span.clone(),
-    });
+    let declaration = crate::frame_carrier_methods::unwrap_failure_declaration(name, type_arguments, span);
     // Keep the full instantiation next to the signature that declares it, as `list_call` does.
-    let callee = if type_arguments.is_empty() {
-        CalleeKind::External(path)
+    let callee = if declaration.type_arguments.is_empty() {
+        CalleeKind::External(declaration.path.clone())
     } else {
-        CalleeKind::Instantiated(path, type_arguments)
+        CalleeKind::Instantiated(declaration.path.clone(), declaration.type_arguments.clone())
     };
+    builder.externals.push(declaration);
     terminate_call(builder, callee, arguments, destination, span);
 }
 

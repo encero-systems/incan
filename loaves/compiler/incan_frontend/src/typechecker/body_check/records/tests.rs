@@ -143,3 +143,53 @@ fn physical_inputs_ignore_duplicate_nominal_and_member_bindings() -> Result<(), 
     }
     Ok(())
 }
+
+/// A signature reflection travels as a typed record beside the positional rows, never as a row, and restores at
+/// its current source expression. A duplicate or an unknown node refuses the restore.
+#[test]
+fn signature_reflections_restore_from_typed_records() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::typechecker::signature_reflection::{CheckedSignatureReflection, ReflectedDocumentation, ReflectedType};
+
+    let (program, checker, owner) = fixture("def view(value: int) -> int:\n    return value\n", "view")?;
+    let mut local = checker
+        .checked_body(owner)
+        .ok_or("missing checked body")?
+        .local
+        .as_ref()
+        .clone();
+    let span = *local
+        .expressions
+        .expr_types
+        .keys()
+        .next()
+        .ok_or("missing checked expression")?;
+    let reflection = CheckedSignatureReflection {
+        parameters: Vec::new(),
+        returns: ReflectedType::Display("int".into()),
+        receiver: None,
+        type_parameters: Vec::new(),
+        name: Some("view".into()),
+        identity: None,
+        doc: ReflectedDocumentation::None,
+        published_read: None,
+    };
+    local.expressions.signature_reflections.insert(span, reflection);
+    let positions = Positions::for_local(&checker, &program, owner, &local)?;
+    let fields = super::local_fields(&positions, &local)?;
+    assert_eq!(fields.reflections.len(), 1);
+    assert!(!fields.rows.iter().any(|row| row[0] == "signature-reflection"));
+    let mut restored = BodyLocal {
+        owner,
+        ..BodyLocal::default()
+    };
+    super::restore_reflections(&positions, &mut restored, &fields.reflections)?;
+    assert_eq!(
+        restored.expressions.signature_reflections,
+        local.expressions.signature_reflections
+    );
+    assert!(super::restore_reflections(&positions, &mut restored, &fields.reflections).is_err());
+    let mut unknown = fields.reflections;
+    unknown[0].node.push_str("/missing");
+    assert!(super::restore_reflections(&positions, &mut BodyLocal::default(), &unknown).is_err());
+    Ok(())
+}

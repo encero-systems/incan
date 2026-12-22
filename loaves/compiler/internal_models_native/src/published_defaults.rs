@@ -12,8 +12,8 @@ use crate::body_ir_declarations::CompilerBodyIrModule;
 use crate::checked_body_counts::CheckedBodyCounts;
 use crate::checker_publication::CheckerRecordCounts;
 use crate::checker_record_models::{
-    CompiledBodyDependencyRead, CompiledBodyFallback, CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue,
-    GraphNamespaceValue, SettledCallContract, SettledCallRead,
+    CheckedRecord, CheckedReflection, CompiledBodyDependencyRead, CompiledBodyFallback, CompiledBodyOutputs,
+    CompiledBodyValue, CompiledNamespaceValue, GraphNamespaceValue, SettledCallContract, SettledCallRead,
 };
 use crate::compiler_contributors::CompilerContributors;
 use crate::compiler_records::HirSourceSpan;
@@ -54,6 +54,10 @@ published_defaults!(CheckerRecordCounts {
     __incan_default_artifact_refusals -> HashMap<String, i64> = HashMap::new(),
     __incan_default_restored -> Vec<String> = Vec::new(),
     __incan_default_restored_body_ir -> Vec<String> = Vec::new(),
+});
+
+published_defaults!(CheckedRecord {
+    __incan_default_reflections -> Vec<CheckedReflection> = Vec::new(),
 });
 
 published_defaults!(GraphNamespaceValue {

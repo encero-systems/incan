@@ -7,6 +7,28 @@ from rust::std::time import Duration, UNIX_EPOCH
 from rust::std::vec import Vec
 
 
+model Store[T]:
+    """Hold map entries beside a generic payload."""
+
+    entries: dict[int, int]
+    payload: T
+    rows: list[Option[list[int]]]
+
+    def put(mut self, key: int, value: int) -> None:
+        """Insert through Rust's associated operation."""
+        _ = HashMap.insert(self.entries, key, value)
+
+    def replace(mut self, key: int, value: int) -> None:
+        """Assign through Incan's indexed store."""
+        self.entries[key] = value
+
+    def append_to_row(mut self, index: int, value: int) -> None:
+        """Mutate the list in an occupied row."""
+        match self.rows[index]:
+            Some(mut items) => items.append(value)
+            None => pass
+
+
 def show_named_field_constructor() -> None:
     span = Range(start=1, end=4)
     println(f"{span.start} {span.end}")
@@ -45,6 +67,16 @@ def show_time_receivers() -> None:
 
 
 pub def main() -> None:
+    """Check Rust and Incan collection calls, including a specialized receiver's mutable storage."""
     show_named_field_constructor()
     show_collection_argument_coercions()
     show_time_receivers()
+    mut store = Store(entries={}, payload="payload", rows=[Some([1]), None])
+    store.put(3, 5)
+    assert store.entries[3] == 5
+    store.replace(3, 7)
+    assert store.entries[3] == 7
+    store.append_to_row(0, 3)
+    match store.rows[0]:
+        Some(items) => assert items == [1, 3]
+        None => assert false, "the populated row disappeared"

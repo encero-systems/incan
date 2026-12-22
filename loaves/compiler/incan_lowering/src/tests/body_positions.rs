@@ -73,7 +73,7 @@ fn native_body_positions_keep_nested_order_and_utf8_offsets() -> Result<(), Stri
         ))))),
         Default::default(),
     )?;
-    let required = |frame, records| {
+    let required = |frame, records, positioned| {
         ordinary_product_inputs(
             &module,
             frame,
@@ -82,7 +82,7 @@ fn native_body_positions_keep_nested_order_and_utf8_offsets() -> Result<(), Stri
             false,
             Some("products"),
             &admitted,
-            true,
+            positioned,
             Some("profile"),
             None,
             records,
@@ -90,14 +90,38 @@ fn native_body_positions_keep_nested_order_and_utf8_offsets() -> Result<(), Stri
         .ok_or_else(|| "body has no keyed Plan input".to_owned())
     };
     let produced = RecordedLayouts::default();
-    let direct = required(&body, &produced)?;
+    let direct = required(&body, &produced, true)?;
     let mut declaration = body.clone();
     Arc::make_mut(&mut declaration.block).stmts.clear();
-    let restored = required(&declaration, &recorded)?;
+    let restored = required(&declaration, &recorded, true)?;
     assert!(matches!(restored.positions, std::borrow::Cow::Borrowed(_)));
     assert_eq!(direct.key, restored.key);
     assert_eq!(direct.span, restored.span);
     assert_eq!(direct.positions, restored.positions);
-    assert_eq!(required(&declaration, &recorded)?.key, restored.key);
+    assert_eq!(required(&declaration, &recorded, true)?.key, restored.key);
+
+    // A body that left its declaration keeps the key it had there.
+    let direct = required(&body, &produced, true)?;
+    let mut admitted = RecordedLayouts::default();
+    let authored = crate::AuthoredModule {
+        module: &mut producer,
+        source: text,
+        keep_resident: false,
+    };
+    admitted
+        .admit_authored_modules([authored], crate::BodyCustody::Lowering)?
+        .ok_or("the authored frame has no resident body")?;
+    let read = required(&producer.bodies[0], &admitted, true)?;
+    assert_eq!(read.key, direct.key);
+    assert_eq!(read.span, direct.span);
+    assert_eq!(read.positions, direct.positions);
+    let owner = crate::classes::body_module_identity(&declaration)?;
+    assert!(admitted.plan_frame(&owner, &declaration.direct_call_id)?.is_none());
+    let frames = admitted.positioned_plan_frames(&owner)?;
+    let frame = frames
+        .get(&declaration.direct_call_id)
+        .ok_or("the unit forgot its own frame")?;
+    assert_eq!(frame.positions, direct.positions.as_ref());
+    assert_eq!((frame.line, frame.column), (direct.span.line, direct.span.column));
     Ok(())
 }

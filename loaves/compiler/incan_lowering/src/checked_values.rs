@@ -1,5 +1,8 @@
 //! Checked source locations, places and operands read into the native frame.
 
+use std::cell::OnceCell;
+use std::sync::Arc;
+
 use incan_lang::numeric_strings::parse_float_string;
 use incan_mir_plan_native::{
     Constant, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan, assign as plan_assign,
@@ -53,6 +56,37 @@ pub fn location(span: &HirSourceSpan, source: &str, file: &str) -> SourceSpan {
     source_span(file, number, 1)
 }
 
+/// Lazily share one position index among frames of an exact captured source.
+pub(crate) struct SourcePositions<'a> {
+    source: &'a str,
+    starts: OnceCell<Arc<[i64]>>,
+}
+
+impl<'a> SourcePositions<'a> {
+    /// Hold the source until a frame or positioned product actually needs its offsets.
+    pub(crate) fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            starts: OnceCell::new(),
+        }
+    }
+
+    /// Borrow the offset table for native diagnostics and checked Plan placement.
+    pub(crate) fn lines(&self) -> &[i64] {
+        self.index()
+    }
+
+    /// Share the same table with a frame that can outlive this source loan.
+    pub(crate) fn shared(&self) -> Arc<[i64]> {
+        Arc::clone(self.index())
+    }
+
+    /// Initialize once while the original captured text remains available.
+    fn index(&self) -> &Arc<[i64]> {
+        self.starts.get_or_init(|| line_starts(self.source).into())
+    }
+}
+
 /// Each line's starting byte offset, then the offset just past the last line, as `location` counts them.
 pub fn line_starts(source: &str) -> Vec<i64> {
     let mut starts = vec![0];
@@ -84,12 +118,9 @@ pub fn indexed_location(starts: &[i64], span: &HirSourceSpan, file: &str) -> Sou
     source_span(file, plan_index(low) + 1, offset - starts[low] + 1)
 }
 
-/// Map a span in the frame's source through its line starts; a frame without them scans its source.
+/// Translate a checked source offset through the frame's shared index or the synthetic empty source.
 pub fn builder_location(builder: &Builder, span: &HirSourceSpan) -> SourceSpan {
-    if builder.line_starts.is_empty() {
-        return location(span, &builder.source, &builder.file);
-    }
-    indexed_location(&builder.line_starts, span, &builder.file)
+    indexed_location(builder.line_starts.as_deref().unwrap_or(&[0, 1]), span, &builder.file)
 }
 
 /// Map a local or proven model field into the native frame, which reserves local zero for return.
@@ -136,7 +167,7 @@ pub fn scalar_operand(builder: &mut Builder, value: &SourceOperand, span: &Sourc
             frozen_collection_literal(builder, constant, span)
         }
         SourceConstant::NumericNewtype(_) => numeric_newtype_literal(builder, constant, span),
-        SourceConstant::Str(text) => Ok(read_place(owned_literal(builder, text, span), true, span)),
+        SourceConstant::Str(text) => Ok(read_place(owned_literal(builder, text, span)?, true, span)),
         SourceConstant::FrozenStr(_) => frozen_literal(builder, constant, span),
         SourceConstant::TypedNumeric(value) if is_decimal_literal(value) => decimal_literal(builder, value, span),
         _ => scalar_constant(constant, span),
@@ -633,7 +664,7 @@ pub fn clone_nominal_operand(builder: &mut Builder, value: Place, span: &SourceS
             index,
             &name,
             span,
-        )),
+        )?),
         PlanType::Model(index, name) => {
             let reference = temporary(builder, PlanType::ModelRef(index, name.clone()), span);
             builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(value), span));
@@ -662,7 +693,7 @@ pub fn clone_nominal_operand(builder: &mut Builder, value: Place, span: &SourceS
                 index,
                 &name,
                 span,
-            ))
+            )?)
         }
         ty => {
             let site = format!("{}:{}:{} in {}", builder.file, span.line, span.column, builder.name);

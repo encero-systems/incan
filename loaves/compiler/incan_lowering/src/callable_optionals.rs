@@ -1,17 +1,18 @@
 //! Native presence storage for the omittable arguments of an erased callable.
 
 use incan_mir_plan_native::{
-    CalleeKind, Carrier, Function, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind, assign,
-    carrier_position, is_carrier_index, place,
+    CalleeKind, Carrier, EnumDeclaration, Function, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind,
+    assign, carrier_position, is_carrier_index, place,
 };
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::{IncanType, OPTIONAL_CALLABLE_INPUT, generic};
 use internal_models_native::checked_types::CheckedType;
+use sha2::{Digest, Sha256};
 
 use crate::callable_calls::lower_callable_result;
 use crate::callable_values::callable_storage;
+use crate::closure_constructor::ClosureConstructor;
 use crate::closure_lifting::{adopt_lifted, argument_parameters, lifted_frame, synthesize};
-use crate::closures::closure_constructor;
 use crate::collections::is_owned_collection;
 use crate::frame::{
     Builder, forget_owned, read_place, temporary, terminate_call, track_rvalue_moves, variant_payload_place,
@@ -29,13 +30,21 @@ pub(crate) fn optional_input(inner: IncanType) -> IncanType {
 
 /// Return the checked Option layout and payload only for a native callable presence slot.
 pub(crate) fn optional_slot(builder: &Builder, ty: &PlanType) -> Option<(i64, PlanType)> {
+    optional_slot_layout(&builder.intrinsics, ty).map(|(owner, payload)| (owner, payload.clone()))
+}
+
+/// Borrow the payload of a checked presence carrier from its declaration, without opening the body.
+pub(crate) fn optional_slot_layout<'a>(
+    intrinsics: &'a [EnumDeclaration],
+    ty: &PlanType,
+) -> Option<(i64, &'a PlanType)> {
     let PlanType::Enum(owner, _) = ty else {
         return None;
     };
     if !is_carrier_index(*owner) {
         return None;
     }
-    let layout = builder.intrinsics.get(table_position(carrier_position(*owner)))?;
+    let layout = intrinsics.get(table_position(carrier_position(*owner)))?;
     let Some(CheckedType::Generic(base, _)) = layout.semantic_key.as_ref() else {
         return None;
     };
@@ -45,7 +54,7 @@ pub(crate) fn optional_slot(builder: &Builder, ty: &PlanType) -> Option<(i64, Pl
     let [payload] = layout.variants.get(1)?.fields.as_slice() else {
         return None;
     };
-    Some((*owner, payload.clone()))
+    Some((*owner, payload))
 }
 
 /// Store one present or absent argument without touching the implementation's default computation.
@@ -78,8 +87,18 @@ pub(crate) struct OptionalAdapter {
     name: String,
     constructor: String,
     span: SourceSpan,
-    external: bool,
     exclusive: bool,
+}
+
+/// Name one adapter per native owner, named item, and exact erased signature.
+fn adapter_name(owner: &str, item: &str, caller_signature: &[PlanType], exclusive: bool) -> Result<String, String> {
+    let encoded = postcard::to_allocvec(caller_signature).map_err(|why| why.to_string())?;
+    let signature = hex::encode(Sha256::digest(encoded));
+    let access = if exclusive { "exclusive" } else { "shared" };
+    Ok(format!(
+        "__incan_optional_adapter_{}_{owner}_{item}_{access}_{signature}",
+        owner.len()
+    ))
 }
 
 /// Queue one adapter for this named item and view, and construct its zero-sized environment at the flow site.
@@ -103,42 +122,20 @@ pub(crate) fn adapt_named_item(
     let constructor = if let Some(adapter) = existing {
         adapter.constructor.clone()
     } else {
-        let name = format!(
-            "__incan_optional_adapter_{}_{}",
-            builder.name,
-            builder.optional_adapters.len()
-        );
-        let constructor = format!(
-            "__incan_item_closure_{}_{}_optional",
-            builder.name,
-            builder.synthesized.len()
-        );
-        let external = builder.externals.iter().any(|declaration| declaration.path == item);
+        let name = adapter_name(&builder.name, item, caller_signature, exclusive)?;
+        let environment = ClosureConstructor::for_named_item(&builder.name, &name, caller_signature, exclusive, span);
+        let constructor = environment.signature().name.to_owned();
         builder.optional_adapters.push(OptionalAdapter {
             item: item.to_owned(),
             source: source.clone(),
             inputs_and_result: inputs_and_result.to_vec(),
             caller_signature: caller_signature.to_vec(),
-            name: name.clone(),
+            name,
             constructor: constructor.clone(),
             span: span.clone(),
-            external,
             exclusive,
         });
-        synthesize(
-            builder,
-            closure_constructor(
-                &constructor,
-                &name,
-                &[],
-                caller_signature,
-                false,
-                span,
-                false,
-                false,
-                exclusive,
-            ),
-        );
+        synthesize(builder, environment.lower());
         constructor
     };
     let target = temporary(builder, callable_storage(caller_signature, exclusive), span);
@@ -179,7 +176,7 @@ fn lower_optional_adapter(
     }
     let span = &adapter.span;
     let defaults = ItemDefaults::resolve(module, builder, &adapter.source)?;
-    let mut lifted = lifted_frame(builder, &adapter.name, caller_inputs, result.clone(), span);
+    let mut lifted = lifted_frame(builder, &adapter.name, caller_inputs.iter(), result.clone(), span);
     for (index, input) in caller_inputs.iter().enumerate() {
         if owns_argument(input) {
             lifted.owned.push(plan_index(index) + 1);
@@ -194,11 +191,8 @@ fn lower_optional_adapter(
         };
         operands.push(operand);
     }
-    let callee = if adapter.external {
-        CalleeKind::External(adapter.item.clone())
-    } else {
-        CalleeKind::Planned(adapter.item.clone())
-    };
+    let declaration = crate::function_items::item_declaration(builder, &adapter.item, &adapter.inputs_and_result, span);
+    let callee = crate::function_items::item_callee(&mut lifted, &adapter.item, declaration, span)?;
     let output = temporary(&mut lifted, result.clone(), span);
     lower_callable_result(&mut lifted, callee, operands, output.clone(), result.clone(), span)?;
     finish_return(&mut lifted, read_place(output, owns_argument(result), span), span)?;
@@ -206,7 +200,7 @@ fn lower_optional_adapter(
     for nested in std::mem::take(&mut lifted.synthesized) {
         synthesize(builder, nested);
     }
-    adopt_lifted(builder, &lifted);
+    adopt_lifted(builder, &mut lifted);
     Ok(Function::new(
         adapter.name.clone(),
         argument_parameters(caller_inputs, span),

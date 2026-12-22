@@ -13,13 +13,13 @@ use incan_semantics_core::{CanonicalSymbolId, IncanType, SymbolOrigin, canonical
 
 use crate::async_::{construct_future, is_future};
 use crate::builtin_calls::lower_builtin;
-use crate::call_arguments::{SlotPolicy, ordered_slot_operands};
+use crate::call_arguments::{CallFrame, SlotPolicy, ordered_slot_operands};
 use crate::callable_values::owned_callable_value;
 use crate::calls::{lower_loaf_call, ordered_arguments};
 use crate::carrier_operands::boundary_plan_operand;
 use crate::checked_values::scalar_place;
 use crate::classes::function_name;
-use crate::closures::{callable_copy_type, return_representation};
+use crate::closures::return_representation;
 use crate::collections::is_owned_collection;
 use crate::derived_defaults::{is_derived_default, lower_derived_default};
 use crate::enums::enum_type;
@@ -35,13 +35,15 @@ use crate::method_calls::nominal_owner;
 use crate::model_values::{is_json_deserialize_method, lower_model_from_json};
 use crate::models::model_type;
 use crate::owner_implementations::owner_implementation;
-use crate::plan_indices::{plan_index, table_position};
+use crate::plan_indices::table_position;
+use crate::program_context::ProgramContext;
 use crate::reflection::lower_static_field_metadata;
 use crate::statements::is_nominal_type;
 use crate::string_conversion::string_conversion_callee;
 use crate::traits::{close_trait_dispatch_arguments, instantiate_type, instantiated_for_adoption, is_lazy_method_body};
 use crate::type_parameters::{
-    indexed_associated_type_arguments, instantiate, request_instance, request_instance_with_defaults, substitute,
+    indexed_associated_type_arguments, instantiate_declaration, request_instance, request_instance_with_defaults,
+    substitute,
 };
 use crate::validated_constructors::lower_validated_constructor;
 use crate::value_enum_methods::{lower_value_enum_from_value, lower_value_enum_ordinal_encoding};
@@ -54,27 +56,37 @@ pub fn carrier_callable_operand(
     target: &PlanType,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    let PlanType::Enum(owner, _) = target else {
-        return Ok(value);
-    };
-    if *owner < plan_index(builder.enums().len()) {
+    if !matches!(target, PlanType::Enum(..)) {
         return Ok(value);
     }
-    let declaration = &builder.intrinsics[table_position(carrier_position(*owner))];
     let source = value_type(builder, &value)?;
-    if declaration.carrier != Carrier::Declared || !callable_copy_type(&source) {
-        return Ok(value);
+    match carrier_callable_signature(&source, target, &builder.intrinsics) {
+        Some(signature) => owned_callable_value(builder, value, signature, span),
+        None => Ok(value),
     }
-    let signature = match &source {
-        PlanType::FunctionPointer(signature) | PlanType::FunctionItem(_, signature) => signature.clone(),
-        _ => return Ok(value),
+}
+
+/// Select the exact callable payload of a checked union for declaration and value preparation.
+pub(crate) fn carrier_callable_signature<'a>(
+    source: &'a PlanType,
+    target: &PlanType,
+    intrinsics: &[incan_mir_plan_native::EnumDeclaration],
+) -> Option<&'a [PlanType]> {
+    let PlanType::Enum(owner, _) = target else { return None };
+    if !incan_mir_plan_native::is_carrier_index(*owner) {
+        return None;
+    }
+    let declaration = intrinsics.get(table_position(carrier_position(*owner)))?;
+    let signature = match source {
+        PlanType::FunctionPointer(signature) | PlanType::FunctionItem(_, signature) => signature,
+        _ => return None,
     };
-    for variant in &declaration.variants {
-        if variant.fields.len() == 1 && variant.fields[0] == PlanType::Closure(signature.clone()) {
-            return owned_callable_value(builder, value, &signature, span);
-        }
-    }
-    Ok(value)
+    (declaration.carrier == Carrier::Declared
+        && declaration
+            .variants
+            .iter()
+            .any(|variant| matches!(variant.fields.as_slice(), [PlanType::Closure(held)] if held == signature)))
+    .then_some(signature)
 }
 
 /// Close checked call arguments in their trait and method scopes without demanding a runtime value layout.
@@ -207,7 +219,7 @@ pub fn lower_named_target(
     if is_lazy_method_body(module, body) {
         request_instance(&mut builder.instances, body, Vec::new(), Vec::new(), false);
     }
-    lower_local_call(module, builder, target, body, arguments, destination, span)
+    lower_local_call(module, builder, target, body.into(), arguments, destination, span)
 }
 
 /// Schedule the checker-selected closed frame. Its signature and operations resolve the layouts they actually use.
@@ -223,12 +235,12 @@ fn lower_type_parameter_call(
     static_receiver_owner(builder, module, target)?;
     let mut closed = indexed_associated_type_arguments(builder.constructors(), target.receiver_type.as_ref(), &[])?;
     closed.extend(close_type_arguments(builder, &target.type_args)?);
-    let typed_body = instantiate(body, &closed, &[])?;
+    let typed_body = instantiate_declaration(body, &closed, &[])?;
     let owned = owned_callable_slots(builder, body, &typed_body, arguments, &target.binding, 0, &mut closed)?;
     let mut concrete_body = if owned.is_empty() {
         typed_body
     } else {
-        instantiate(body, &closed, &owned)?
+        instantiate_declaration(body, &closed, &owned)?
     };
     let callable_defaults = named_default_suppliers(module, builder, body, arguments, &target.binding)?;
     name_default_instance(&mut concrete_body, &callable_defaults)?;
@@ -254,7 +266,11 @@ fn lower_type_parameter_call(
         );
     }
     request_instance_with_defaults(&mut builder.instances, body, closed, owned, false, callable_defaults);
-    lower_local_call(module, builder, target, &concrete_body, arguments, destination, span)
+    let frame = CallFrame {
+        signature: &concrete_body,
+        template: body,
+    };
+    lower_local_call(module, builder, target, frame, arguments, destination, span)
 }
 
 /// Call the shared defining item with the checker's substitution and the same slots as any direct call.
@@ -270,7 +286,7 @@ fn lower_open_call(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let operands = ordered_arguments(module, builder, &target.binding, arguments, body, span)?;
+    let operands = ordered_arguments(module, builder, &target.binding, arguments, body.into(), span)?;
     let native = |ty| {
         native_source_type(
             builder.constructors(),
@@ -308,7 +324,7 @@ pub(crate) fn emit_open_body_call(
         &builder.file,
     )?;
     let result = return_representation(body, declared)?;
-    validate_source_input_call(module, builder, body)?;
+    validate_source_input_call(module, builder, body.into())?;
     emit_open_checked_call(
         builder,
         CalleeKind::Instantiated(path, type_arguments),
@@ -328,22 +344,23 @@ pub(crate) fn emit_open_checked_call(
     result: PlanType,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let CalleeKind::Instantiated(path, type_arguments) = &callee else {
+    let CalleeKind::Instantiated(path, type_arguments) = callee else {
         return Err("open native call did not retain its checked type arguments".into());
     };
     let parameters = operands
         .iter()
         .map(|operand| value_type(builder, operand))
         .collect::<Result<_, _>>()?;
-    builder.externals.push(ExternalFunction {
-        path: path.clone(),
-        type_arguments: type_arguments.clone(),
+    let declaration = ExternalFunction {
+        path,
+        type_arguments,
         parameters,
         return_type: result.clone(),
         span: span.clone(),
-    });
-    let output = call_destination(builder, destination, result.clone(), span)?;
-    lower_callable_result(builder, callee, operands, output, result, span)
+    };
+    let call = builder.claim_declared(declaration, span)?;
+    let output = call_destination(builder, destination, result, span)?;
+    call.emit_result(builder, operands, output, span)
 }
 
 /// Authenticate an exact retained adapter slot before inspecting an unrelated call's operands.
@@ -356,15 +373,12 @@ pub fn has_adapter_slot(module: &BodyIrModule, slot: &CanonicalSymbolId) -> bool
     })
 }
 
-/// Return whether a retained adoption records this associated target as its checked trait slot.
-fn is_trait_associated_target(module: &BodyIrModule, target: &NamedCallableTarget) -> bool {
-    match &target.canonical {
-        Some(identity) => module
-            .trait_implementations
-            .iter()
-            .any(|implementation| implementation.method == *identity),
-        None => false,
-    }
+/// Return whether a retained adoption records this target as a checked trait slot.
+pub(crate) fn retained_trait_slot(module: &BodyIrModule, identity: &CanonicalSymbolId) -> bool {
+    module
+        .trait_implementations
+        .iter()
+        .any(|implementation| &implementation.method == identity)
 }
 
 /// Resolve the retained nominal owner of an already closed associated receiver, when present.
@@ -404,11 +418,27 @@ fn lower_local_call(
     module: &BodyIrModule,
     builder: &mut Builder,
     target: &NamedCallableTarget,
-    body: &Body,
+    frame: CallFrame<'_>,
     arguments: &[ArgumentElement],
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    let body = frame.signature;
+    validate_local_call_target(builder, target, body)?;
+    let operands = ordered_arguments(module, builder, &target.binding, arguments, frame, span)?;
+    if body.is_async {
+        let Some(place) = destination else {
+            return Err("unsupported Body IR async call without carrier".into());
+        };
+        let output = scalar_place(builder, place, span)?;
+        return construct_future(module, builder, frame, operands, output, span);
+    }
+    let callee = CalleeKind::Planned(function_name(module, body));
+    emit_selected_body_call(module, builder, frame, callee, operands, destination, span)
+}
+
+/// Verify that the checked source identity selected this exact local or published declaration.
+fn validate_local_call_target(builder: &Builder, target: &NamedCallableTarget, body: &Body) -> Result<(), String> {
     match &target.direct_call_id {
         // Publication removes source-local call ids even within one package fragment. Its exact validated canonical
         // target selected this unique body; source modules still require their local span proof.
@@ -430,29 +460,21 @@ fn lower_local_call(
             }
         }
     }
-    let operands = ordered_arguments(module, builder, &target.binding, arguments, body, span)?;
-    if body.is_async {
-        let Some(place) = destination else {
-            return Err("unsupported Body IR async call without carrier".into());
-        };
-        let output = scalar_place(builder, place, span)?;
-        return construct_future(module, builder, body, operands, output, span);
-    }
-    let callee = CalleeKind::Planned(function_name(module, body));
-    emit_selected_body_call(module, builder, body, callee, operands, destination, span)
+    Ok(())
 }
 
 /// Preserve the selected body's result carrier and unwind cleanup for direct and guarded static calls.
-pub fn emit_selected_body_call(
+pub(crate) fn emit_selected_body_call(
     module: &BodyIrModule,
     builder: &mut Builder,
-    body: &Body,
+    frame: CallFrame<'_>,
     callee: CalleeKind,
     operands: Vec<Operand>,
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    validate_source_input_call(module, builder, body)?;
+    validate_source_input_call(module, builder, frame)?;
+    let body = frame.signature;
     let declared = native_source_type(
         builder.constructors(),
         builder.nominals(),
@@ -480,19 +502,31 @@ pub fn lower_callable_result(
     result_type: PlanType,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let mut owned_closure = false;
-    if matches!(result_type, PlanType::Closure(_) | PlanType::BorrowingClosure(_)) {
-        // The destination's function type takes the returned closure's own boxed representation.
-        if output.projection != incan_mir_plan_native::Projection::Whole {
-            return Err("unsupported Body IR projected closure result".into());
-        }
-        builder.locals[table_position(output.local)].ty = result_type.clone();
-        owned_closure = true;
-    } else if matches!(result_type, PlanType::Model(..))
-        && matches!(place_type(&builder.locals, &output), PlanType::FunctionPointer(_))
-        && output.projection == incan_mir_plan_native::Projection::Whole
+    deliver_callable_result(builder, output, result_type, span, |builder, result| {
+        terminate_call(builder, callee, operands, result, span);
+        Ok(())
+    })
+}
+
+/// Deliver one call's `result_type` into `output` through the steps `lower_callable_result` names. `call` terminates
+/// the block with the call into the place it is given.
+pub(crate) fn deliver_callable_result(
+    builder: &mut Builder,
+    output: Place,
+    result_type: PlanType,
+    span: &SourceSpan,
+    call: impl FnOnce(&mut Builder, Place) -> Result<(), String>,
+) -> Result<(), String> {
+    let owned_closure = matches!(result_type, PlanType::Closure(_) | PlanType::BorrowingClosure(_));
+    let whole = output.projection == incan_mir_plan_native::Projection::Whole;
+    if owned_closure && !whole {
+        return Err("unsupported Body IR projected closure result".into());
+    }
+    if whole
+        && retains_callable_result(&result_type, || {
+            matches!(place_type(&builder.locals, &output), PlanType::FunctionPointer(_))
+        })
     {
-        // The selected body returns the same checked adopter on every path. Keep that carrier in the call temporary.
         builder.locals[table_position(output.local)].ty = result_type.clone();
     }
     if matches!(
@@ -505,7 +539,7 @@ pub fn lower_callable_result(
     {
         // 1. Materialize the result in its declared return carrier.
         let result = temporary(builder, result_type, span);
-        terminate_call(builder, callee, operands, result.clone(), span);
+        call(builder, result.clone())?;
         builder.owned.push(result.local);
         // 2. Convert the checked boundary before replacing the old destination.
         let target_type = place_type(&builder.locals, &output);
@@ -517,9 +551,15 @@ pub fn lower_callable_result(
         builder.emit(plan_assign(output, RvalueKind::Use(value), span));
         builder.owned.push(local);
     } else {
-        terminate_call(builder, callee, operands, output, span);
+        call(builder, output)?;
     }
     Ok(())
+}
+
+/// Whether a whole destination must retain the selected callable's closed result carrier.
+pub(crate) fn retains_callable_result(result: &PlanType, pointer_destination: impl FnOnce() -> bool) -> bool {
+    matches!(result, PlanType::Closure(_) | PlanType::BorrowingClosure(_))
+        || matches!(result, PlanType::Model(..)) && pointer_destination()
 }
 
 /// Select the concrete implementation of a trait associated call after closing its bounded receiver.
@@ -544,7 +584,12 @@ fn static_receiver_target<'a>(
     if closed != *receiver {
         target.to_mut().receiver_type = Some(closed);
     }
-    if target.trait_arguments.is_none() && !is_trait_associated_target(module, &target) {
+    if target.trait_arguments.is_none()
+        && !target
+            .canonical
+            .as_ref()
+            .is_some_and(|identity| retained_trait_slot(module, identity))
+    {
         return Ok((target, None));
     }
     let Some(owner) = static_receiver_owner(builder, module, &target)? else {
@@ -555,35 +600,47 @@ fn static_receiver_target<'a>(
         .as_deref()
         .map(|arguments| checked_type_arguments(builder, arguments))
         .transpose()?;
-    let selected = owner_implementation(module, target.canonical.as_ref(), None, arguments.as_deref(), &owner)?;
-    let body_index = associated_default_body(
+    let (identity, body_index) = associated_method_body(
         module,
-        builder,
-        &selected.identity,
+        &builder.program,
+        target.canonical.as_ref(),
+        arguments.as_deref(),
         &owner,
-        selected.adoption.as_deref(),
     )?;
-    if Some(&selected.identity) == target.canonical.as_ref() {
+    if Some(&identity) == target.canonical.as_ref() {
         return Ok((target, body_index));
     }
     let resolved = target.to_mut();
     resolved.direct_call_id = body_index
-        .or_else(|| builder.program.body_indices.unique(&selected.identity))
+        .or_else(|| builder.program.body_indices.unique(&identity))
         .map(|index| module.bodies[index].direct_call_id.clone());
-    resolved.canonical = Some(selected.identity);
+    resolved.canonical = Some(identity);
     Ok((target, body_index))
+}
+
+/// Resolve one checked associated slot for both the declaration roster and the executable call.
+pub(crate) fn associated_method_body(
+    module: &BodyIrModule,
+    program: &ProgramContext,
+    target: Option<&CanonicalSymbolId>,
+    arguments: Option<&[IncanType]>,
+    owner: &PlanType,
+) -> Result<(CanonicalSymbolId, Option<usize>), String> {
+    let selected = owner_implementation(module, target, None, arguments, owner)?;
+    let body = associated_default_body(module, program, &selected.identity, owner, selected.adoption.as_deref())?;
+    Ok((selected.identity, body))
 }
 
 /// Find the associated default specialized to the selected owner and adoption of the shared trait slot.
 fn associated_default_body(
     module: &BodyIrModule,
-    builder: &Builder,
+    program: &ProgramContext,
     identity: &CanonicalSymbolId,
     owner: &PlanType,
     adoption: Option<&[TraitTypeArgument]>,
 ) -> Result<Option<usize>, String> {
     let mut selected: Option<usize> = None;
-    for index in builder.program.body_indices.candidates(identity) {
+    for &index in program.body_indices.positions(identity) {
         let body = &module.bodies[index];
         if body.canonical.as_ref() != Some(identity) || !instantiated_for_adoption(body, adoption) {
             continue;
@@ -596,7 +653,7 @@ fn associated_default_body(
             None => nominal_owner(
                 module,
                 &model_type(
-                    builder.constructors(),
+                    &program.constructors,
                     &module.nominal_declarations,
                     &instantiation.receiver_type,
                     "",

@@ -128,8 +128,8 @@ fn validate_uniform_storage(original: &Body, owned: &[i64]) -> Result<(), String
     Ok(())
 }
 
-/// Inspect a proven frame local without reading it, executing an index, or manufacturing a projected field ABI.
-pub fn argument_storage(builder: &Builder, argument: &ArgumentElement) -> Option<PlanType> {
+/// Borrow a checked whole-local carrier for ABI selection without evaluating the argument.
+pub fn argument_storage<'a>(builder: &'a Builder, argument: &ArgumentElement) -> Option<&'a PlanType> {
     let Some(Operand::Place(read)) = argument.as_one() else {
         return None;
     };
@@ -141,9 +141,9 @@ pub fn argument_storage(builder: &Builder, argument: &ArgumentElement) -> Option
     if let PlanType::ScalarMutRef(referent) = storage
         && let [owner @ PlanType::Closure(_)] = referent.as_slice()
     {
-        return Some(owner.clone());
+        return Some(owner);
     }
-    Some(storage.clone())
+    Some(storage)
 }
 
 /// Select the returned environment's loan from its authenticated declaration metadata and concrete input carrier.

@@ -1,0 +1,184 @@
+//! Exercise the wire boundary with issued checked receipts and the retired whole-Plan packet.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use incan_lowering::PlanModuleSelection;
+use incan_mir_plan_native::{PLAN_MODULE_SELECTION_PAGE, Plan, source_span};
+use sha2::{Digest, Sha256};
+
+const SELECTION_A: &[u8] = include_bytes!("fixtures/plan_module_selection/selection-a.crumb");
+const SELECTION_B: &[u8] = include_bytes!("fixtures/plan_module_selection/selection-b.crumb");
+const POSITIONED: &[u8] = include_bytes!("fixtures/plan_module_selection/70726f6265.incnmodule.positioned");
+
+/// Replace both the staged selection and its digest name, as a second valid selection would.
+fn stage_selection(products: &Path, bytes: &[u8]) -> std::io::Result<[u8; 32]> {
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    fs::write(products.join(PLAN_MODULE_SELECTION_PAGE), bytes)?;
+    fs::write(
+        products.join(format!("{PLAN_MODULE_SELECTION_PAGE}.digest")),
+        hex::encode(digest),
+    )?;
+    Ok(digest)
+}
+
+/// Exercise ordinary preparation, replace the selection, and refuse before publishing native outputs.
+#[test]
+fn native_handoff_refuses_a_replaced_named_plan_selection() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let products = root.join("products");
+    let report = root.join("report");
+    fs::create_dir(&products)?;
+    fs::create_dir(&report)?;
+    let selection = stage_selection(&products, SELECTION_A)?;
+    let accepted = PlanModuleSelection::read(&products, selection)?;
+    assert_eq!(accepted.scope().generation, 1);
+
+    let source = root.join("probe.incn");
+    fs::write(&source, "def main() -> int:\n    return 0\n")?;
+    let description = root.join("probe.unit.json");
+    fs::write(
+        &description,
+        crate::adapter::tests::describe_native_fixture(&source, "release")?,
+    )?;
+    let identity = crate::identity::verify_loaded_test_sysroot()?;
+    let output = root.join("probe");
+    let arguments = [
+        description.to_string_lossy().into_owned(),
+        "probe".into(),
+        output.to_string_lossy().into_owned(),
+        identity.sysroot.to_string_lossy().into_owned(),
+        "--plan-record-products".into(),
+        products.to_string_lossy().into_owned(),
+        "--plan-record-report".into(),
+        report.to_string_lossy().into_owned(),
+        "--plan-module-selection-digest".into(),
+        hex::encode(selection),
+    ];
+    let crate::frontend::UnitCompiled::HandedOff(packet) = crate::frontend::compile_resident(&arguments, &|| true)?
+    else {
+        return Err("the retiring compiler did not issue a checked receipt".into());
+    };
+    let replacement = stage_selection(&products, SELECTION_B)?;
+    let foreign = PlanModuleSelection::read(&products, replacement)?;
+    assert_ne!(replacement, selection);
+    assert_eq!(foreign.scope().generation, 2);
+    let probe = accepted.module("probe").ok_or("selection has no probe module")?;
+    assert_eq!(probe.digest, hex::encode(Sha256::digest(POSITIONED)));
+    assert_eq!(probe.count, 1);
+    assert_eq!(foreign.module("probe"), Some(probe));
+
+    let resident = crate::frontend::compile_resident(&arguments, &|| true);
+    assert!(matches!(resident, Err(reason) if reason.to_string().contains("does not name the accepted digest")));
+    verify_received_selection_refusal(&identity, &packet, &products)?;
+    assert!(!output.exists());
+    assert!(!output.with_extension("tests.json").exists());
+    Ok(())
+}
+
+/// Transfer the issued receipt through the selected placement and check that its refusal precedes codegen.
+fn verify_received_selection_refusal(
+    identity: &crate::identity::DriverIdentity,
+    packet: &Path,
+    products: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let issued = fs::read(packet)?;
+    assert!(issued.starts_with(crate::frontend::POSITIONED_NATIVE_HANDOFF));
+    let macro_reach = packet.with_extension("rustc-macro-reach");
+    let governed = macro_reach.is_file();
+    let sidecar = if governed {
+        macro_reach
+    } else {
+        packet.with_extension("rustc-checked-stage")
+    };
+    let stage: serde_json::Value = serde_json::from_slice(
+        &fs::read(&sidecar).map_err(|why| format!("read issued receipt {}: {why}", sidecar.display()))?,
+    )?;
+    assert_eq!(stage["packet_digest"], hex::encode(Sha256::digest(&issued)));
+
+    let refusal = if governed {
+        let exchange = packet.parent().ok_or("test packet has no parent")?.join("exchange");
+        let inputs = exchange.join("in");
+        let outputs = exchange.join("out/products");
+        fs::create_dir_all(&inputs)?;
+        fs::create_dir_all(&outputs)?;
+        let checked_stage = stage["checked_stage"]
+            .as_str()
+            .ok_or("issued receipt omitted its checked stage")?;
+        fs::rename(checked_stage, inputs.join("checked"))?;
+        fs::rename(products, inputs.join("records"))?;
+        let request = inputs.join("request.rustc-handoff");
+        fs::rename(packet, &request)?;
+        let refusal = super::compile_packet(
+            &request,
+            Some(crate::frontend::CheckedWorker {
+                identity,
+                exchange: &exchange,
+                link_options: &[],
+                session: None,
+            }),
+        );
+        assert_eq!(fs::read_dir(outputs)?.count(), 0);
+        refusal
+    } else {
+        super::serve(&[packet.to_string_lossy().into_owned()])
+    };
+    match refusal {
+        Err(reason) if reason.to_string().contains("does not name the accepted digest") => Ok(()),
+        Err(reason) => Err(format!("native receipt refused for a different reason: {reason}").into()),
+        Ok(()) => Err("the native reader accepted a different named selection".into()),
+    }
+}
+
+/// Encode the legacy format with its original field order and empty optional companions.
+/// The nested tuples add no framing in Postcard. This fixture has no legacy decoder.
+fn legacy_packet(root: &Path) -> Result<Vec<u8>, postcard::Error> {
+    let span = source_span("legacy.incn", 1, 1);
+    let plan = Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), span);
+    postcard::to_allocvec(&(
+        (
+            plan,
+            "legacy",
+            root.join("legacy"),
+            root,
+            Vec::<String>::new(),
+            root.join("sysroot"),
+            Vec::<(String, PathBuf)>::new(),
+            Vec::<PathBuf>::new(),
+            Vec::<String>::new(),
+            incan_driver::unit::ToolchainAccess::default(),
+            None::<PathBuf>,
+            crate::native_shared::InstalledNative::default(),
+            incan_driver::unit::UnitKind::Program,
+            true,
+        ),
+        (
+            Vec::<crate::library_exports::LibraryFacade>::new(),
+            None::<PathBuf>, // Plan report
+            None::<super::PlanRecordProducts>,
+            None::<Vec<u8>>,                 // Test roster
+            None::<Vec<u8>>,                 // Capability catalog
+            None::<(PathBuf, ())>,           // Loaf publication
+            Vec::<(PathBuf, String)>::new(), // Checked sources
+            None::<PathBuf>,                 // Captured sources
+        ),
+    ))
+}
+
+/// Reject a legacy whole-Plan packet at format admission, with no executable or published companions.
+#[test]
+fn checked_native_handoff_refuses_a_legacy_fixture_packet() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let packet = root.join("legacy.rustc-handoff");
+    let bytes = legacy_packet(root)?;
+    fs::write(&packet, &bytes)?;
+    let refusal = super::serve(&[packet.to_string_lossy().into_owned()]);
+    assert!(matches!(refusal, Err(reason) if reason.to_string() == "unsupported checked native handoff format"));
+    assert_eq!(fs::read(&packet)?, bytes);
+    assert_eq!(fs::read_dir(root)?.count(), 1);
+    Ok(())
+}

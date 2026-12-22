@@ -6,7 +6,27 @@ pub fn resume_runtime_selection(
     continuation: UnitContinuation,
     inputs: &crate::RuntimeInputs<'_>,
     validate_selection: bool,
+    admissions: &mut PlanAdmissions,
 ) -> Result<UnitAttempt, crate::LoweringError> {
+    let (modules, entry) = selected_runtime_modules(inputs)?;
+    if validate_selection {
+        let selected = modules.iter().map(|row| row.module);
+        validate_program_entry_selection(selected.clone(), modules[entry].module, &continuation.context)?;
+        validate_conversion_placement(selected, entry)?;
+    }
+    complete_runtime_plan(
+        continuation,
+        &modules,
+        entry,
+        inputs.kind,
+        inputs.package_versions,
+        inputs.dependency_diagnostics,
+        admissions,
+    )
+}
+
+/// Lend only the admitted runtime delta and translate its entry position once for either consumer.
+fn selected_runtime_modules<'a>(inputs: &crate::RuntimeInputs<'a>) -> Result<(Vec<RuntimeModule<'a>>, usize), String> {
     let count = inputs.selected.map_or(inputs.modules.len(), <[usize]>::len);
     let mut modules = Vec::with_capacity(count);
     let mut entry = None;
@@ -30,19 +50,7 @@ pub fn resume_runtime_selection(
         modules.push(RuntimeModule { module, source, file });
     }
     let entry = entry.ok_or("lowering continuation omitted the entry module")?;
-    if validate_selection {
-        let selected = modules.iter().map(|row| row.module);
-        validate_program_entry_selection(selected.clone(), modules[entry].module, &continuation.context)?;
-        validate_conversion_placement(selected, entry)?;
-    }
-    complete_runtime_plan(
-        continuation,
-        &modules,
-        entry,
-        inputs.kind,
-        inputs.package_versions,
-        inputs.dependency_diagnostics,
-    )
+    Ok((modules, entry))
 }
 
 /// Complete either runtime route in exactly the order of the preserved ordinary layouts and frames.
@@ -54,21 +62,72 @@ fn complete_runtime_plan(
     kind: &str,
     package_versions: &BTreeMap<String, String>,
     dependency_diagnostics: &Arc<incan_semantics_core::executable_representation::ExecutableDiagnosticFacts>,
+    admissions: &mut PlanAdmissions,
 ) -> Result<UnitAttempt, crate::LoweringError> {
     let trace = traced("INCAN_TRACE_LOWERING");
+    let previous_static_count = continuation.context.static_declarations.len();
+    let mut inventories = refresh_runtime_inventory(
+        &mut continuation,
+        modules,
+        entry,
+        kind,
+        package_versions,
+        dependency_diagnostics,
+        None,
+    )?;
+    let c = &mut continuation;
+    if let Some(inputs) = c.ordinary.take() {
+        return restored_finishing(continuation, inventories).start_ordinary(inputs, kind, trace, admissions);
+    }
+    let resolved_statics = lower_computed_statics(
+        &c.context,
+        &mut c.program,
+        &c.unions,
+        &c.sources,
+        &c.files,
+        &c.owners,
+        &mut c.intrinsic_layouts,
+        &mut inventories,
+        previous_static_count,
+    )?;
+    c.emitted_frames = rebase_emitted_frames(&c.context, &c.emitted_frames);
+    c.statics.extend(resolved_statics);
+    let requirements =
+        selected_runtime_requirements(&c.context, &c.program, &inventories.externals, &inventories.functions)?;
+    if !requirements.is_empty() {
+        c.layout_inputs_grew = false;
+        c.models = inventories.models;
+        c.enums = inventories.enums;
+        c.functions = inventories.functions;
+        c.externals = inventories.externals;
+        c.instances = inventories.instances;
+        return Ok(UnitAttempt::NeedsRuntime(continuation, requirements));
+    }
+    close_unit_frames(restored_finishing(continuation, inventories), kind, trace)
+}
+
+/// Extend previously admitted runtime declarations and layout tables without replaying the ordinary prefix.
+fn refresh_runtime_inventory(
+    continuation: &mut UnitContinuation,
+    modules: &[RuntimeModule<'_>],
+    entry: usize,
+    kind: &str,
+    package_versions: &BTreeMap<String, String>,
+    dependency_diagnostics: &Arc<incan_semantics_core::executable_representation::ExecutableDiagnosticFacts>,
+    roots: Option<&mut Vec<GeneratedRoot>>,
+) -> Result<Inventories, String> {
     let source_files = runtime_source_files(modules)?;
     let previous_nominal_count = continuation.context.nominal_declarations.len();
     let previous_model_count = continuation.models.len();
-    let previous_static_count = continuation.context.static_declarations.len();
     let (added_context, callables_changed) =
-        extend_continuation_for_entry(&mut continuation, modules, entry, package_versions)?;
+        extend_continuation_for_entry(continuation, modules, entry, package_versions)?;
     let retained_union_count = refresh_continuation_layouts(
-        &mut continuation,
+        continuation,
         &source_files,
         package_versions,
         added_context || callables_changed,
     )?;
-    let c = &mut continuation;
+    let c = continuation;
     c.program.dependency_diagnostics = Arc::clone(dependency_diagnostics);
     let mut inventories = Inventories {
         models: std::mem::take(&mut c.models),
@@ -91,55 +150,34 @@ fn complete_runtime_plan(
         previous_nominal_count,
         previous_model_count,
         &mut inventories,
+        roots,
     )?;
-    let resolved_statics = lower_computed_statics(
-        &c.context,
-        &mut c.program,
-        &c.unions,
-        &c.sources,
-        &c.files,
-        &c.owners,
-        &mut c.intrinsic_layouts,
-        &mut inventories,
-        previous_static_count,
-    )?;
-    c.emitted_frames = rebase_emitted_frames(&c.context, &c.emitted_frames);
-    c.statics.extend(resolved_statics);
-    let requirements = selected_runtime_requirements(&c.context, &inventories.externals, &inventories.functions)?;
-    if !requirements.is_empty() {
-        c.layout_inputs_grew = false;
-        c.models = inventories.models;
-        c.enums = inventories.enums;
-        c.functions = inventories.functions;
-        c.externals = inventories.externals;
-        c.instances = inventories.instances;
-        return Ok(UnitAttempt::NeedsRuntime(continuation, requirements));
+    Ok(inventories)
+}
+
+/// Rejoin the complete inventories with the continued checked declaration generation.
+fn restored_finishing(continuation: UnitContinuation, inventories: Inventories) -> Finishing<'static> {
+    Finishing {
+        template_constructors: continuation.template_constructors,
+        constructors: continuation.constructors,
+        source_context: continuation.source_context,
+        template_references: continuation.template_references,
+        context: continuation.context,
+        program: continuation.program,
+        owners: continuation.owners,
+        sources: Cow::Owned(continuation.sources),
+        files: Cow::Owned(continuation.files),
+        entry_owner: continuation.entry_owner,
+        entry_file: continuation.entry_file,
+        intrinsics: continuation.intrinsic_layouts,
+        closed_carrier_signatures: continuation.closed_carrier_signatures,
+        inventories,
+        emitted_frames: continuation.emitted_frames,
+        statics: continuation.statics,
+        unions: continuation.unions,
+        retained_nominals: continuation.nominal_instances,
+        products: continuation.instance_products,
     }
-    close_unit_frames(
-        Finishing {
-            template_constructors: continuation.template_constructors,
-            constructors: continuation.constructors,
-            source_context: continuation.source_context,
-            template_references: continuation.template_references,
-            context: continuation.context,
-            program: continuation.program,
-            owners: continuation.owners,
-            sources: continuation.sources,
-            files: continuation.files,
-            entry_owner: continuation.entry_owner,
-            entry_file: continuation.entry_file,
-            intrinsics: continuation.intrinsic_layouts,
-            closed_carrier_signatures: continuation.closed_carrier_signatures,
-            inventories,
-            emitted_frames: continuation.emitted_frames,
-            statics: continuation.statics,
-            unions: continuation.unions,
-            retained_nominals: continuation.nominal_instances,
-            products: continuation.instance_products,
-        },
-        kind,
-        trace,
-    )
 }
 
 /// Index each runtime module's source file by its Body IR module path; one module has one source.
@@ -163,7 +201,9 @@ fn extend_continuation_for_entry(
     entry: usize,
     package_versions: &BTreeMap<String, String>,
 ) -> Result<(bool, bool), String> {
-    let callables_changed = refresh_entry_context(Arc::make_mut(&mut c.context), modules[entry].module);
+    let entry_module = modules[entry].module;
+    let bindings_changed = c.context.runtime_callable_bindings != entry_module.runtime_callable_bindings;
+    let callables_changed = refresh_entry_context(Arc::make_mut(&mut c.context), entry_module);
     let additions = continuation_inputs(&c.source_context, &c.context, &c.owners, modules, entry)?;
     let added_context = !additions.modules.is_empty();
     if added_context {
@@ -203,6 +243,9 @@ fn extend_continuation_for_entry(
             template_references,
             nominal_instances,
         )?;
+    }
+    if bindings_changed || callables_changed || added_context {
+        c.program.runtime = Arc::new(RuntimeDeclarations::new(&c.context));
     }
     Ok((added_context, callables_changed))
 }

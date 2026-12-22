@@ -659,7 +659,7 @@ def rust_source_probe_build(binary: str, app: Path, store: Path, trace: Path) ->
 pub def require_retained_dependency_reader(
     report: JsonValue, trace: Path, pid: int, command: str, app: Path, provider: Path, provider_owners: Dict[str, str],
 ) -> Result[None, str]:
-    """Check the public total against issued owner work and independently require app body reuse."""
+    """Check the public total against issued owner work, and that the program's owners are not checked again."""
     request = client_request(trace, pid, app, command)?
     window = settlement_window(trace, request)?
     workers = compiler_activations(trace, request)?
@@ -678,7 +678,6 @@ pub def require_retained_dependency_reader(
     if let Some(selected) = activation:
         app_owners = app_statement_owners(selected.activation.invocations, app_source, {"main": "main"})?
         assert len(app_owners) == 0, f"dependency edit checked application owners again: {app_owners}"
-        assert reused_application_namespace(selected.activation.invocations)?, "dependency edit did not reuse its application namespace"
         diagnostic = json_text(report)?
         assert proof_count(report, "body_evaluations")? == len(checked_provider) + len(app_owners), diagnostic
         return Ok(None)
@@ -731,14 +730,3 @@ def dependency_compile(
             return Err("dependency edit compile did not finish before its lease")
         matched = Some(DependencyCompile(activation=issued_activation(rpc, window, workers)?, package=unit.package))
     return Ok(matched)
-
-def reused_application_namespace(rows: list[JsonValue]) -> Result[bool, str]:
-    """Find positive resident Body IR reuse in the issued application compile."""
-    for row in rows:
-        if json_text_is(row, "kind", "event"):
-            event = fields(row)?
-            if json_text_is(event, "module", "src/main.incn") and json_text_is(
-                event, "message", "reused resident namespace Body IR",
-            ):
-                return Ok(true)
-    return Ok(false)

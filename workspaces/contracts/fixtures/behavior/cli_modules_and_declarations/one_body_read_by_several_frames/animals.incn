@@ -1,0 +1,51 @@
+"""The declarations whose bodies several frames of the unit read."""
+
+
+pub trait Loud:
+    def volume(self) -> int
+
+    def louder(self) -> int:
+        return self.volume() * 2
+
+
+pub class Animal:
+    pub id: int
+
+    def grow(self) -> int:
+        return 1
+
+    pub def feed(self) -> int:
+        return self.grow()
+
+    pub def twice(self) -> int:
+        return self.feed() + self.feed()
+
+    pub def scaled(self, by: int, plus: int) -> int:
+        return self.id * by + plus
+
+    tripled = partial scaled(by=3)
+    sized = alias scaled
+
+    pub def through(self, step: Callable[(int) -> int]) -> int:
+        return step(self.id)
+
+    pub def kept[T](self, value: T) -> T:
+        return value
+
+
+pub class Holder[T]:
+    pub value: T
+    pub count: int
+
+    pub def size(self) -> int:
+        return self.count
+
+    pub def held(self) -> T:
+        return self.value
+
+
+pub def halved(value: int) -> int:
+    return value // 2
+
+
+pub half = halved

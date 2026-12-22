@@ -116,6 +116,7 @@ fn body_refusals(modules: &[BodyIrModule], inputs: &CensusInputs<'_>) -> Result<
         false,
         &mut inventories,
         &crate::RecordedLayouts::default(),
+        None,
     )?;
     program.dependency_diagnostics = Arc::clone(inputs.dependency_diagnostics);
     program.nominal_signatures = Arc::new(nominal_signatures);
@@ -211,7 +212,7 @@ fn ordinary_refusals(
             );
             match lowered {
                 Ok((function, runtime, pending, synthesized)) => {
-                    merge_instance_requests(&mut inventories.instances, &pending);
+                    merge_instance_requests(&mut inventories.instances, pending.instances);
                     inventories.functions.push(function.into());
                     inventories.functions.extend(synthesized.into_iter().map(Into::into));
                     if let Err(error) = merge_externals(&mut inventories.externals, runtime) {

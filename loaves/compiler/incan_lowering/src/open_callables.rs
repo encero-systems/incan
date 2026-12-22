@@ -91,12 +91,8 @@ pub(crate) fn publish(
     inventories: &mut Inventories,
 ) -> Result<BTreeMap<CanonicalSymbolId, String>, String> {
     let source_bodies = checked_open_bodies(modules, sources, files);
-    let mut traits = crate::open_source_traits::SourceTraitItems::checked(
-        source_traits,
-        template_constructors,
-        templates,
-        &source_bodies,
-    )?;
+    let mut traits =
+        crate::open_source_traits::SourceTraitItems::checked(source_traits, template_constructors, templates)?;
     crate::open_trait_adoptions::retain(&mut traits, source_traits, template_constructors, templates, modules)?;
     let private = private_helpers(declarations, &source_bodies, templates);
     let required = &traits.required;
@@ -155,7 +151,7 @@ pub(crate) fn publish(
             )
         });
         let (mut frame, externals) = match result {
-            Ok((frame, externals, instances, lifted)) if instances.is_empty() && lifted.is_empty() => {
+            Ok((frame, externals, requests, lifted)) if requests.instances.is_empty() && lifted.is_empty() => {
                 (frame, externals)
             }
             Ok(_) => {
@@ -191,9 +187,23 @@ pub(crate) fn publish(
     )?;
     let rejected = refused.keys().map(item_name).collect::<BTreeSet<_>>();
     for definition in traits {
-        definition
-            .implementations
-            .retain(|implementation| implementation.methods.iter().all(|(_, body)| !rejected.contains(body)));
+        let missing_defaults = definition
+            .methods
+            .iter_mut()
+            .filter_map(|method| {
+                if method.default_body.as_ref().is_some_and(|body| rejected.contains(body)) {
+                    method.default_body = None;
+                    return Some(method.name.as_str());
+                }
+                None
+            })
+            .collect::<Vec<_>>();
+        definition.implementations.retain(|implementation| {
+            implementation.methods.iter().all(|(_, body)| !rejected.contains(body))
+                && missing_defaults
+                    .iter()
+                    .all(|slot| implementation.methods.iter().any(|(name, _)| name.as_str() == *slot))
+        });
     }
     inventories.open_exports.extend(traits.exports());
     inventories.open_traits.extend(traits.traits);
@@ -546,6 +556,17 @@ fn lower(
     templates: &Arc<BodyIrModule>,
     intrinsics: &mut Vec<EnumDeclaration>,
 ) -> Result<LoweredFrame, String> {
+    let body = program
+        .recorded
+        .executable(body, crate::NamespaceBodyDemand::GenericInstance)?;
+    let body = body.as_ref();
+    // The declaration no longer holds the statements when another source supplies them.
+    if matches!(declaration.source_self, OpenSelf::TraitDefault)
+        && body.block.stmts.is_empty()
+        && body.return_type != IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Unit)
+    {
+        return Err("checked source trait default has no executable body".into());
+    }
     if let Some(reason) = body.first_representation_gap() {
         return Err(reason.to_owned());
     }
@@ -620,10 +641,10 @@ fn lower(
         DecoratorFrame::Normal,
         &[],
     );
-    if !matches!(&lowered, Ok((_, _, instances, lifted)) if instances.is_empty() && lifted.is_empty()) {
+    if !matches!(&lowered, Ok((_, _, requests, lifted)) if requests.instances.is_empty() && lifted.is_empty()) {
         intrinsics.truncate(previous);
     }
-    let (mut frame, externals, instances, lifted) = lowered.map_err(|reason| reason.to_string())?;
+    let (mut frame, externals, requests, lifted) = lowered.map_err(|reason| reason.to_string())?;
     frame.open_parameters = parameters;
     frame.open_owner = owner.map(|mut method| {
         if method.public {
@@ -632,7 +653,7 @@ fn lower(
         method
     });
     infer_predicates(&mut frame, layouts, &externals, native_slots);
-    Ok((frame, externals, instances, lifted))
+    Ok((frame, externals, requests, lifted))
 }
 
 /// Resolve authored predicate arguments before retaining or lowering the frame's owned carrier inventory.

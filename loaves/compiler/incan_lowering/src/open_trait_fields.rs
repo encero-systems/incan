@@ -1,6 +1,6 @@
 //! Lower a checked source trait field through the adopter's native storage accessor.
 
-use incan_mir_plan_native::{OpenTraitField, Place, PlanType, Projection, RvalueKind, SourceSpan, assign, place};
+use incan_mir_plan_native::{OpenTraitField, Place, Projection, RvalueKind, SourceSpan, assign, place};
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{Place as SourcePlace, PlaceElem};
 

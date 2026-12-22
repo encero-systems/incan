@@ -169,11 +169,8 @@ pub from rust::incan_mir_plan_native import (
     encode_plan_module_with_reuse,
     encode_whole_module_admission,
 )
-from std.fs import Path
-from rust::incan_mir_plan_native import (
-    read_module_admission as read_module_admission_at,
-    write_module_placement as write_module_placement_at,
-)
+from std.fs import IoError, Path
+from rust::incan_mir_plan_native import bind_module_placement, encode_module_placement
 
 
 pub def product_nominals(
@@ -223,10 +220,50 @@ pub def encode_record_plan(plan: Borrowed[Plan]) -> Result[bytes, str]:
 
 
 pub def read_module_admission(path: Path) -> Result[AdmittedModule, str]:
-    """Read the module admission note at `path` with its sparse placement companion."""
-    return read_module_admission_at(path.0)
+    """Read the module admission note at `path` with its sparse placement companion.
+
+    1. Decode the note.
+    2. A note without a `.placement` companion keeps the placements it was admitted with.
+    3. Otherwise the companion's changed placements replace the note's.
+
+    Args:
+        path: The admission note's file. Its companion is the same path with `.placement` appended.
+
+    Returns:
+        The admitted module, or the file or decoding failure as text.
+    """
+    # 1. The note itself.
+    note = decode_module_note(path.read_bytes().map_err(failure_text)?)?
+    # 2. No companion: nothing changed since admission.
+    companion = Path(f"{path.0}.placement")
+    if not companion.is_file():
+        return Ok(note)
+    # 3. Bind the changed placements onto the note.
+    return bind_module_placement(note, companion.read_bytes().map_err(failure_text)?)
 
 
 pub def write_module_placement(path: Path, note: AdmittedModule) -> Result[None, str]:
-    """Store a module admission's changed placements at the companion `path`, or remove a stale companion."""
-    return write_module_placement_at(path.0, note)
+    """Store a module admission's changed placements at the companion `path`, or remove a stale companion.
+
+    The encoder decides whether a companion is needed: a note whose placements are all still the admitted ones has
+    none, and a companion left from an earlier write would then describe placements that no longer hold.
+
+    Args:
+        path: The companion file, the note's path with `.placement` appended.
+        note: The admitted module whose placements are stored.
+
+    Returns:
+        Nothing, or the encoding or file failure as text.
+    """
+    match encode_module_placement(note)?:
+        Some(encoded) => return path.write_bytes(encoded).map_err(failure_text)
+        None =>
+            # A stale companion would be read back as current placements.
+            if path.is_file():
+                return path.unlink().map_err(failure_text)
+            return Ok(None)
+
+
+def failure_text(error: IoError) -> str:
+    """Report a file failure as the text the admission readers and writers return."""
+    return error.message()

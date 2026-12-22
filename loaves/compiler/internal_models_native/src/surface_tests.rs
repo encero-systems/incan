@@ -2,11 +2,11 @@
 
 use crate::overload_members::{MethodLookup, MethodReads};
 use crate::{
-    CheckedBodyCounts, CheckerRecordCounts, CompiledBodyDependencyRead, CompiledBodyFallback, CompiledBodyOutput,
-    CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue, CompilerContributors, CompilerExportMember,
-    GraphBodyFields, GraphBodyValue, GraphNamespaceValue, ManifestCacheValue, ManifestInventory, NamespaceAtom,
-    NamespaceEntry, NamespaceField, NamespaceIdentity, NamespaceOrder, NamespacePublication, NamespaceReference,
-    RecordKey, SettledCallContract, SettledCallRead,
+    CheckedBodyCounts, CheckedRecord, CheckerRecordCounts, CompiledBodyDependencyRead, CompiledBodyFallback,
+    CompiledBodyOutput, CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue, CompilerContributors,
+    CompilerExportMember, GraphBodyFields, GraphBodyValue, GraphNamespaceValue, ManifestCacheValue, ManifestInventory,
+    NamespaceAtom, NamespaceEntry, NamespaceField, NamespaceIdentity, NamespaceOrder, NamespacePublication,
+    NamespaceReference, RecordKey, SettledCallContract, SettledCallRead,
 };
 
 /// A complete key whose context keeps its reference default.
@@ -128,11 +128,11 @@ fn compiled_outputs_carry_every_reference_field() {
     };
     let fields = GraphBodyFields {
         identity: body.identity,
-        local: vec![],
-        final_fields: vec![],
+        local: Default::default(),
+        final_fields: Default::default(),
         body_ir: vec![],
     };
-    assert!(fields.local.is_empty());
+    assert!(fields.local.rows.is_empty() && fields.local.reflections.is_empty());
 }
 
 /// Method lookup and namespace records carry every reference field. The lowering events and plan module records are
@@ -233,6 +233,7 @@ fn every_reference_field_default_is_published() {
     assert!(CheckerRecordCounts::__incan_default_artifact_refusals().is_empty());
     assert!(CheckerRecordCounts::__incan_default_restored().is_empty());
     assert!(CheckerRecordCounts::__incan_default_restored_body_ir().is_empty());
+    assert!(CheckedRecord::__incan_default_reflections().is_empty());
     assert!(GraphNamespaceValue::__incan_default_lowering_inputs().is_empty());
     assert!(GraphNamespaceValue::__incan_default_package_roots().is_empty());
     assert!(GraphNamespaceValue::__incan_default_call_reads().is_empty());

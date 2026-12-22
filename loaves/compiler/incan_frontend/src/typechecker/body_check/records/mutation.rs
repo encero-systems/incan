@@ -1,16 +1,12 @@
 //! Primitive completed mutation facts; pending calls and unrepresented forwarding remain explicit capability refusals.
 
 use super::input_flow::Reader;
-use super::{Fields, NodeBindingError, Positions, span_of};
+use super::{NodeBindingError, Positions, Rows, span_of};
 use crate::typechecker::ownership_contracts::mutation::{MutationLocal, RecordedMutation};
 use std::collections::BTreeSet;
 
 /// Keep deterministic owner membership, changed-parameter inventories and reassigned local declarations.
-pub(super) fn project(
-    positions: &Positions,
-    local: &MutationLocal,
-    fields: &mut Fields,
-) -> Result<(), NodeBindingError> {
+pub(super) fn project(positions: &Positions, local: &MutationLocal, fields: &mut Rows) -> Result<(), NodeBindingError> {
     let mutation = local
         .record_projection()
         .ok_or(NodeBindingError::Unsupported("mutation facts"))?;

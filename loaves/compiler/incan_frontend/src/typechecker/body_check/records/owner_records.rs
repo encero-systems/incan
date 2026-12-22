@@ -132,7 +132,7 @@ impl TypeChecker {
             .callable_final_record_reuse
             .remove(&owner)
             .ok_or(NodeBindingError::MissingOwner)?;
-        super::rust_artifact_admission::restore_callable_native_demands(self, program, owner, &fields)?;
+        super::rust_artifact_admission::restore_callable_native_demands(self, program, owner, &fields.rows)?;
         self.selected_final_records.insert(owner, Arc::new(fields));
         Ok(())
     }
@@ -253,6 +253,7 @@ impl TypeChecker {
         let final_fields = selected.final_value;
         let positions = Positions::for_decoded_local(self, program, owner, nodes, &local_fields, true)?;
         if !final_fields
+            .rows
             .iter()
             .any(|row| row.first().is_some_and(|tag| tag == "scope"))
         {

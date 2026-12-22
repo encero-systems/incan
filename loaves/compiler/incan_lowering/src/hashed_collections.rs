@@ -33,8 +33,8 @@ use crate::plan_indices::{plan_index, table_position};
 use crate::sequence_builtins::argument_type;
 use crate::statements::is_nominal_type;
 use crate::static_guards::{
-    GuardedCollection, GuardedOperation, guarded_collection, guarded_collection_call, guarded_hashed_receiver,
-    guarded_hashed_write, guarded_insert,
+    GuardedCollection, GuardedHashMutation, GuardedOperation, guarded_collection, guarded_collection_call,
+    guarded_hashed_receiver,
 };
 use crate::static_projections;
 use crate::static_storage::persist_static_value;
@@ -110,9 +110,21 @@ pub fn collection_assignment(
     value: &Rvalue,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    let local = table_position(destination.local - builder.local_offset - 1);
+    collection_assignment_at(builder, destination, local, value, span)
+}
+
+/// Keep the checked literal's local while preparing the replacement for a projected destination.
+fn collection_assignment_at(
+    builder: &mut Builder,
+    destination: Place,
+    local: usize,
+    value: &Rvalue,
+    span: &SourceSpan,
+) -> Result<(), String> {
     if destination.projection != Projection::Whole {
         let replacement = temporary(builder, place_type(&builder.locals, &destination), span);
-        collection_assignment(builder, replacement.clone(), value, span)?;
+        collection_assignment_at(builder, replacement.clone(), local, value, span)?;
         let operation = RvalueKind::Use(read_place(replacement, true, span));
         replace_owned_destination(builder, destination, operation, span);
         return Ok(());
@@ -128,10 +140,13 @@ pub fn collection_assignment(
             }
             let output = begin_collection(builder, &destination, span)?;
             let types = collection_arguments(&builder.locals[table_position(output.local)].ty);
-            for element in elements {
+            for (entry, element) in elements.iter().enumerate() {
                 match element.as_one() {
                     Some(value) => {
-                        let argument = element_operand(builder, value, &types[0], span)?;
+                        let argument = builder.at_helper_site(
+                            crate::helper_sites::HelperSite::CollectionElement { local, entry, input: 0 },
+                            |builder| element_operand(builder, value, &types[0], span),
+                        )?;
                         insert_collection(builder, &output, vec![argument], span)?;
                     }
                     None => {
@@ -149,11 +164,17 @@ pub fn collection_assignment(
         Rvalue::Dict(entries) => {
             let output = begin_collection(builder, &destination, span)?;
             let types = collection_arguments(&builder.locals[table_position(output.local)].ty);
-            for entry in entries {
-                match entry {
+            for (entry, item) in entries.iter().enumerate() {
+                match item {
                     DictEntry::Pair(key, value) => {
-                        let key_operand = element_operand(builder, key, &types[0], span)?;
-                        let item_operand = element_operand(builder, value, &types[1], span)?;
+                        let key_operand = builder.at_helper_site(
+                            crate::helper_sites::HelperSite::CollectionElement { local, entry, input: 0 },
+                            |builder| element_operand(builder, key, &types[0], span),
+                        )?;
+                        let item_operand = builder.at_helper_site(
+                            crate::helper_sites::HelperSite::CollectionElement { local, entry, input: 1 },
+                            |builder| element_operand(builder, value, &types[1], span),
+                        )?;
                         insert_collection(builder, &output, vec![key_operand, item_operand], span)?;
                     }
                     DictEntry::Spread(spread) => {
@@ -191,26 +212,12 @@ fn assigned_collection_value(
     value_operand(builder, value, span)
 }
 
-/// Lower canonical len without transferring container ownership.
-pub fn collection_length(
-    builder: &mut Builder,
-    receiver: Place,
-    destination: &Option<SourcePlace>,
+/// Declare a shared length read using the exact checked set or dictionary carrier.
+pub(crate) fn collection_length_declaration(
+    ty: &PlanType,
     span: &SourceSpan,
-) -> Result<(), String> {
-    let ty = place_type(&builder.locals, &receiver);
-    let reference = borrow_collection(builder, &receiver, false, span)?;
-    let output = call_destination(builder, destination, PlanType::Int, span)?;
-    collection_call(
-        builder,
-        &ty,
-        "length",
-        vec![collection_reference(&ty, false)],
-        PlanType::Int,
-        vec![reference],
-        output,
-        span,
-    )
+) -> Result<incan_mir_plan_native::ExternalFunction, String> {
+    crate::collections::collection_declaration(ty, "length", vec![collection_reference(ty, false)], PlanType::Int, span)
 }
 
 /// Preserve haystack-first membership, copying an indexed collection receiver before its shared read.
@@ -540,7 +547,7 @@ fn clear_collection(
         );
     }
     if let Some((slot, ty)) = guarded_hashed_receiver(builder, arguments)? {
-        guarded_hashed_write(builder, slot, &ty, CLEAR, &[], Vec::new(), span)?;
+        GuardedHashMutation::Clear.emit(builder, slot, &ty, Vec::new(), span)?;
         builder.emit(plan_assign(
             output,
             RvalueKind::Use(literal(Constant::Unit, span)),
@@ -591,8 +598,12 @@ fn collection_insert_method(
     require_mutable_receiver(arguments)?;
     let mut operands = Vec::with_capacity(types.len());
     for (slot, ty) in types.iter().enumerate() {
-        let argument = argument_value(builder, arguments, slot + 1, span)?;
-        operands.push(element_plan_operand(builder, argument, ty, span)?);
+        operands.push(
+            builder.at_helper_site(crate::helper_sites::HelperSite::mutation(span, slot), |builder| {
+                let argument = argument_value(builder, arguments, slot + 1, span)?;
+                element_plan_operand(builder, argument, ty, span)
+            })?,
+        );
     }
     let output = call_destination(builder, destination, PlanType::Unit, span)?;
     if let Some(source) = static_projections::mutable_receiver(arguments)? {
@@ -614,7 +625,7 @@ fn collection_insert_method(
         );
     }
     if let Some((slot, ty)) = guarded_hashed_receiver(builder, arguments)? {
-        guarded_insert(builder, slot, &ty, operands, span)?;
+        GuardedHashMutation::Insert.emit(builder, slot, &ty, operands, span)?;
         builder.emit(plan_assign(
             output,
             RvalueKind::Use(literal(Constant::Unit, span)),
@@ -640,37 +651,56 @@ fn collection_insert_method(
     Ok(())
 }
 
-/// Share cursor calls while each collection retains its actual runtime representation.
-#[allow(clippy::too_many_arguments)] // The Incan helper's eight parts of one cursor call.
-pub fn iterable_call(
+/// The two operations a positioned collection cursor performs on each poll.
+pub(crate) enum CollectionPoll {
+    /// Compare the cursor with the checked collection length.
+    Length,
+    /// Copy the item at the cursor into its checked carrier.
+    Item(PlanType),
+}
+
+impl CollectionPoll {
+    /// Select the runtime operation and complete ABI for the receiver the cursor lends.
+    fn signature(self, ty: &PlanType) -> Result<(&'static str, Vec<PlanType>, PlanType), String> {
+        let hashed = is_collection(ty);
+        let (operation, tail, result) = match self {
+            Self::Length => (if hashed { "length" } else { "length_list" }, None, PlanType::Int),
+            Self::Item(element) => (if hashed { "nth" } else { "get_list" }, Some(PlanType::Int), element),
+        };
+        let receiver = if hashed {
+            collection_reference(ty, false)
+        } else {
+            let (leaf, depth) = require_list_shape(ty, "unsupported Body IR nonlist cursor")?;
+            PlanType::ListRef(leaf, depth)
+        };
+        Ok((operation, std::iter::once(receiver).chain(tail).collect(), result))
+    }
+}
+
+/// Poll through the runtime ABI already selected by the checked collection's storage.
+pub(crate) fn iterable_call(
     builder: &mut Builder,
     ty: &PlanType,
-    operation: &str,
-    tail: Vec<PlanType>,
-    result: PlanType,
+    operation: CollectionPoll,
     operands: Vec<Operand>,
     destination: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    let (operation, parameters, result) = operation.signature(ty)?;
     if is_collection(ty) {
-        let mut parameters = vec![collection_reference(ty, false)];
-        parameters.extend(tail);
         return collection_call(builder, ty, operation, parameters, result, operands, destination, span);
     }
     let (leaf, depth) = require_list_shape(ty, "unsupported Body IR nonlist cursor")?;
-    let name = if operation == "nth" { "get_list" } else { "length_list" };
-    let mut parameters = vec![PlanType::ListRef(leaf.clone(), depth)];
-    parameters.extend(tail);
     list_call(
         builder,
-        name,
+        operation,
         list_element(&leaf, depth),
         parameters,
         result,
         operands,
         destination,
         span,
-    );
+    )?;
     Ok(())
 }
 

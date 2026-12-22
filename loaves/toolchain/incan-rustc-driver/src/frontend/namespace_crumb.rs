@@ -4,14 +4,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use incan_frontend::checker_records::GraphNamespaceInterface;
-use incan_frontend::typechecker::{
-    CheckedNamespaceInterface, ModuleDependencyInterface, NamespaceCell as Cell, NamespaceCrumb,
-};
+use incan_frontend::typechecker::{CheckedNamespaceInterface, ModuleDependencyInterface};
+#[cfg(test)]
+use incan_frontend::typechecker::{NamespaceCell as Cell, NamespaceCrumb};
 pub(super) use incan_frontend::typechecker::{to_atom, to_cell};
 use incan_semantics_core::CanonicalSymbolId;
 use internal_models_native::MappedView;
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
 pub(super) struct CheckedNamespaceCrumb;
 
 /// The schema is compiler-owned and immutable for this binary. Each record read still has a fresh codec budget.
@@ -304,6 +305,7 @@ fn restore_digest(
     Ok(interface)
 }
 
+#[cfg(test)]
 impl NamespaceCrumb for CheckedNamespaceCrumb {
     fn write(&self, root: Cell) -> Result<Vec<u8>, String> {
         internal_models::encode_namespace_interface(&to_atom(root))

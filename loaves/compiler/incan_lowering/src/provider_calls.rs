@@ -5,15 +5,17 @@ use incan_mir_plan_native::{
     Carrier, Operand, PlanType, RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign,
 };
 use incan_semantics_core::body_ir::{
-    ArgumentBinding, ArgumentElement, BodyIrModule, Constant as SourceConstant, NamedCallableTarget,
+    ArgumentBinding, ArgumentElement, BodyIrModule, BuiltinFnId, Constant as SourceConstant, NamedCallableTarget,
     Operand as SourceOperand, Place as SourcePlace, ProviderActivationState, ProviderOperationPlan,
 };
-use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin};
+use incan_semantics_core::{CompilerNodeId, SemanticSourceTargetKind, SymbolOrigin, canonical_module_identity};
 
 use crate::assignments::assignment_place;
+use crate::builtins::ScalarBuiltin;
 use crate::callable_calls::lower_named_target;
 use crate::formatting::display_operand;
-use crate::frame::{Builder, drop_owned, external_call, forget_owned, place_type, read_place, temporary, text_literal};
+use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, text_literal};
+use crate::frame_runtime::FrameRuntimeCall;
 use crate::matches::join_branch_owners;
 use crate::operand_borrows::borrow_text_operand;
 use crate::options::{carrier_layout, replace_owned_destination};
@@ -21,6 +23,29 @@ use crate::plan_indices::{plan_index, table_position};
 use crate::sequence_builtins::source_operand_type;
 use crate::text_plan::owned_literal;
 use crate::unions::carrier_injection;
+
+/// Bind the checked provider operation and its evaluated argument slots to the ordinary call path.
+///
+/// An authored provider carries the declaration locator checked for local calls. A published provider has a
+/// package identity and links through that identity.
+pub(super) fn operation_target(plan: &ProviderOperationPlan, argument_count: usize) -> NamedCallableTarget {
+    let direct_call_id = if matches!(plan.operation.origin, SymbolOrigin::Module(_)) {
+        canonical_module_identity(&plan.operation)
+            .map(|module| CompilerNodeId::declaration_at(&module, plan.operation.declaration_span))
+    } else {
+        None
+    };
+    NamedCallableTarget {
+        name: plan.operation.declaration_name.clone(),
+        direct_call_id,
+        builtin: None,
+        type_args: Vec::new(),
+        binding: ArgumentBinding::resolved_positional(argument_count),
+        canonical: Some(plan.operation.clone()),
+        receiver_type: None,
+        trait_arguments: None,
+    }
+}
 
 /// Decide an admitted operation before calling its retained native target. A refusal constructs the checked error.
 pub(super) fn lower_provider_call(
@@ -55,15 +80,7 @@ pub(super) fn lower_provider_call(
     let encoded = serde_json::to_string(&request).map_err(|error| error.to_string())?;
     let scope = projected_scope(builder, plan, arguments, span)?;
     let reason = temporary(builder, PlanType::String, span);
-    external_call(
-        builder,
-        "incan_native_runtime::provider_refusal",
-        vec![PlanType::StrRef, PlanType::StrSlice],
-        PlanType::String,
-        vec![text_literal(&encoded, span), scope],
-        reason.clone(),
-        span,
-    );
+    FrameRuntimeCall::ProviderRefusal.emit(builder, vec![text_literal(&encoded, span), scope], reason.clone(), span)?;
     let reason_ref = temporary(builder, PlanType::StringRef, span);
     builder.emit(plan_assign(
         reason_ref.clone(),
@@ -71,15 +88,14 @@ pub(super) fn lower_provider_call(
         span,
     ));
     let denied = temporary(builder, PlanType::Bool, span);
-    external_call(
+    let truth = ScalarBuiltin::select(BuiltinFnId::Bool, &PlanType::StringRef)
+        .ok_or("checked authority decision has no text condition")?;
+    builder.claim_declared(truth.declare(span), span)?.emit(
         builder,
-        "incan_native_runtime::truth_text",
-        vec![PlanType::StringRef],
-        PlanType::Bool,
         vec![read_place(reason_ref, false, span)],
         denied.clone(),
         span,
-    );
+    )?;
     let invoke = builder.new_block(span);
     let deny = builder.new_block(span);
     let join = builder.new_block(span);
@@ -92,22 +108,7 @@ pub(super) fn lower_provider_call(
     // ---- Native call and typed denial ----
     builder.select(invoke);
     drop_owned(builder, reason.local, span);
-    // The checked provider identity selects the same body as the retained local source call.
-    let direct_call_id = builder
-        .program
-        .body_indices
-        .unique(&plan.operation)
-        .map(|index| module.bodies[index].direct_call_id.clone());
-    let target = NamedCallableTarget {
-        name: plan.operation.declaration_name.clone(),
-        direct_call_id,
-        builtin: None,
-        type_args: Vec::new(),
-        binding: ArgumentBinding::resolved_positional(arguments.len()),
-        canonical: Some(plan.operation.clone()),
-        receiver_type: None,
-        trait_arguments: None,
-    };
+    let target = operation_target(plan, arguments.len());
     lower_named_target(module, builder, &target, arguments, destination, span)?;
     let call_owners = builder.owned.clone();
     let call_end = i64::try_from(builder.current).map_err(|error| error.to_string())?;
@@ -160,15 +161,7 @@ fn scope_text(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) -
         _ => borrow_text_operand(builder, value, span)?,
     };
     let projected = temporary(builder, PlanType::StrRef, span);
-    external_call(
-        builder,
-        "incan_native_runtime::authority_scope_text",
-        vec![PlanType::StringRef],
-        PlanType::StrRef,
-        vec![source],
-        projected.clone(),
-        span,
-    );
+    FrameRuntimeCall::AuthorityScopeText.emit(builder, vec![source], projected.clone(), span)?;
     Ok(read_place(projected, false, span))
 }
 
@@ -216,15 +209,12 @@ pub(super) fn lower_restriction(
     }
     let scope = scope_slice(builder, parts, span);
     if result == PlanType::NativeClosure(vec![PlanType::Unit], true, true) {
-        external_call(
+        FrameRuntimeCall::EnterCapabilityScope.emit(
             builder,
-            "incan_native_runtime::enter_capability_scope",
-            vec![PlanType::StrRef, PlanType::StrSlice],
-            result,
             vec![text_literal(declaration, span), scope],
             output.clone(),
             span,
-        );
+        )?;
         builder.owned.push(output.local);
         return Ok(());
     }
@@ -240,15 +230,12 @@ pub(super) fn lower_restriction(
         return Err("Restriction has an invalid standard model layout".into());
     }
     let encoded = temporary(builder, PlanType::String, span);
-    external_call(
+    FrameRuntimeCall::RestrictionSpecification.emit(
         builder,
-        "incan_native_runtime::restriction_specification",
-        vec![PlanType::StrRef, PlanType::StrSlice],
-        PlanType::String,
         vec![text_literal(declaration, span), scope],
         encoded.clone(),
         span,
-    );
+    )?;
     forget_owned(builder, encoded.local);
     replace_owned_destination(
         builder,
@@ -279,8 +266,8 @@ fn materialize_denial(
     span: &SourceSpan,
 ) -> Result<incan_mir_plan_native::Operand, String> {
     let (model, fields) = denial_model(builder, error)?;
-    let capability = owned_literal(builder, &request.suggested_grant, span);
-    let operation = owned_literal(builder, &request.operation.declaration_path(), span);
+    let capability = owned_literal(builder, &request.suggested_grant, span)?;
+    let operation = owned_literal(builder, &request.operation.declaration_path(), span)?;
     let values = [capability, operation, reason];
     let operands = fields
         .iter()

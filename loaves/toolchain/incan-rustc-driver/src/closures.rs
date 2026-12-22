@@ -7,6 +7,8 @@
 
 use crate::ast_build::ident as identifier;
 use crate::error::PlanError;
+use crate::native_declarations::CallableDeclaration;
+use crate::native_requirements::LiftedClosure;
 use crate::plan::{Callee, CalleeKind, Function, PlanType, TerminatorKind};
 use crate::{callees, declarations};
 use rustc_ast as ast;
@@ -18,8 +20,8 @@ use rustc_span::{Span, Spanned};
 use thin_vec::{ThinVec, thin_vec};
 
 /// Whether this synthesized function constructs an environment whose references bound the returned callable.
-fn borrowing_constructor(function: &Function) -> Option<&[PlanType]> {
-    match &function.return_type {
+fn borrowing_constructor<'a>(function: &CallableDeclaration<'a>) -> Option<&'a [PlanType]> {
+    match function.return_type {
         PlanType::BorrowingClosure(signature)
         | PlanType::ExclusiveClosure(signature)
         | PlanType::LendingClosure(signature) => Some(signature),
@@ -28,7 +30,7 @@ fn borrowing_constructor(function: &Function) -> Option<&[PlanType]> {
 }
 
 /// Give a borrowing constructor one result lifetime bounded by every independently borrowed capture.
-pub(crate) fn constructor_generics(function: &Function, span: Span) -> ast::Generics {
+pub(crate) fn constructor_generics(function: &CallableDeclaration<'_>, span: Span) -> ast::Generics {
     let mut generics = ast::Generics::default();
     if borrowing_constructor(function).is_none() {
         return generics;
@@ -46,8 +48,9 @@ pub(crate) fn constructor_generics(function: &Function, span: Span) -> ast::Gene
     generics
 }
 
-/// Preserve a constructor capture's type while naming each outer reference lifetime independently.
-pub(crate) fn constructor_parameter_type(function: &Function, index: usize, span: Span) -> Box<ast::Ty> {
+/// Preserve a constructor capture's type while naming each outer reference lifetime independently. A captured callback
+/// that holds loans lives as long as the environment.
+pub(crate) fn constructor_parameter_type(function: &CallableDeclaration<'_>, index: usize, span: Span) -> Box<ast::Ty> {
     if borrowing_constructor(function).is_some()
         && let PlanType::BorrowingClosure(signature) = &function.parameters[index].ty
     {
@@ -63,13 +66,17 @@ pub(crate) fn constructor_parameter_type(function: &Function, index: usize, span
 }
 
 /// Bind a borrowing closure result to the common lifetime all of its capture loans outlive.
-pub(crate) fn constructor_return_type(function: &Function, span: Span) -> Option<Box<ast::Ty>> {
-    if let PlanType::LendingClosure(signature) = &function.return_type {
-        return Some(declarations::lending_closure_ast(signature, Some("'closure"), span));
-    }
-    let exclusive = matches!(&function.return_type, PlanType::ExclusiveClosure(_));
-    borrowing_constructor(function)
-        .map(|signature| declarations::borrowing_closure_ast(signature, exclusive, "'closure", span))
+pub(crate) fn constructor_return_type(function: &CallableDeclaration<'_>, span: Span) -> Option<Box<ast::Ty>> {
+    let signature = borrowing_constructor(function)?;
+    Some(match function.return_type {
+        PlanType::LendingClosure(_) => declarations::lending_closure_ast(signature, Some("'closure"), span),
+        ty => declarations::borrowing_closure_ast(
+            signature,
+            matches!(ty, PlanType::ExclusiveClosure(_)),
+            "'closure",
+            span,
+        ),
+    })
 }
 
 /// Build one named lifetime use for a generated signature.
@@ -132,52 +139,22 @@ fn block(stmts: ThinVec<ast::Stmt>, span: Span) -> Box<ast::Block> {
 ///
 /// The placeholder selects closure access from the captures. It never runs because [`callback`] replaces its MIR.
 /// Preflight proves the constructor's object kind and exact capture parameters.
-pub fn declaration_body(function: &Function, lifted: Option<&Function>, span: Span) -> Option<Box<ast::Block>> {
-    constructor(function)?;
+pub fn declaration_body(
+    function: &CallableDeclaration<'_>,
+    lifted: &LiftedClosure,
+    span: Span,
+) -> Option<Box<ast::Block>> {
     let (PlanType::Closure(signature)
     | PlanType::ClosureOnce(signature)
     | PlanType::NativeClosure(signature, _, _)
     | PlanType::BorrowingClosure(signature)
     | PlanType::ExclusiveClosure(signature)
-    | PlanType::LendingClosure(signature)) = &function.return_type
+    | PlanType::LendingClosure(signature)) = function.return_type
     else {
         return None;
     };
-    let consumes_environment = matches!(function.return_type, PlanType::ClosureOnce(_));
-    let exclusive = matches!(
-        function.return_type,
-        PlanType::ExclusiveClosure(_) | PlanType::LendingClosure(_)
-    );
     let (result, inputs) = signature.split_last()?;
-    let borrows = function
-        .parameters
-        .iter()
-        .enumerate()
-        .map(|(index, parameter)| {
-            let capture = expression(
-                ast::ExprKind::Path(None, ast::Path::from_ident(identifier(&parameter.name, span))),
-                span,
-            );
-            if consumes_environment {
-                return capture;
-            }
-            let (mode, place) = match capture_transfer(function, lifted, index) {
-                CaptureTransfer::Reborrow => (
-                    ast::Mutability::Mut,
-                    expression(ast::ExprKind::Unary(ast::UnOp::Deref, capture), span),
-                ),
-                CaptureTransfer::BorrowOwned => (ast::Mutability::Mut, capture),
-                _ => (ast::Mutability::Not, capture),
-            };
-            expression(ast::ExprKind::AddrOf(ast::BorrowKind::Ref, mode, place), span)
-        })
-        .collect();
-    let capture_use = expression(ast::ExprKind::Tup(borrows), span);
-    let capture_use = if consumes_environment {
-        consume_captures(capture_use, span)
-    } else {
-        capture_use
-    };
+    let capture_use = placeholder_capture_uses(function, lifted, span);
     let diverge = expression(ast::ExprKind::Loop(block(ThinVec::new(), span), None, span), span);
     let closure_body = block(
         thin_vec![
@@ -255,6 +232,40 @@ pub fn declaration_body(function: &Function, lifted: Option<&Function>, span: Sp
     ))
 }
 
+/// Give the never-executed placeholder the capture modes rustc must infer for this constructor.
+fn placeholder_capture_uses(function: &CallableDeclaration<'_>, lifted: &LiftedClosure, span: Span) -> Box<ast::Expr> {
+    let consumes_environment = lifted.consumes;
+    let borrows = function
+        .parameters
+        .iter()
+        .zip(&lifted.transfers)
+        .map(|(parameter, transfer)| {
+            let capture = expression(
+                ast::ExprKind::Path(None, ast::Path::from_ident(identifier(&parameter.name, span))),
+                span,
+            );
+            if consumes_environment {
+                return capture;
+            }
+            let (mode, place) = match transfer {
+                CaptureTransfer::Reborrow => (
+                    ast::Mutability::Mut,
+                    expression(ast::ExprKind::Unary(ast::UnOp::Deref, capture), span),
+                ),
+                CaptureTransfer::BorrowOwned => (ast::Mutability::Mut, capture),
+                _ => (ast::Mutability::Not, capture),
+            };
+            expression(ast::ExprKind::AddrOf(ast::BorrowKind::Ref, mode, place), span)
+        })
+        .collect();
+    let capture_use = expression(ast::ExprKind::Tup(borrows), span);
+    if consumes_environment {
+        consume_captures(capture_use, span)
+    } else {
+        capture_use
+    }
+}
+
 /// Force rustc to infer a consuming environment by moving its captures into a never-executed drop placeholder.
 fn consume_captures(captures: Box<ast::Expr>, span: Span) -> Box<ast::Expr> {
     let mut segments = thin_vec![ast::PathSegment::path_root(span)];
@@ -276,6 +287,7 @@ fn consume_captures(captures: Box<ast::Expr>, span: Span) -> Box<ast::Expr> {
 }
 
 /// How a native callback supplies one environment field to its lifted function.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) enum CaptureTransfer {
     /// Transfer the capture from a consuming environment.
     Move,
@@ -303,22 +315,20 @@ pub(crate) fn loans_owned_receiver(owner: &PlanType, input: &PlanType) -> bool {
 }
 
 /// Select capture transfer once for both the callback and its native trait check.
-pub(crate) fn capture_transfer(function: &Function, lifted: Option<&Function>, slot: usize) -> CaptureTransfer {
-    let capture = &function.parameters[slot].ty;
-    if matches!(function.return_type, PlanType::ClosureOnce(_)) {
+pub(crate) fn capture_transfer(
+    consumes_environment: bool,
+    exclusive: bool,
+    capture: &PlanType,
+    input: Option<&PlanType>,
+) -> CaptureTransfer {
+    if consumes_environment {
         CaptureTransfer::Move
     } else if crate::plan::exclusive_capture(capture) {
         CaptureTransfer::Reborrow
-    } else if matches!(function.return_type, PlanType::ExclusiveClosure(_))
-        && lifted
-            .and_then(|callee| callee.parameters.get(slot))
-            .is_some_and(|parameter| loans_owned_receiver(capture, &parameter.ty))
-    {
+    } else if exclusive && input.is_some_and(|ty| loans_owned_receiver(capture, ty)) {
         CaptureTransfer::BorrowOwned
     } else if matches!(capture, PlanType::Closure(_) | PlanType::BorrowingClosure(_))
-        && lifted.and_then(|callee| callee.parameters.get(slot)).is_some_and(|parameter| {
-            matches!(&parameter.ty, PlanType::ScalarRef(referent) if matches!(referent.as_slice(), [value] if value == capture))
-        })
+        && matches!(input, Some(PlanType::ScalarRef(referent)) if matches!(referent.as_slice(), [value] if value == capture))
     {
         CaptureTransfer::BorrowSharedOwner
     } else if crate::plan::owned_capture(capture.clone()) {
@@ -337,60 +347,48 @@ pub(crate) fn capture_transfer(function: &Function, lifted: Option<&Function>, s
 pub fn callback<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: LocalDefId,
-    constructor_function: &Function,
-    lifted_function: Option<&Function>,
+    constructor: &str,
+    lifted: &LiftedClosure,
 ) -> Result<mir::Body<'tcx>, PlanError> {
-    let (lifted, count) =
-        constructor(constructor_function).ok_or_else(|| PlanError::UnknownCallee(constructor_function.name.clone()))?;
     let mut body = (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, def)
         .borrow()
         .clone();
     let span = body.span;
     let environment = body.local_decls[mir::Local::from_usize(1)].ty;
-    let consumes_environment = matches!(constructor_function.return_type, PlanType::ClosureOnce(_));
-    let has_exclusive_capture = constructor_function.parameters.iter().enumerate().any(|(slot, _)| {
-        matches!(
-            capture_transfer(constructor_function, lifted_function, slot),
-            CaptureTransfer::Reborrow | CaptureTransfer::BorrowOwned
-        )
-    });
-    let closure = if consumes_environment {
+    let closure = if lifted.consumes {
         environment
     } else {
         let ty::Ref(_, closure, mutability) = environment.kind() else {
             return Err(PlanError::Invalid {
-                function: constructor_function.name.clone(),
+                function: constructor.into(),
                 reason: "reusable closure environment is not borrowed".into(),
             });
         };
         // The FnMut carrier can lend a shared callable. Only an exclusive capture requires a mutable receiver.
         let accepts_receiver = if mutability.is_mut() {
-            matches!(
-                constructor_function.return_type,
-                PlanType::ExclusiveClosure(_) | PlanType::LendingClosure(_)
-            )
+            lifted.exclusive
         } else {
-            !has_exclusive_capture
+            !lifted.has_exclusive_capture
         };
         if !accepts_receiver {
             return Err(PlanError::Invalid {
-                function: constructor_function.name.clone(),
+                function: constructor.into(),
                 reason: "closure receiver disagrees with its planned access".into(),
             });
         }
         *closure
     };
     let ty::Closure(_, arguments) = closure.kind() else {
-        return Err(PlanError::UnknownCallee(lifted.into()));
+        return Err(PlanError::UnknownCallee(lifted.evaluator.clone()));
     };
     let captures = arguments.as_closure().upvar_tys();
-    if i64::try_from(captures.len()).ok() != Some(count) || captures.len() != constructor_function.parameters.len() {
+    if i64::try_from(captures.len()).ok() != Some(lifted.arity) || captures.len() != lifted.transfers.len() {
         return Err(PlanError::Invalid {
-            function: constructor_function.name.clone(),
+            function: constructor.into(),
             reason: "closure environment differs from the planned capture count".into(),
         });
     }
-    let environment_place = if consumes_environment {
+    let environment_place = if lifted.consumes {
         mir::Place::from(mir::Local::from_usize(1))
     } else {
         mir::Place::from(mir::Local::from_usize(1)).project_deeper(&[mir::ProjectionElem::Deref], tcx)
@@ -398,12 +396,12 @@ pub fn callback<'tcx>(
     let mut blocks = Vec::new();
     let mut operands = Vec::new();
     let mut loans = Vec::new();
-    for (index, ty) in captures.iter().enumerate() {
+    for (index, (ty, transfer)) in captures.iter().zip(&lifted.transfers).enumerate() {
         let field = environment_place.project_deeper(
             &[mir::ProjectionElem::Field(rustc_abi::FieldIdx::from_usize(index), ty)],
             tcx,
         );
-        let node = match capture_transfer(constructor_function, lifted_function, index) {
+        let node = match transfer {
             CaptureTransfer::Move => mir::Operand::Move(field),
             transfer @ (CaptureTransfer::Reborrow
             | CaptureTransfer::BorrowOwned
@@ -436,8 +434,8 @@ pub fn callback<'tcx>(
         });
     }
     let callee = Callee {
-        kind: CalleeKind::Planned(lifted.into()),
-        span: constructor_function.span.clone(),
+        kind: CalleeKind::Planned(lifted.evaluator.clone()),
+        span: lifted.span.clone(),
     };
     let call = mir::TerminatorKind::Call {
         func: mir::Operand::function_handle(tcx, callees::resolve(tcx, &callee)?, [], span),

@@ -21,9 +21,12 @@ from executable_declaration_shapes import descriptions as declaration_descriptio
 from executable_graph_schema import (
     EXECUTABLE_NAMESPACE, EXECUTABLE_OWNER, executable_namespace_description, executable_owner_description,
 )
+from crumb_rows import ModelField, model_description
 
 const BODY: bytes = b"\x02\xff\x73\xc4\xb3\x17\x00"
 const MODULE: bytes = b"\x70\x27\x49\xa1\x72\x4a\x00"
+const PLAN_ROSTER: bytes = b"plnrs7\x00"
+const PLAN_DEFAULTS: bytes = b"plndfs\x00"
 pub const EXECUTABLE_GRAPH_INPUT: str = "executable-graph-format"
 pub const EXECUTABLE_GRAPH_FORMAT: bytes = b"incan.graph.checked-executable/1"
 # Where each field sits in the list `read_executable_owner_header` returns.
@@ -115,6 +118,23 @@ pub def decode_executable_namespace_frame(encoded: Borrowed[bytes]) -> Result[Na
 pub def prepare_executable_namespace_reader() -> Result[PreparedWireReader, str]:
     """Freeze the exact typed declaration, Body IR and scope-slot dictionary before mapped restore."""
     return PreparedWireReader.create(copy_frozen_bytes(EXECUTABLE_NAMESPACE), namespace_shapes(), "executable namespace")
+
+
+pub def prepare_namespace_plan_roster_reader() -> Result[PreparedWireReader, str]:
+    """Bind the planner's compact declarations, scope directory and indexed defaults to their checked shapes."""
+    mut descriptions = shapes(true)
+    descriptions.append(model_description(PLAN_DEFAULTS, "incan.compiler.namespace-plan-defaults/7", [
+        ModelField(identity=b"owners", name="parameters", storage="list<tuple<string,u64>>"),
+        ModelField(identity=b"values", name="computations", storage="list<record@662b734568fa>"),
+    ]))
+    descriptions.append(model_description(PLAN_ROSTER, "incan.compiler.namespace-plan-roster/7", [
+        ModelField(identity=b"bodyir", name="module", storage="record@702749a1724a"),
+        ModelField(identity=b"deflts", name="defaults", storage="record@706c6e646673"),
+        ModelField(identity=b"scopes", name="scope_digests", storage="list<option<binary>>"),
+        ModelField(identity=b"slots_", name="scope_slots", storage="list<u64>"),
+        ModelField(identity=b"source", name="source", storage="string"),
+    ]))
+    return PreparedWireReader.create(copy_frozen_bytes(PLAN_ROSTER), descriptions, "namespace planning roster")
 
 
 pub def decode_executable_namespace_view(reader: Borrowed[PreparedWireReader], view: Borrowed[MappedView]) -> Result[NamespaceAtom, str]:

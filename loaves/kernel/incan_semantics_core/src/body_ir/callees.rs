@@ -508,19 +508,14 @@ pub struct MethodTarget {
     pub binding: ArgumentBinding,
 }
 
-// The first commit after the dev.16 bootstrap cut, "seed-built compiler crates use the canonical language
-// vocabulary again (#3532)", replaces these copies with their incan_lang::lang::callables definitions.
-const CALLABLE_NAME: &str = "Callable"; // callables::NAME
-const CALLABLE_METHOD_NAME: &str = "__call__"; // callables::METHOD_NAME
-const CALLABLE_PACKAGE: &str = "incan_stdlib_primitives"; // callables::PACKAGE
-
 /// Recover a derived callable slot's unique standard declaration identity from its authenticated origin.
 pub fn callable_slot_owner(slot: &CanonicalSymbolId) -> Option<CanonicalSymbolId> {
     use crate::{SemanticSourceTargetKind, SymbolNamespace};
+    use incan_lang::lang::callables;
 
     if slot.kind != SemanticSourceTargetKind::Method
         || slot.namespace != SymbolNamespace::Member
-        || slot.declaration_name != CALLABLE_METHOD_NAME
+        || slot.declaration_name != callables::METHOD_NAME
         || slot.scope_discriminant.is_some()
     {
         return None;
@@ -528,7 +523,7 @@ pub fn callable_slot_owner(slot: &CanonicalSymbolId) -> Option<CanonicalSymbolId
     standard_callable_origin(&slot.origin).then(|| CanonicalSymbolId {
         namespace: SymbolNamespace::OrdinaryLexical,
         origin: slot.origin.clone(),
-        declaration_name: CALLABLE_NAME.to_owned(),
+        declaration_name: callables::NAME.to_owned(),
         kind: SemanticSourceTargetKind::Trait,
         scope_discriminant: None,
         declaration_span: slot.declaration_span,
@@ -539,7 +534,7 @@ pub fn callable_slot_owner(slot: &CanonicalSymbolId) -> Option<CanonicalSymbolId
 pub fn is_callable_trait_identity(identity: &CanonicalSymbolId) -> bool {
     identity.kind == crate::SemanticSourceTargetKind::Trait
         && identity.namespace == crate::SymbolNamespace::OrdinaryLexical
-        && identity.declaration_name == CALLABLE_NAME
+        && identity.declaration_name == incan_lang::lang::callables::NAME
         && identity.scope_discriminant.is_none()
         && standard_callable_origin(&identity.origin)
 }
@@ -552,7 +547,7 @@ fn standard_callable_origin(origin: &crate::SymbolOrigin) -> bool {
     match origin {
         SymbolOrigin::Module(path) => callables::module_path_matches(path),
         SymbolOrigin::Package { library, module_path } => {
-            library == CALLABLE_PACKAGE
+            library == callables::PACKAGE
                 && module_path
                     .iter()
                     .map(String::as_str)

@@ -1,18 +1,19 @@
 //! Frozen equality borrows the actual static wrappers and delegates to their PartialEq contract.
 
-use incan_mir_plan_native::{Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
+use incan_mir_plan_native::{
+    ExternalFunction, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
+};
 use incan_semantics_core::body_ir::{
     ArgumentElement, BinOp, Constant as SourceConstant, Operand as SourceOperand, Place as SourcePlace,
 };
 
-use crate::calls::instantiated_external_call;
 use crate::checked_values::scalar_place;
 use crate::element_places::{element_place_type, is_element_place};
 use crate::frame::{Builder, place_type, read_place, temporary};
 use crate::list_values::value_operand;
 use crate::static_storage::{computed_static_root, computed_static_type};
 
-/// Keep a frozen owner or field; a bare baked aggregate gets its existing typed temporary.
+/// Find the exact frozen storage or shared view for structural equality, including indexed and baked operands.
 pub fn frozen_place(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) -> Result<Option<Place>, String> {
     match value {
         SourceOperand::Place(read) => {
@@ -20,7 +21,7 @@ pub fn frozen_place(builder: &mut Builder, value: &SourceOperand, span: &SourceS
             if is_element_place(builder, &read.place)? {
                 if !matches!(
                     element_place_type(builder, &read.place)?,
-                    PlanType::FrozenCollection(..)
+                    PlanType::FrozenCollection(..) | PlanType::FrozenCollectionRef(..)
                 ) {
                     return Ok(None);
                 }
@@ -41,7 +42,7 @@ pub fn frozen_place(builder: &mut Builder, value: &SourceOperand, span: &SourceS
             }
             let place = frozen_storage_place(builder, &read.place, span)?;
             match place_type(&builder.locals, &place) {
-                PlanType::FrozenCollection(..) => Ok(Some(place)),
+                PlanType::FrozenCollection(..) | PlanType::FrozenCollectionRef(..) => Ok(Some(place)),
                 _ => Ok(None),
             }
         }
@@ -76,7 +77,9 @@ fn frozen_storage_place(builder: &mut Builder, value: &SourcePlace, span: &Sourc
 /// Keep a shared view's complete wrapper name and element storage types.
 pub fn frozen_reference_type(ty: &PlanType) -> Result<PlanType, String> {
     match ty {
-        PlanType::FrozenCollection(name, elements) => Ok(PlanType::FrozenCollectionRef(name.clone(), elements.clone())),
+        PlanType::FrozenCollection(name, elements) | PlanType::FrozenCollectionRef(name, elements) => {
+            Ok(PlanType::FrozenCollectionRef(name.clone(), elements.clone()))
+        }
         _ => Err("unsupported Body IR frozen reference carrier".into()),
     }
 }
@@ -96,12 +99,13 @@ pub fn borrow_frozen_argument(
     }
 }
 
-/// Create a shared view of exact baked storage, including non-Copy model elements.
+/// Lend an existing shared view or borrow the exact baked owner, including non-Copy model elements.
 pub fn borrow_frozen(builder: &mut Builder, value: Place, span: &SourceSpan) -> Result<Operand, String> {
-    let PlanType::FrozenCollection(name, elements) = place_type(&builder.locals, &value) else {
-        return Err("unsupported Body IR frozen equality carrier".into());
-    };
-    let reference = temporary(builder, PlanType::FrozenCollectionRef(name, elements), span);
+    let ty = place_type(&builder.locals, &value);
+    if matches!(ty, PlanType::FrozenCollectionRef(..)) {
+        return Ok(read_place(value, false, span));
+    }
+    let reference = temporary(builder, frozen_reference_type(&ty)?, span);
     builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(value), span));
     Ok(read_place(reference, false, span))
 }
@@ -122,33 +126,50 @@ pub fn compare_frozen(
     match (first, second) {
         (None, None) => Ok(None),
         (Some(first_place), Some(second_place)) => {
-            let ty = place_type(&builder.locals, &first_place);
-            if ty != place_type(&builder.locals, &second_place) {
+            let ty = frozen_comparison_storage(place_type(&builder.locals, &first_place));
+            if ty != frozen_comparison_storage(place_type(&builder.locals, &second_place)) {
                 return Err("unsupported Body IR frozen equality across different layouts".into());
             }
             let references = vec![
                 borrow_frozen(builder, first_place, span)?,
                 borrow_frozen(builder, second_place, span)?,
             ];
-            let path = if *operator == BinOp::Ne {
-                "incan_native_runtime::unequal_model"
-            } else {
-                "incan_native_runtime::equal_model"
-            };
             let output = temporary(builder, PlanType::Bool, span);
-            let parameters = vec![frozen_reference_type(&ty)?, frozen_reference_type(&ty)?];
-            instantiated_external_call(
-                builder,
-                path,
-                vec![ty],
-                parameters,
-                PlanType::Bool,
-                references,
-                output.clone(),
-                span,
-            )?;
+            let declaration = frozen_comparison_declaration(&ty, *operator == BinOp::Ne, span)?;
+            builder
+                .claim_declared(declaration, span)?
+                .emit_result(builder, references, output.clone(), span)?;
             Ok(Some(read_place(output, false, span)))
         }
         _ => Err("unsupported Body IR mixed frozen equality".into()),
     }
+}
+
+/// Close the value identity of a frozen comparison without changing either operand's access.
+pub(crate) fn frozen_comparison_storage(storage: PlanType) -> PlanType {
+    match storage {
+        PlanType::FrozenCollectionRef(name, elements) => PlanType::FrozenCollection(name, elements),
+        other => other,
+    }
+}
+
+/// Bind PartialEq to the exact frozen wrapper and the shared views both operands lend.
+pub(crate) fn frozen_comparison_declaration(
+    ty: &PlanType,
+    unequal: bool,
+    span: &SourceSpan,
+) -> Result<ExternalFunction, String> {
+    let path = if unequal {
+        "incan_native_runtime::unequal_model"
+    } else {
+        "incan_native_runtime::equal_model"
+    };
+    let reference = frozen_reference_type(ty)?;
+    Ok(ExternalFunction {
+        path: path.to_owned(),
+        type_arguments: vec![ty.clone()],
+        parameters: vec![reference.clone(), reference],
+        return_type: PlanType::Bool,
+        span: span.clone(),
+    })
 }

@@ -3,8 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{
-    CanonicalSymbolId, Fields, NodeBindingError, Positions, SemanticSourceTargetKind, TypeChecker,
-    stable_member_identity,
+    CanonicalSymbolId, NodeBindingError, Positions, Rows, SemanticSourceTargetKind, TypeChecker, stable_member_identity,
 };
 use crate::symbols::{MethodInfo, SymbolKind, TraitInfo, TypeInfo};
 use incan_semantics_core::SymbolOrigin;
@@ -63,7 +62,7 @@ enum Nominal<'a> {
 pub(super) fn bind_transitive(
     checker: &TypeChecker,
     positions: &mut Positions,
-    fields: &Fields,
+    fields: &Rows,
 ) -> Result<(), NodeBindingError> {
     let requested = fields
         .iter()

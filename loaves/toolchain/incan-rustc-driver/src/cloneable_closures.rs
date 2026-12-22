@@ -2,8 +2,10 @@
 
 use crate::ast_build::{global_path, ident};
 use crate::error::PlanError;
+use crate::native_declarations::DeclarationInputs;
+use crate::native_requirements::ClosureCloneUse;
 use crate::plan::{Plan, PlanType};
-use crate::{callees, closures, declarations, types};
+use crate::{callees, declarations, types};
 use incan_lang::lang::stdlib::facets::PRIMITIVES;
 use rustc_ast as ast;
 use rustc_hir::def_id::DefId;
@@ -31,52 +33,8 @@ pub fn alias_name(signature: &[PlanType]) -> String {
     name
 }
 
-/// Collect every environment signature from typed declaration storage, including nested callable inputs.
-pub(crate) fn signatures(plan: &Plan) -> Vec<Vec<PlanType>> {
-    let mut result = Vec::new();
-    for function in &plan.functions {
-        for local in &function.locals {
-            collect(&local.ty, &mut result);
-        }
-        for parameter in &function.parameters {
-            collect(&parameter.ty, &mut result);
-        }
-        collect(&function.return_type, &mut result);
-    }
-    for model in &plan.models {
-        for field in &model.fields {
-            collect(&field.ty, &mut result);
-        }
-        for argument in &model.library_type_arguments {
-            collect(argument, &mut result);
-        }
-    }
-    for value in &plan.enums {
-        for argument in &value.library_type_arguments {
-            collect(argument, &mut result);
-        }
-        for variant in &value.variants {
-            for field in &variant.fields {
-                collect(field, &mut result);
-            }
-        }
-    }
-    for external in &plan.externals {
-        for ty in external
-            .parameters
-            .iter()
-            .chain(&external.type_arguments)
-            .chain([&external.return_type])
-        {
-            collect(ty, &mut result);
-        }
-    }
-    result
-}
-
-/// Follow native type construction through each structural carrier. A loan or nested callable can name an erased
-/// object alias even when the unit never declares an owned value of that callable type.
-fn collect(ty: &PlanType, signatures: &mut Vec<Vec<PlanType>>) {
+/// Recurse through the plan's typed composite layouts rather than inspecting serialized names or payloads.
+pub(crate) fn collect(ty: &PlanType, signatures: &mut Vec<Vec<PlanType>>) {
     match ty {
         PlanType::Closure(signature) | PlanType::ClosureRef(signature) => {
             if !signature.iter().any(PlanType::uses_open_parameter) && !signatures.contains(signature) {
@@ -150,25 +108,32 @@ fn collect(ty: &PlanType, signatures: &mut Vec<Vec<PlanType>>) {
     }
 }
 
-/// Declare aliases for rustc's higher-ranked signature lowering. The principal belongs to the standard library.
-pub fn items(plan: &Plan, span: Span) -> Result<Vec<Box<ast::Item>>, PlanError> {
+/// Reject source collisions before adding the private ABI declarations to rustc's type namespace.
+pub fn items(
+    plan: &Plan,
+    declarations: &DeclarationInputs<'_>,
+    signatures: &[Vec<PlanType>],
+    span: Span,
+) -> Result<Vec<Box<ast::Item>>, PlanError> {
     let mut items = Vec::new();
-    for signature in signatures(plan) {
-        let alias = alias_name(&signature);
-        let occupied = plan.models.iter().any(|value| value.name == alias)
-            || plan.enums.iter().any(|value| value.name == alias)
-            || plan.functions.iter().any(|value| value.name == alias)
-            || plan
-                .externals
-                .iter()
-                .any(|value| value.path.split("::").next() == Some(alias.as_str()));
-        if occupied {
+    for signature in signatures {
+        let alias = alias_name(signature);
+        let occupied = |candidate: &str| {
+            plan.models.iter().any(|value| value.name == candidate)
+                || plan.enums.iter().any(|value| value.name == candidate)
+                || declarations.function(candidate).is_some()
+                || plan
+                    .externals
+                    .iter()
+                    .any(|value| value.path.split("::").next() == Some(candidate))
+        };
+        if occupied(&alias) {
             return Err(PlanError::Unsupported {
                 function: alias,
                 reason: "private callable ABI alias collides with a source declaration".into(),
             });
         }
-        items.push(object_alias(&alias, object_ty(&signature, false, span), span));
+        items.push(object_alias(&alias, object_ty(signature, false, span), span));
     }
     for declaration in &plan.enums {
         if !declaration.library_item.is_empty()
@@ -296,30 +261,17 @@ pub(crate) fn clone_method(tcx: TyCtxt<'_>) -> Result<DefId, PlanError> {
 /// Check Clone for erased environments and for reusable callbacks that clone an owned capture on each call.
 pub(crate) fn verify_captures(
     tcx: TyCtxt<'_>,
-    plan: &crate::adapter::PlanReader,
+    required: &[ClosureCloneUse],
     verification: &mut crate::adapter::VerifiedExternals,
 ) -> Result<(), PlanError> {
     let clone = callees::clone_method(tcx)?;
-    for function in &plan.functions {
-        let Some((lifted, _)) = closures::constructor(function) else {
-            continue;
-        };
-        let lifted = plan.declared_function(lifted);
-        let erased = matches!(function.return_type, PlanType::Closure(_));
-        for (slot, capture) in function.parameters.iter().enumerate() {
-            if !(erased
-                || matches!(
-                    closures::capture_transfer(function, lifted, slot),
-                    closures::CaptureTransfer::Clone
-                ))
-            {
-                continue;
-            }
-            let ty = types::native_type(tcx, &capture.ty)?;
+    for row in required {
+        for capture in &row.captures {
+            let ty = types::native_type(tcx, capture)?;
             verification
                 .verify_bounds(tcx, clone, tcx.mk_args(&[ty.into()]))
                 .map_err(|_| PlanError::Unsupported {
-                    function: function.name.clone(),
+                    function: row.owner.clone(),
                     reason: "captured environment has a value without a native Clone implementation".into(),
                 })?;
         }

@@ -1,0 +1,5 @@
+"""Export a function of another module under another name."""
+
+import animals as a
+
+pub cut = a.halved

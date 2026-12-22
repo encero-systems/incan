@@ -13,12 +13,13 @@ use crate::namespace_schema::{
     namespace_descriptions_for_signature, namespace_field_is_canonical, namespace_root, rich_type_ref_description,
 };
 use crate::plan_wire_rows::{PreparedWireReader, wire_field, write_wire, write_wire_with_budget};
+use crate::record_lengths::record_length;
 use internal_models_bindings::{
-    AbsentPolicy, Budget, Description, IntegerValue, MapEntry, MappedView, Projection, RowAdmission, RowRead, Value,
-    ValueField, binary_message, build_value, codec_allowance, crumb_message, depth_allowance, refusal, settle,
-    value_hash,
+    AbsentPolicy, Budget, Description, IntegerValue, MapEntry, MappedView, Projection, RowAdmission, RowRead,
+    RowRequest, Value, ValueField, binary_message, build_value, codec_allowance, crumb_message, depth_allowance,
+    refusal, settle, value_hash, view_len, view_request,
 };
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 /// One identity-addressed field of a namespace record or alternative.
 #[derive(Clone, PartialEq)]
@@ -568,6 +569,208 @@ pub fn decode_checked_projection_view(reader: &PreparedWireReader, view: &Mapped
     let mut budget = graph_read_budget_at_depth(EXECUTABLE_DEPTH)?;
     let row = reader.admit_view(view, &mut budget)?;
     decode_admitted_executable(&row)
+}
+
+/// One bounded list and its enclosing fields in an authenticated checked projection.
+pub struct IndexedCheckedList {
+    count: usize,
+    field: Box<dyn Fn(bool, &[u8]) -> Result<NamespaceAtom, String> + Send + Sync>,
+    item: Box<dyn Fn(usize) -> Result<NamespaceAtom, String> + Send + Sync>,
+}
+
+impl IndexedCheckedList {
+    /// Validate the referenced descriptions and record ranges without decoding any list elements.
+    pub fn open(reader: &PreparedWireReader, view: &MappedView, record: &[u8], list: &[u8]) -> Result<Self, String> {
+        if view_len(view) > super::plan_wire_rows::MAX_WIRE_BYTES {
+            return Err(format!("{} exceeds its byte limit", reader.name));
+        }
+        let budget = graph_read_budget_at_depth(EXECUTABLE_DEPTH)?;
+        Self::admit(reader, view_request(view, false, true), record, list, budget)
+    }
+
+    /// Admit a byte slice when the producer has not yet put it in a mapped extent.
+    pub fn open_bytes(reader: &PreparedWireReader, bytes: &[u8], record: &[u8], list: &[u8]) -> Result<Self, String> {
+        if record_length(bytes.len()) > super::plan_wire_rows::MAX_WIRE_BYTES {
+            return Err(format!("{} exceeds its byte limit", reader.name));
+        }
+        let budget = graph_read_budget_at_depth(EXECUTABLE_DEPTH)?;
+        Self::admit(
+            reader,
+            RowRequest::new(bytes.to_vec(), false, true),
+            record,
+            list,
+            budget,
+        )
+    }
+
+    /// Prepare a root and indexed field once, regardless of how its bytes were supplied.
+    fn admit(
+        reader: &PreparedWireReader,
+        mut request: RowRequest,
+        record: &[u8],
+        list: &[u8],
+        budget: Budget,
+    ) -> Result<Self, String> {
+        reader.supply_dictionary(&mut request);
+        let (bytes, elements) = codec_allowance(&budget);
+        let depth = depth_allowance(&budget);
+        request.allow(bytes, elements, depth);
+        let rows = Arc::new(
+            request
+                .index_record_list(&reader.root, record, list)
+                .map_err(indexed_row_error)?,
+        );
+        let fields = Arc::clone(&rows);
+        Ok(Self {
+            count: rows.len(),
+            field: Box::new(move |nested, name| {
+                restore_indexed_cell(fields.read_field(nested, name, bytes, elements, depth))
+            }),
+            item: Box::new(move |position| restore_indexed_cell(rows.read_item(position, bytes, elements, depth))),
+        })
+    }
+
+    /// Number of independently selectable list elements.
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Whether the admitted list has any addressed items.
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Read one field of the root or the list's enclosing record.
+    pub fn field(&self, nested: bool, identity: &[u8]) -> Result<NamespaceAtom, String> {
+        (self.field)(nested, identity)
+    }
+
+    /// Restore one list element through its indexed range.
+    pub fn item(&self, position: usize) -> Result<NamespaceAtom, String> {
+        (self.item)(position)
+    }
+}
+
+/// One authenticated executable namespace whose body list is indexed inside the original Crumb bytes.
+pub struct ExecutableBodyRows {
+    /// Number of original executable frames in this namespace.
+    pub body_count: usize,
+    read_body: Box<dyn Fn(usize) -> Result<NamespaceAtom, String> + Send + Sync>,
+    read_static: Box<dyn Fn(usize) -> Result<NamespaceAtom, String> + Send + Sync>,
+    read_decorator: Box<dyn Fn(usize, &[u8]) -> Result<NamespaceAtom, String> + Send + Sync>,
+}
+
+/// The metadata admitted beside the indexed bodies, in the same immutable namespace frame.
+pub struct ExecutableBodyDirectory {
+    /// Source name at the namespace root.
+    pub source: NamespaceAtom,
+    /// Module identity next to the executable list.
+    pub module: NamespaceAtom,
+    /// Digest for each first-use scope slot.
+    pub scopes: NamespaceAtom,
+    /// Scope slot for each body and layout in declaration order.
+    pub slots: NamespaceAtom,
+}
+
+impl ExecutableBodyRows {
+    /// Restore the selected body cell under a new bounded decode allowance.
+    pub fn body(&self, position: usize) -> Result<NamespaceAtom, String> {
+        (self.read_body)(position)
+    }
+
+    /// Select only the initializer field of the named static declaration, preserving its typed alternative.
+    pub fn static_initializer(&self, position: usize) -> Result<NamespaceAtom, String> {
+        (self.read_static)(position)
+    }
+
+    /// Read one decorator's original body field at its checked declaration position.
+    pub fn decorator_original(&self, position: usize) -> Result<NamespaceAtom, String> {
+        (self.read_decorator)(position, b"\xff\x77\x55\xc9\x33\x4b")
+    }
+
+    /// Read the optional generic initializer of one decorator, independently of its original body.
+    pub fn decorator_initializer(&self, position: usize) -> Result<NamespaceAtom, String> {
+        (self.read_decorator)(position, b"\xf9\xd7\xa7\x92\xac\x66")
+    }
+}
+
+/// Open the exact graph executable namespace schema over an independently authenticated backing.
+pub fn index_executable_body_rows(
+    reader: &PreparedWireReader,
+    view: &MappedView,
+) -> Result<(ExecutableBodyRows, ExecutableBodyDirectory), String> {
+    if view_len(view) > super::plan_wire_rows::MAX_WIRE_BYTES {
+        return Err(format!("{} exceeds its byte limit", reader.name));
+    }
+    let budget = graph_read_budget_at_depth(EXECUTABLE_DEPTH)?;
+    let mut request = view_request(view, false, true);
+    reader.supply_dictionary(&mut request);
+    let (bytes, elements) = codec_allowance(&budget);
+    let depth = depth_allowance(&budget);
+    request.allow(bytes, elements, depth);
+    let rows = request
+        .index_record_list(&reader.root, b"bodyir", b"\x29\xa7\x11\x63\xaa\x38")
+        .map_err(indexed_row_error)?;
+    let field = |nested, name: &[u8]| restore_indexed_cell(rows.read_field(nested, name, bytes, elements, depth));
+    let directory = ExecutableBodyDirectory {
+        source: field(false, b"source")?,
+        module: field(true, b"\xbf\x1d\xfa\xc8\xe8\xf0")?,
+        scopes: field(false, b"scopes")?,
+        slots: field(false, b"slots_")?,
+    };
+    let rows = Arc::new(rows);
+    let static_rows = Arc::clone(&rows);
+    let decorator_rows = Arc::clone(&rows);
+    let statics = OnceLock::new();
+    let decorators = OnceLock::new();
+    let bodies = ExecutableBodyRows {
+        body_count: rows.len(),
+        read_body: Box::new(move |position| restore_indexed_cell(rows.read_item(position, bytes, elements, depth))),
+        read_static: Box::new(move |position| {
+            let selected = statics.get_or_init(|| {
+                static_rows
+                    .index_sibling(b"\x96\x95\xe4\x9e\x53\xd4", bytes, elements, depth)
+                    .map_err(indexed_row_error)
+            });
+            let selected = selected.as_ref().map_err(Clone::clone)?;
+            restore_indexed_cell(selected.read_item_field(
+                position,
+                b"\xac\x1b\x5c\x09\x61\xa7",
+                bytes,
+                elements,
+                depth,
+            ))
+        }),
+        read_decorator: Box::new(move |position, field| {
+            let selected = decorators.get_or_init(|| {
+                decorator_rows
+                    .index_sibling(b"\x68\xa7\x53\xa7\x1d\x25", bytes, elements, depth)
+                    .map_err(indexed_row_error)
+            });
+            let selected = selected.as_ref().map_err(Clone::clone)?;
+            restore_indexed_cell(selected.read_item_field(position, field, bytes, elements, depth))
+        }),
+    };
+    Ok((bodies, directory))
+}
+
+/// Interpret an indexed cell using the same logical cursor as a complete checked namespace.
+fn restore_indexed_cell(read: RowRead) -> Result<NamespaceAtom, String> {
+    if !read.succeeded() {
+        return Err(indexed_row_error(read));
+    }
+    restore_admitted_atoms(read)
+}
+
+/// Render a structured codec refusal at the module consumer's usual diagnostic boundary.
+fn indexed_row_error(read: RowRead) -> String {
+    binary_message(&refusal(
+        read.category,
+        read.offset,
+        read.field,
+        read.variant,
+        read.cause,
+    ))
 }
 
 /// The module name and path a checked namespace advertises.

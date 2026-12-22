@@ -61,44 +61,20 @@ impl<'a> GenericCall<'a> {
     }
 }
 
-/// Visit the checked call sites nominal discovery has always consumed, in statement order. Deferred closure and
-/// generator blocks contribute their own frames when lowered.
+/// Visit the checked call sites that can introduce a layout, in statement order. A closure's calls close with its
+/// frame's type arguments, so its frame lists them. A generator block contributes its own frame when it lowers.
 pub(super) fn visit_nominal_calls<E>(
     statements: &[Statement],
     visit: &mut impl FnMut(&Callee, &[ArgumentElement]) -> Result<(), E>,
 ) -> Result<(), E> {
-    for statement in statements {
-        match &statement.kind {
-            StatementKind::Call { callee, args, .. } => visit(callee, args)?,
-            StatementKind::Assign {
-                rvalue: Rvalue::Match { arms, .. },
-                ..
-            } => {
-                for arm in arms {
-                    visit_nominal_calls(&arm.guard_stmts, visit)?;
-                    visit_nominal_calls(&arm.body_stmts, visit)?;
-                }
-            }
-            StatementKind::Race { arms, .. } => {
-                for arm in arms {
-                    visit_nominal_calls(&arm.body.stmts, visit)?;
-                }
-            }
-            StatementKind::Loop { body } | StatementKind::UnsafeRegion { body, .. } => {
-                visit_nominal_calls(&body.stmts, visit)?;
-            }
-            StatementKind::If {
-                then_block, else_block, ..
-            } => {
-                visit_nominal_calls(&then_block.stmts, visit)?;
-                if let Some(nested) = else_block {
-                    visit_nominal_calls(&nested.stmts, visit)?;
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+    crate::frame_storage_inputs::visit_frame_statements(statements, &mut |statement| match &statement.kind {
+        StatementKind::Call { callee, args, .. } => visit(callee, args),
+        StatementKind::Assign {
+            rvalue: Rvalue::Closure { body, .. },
+            ..
+        } => visit_nominal_calls(&body.stmts, visit),
+        _ => Ok(()),
+    })
 }
 
 #[cfg(test)]
@@ -175,6 +151,147 @@ mod tests {
         let frames = instantiated_nominal_frames(&constructors, &module, &recorded)?;
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].result(), &integer);
+        Ok(())
+    }
+
+    /// Discover a closed result from a computed initializer's own retained call declaration.
+    #[test]
+    fn projected_static_initializer_owns_its_generic_layout_demands() -> Result<(), String> {
+        use incan_semantics_core::body_ir::{
+            ArgumentBinding, CallableTarget, Callee, NamedCallableTarget, Statement, StatementKind, StaticDeclaration,
+            StaticInitializer,
+        };
+        use incan_semantics_core::executable_representation::CheckedBodyRole;
+
+        let mut storage = identity("cell", 0);
+        storage.kind = SemanticSourceTargetKind::Static;
+        let generic = identity("retained", 10);
+        let integer = IncanType::Primitive(IncanPrimitiveType::Int);
+        let mut initializer = empty_body("cell");
+        initializer.canonical = Some(storage.clone());
+        initializer.direct_call_id = CompilerNodeId::declaration_span("app", 0, 1);
+        initializer.return_type = integer.clone();
+        std::sync::Arc::make_mut(&mut initializer.block).stmts.push(Statement {
+            span: initializer.span,
+            kind: StatementKind::Call {
+                destination: None,
+                callee: Callee::Function(CallableTarget::Named(NamedCallableTarget {
+                    name: "retained".into(),
+                    direct_call_id: None,
+                    builtin: None,
+                    type_args: vec![integer.clone()],
+                    binding: ArgumentBinding::Resolved {
+                        arguments: Vec::new(),
+                        defaulted_slots: Vec::new(),
+                    },
+                    canonical: Some(generic.clone()),
+                    receiver_type: None,
+                    trait_arguments: None,
+                })),
+                args: Vec::new(),
+                may_panic: false,
+            },
+        });
+        let mut template = empty_body("retained");
+        template.canonical = Some(generic);
+        template.direct_call_id = CompilerNodeId::declaration_span("app", 10, 11);
+        template.type_parameters.push("T".into());
+        template.return_type = IncanType::TypeVar("T".into());
+        let mut module = BodyIrModule::declarations_only("app".into());
+        module.bodies.push(template);
+        module.static_declarations.push(StaticDeclaration {
+            canonical: storage,
+            ty: integer.clone(),
+            initial: StaticInitializer::Computed(Box::new(initializer)),
+        });
+        let constructors = constructor_index_with_packages(&[], &BTreeMap::new(), &BTreeMap::new());
+        let defaults = RecordedLayouts::default();
+        let authored = instantiated_nominal_frames(&constructors, &module, &defaults)?;
+        assert_eq!(authored.len(), 1);
+        assert_eq!(authored[0].result(), &integer);
+        let facts = super::super::namespace_nominal_frames(&module);
+        drop(authored);
+        let StaticInitializer::Computed(initializer) = &mut module.static_declarations[0].initial else {
+            return Err("fixture has no checked initializer".into());
+        };
+        std::sync::Arc::make_mut(&mut initializer.block).stmts.clear();
+        let mut recorded = RecordedLayouts::default();
+        recorded.record_plan_frames("app", Vec::new(), facts, "test".into())?;
+        assert!(recorded.namespace_frame(initializer)?.is_none());
+        assert!(
+            recorded
+                .namespace_role(initializer, CheckedBodyRole::StaticInitializer)?
+                .is_some()
+        );
+        let projected = instantiated_nominal_frames(&constructors, &module, &recorded)?;
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].result(), &integer);
+        Ok(())
+    }
+
+    /// A closed wrapper schedules the retained original and initializer through their distinct checked addresses.
+    #[test]
+    fn closed_decorations_select_each_roles_generic_layout_demands() -> Result<(), String> {
+        use incan_semantics_core::body_ir::{DecoratedBinding, DecoratedInitialization};
+        use incan_semantics_core::executable_representation::CheckedBodyRole;
+
+        let frame = |name, start, generic, result| {
+            let mut body = empty_body(name);
+            body.canonical = Some(identity(name, start));
+            body.direct_call_id = CompilerNodeId::declaration_span("app", start, start + 1);
+            body.return_type = result;
+            if generic {
+                body.type_parameters.push("T".into());
+            }
+            body
+        };
+        let integer = IncanType::Primitive(IncanPrimitiveType::Int);
+        let boolean = IncanType::Primitive(IncanPrimitiveType::Bool);
+        let float = IncanType::Primitive(IncanPrimitiveType::Float);
+        let entry = frame("entry", 0, false, integer.clone());
+        let wrapper = frame("wrapper", 8, true, integer.clone());
+        let original = wrapper.declaration_view();
+        let initializer = wrapper.declaration_view();
+        let first = frame("first", 16, true, boolean.clone());
+        let second = frame("second", 24, true, float.clone());
+        let demands = |body: &incan_semantics_core::body_ir::Body,
+                       role: CheckedBodyRole,
+                       target: &incan_semantics_core::body_ir::Body|
+         -> Result<NominalFrameFacts, String> {
+            Ok(NominalFrameFacts {
+                owner: role.record_owner(&body.direct_call_id).into_owned(),
+                canonical: body.canonical.clone().ok_or("missing fixture owner")?,
+                local_count: body.locals.len(),
+                generic_calls: vec![GenericCallFacts {
+                    target: target.canonical.clone(),
+                    receiver: None,
+                    arguments: vec![integer.clone()],
+                    rebindable: true,
+                }],
+                demands: Default::default(),
+            })
+        };
+        let mut facts = vec![
+            demands(&entry, CheckedBodyRole::Callable, &wrapper)?,
+            demands(&original, CheckedBodyRole::OriginalCallable, &first)?,
+            demands(&initializer, CheckedBodyRole::DecoratorInitializer, &second)?,
+        ];
+        facts.sort_by(|left, right| left.owner.cmp(&right.owner));
+        let mut module = BodyIrModule::declarations_only("app".into());
+        module.decorated_bindings.push(DecoratedBinding {
+            original_body: original,
+            initializer: Some(Box::new(initializer)),
+            initialization: DecoratedInitialization::PerInstantiation,
+        });
+        module.bodies = vec![entry, wrapper, first, second];
+        let mut recorded = RecordedLayouts::default();
+        recorded.record_plan_frames("app", Vec::new(), facts, "test".into())?;
+        let constructors = constructor_index_with_packages(&[], &BTreeMap::new(), &BTreeMap::new());
+        let frames = instantiated_nominal_frames(&constructors, &module, &recorded)?;
+        assert_eq!(
+            frames.iter().map(|frame| frame.result()).collect::<Vec<_>>(),
+            [&integer, &integer, &integer, &boolean, &float],
+        );
         Ok(())
     }
 

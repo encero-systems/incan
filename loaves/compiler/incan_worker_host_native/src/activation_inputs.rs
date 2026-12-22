@@ -2,7 +2,7 @@
 //! one named owner source and the owner's own value, with the other declarations as an immutable environment.
 
 use internal_models_native::checker_record_models::{CheckedFamily, CodecFault};
-use internal_models_native::checker_records::{CHECKER_PROFILE, decode_record, native_fields};
+use internal_models_native::checker_records::{CHECKER_PROFILE, CheckerFields, decode_record, decoded_checker_fields};
 use internal_models_native::record_scope::{ReadReceipt, ReadScope, RecordRead, RecordReads, RecordRequest};
 use internal_models_native::record_service::prepared_reader;
 use internal_models_native::store_record_source::StoreRecordSource;
@@ -16,8 +16,8 @@ use crate::record_protocol::{Evaluate, Produced};
 pub struct LocalActivationInputs {
     pub source: String,
     pub owner: String,
-    pub declaration: Vec<Vec<String>>,
-    pub environment: Vec<Vec<Vec<String>>>,
+    pub declaration: CheckerFields,
+    pub environment: Vec<CheckerFields>,
     pub environment_names: Vec<String>,
     pub environment_identities: Vec<String>,
     pub receipt: ReadReceipt,
@@ -27,8 +27,8 @@ pub struct LocalActivationInputs {
 pub struct FinalActivationInputs {
     pub source: String,
     pub owner: String,
-    pub local: Vec<Vec<String>>,
-    pub environment: Vec<Vec<Vec<String>>>,
+    pub local: CheckerFields,
+    pub environment: Vec<CheckerFields>,
     pub environment_names: Vec<String>,
     pub environment_identities: Vec<String>,
     pub receipt: ReadReceipt,
@@ -40,7 +40,7 @@ struct Shared {
     module_header: Option<String>,
     owner_source: Option<String>,
     owner: String,
-    environment: Vec<Vec<Vec<String>>>,
+    environment: Vec<CheckerFields>,
     environment_names: Vec<String>,
     environment_identities: Vec<String>,
 }
@@ -84,7 +84,7 @@ impl Shared {
     }
 
     /// Keep one environment declaration's fields, its name and its stable identity.
-    fn environment_value(&mut self, request: &RecordRequest, fields: Vec<Vec<String>>) {
+    fn environment_value(&mut self, request: &RecordRequest, fields: CheckerFields) {
         self.environment.push(fields);
         self.environment_names.push(request.key.facet.clone());
         self.environment_identities.push(request.key.identity.clone());
@@ -137,7 +137,7 @@ pub fn read_local_activation(activation: &ResolvedCheckingActivation) -> Result<
     let output = &activation.ready.output;
     let (mut reader, source) = open_reads(activation, "local")?;
     let mut shared = Shared::new("local");
-    let mut declaration: Option<Vec<Vec<String>>> = None;
+    let mut declaration: Option<CheckerFields> = None;
     for request in &activation.prepared.required_reads {
         let found = found_value(&mut reader, &source, request, "local")?;
         if shared.source_input(request, &found)? {
@@ -152,7 +152,7 @@ pub fn read_local_activation(activation: &ResolvedCheckingActivation) -> Result<
             if record.family != CheckedFamily::Declaration {
                 return Err("local activation requires declaration-family environment values".to_owned());
             }
-            let fields = native_fields(&record).map_err(|_| "local declaration fields are invalid".to_owned())?;
+            let fields = decoded_checker_fields(&record);
             if key.identity == output.identity {
                 if declaration.is_some() {
                     return Err("local activation has more than one own declaration".to_owned());
@@ -216,7 +216,7 @@ pub fn read_final_activation(activation: &ResolvedCheckingActivation) -> Result<
     let output = &activation.ready.output;
     let (mut reader, source) = open_reads(activation, "final")?;
     let mut shared = Shared::new("final");
-    let mut local: Option<Vec<Vec<String>>> = None;
+    let mut local: Option<CheckerFields> = None;
     for request in &activation.prepared.required_reads {
         let found = found_value(&mut reader, &source, request, "final")?;
         if shared.source_input(request, &found)? {
@@ -232,7 +232,7 @@ pub fn read_final_activation(activation: &ResolvedCheckingActivation) -> Result<
             if record.family != CheckedFamily::Local {
                 return Err("final activation requires a local-family input".to_owned());
             }
-            local = Some(native_fields(&record).map_err(|_| "final local fields are invalid".to_owned())?);
+            local = Some(decoded_checker_fields(&record));
         } else if key.family == "declaration" && !key.context.is_empty() {
             let record = decode_record(&found, CHECKER_PROFILE, &key.identity, &key.context)
                 .map_err(|_| "final declaration record is invalid".to_owned())?;
@@ -240,8 +240,7 @@ pub fn read_final_activation(activation: &ResolvedCheckingActivation) -> Result<
                 return Err("final activation requires declaration-family environment values".to_owned());
             }
             if key.identity != output.identity {
-                let fields = native_fields(&record).map_err(|_| "final declaration fields are invalid".to_owned())?;
-                shared.environment_value(request, fields);
+                shared.environment_value(request, decoded_checker_fields(&record));
             }
         } else if !selector_family(&key.family) {
             return Err("final activation prepared an unsupported input family".to_owned());

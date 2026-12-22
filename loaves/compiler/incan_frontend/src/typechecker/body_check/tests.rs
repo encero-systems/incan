@@ -106,15 +106,17 @@ fn graph_body_records_restore_through_checked_body_assembly() -> Result<(), Box<
     let declaration = super::records::fixture_record(source, "main", true)?;
     let mut local = super::records::produce_local_record(source, "main", declaration, Vec::new())?;
     local
+        .rows
         .first_mut()
         .ok_or("missing local header")?
         .insert(3, "local".into());
     let mut final_value = super::records::fixture_record(source, "main", false)?;
     final_value
+        .rows
         .first_mut()
         .ok_or("missing final header")?
         .insert(3, "final".into());
-    let identity = local.first().ok_or("missing local header")?[1].clone();
+    let identity = local.rows.first().ok_or("missing local header")?[1].clone();
     let records = crate::checker_records::GraphBodyRecords::new(vec![crate::checker_records::GraphBodyRecord {
         identity,
         local: local.clone().into(),
@@ -166,12 +168,14 @@ fn scoped_settlement_keeps_local_diagnostic_values() -> Result<(), Box<dyn std::
     let declaration = super::records::fixture_record(source, "first", true)?;
     let mut local = super::records::produce_local_record(source, "first", declaration, Vec::new())?;
     local
+        .rows
         .first_mut()
         .ok_or("missing local header")?
         .insert(3, "local".into());
     let scoped = super::records::produce_final_record(source, "first", local, Vec::new())?;
     let cold = super::records::fixture_record(source, "first", false)?;
     let diagnostics: Vec<_> = cold
+        .rows
         .iter()
         .filter(|row| row.first().is_some_and(|tag| tag == "diagnostic"))
         .collect();
@@ -803,6 +807,7 @@ fn assert_canonical_record_fields() -> Result<(), Box<dyn std::error::Error>> {
         if !declaration {
             let mut corrupted = fields;
             let field = corrupted
+                .rows
                 .iter_mut()
                 .find(|row| row[0] == "type" && row[2] == "expr" && row[3] == "str")
                 .ok_or("missing scalar type negative control")?;
@@ -841,7 +846,11 @@ fn assert_canonical_record_controls() -> Result<(), Box<dyn std::error::Error>> 
     for source in [refused, warning] {
         let moved = format!("# moved owner\n{source}");
         let fields = super::records::fixture_record(source, "main", false)?;
-        let status = fields.iter().find(|row| row[0] == "status").ok_or("missing status")?;
+        let status = fields
+            .rows
+            .iter()
+            .find(|row| row[0] == "status")
+            .ok_or("missing status")?;
         assert_eq!(status[3], (source == refused).to_string());
         assert_eq!(fields, super::records::fixture_record(&moved, "main", false)?);
         let before = super::records::verify_fixture(source, "main", fields.clone())?;
@@ -849,15 +858,16 @@ fn assert_canonical_record_controls() -> Result<(), Box<dyn std::error::Error>> 
         assert!(!before.is_empty());
         assert_ne!(before, after, "rendering follows the current source revision");
         let mut wrong_owner = fields.clone();
-        wrong_owner[0][1].push_str("wrong");
+        wrong_owner.rows[0][1].push_str("wrong");
         assert!(super::records::verify_fixture(source, "main", wrong_owner).is_err());
         let mut wrong_profile = fields.clone();
-        wrong_profile[0][3].push_str("wrong");
+        wrong_profile.rows[0][3].push_str("wrong");
         assert!(super::records::verify_fixture(source, "main", wrong_profile).is_err());
         let changed = source.replace("hello", "different").replace("wrong", "different");
         assert!(super::records::verify_fixture(&changed, "main", fields.clone()).is_err());
         let mut malformed = fields;
         let field = malformed
+            .rows
             .iter_mut()
             .skip(1)
             .find(|row| !row[1].is_empty())

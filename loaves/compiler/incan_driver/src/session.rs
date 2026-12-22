@@ -5,7 +5,7 @@
 //! Loaves, the vocabulary they bring and the active features are decided once per unit.
 
 use incan_loaf_names::artifact_stem;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -155,7 +155,26 @@ impl CompilationAnalysis {
         &mut self,
         modules: &[ParsedModule],
     ) -> Result<Vec<Option<RetainedNamespace>>, CliDiagnosticFailure> {
-        self.namespace_bodies.take_planning_modules(modules, &self.imports)
+        // Cold compilation already owns its checked modules. Only a selected companion can need these bindings.
+        if !self.namespace_bodies.has_planning() {
+            return self.namespace_bodies.take_planning_modules(modules, &HashSet::new());
+        }
+        let selected = modules
+            .iter()
+            .filter(|module| !self.namespace_bodies.contains(&module.file_path))
+            .filter_map(|module| self.type_info_by_path.get(&module.file_path))
+            .flat_map(|&index| self.type_infos[index].native_declaration_selections())
+            .chain(self.callable_inputs.targets())
+            .filter(|identity| {
+                use incan_semantics_core::{SemanticSourceTargetKind as Kind, SymbolOrigin};
+                matches!(identity.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
+                    && !matches!(
+                        identity.kind,
+                        Kind::Local | Kind::Parameter | Kind::Receiver | Kind::GenericBinder
+                    )
+            })
+            .collect();
+        self.namespace_bodies.take_planning_modules(modules, &selected)
     }
 
     /// Project the inheritance demands the native request adds to its ordinary Loaf declaration roots.

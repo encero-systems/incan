@@ -21,6 +21,7 @@ use incan_frontend::typechecker::executable_frames::{
 };
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
+use internal_models::CheckedFamily;
 use sha2::{Digest, Sha256};
 
 mod attach;
@@ -592,7 +593,7 @@ impl GraphBodyOutput {
             .map(|value| {
                 let fields = |bytes: &[u8]| {
                     internal_models::decode_owned_record(bytes, &profile, &value.identity)
-                        .and_then(|record| internal_models::native_fields(&record))
+                        .and_then(|record| internal_models::checker_fields(&record))
                         .map_err(|error| format!("current checker output refused: {error:?}"))
                 };
                 let mut opened = open_graph_executable_owner(&value.body_ir)?;
@@ -884,7 +885,7 @@ impl PendingNamespaceValue {
 
 /// Does either checker product require evidence of its receiver's method membership?
 pub(super) fn uses_method_dispatch(fields: &incan_frontend::checker_records::CheckedOwnerRecordFields) -> bool {
-    fields.final_value.iter().chain(&fields.local).any(|row| {
+    fields.final_value.rows.iter().chain(&fields.local.rows).any(|row| {
         row.first().is_some_and(|value| value == "artifact-call")
             && row.get(2).is_some_and(|value| value == "resolved_method_calls")
     })
@@ -920,15 +921,15 @@ pub(super) fn encoded_body_value(
     fields: &incan_frontend::checker_records::CheckedOwnerRecordFields,
     exact_project_modules: bool,
 ) -> Result<PendingBodyValue, BodyValueRefusal> {
-    let declaration = internal_models::from_native_fields(&fields.declaration)
+    let declaration = internal_models::from_checker_fields(&fields.declaration, CheckedFamily::Declaration)
         .and_then(|record| internal_models::encode_record(&record))
-        .map_err(|error| record_refusal("declaration", &fields.declaration, error))?;
-    let local = internal_models::from_native_local_fields(&fields.local)
+        .map_err(|error| record_refusal("declaration", &fields.declaration.rows, error))?;
+    let local = internal_models::from_checker_fields(&fields.local, CheckedFamily::Local)
         .and_then(|record| internal_models::encode_record(&record))
-        .map_err(|error| record_refusal("local", &fields.local, error))?;
-    let final_value = internal_models::from_native_final_fields(&fields.final_value)
+        .map_err(|error| record_refusal("local", &fields.local.rows, error))?;
+    let final_value = internal_models::from_checker_fields(&fields.final_value, CheckedFamily::Final)
         .and_then(|record| internal_models::encode_record(&record))
-        .map_err(|error| record_refusal("final", &fields.final_value, error))?;
+        .map_err(|error| record_refusal("final", &fields.final_value.rows, error))?;
     let dependency_reads = compiled_dependency_reads(&fields.dependency_reads, exact_project_modules);
     Ok(PendingBodyValue {
         module: module.to_owned(),

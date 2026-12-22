@@ -5,8 +5,8 @@ use incan_lang::lang::derives::DeriveId;
 use incan_lang::lang::surface::option_methods::OptionMethodId;
 use incan_lang::lang::surface::result_methods::ResultMethodId;
 use incan_mir_plan_native::{
-    Carrier, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign, carrier_position,
-    place as plan_place,
+    Carrier, EnumDeclaration, Operand, OperandKind, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
+    carrier_position, place as plan_place,
 };
 use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
@@ -254,6 +254,17 @@ pub fn lower_try_propagation(
     propagate_result(builder, source, target, span)
 }
 
+/// Lend the payload type of one variant slot of an Option or Result declaration.
+fn construction_payload(declaration: &EnumDeclaration, carrier: Carrier, slot: usize) -> Result<&PlanType, String> {
+    if declaration.carrier != carrier {
+        return Err("invalid Body IR intrinsic payload identity".into());
+    }
+    let Some([payload]) = declaration.variants.get(slot).map(|variant| variant.fields.as_slice()) else {
+        return Err("invalid Body IR intrinsic payload layout".into());
+    };
+    Ok(payload)
+}
+
 /// Construct the checker-selected Result variant in its concrete standard carrier.
 pub fn lower_result_construction(
     builder: &mut Builder,
@@ -265,12 +276,16 @@ pub fn lower_result_construction(
     if owner < plan_index(builder.enums().len()) {
         return Err("invalid Body IR Result destination".into());
     }
-    let declaration = builder.intrinsics[table_position(carrier_position(owner))].clone();
-    if declaration.carrier != Carrier::Result || !variant.has_complete_canonical_types() {
+    let declaration = &builder.intrinsics[table_position(carrier_position(owner))];
+    if !variant.has_complete_canonical_types() {
         return Err("invalid Body IR Result payload identity".into());
     }
-    let slot = if variant.kind == ResultVariantKind::Err { 1 } else { 0 };
-    let operand = carrier_payload(builder, &variant.payload, &declaration.variants[slot].fields[0], span)?;
+    let slot = match variant.kind {
+        ResultVariantKind::Err => 1,
+        ResultVariantKind::Ok => 0,
+    };
+    let ty = construction_payload(declaration, Carrier::Result, slot)?.clone();
+    let operand = carrier_payload(builder, &variant.payload, &ty, span)?;
     replace_owned_destination(
         builder,
         target,
@@ -288,16 +303,14 @@ pub fn lower_option_construction(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let owner = enum_owner(&place_type(&builder.locals, &target))?;
-    if owner < plan_index(builder.enums().len())
-        || builder.intrinsics[table_position(carrier_position(owner))].carrier != Carrier::Option
-        || elements.len() != 1
-    {
+    if owner < plan_index(builder.enums().len()) || elements.len() != 1 {
         return Err("invalid Body IR Some destination or payload".into());
     }
     let Some(payload) = elements[0].as_one() else {
         return Err("unsupported Body IR Some spread payload".into());
     };
-    let ty = builder.intrinsics[table_position(carrier_position(owner))].variants[1].fields[0].clone();
+    let declaration = &builder.intrinsics[table_position(carrier_position(owner))];
+    let ty = construction_payload(declaration, Carrier::Option, 1)?.clone();
     let value = carrier_payload(builder, payload, &ty, span)?;
     replace_owned_destination(builder, target, RvalueKind::Enum(owner, 1, vec![value]), span);
     Ok(())
@@ -316,6 +329,21 @@ pub fn lower_none_assignment(builder: &mut Builder, target: Place, span: &Source
     Ok(())
 }
 
+/// Identify the checked receiver whose indexed storage an observation can lend through the ordinary shared route.
+fn indexed_observation_source(argument: &ArgumentElement) -> Option<&SourcePlace> {
+    let SourceOperand::Place(read) = argument.as_one()? else {
+        return None;
+    };
+    (read.fact == OwnershipFact::Borrow
+        && read.place.local_id().is_some()
+        && read
+            .place
+            .projection
+            .iter()
+            .any(|step| matches!(step, PlaceElem::Index(_))))
+    .then_some(&read.place)
+}
+
 /// Materialize intrinsic call arguments, then delegate the carrier's branch and ownership operations.
 pub fn lower_carrier_method(
     builder: &mut Builder,
@@ -326,9 +354,9 @@ pub fn lower_carrier_method(
 ) -> Result<(), String> {
     let option_method = method.builtin_option();
     let result_method = method.builtin_result();
-    if matches!(option_method, Some(OptionMethodId::IsSome | OptionMethodId::IsNone))
-        || matches!(result_method, Some(ResultMethodId::IsOk | ResultMethodId::IsErr))
-    {
+    let predicate = matches!(option_method, Some(OptionMethodId::IsSome | OptionMethodId::IsNone))
+        || matches!(result_method, Some(ResultMethodId::IsOk | ResultMethodId::IsErr));
+    if predicate {
         if let [ArgumentElement::One(SourceOperand::Place(read))] = arguments
             && let Some(observation) = StaticObservation::for_place(builder, &read.place, span)?
         {
@@ -350,7 +378,14 @@ pub fn lower_carrier_method(
             return Ok(());
         }
     }
-    let source = carrier_receiver(builder, arguments, span)?;
+    let source = if predicate
+        && let [argument] = arguments
+        && indexed_observation_source(argument).is_some()
+    {
+        crate::list_methods::shared_receiver_place(builder, arguments, 0, span)?
+    } else {
+        carrier_receiver(builder, arguments, span)?
+    };
     let (_, declaration) = carrier_layout(builder, &place_type(&builder.locals, &source))?;
     if method.intrinsic_carrier != carrier_name(&declaration.carrier) {
         return Err("invalid Body IR intrinsic carrier method identity".into());

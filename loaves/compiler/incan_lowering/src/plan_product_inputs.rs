@@ -4,20 +4,22 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use incan_mir_plan_native::{SourceSpan, native_crate, source_span};
-use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault};
+use incan_semantics_core::body_ir::{Body, BodyIrModule};
+use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::semantic_digest::semantic_digest;
 use incan_semantics_core::stable_identity::StableDeclarationId;
-use incan_semantics_core::stable_identity::source_signature::SourceSignatureContext;
 use incan_semantics_core::{
     CompilerNodeId, IncanCallableParam, SemanticSourceTargetKind, SymbolNamespace, encode_incan_symbol_identity,
 };
 use internal_models_native::namespace_layout_records::PlanFrameWitness;
+use serde::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::async_::evaluator_name;
 use crate::body_positions::{body_position_map, indexed_body_positions};
 use crate::checked_values::{indexed_location, line_starts, location};
 use crate::classes::body_module_identity;
+use crate::namespace_executable::CheckedExecutableIdentity;
 use crate::nominal_records::RecordedLayouts;
 use crate::scalar_store::{record_scalar_inputs, scalar_inputs};
 
@@ -48,8 +50,49 @@ impl<'a> ProductInputs<'a> {
     }
 }
 
-/// Project positioned key facts from the exact published source frames. Their record must be bound to the same
-/// checked namespace as the witnesses that establish eligibility.
+/// A pre-report scalar product uses the exact serialized body and its declaration's physical location.
+#[derive(Clone, Debug)]
+pub(crate) struct AuthoredScalarInput {
+    exact: String,
+    line: i64,
+    column: i64,
+    native: Option<AuthoredNativeFrame>,
+}
+
+/// The checked meaning and node placements of a source frame, which identify its native executable without the byte
+/// offsets that the exact serialized body carries, as a positioned frame does.
+#[derive(Clone, Debug)]
+struct AuthoredNativeFrame {
+    meaning: String,
+    positions: Vec<(i64, i64)>,
+}
+
+impl AuthoredScalarInput {
+    /// Hash the same bytes as the live scalar lookup before staging removes the checked executable fields, and place
+    /// a source frame's meaning and nodes for its native input.
+    pub(crate) fn capture(body: &Body, lines: &[i64]) -> Option<Self> {
+        let writer = WireDigest::new(std::io::sink());
+        let (_, digest) = postcard::to_io(body, writer).ok()?.finish();
+        let span = indexed_location(lines, &body.span, "");
+        let native = body
+            .canonical
+            .as_ref()
+            .and_then(|_| semantic_digest(body).ok())
+            .map(|meaning| AuthoredNativeFrame {
+                meaning,
+                positions: indexed_body_positions(body, lines, "", &span),
+            });
+        Some(Self {
+            exact: format!("sha256:{}", hex::encode(digest)),
+            line: span.line,
+            column: span.column,
+            native,
+        })
+    }
+}
+
+/// Project positioned key facts from the exact published source frames, each under its checked record address. Their
+/// record must be bound to the same checked namespace as the witnesses that establish eligibility.
 pub fn namespace_plan_frames(
     module: &BodyIrModule,
     source: &str,
@@ -57,8 +100,9 @@ pub fn namespace_plan_frames(
 ) -> Vec<PlanFrameWitness> {
     let mut frames = Vec::new();
     let mut lines = None;
-    for body in &module.bodies {
-        if !admitted.contains(&body.direct_call_id) {
+    for (body, role) in module.executable_roles() {
+        let owner = role.record_node(&body.direct_call_id);
+        if !admitted.contains(owner.as_ref()) {
             continue;
         }
         let Some(canonical) = &body.canonical else {
@@ -70,7 +114,7 @@ pub fn namespace_plan_frames(
         let starts = lines.get_or_insert_with(|| line_starts(source));
         let span = indexed_location(starts, &body.span, "");
         frames.push(PlanFrameWitness {
-            owner: body.direct_call_id.path().to_owned(),
+            owner: owner.path().to_owned(),
             declaration: signed_template(body).map_or_else(
                 || encode_incan_symbol_identity(canonical),
                 |identity| identity.render_compact(),
@@ -161,7 +205,7 @@ pub fn ordinary_product_inputs<'a>(
         let Some(profile) = generation else {
             return Ok(None);
         };
-        if let Some(frame) = recorded_frame(recorded, body)? {
+        if let Some(frame) = positioned_frame(recorded, body)? {
             let meaning = recorded_meaning(frame, body)?;
             return Ok(Some(ProductInputs::recorded(
                 &meaning,
@@ -173,7 +217,7 @@ pub fn ordinary_product_inputs<'a>(
                 profile,
             )));
         }
-        if recorded.is_deferred(body) {
+        if recorded.is_deferred(body)? {
             return Ok(None);
         }
         let Ok(meaning) = semantic_digest(body) else {
@@ -191,8 +235,15 @@ pub fn ordinary_product_inputs<'a>(
             profile,
         )));
     }
-    if recorded.is_deferred(body) {
-        return Ok(None);
+    if recorded.is_deferred(body)? {
+        return Ok(recorded.authored_scalar(&body.direct_call_id).map(|input| {
+            let span = source_span(file, input.line, input.column);
+            ProductInputs {
+                key: scalar_inputs(&input.exact, &name, &span, overflow_checks, witness),
+                span,
+                positions: Cow::Borrowed(&[]),
+            }
+        }));
     }
     // The cold scalar witness includes all checked fields and physical positions; only its digest enters the graph.
     let Ok(encoded) = postcard::to_allocvec(body) else {
@@ -218,13 +269,114 @@ pub(crate) fn recorded_frame<'a>(
     records.plan_frame(&body_module_identity(body)?, &body.direct_call_id)
 }
 
+/// Lend the positioned product witness admitted by the selected graph or by the authored body spool producer.
+pub(crate) fn positioned_frame<'a>(
+    records: &'a RecordedLayouts,
+    body: &Body,
+) -> Result<Option<&'a PlanFrameWitness>, String> {
+    positioned_role(records, body, CheckedBodyRole::Callable)
+}
+
+/// Lend the positioned witness of one checked role, whose record address names its initializer or decorated original.
+fn positioned_role<'a>(
+    records: &'a RecordedLayouts,
+    body: &Body,
+    role: CheckedBodyRole,
+) -> Result<Option<&'a PlanFrameWitness>, String> {
+    if body.canonical.is_none() {
+        return Ok(None);
+    }
+    Ok(records
+        .positioned_plan_frames(&body_module_identity(body)?)?
+        .get(&role.record_node(&body.direct_call_id)))
+}
+
+/// Information that identifies the checked executable input to rustc, independent of how it is leased when possible.
+#[derive(Serialize)]
+pub(crate) enum NativeExecutableInput<'a> {
+    /// The authenticated source frame and the checked inputs that authorize its executable.
+    Positioned {
+        witness: &'a str,
+        meaning: Cow<'a, str>,
+        placement: NativePlacement<'a>,
+    },
+    /// An exact executable authority for a role or body with no authenticated positioned witness.
+    Lease(Option<&'a str>, CheckedExecutableIdentity<'a>),
+    /// A dependency's authenticated receiver template closed over one of this unit's classes. No spool of either
+    /// unit holds the instantiation, so the unit lowers it live and its checked meaning is the input.
+    Inherited(&'a str),
+}
+
+impl NativeExecutableInput<'_> {
+    /// Take the declaration's line out of a positioned input, which then stays equal when the declaration moves.
+    ///
+    /// Read the remaining input outside a producer digest: there each node keeps its authored distance from the
+    /// declaration. An input without node places has no line to take.
+    pub(crate) fn take_line(&mut self) -> Option<i64> {
+        match self {
+            Self::Positioned { placement, .. } => Some(std::mem::replace(&mut placement.line, 1)),
+            Self::Lease(..) | Self::Inherited(_) => None,
+        }
+    }
+}
+
+/// Prove executable admission before using the positioned input that an authored or retained source frame shares.
+/// The frame is the one the product key reads: the graph's, the library's own positioned authored frame, or, without
+/// a Plan record report, the meaning and placements the unit's authored spool captured. An exact lease still supplies
+/// the identity for roles whose frame or checked input is unavailable.
+pub(crate) fn native_executable_input<'a>(
+    records: &'a RecordedLayouts,
+    body: &Body,
+    role: CheckedBodyRole,
+    witness: Option<&'a str>,
+    file: &'a str,
+) -> Result<Option<NativeExecutableInput<'a>>, String> {
+    let Some(lease) = records.executable_identity(body, role)? else {
+        return Ok(None);
+    };
+    let Some(witness) = witness else {
+        return Ok(Some(NativeExecutableInput::Lease(None, lease)));
+    };
+    let (meaning, line, column, positions) = if let Some(frame) = positioned_role(records, body, role)? {
+        (
+            recorded_meaning(frame, body)?,
+            frame.line,
+            frame.column,
+            &frame.positions,
+        )
+    } else if role == CheckedBodyRole::Callable
+        && let Some(authored) = records.authored_scalar(&body.direct_call_id)
+        && let Some(native) = &authored.native
+    {
+        let meaning = qualified_meaning(&native.meaning, body)?;
+        (meaning, authored.line, authored.column, &native.positions)
+    } else {
+        return Ok(Some(NativeExecutableInput::Lease(Some(witness), lease)));
+    };
+    Ok(Some(NativeExecutableInput::Positioned {
+        witness,
+        meaning,
+        placement: NativePlacement {
+            file,
+            line,
+            column,
+            positions,
+        },
+    }))
+}
+
 /// Qualify a source body's recorded executable meaning with the checked types of its closed planning frame.
 ///
 /// Trait adoption, inheritance and nominal closure preserve the statement sequence while substituting types.
 /// These bindings therefore enter the key independently of the original executable payload.
 pub(crate) fn recorded_meaning<'a>(frame: &'a PlanFrameWitness, body: &Body) -> Result<Cow<'a, str>, String> {
+    qualified_meaning(&frame.meaning, body)
+}
+
+/// Qualify a source frame's checked meaning, recorded or captured, as `recorded_meaning` does.
+fn qualified_meaning<'a>(meaning: &'a str, body: &Body) -> Result<Cow<'a, str>, String> {
     if recorded_source_frame(body) {
-        return Ok(Cow::Borrowed(&frame.meaning));
+        return Ok(Cow::Borrowed(meaning));
     }
     let locals = body.locals.iter().map(|local| &local.ty).collect::<Vec<_>>();
     let parameters = body.params.iter().map(|parameter| &parameter.ty).collect::<Vec<_>>();
@@ -233,7 +385,7 @@ pub(crate) fn recorded_meaning<'a>(frame: &'a PlanFrameWitness, body: &Body) -> 
         .as_ref()
         .map(|adoption| (&adoption.receiver_type, &adoption.arguments));
     semantic_digest(&(
-        &frame.meaning,
+        meaning,
         &body.type_parameters,
         &body.nominal_instantiation,
         adoption,

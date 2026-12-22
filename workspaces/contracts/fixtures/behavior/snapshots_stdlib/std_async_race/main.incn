@@ -1,4 +1,4 @@
-# behavior: 10 former snapshots stdlib cases run in order, each program from its own module: std_async_race, std_async_race_timeout, std_async_tasks_and_time, std_graph, std_graph_adjacency_counters, std_graph_legacy_invariants, std_graph_legacy_orders, std_graph_read_pages, std_math, std_regex
+# behavior: Standard library snapshots include a loop calling the compiled Data Loaf's GCD (#3532).
 # expect-stdout:
 #  answered by cache
 #  1
@@ -43,6 +43,7 @@
 #  3.141592653589793 2.718281828459045 6.283185307179586
 #  1.0 3.0 0.7853981633974483 5.0
 #  6 24
+#  54
 #  true false
 #  refused
 
@@ -57,6 +58,7 @@ import standard_graph_legacy_invariants
 import standard_graph_legacy_orders
 import standard_graph_read_pages
 import standard_math
+import standard_math_gcd_loop
 import standard_regex
 
 
@@ -71,4 +73,5 @@ async def main() -> None:
     standard_graph_legacy_orders.main()
     standard_graph_read_pages.main()
     standard_math.main()
+    standard_math_gcd_loop.main()
     standard_regex.main()

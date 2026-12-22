@@ -1,12 +1,12 @@
-//! Positioned nominal-discovery inputs independent of executable statements.
+//! Checked nominal-discovery inputs of an authored frame, independent of its executable statements.
 
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use incan_semantics_core::{CanonicalSymbolId, IncanType};
-use internal_models_bindings::Description;
 
 use crate::crumb_rows::{ModelField, model_description};
-use crate::namespace_rows::{NamespaceAtom, decode_prepared_checked_projection, encode_checked_projection};
+use crate::namespace_rows::{NamespaceAtom, decode_prepared_checked_projection, encode_prepared_checked_projection};
 use crate::namespace_schema::executable_type_descriptions;
 use crate::plan_wire_rows::PreparedWireReader;
 
@@ -45,11 +45,12 @@ pub struct NominalFrameFacts {
     pub local_count: usize,
     /// Generic calls that can contribute nominal layouts, in checked statement order.
     pub generic_calls: Vec<GenericCallFacts>,
-    /// Ordered storage and execution-shape reads used before selecting this callable's Plan.
+    /// Statement reads that can add layouts before this callable's Plan is selected.
     pub demands: FrameDemandFacts,
 }
 
-/// Statement-derived facts independently usable with any checked specialization of an authored frame.
+/// Statement-derived facts that select layouts for any checked specialization of an authored frame. The native calls a
+/// frame makes aren't among them, because the lowered frame declares those itself.
 #[derive(Debug, Default, PartialEq)]
 pub struct FrameDemandFacts {
     /// Whether this callable owns a yield and needs a generator constructor.
@@ -60,6 +61,19 @@ pub struct FrameDemandFacts {
     pub carriers: Vec<FrameCarrierRead>,
     /// Method targets with the checked place or type token that proves their receiver.
     pub members: Vec<FrameMemberRead>,
+    /// Invocation and forwarding facts for each immutable callable parameter, keyed by its slot.
+    pub callable_uses: BTreeMap<usize, CallableParameterUses>,
+}
+
+/// Enough information to find omissions once the supplier's checked signature is known.
+#[derive(Debug, Default, PartialEq)]
+pub struct CallableParameterUses {
+    /// Each direct invocation's checked arity and explicitly omitted slots.
+    pub invokes: Vec<(usize, Vec<usize>)>,
+    /// Generic targets and their parameter slots that retain this exact callable input.
+    pub forwards: Vec<(CanonicalSymbolId, usize)>,
+    /// Whether this frame can change or exclusively lend its incoming callable value.
+    pub mutable: bool,
 }
 
 /// One checked method invocation's receiver selection.
@@ -105,14 +119,16 @@ pub enum FrameCarrierRead {
     Iteration(Option<usize>),
     /// A local whose checked type crosses a static-match binding.
     MatchBinding(usize),
+    /// A generated walk can require the iterator carrier of this checked receiver.
+    StoredWalk(usize),
 }
 
-/// The same checked type description used by the source and executable namespaces.
-static DESCRIPTIONS: LazyLock<Vec<Description>> = LazyLock::new(|| {
+/// The frame list's typed row: a frame's owner, canonical identity, local count, generic calls and demands.
+static READER: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
     let mut descriptions = executable_type_descriptions(false);
     descriptions.push(model_description(
         ROOT,
-        "incan.compiler.namespace-nominal-frames/3",
+        "incan.compiler.namespace-nominal-frames/88",
         &[ModelField::new(
             b"frames",
             "frames",
@@ -121,22 +137,20 @@ static DESCRIPTIONS: LazyLock<Vec<Description>> = LazyLock::new(|| {
                 "list<tuple<option<string>,option<enum@b0e0f36c4c22>,list<enum@b0e0f36c4c22>,boolean>>,",
                 "tuple<boolean,list<tuple<u64,u64>>,",
                 "list<tuple<i64,option<string>,list<enum@b0e0f36c4c22>,option<u64>,boolean>>,",
-                "list<tuple<string,option<u64>,list<string>,option<enum@b0e0f36c4c22>>>>>>",
+                "list<tuple<string,option<u64>,list<string>,option<enum@b0e0f36c4c22>>>,",
+                "list<tuple<u64,tuple<list<tuple<u64,list<u64>>>,list<tuple<string,u64>>,boolean>>>>>>",
             ),
         )],
     ));
-    descriptions
+    PreparedWireReader::create(ROOT, &descriptions, "namespace nominal frames")
 });
 
-static READER: LazyLock<Result<PreparedWireReader, String>> =
-    LazyLock::new(|| PreparedWireReader::create(ROOT, &DESCRIPTIONS, "namespace nominal frames"));
-
-/// Write the typed frame facts under their independent planning description.
+/// Write the checked frame list as one Crumb row.
 pub fn encode_nominal_frame_atoms(value: &NamespaceAtom) -> Result<Vec<u8>, String> {
-    encode_checked_projection(ROOT, &DESCRIPTIONS, value)
+    encode_prepared_checked_projection(READER.as_ref().map_err(Clone::clone)?, value)
 }
 
-/// Read positioned facts while lending the process's immutable checked-type dictionary.
+/// Read a frame list written by this format, refusing any other row.
 pub fn decode_nominal_frame_atoms(encoded: &[u8]) -> Result<NamespaceAtom, String> {
     decode_prepared_checked_projection(READER.as_ref().map_err(Clone::clone)?, encoded)
 }

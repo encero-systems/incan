@@ -1,0 +1,162 @@
+//! Identities for helpers synthesized at checked Body IR sites.
+
+use std::fmt::Write as _;
+
+use crate::computed_statics::static_binding_suffix;
+use crate::frame::Builder;
+
+/// A checked position within the frame or enclosing statement. Indices address the original checked lists,
+/// including entries lowering skips. Each nested list has a separate role.
+#[derive(Clone, Copy)]
+pub(crate) enum HelperSite {
+    Statement(usize),
+    Then,
+    Else,
+    Block,
+    MatchArm(usize),
+    RaceArm(usize),
+    MatchGuard,
+    ArmResult,
+    Input(usize),
+    CallInput(usize),
+    CollectionElement { local: usize, entry: usize, input: usize },
+    CollectionWrite(usize),
+    Store(usize),
+    Mutation { line: i64, column: i64, input: usize },
+    ReturnValue(usize),
+    Default(usize),
+    Variant(usize),
+}
+
+impl HelperSite {
+    /// Identify boundaries whose checked storage names their pointer adapters independently of other helpers.
+    fn names_pointer_storage(self) -> bool {
+        matches!(
+            self,
+            Self::CollectionElement { .. }
+                | Self::CollectionWrite(_)
+                | Self::Store(_)
+                | Self::Mutation { .. }
+                | Self::ReturnValue(_)
+        )
+    }
+
+    /// Name a mutation input by the source position retained by its checked declaration.
+    pub(crate) fn mutation(span: &incan_mir_plan_native::SourceSpan, input: usize) -> Self {
+        Self::Mutation {
+            line: span.line,
+            column: span.column,
+            input,
+        }
+    }
+
+    /// Encode the typed path component as part of a native identifier.
+    fn append(self, name: &mut String) {
+        let _ = match self {
+            Self::Statement(index) => write!(name, "_s{index}"),
+            Self::Then => write!(name, "_then"),
+            Self::Else => write!(name, "_else"),
+            Self::Block | Self::ArmResult => Ok(()),
+            Self::MatchArm(index) => write!(name, "_m{index}"),
+            Self::RaceArm(index) => write!(name, "_r{index}"),
+            Self::MatchGuard => write!(name, "_guard"),
+            Self::Input(index) | Self::CallInput(index) => write!(name, "_a{index}"),
+            Self::CollectionElement { local, entry, input } => write!(name, "_collection{local}_e{entry}_a{input}"),
+            Self::CollectionWrite(local) => write!(name, "_collection{local}_write"),
+            Self::Store(local) => write!(name, "_store{local}"),
+            Self::Mutation { line, column, input } => write!(name, "_write{line}_{column}_a{input}"),
+            Self::ReturnValue(local) => write!(name, "_return{local}"),
+            Self::Default(index) => write!(name, "_d{index}"),
+            Self::Variant(index) => write!(name, "_v{index}"),
+        };
+    }
+
+    /// Whether the position is part of the path to a statement, rather than an input or a store inside one.
+    fn leads_to_statement(self) -> bool {
+        matches!(
+            self,
+            Self::Statement(_)
+                | Self::Then
+                | Self::Else
+                | Self::Block
+                | Self::MatchArm(_)
+                | Self::MatchGuard
+                | Self::ArmResult
+                | Self::RaceArm(_)
+                | Self::Default(_)
+        )
+    }
+
+    /// Name a helper belonging to one direct statement, before its enclosing frame emits native storage.
+    pub(crate) fn suffix(self) -> String {
+        let mut suffix = String::new();
+        self.append(&mut suffix);
+        suffix
+    }
+}
+
+impl Builder {
+    /// Associate a nested computation with its checked position, restoring the enclosing position on refusal as well.
+    pub(crate) fn at_helper_site<T>(
+        &mut self,
+        site: HelperSite,
+        emit: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.helper_sites.push(site);
+        let result = emit(self);
+        self.helper_sites.pop();
+        result
+    }
+
+    /// Name a helper by its owner, role and checked position. Native block or local allocation and the order in which
+    /// other helpers are requested cannot change the name. An empty path denotes a synthetic frame's own operation.
+    pub(crate) fn helper_site_suffix(&self) -> String {
+        let sites = self
+            .helper_sites
+            .iter()
+            .copied()
+            .filter(|site| !site.names_pointer_storage());
+        Self::format_helper_sites(sites)
+    }
+
+    /// Use the selected storage boundary for its forwarding pair, retaining any nested variant or field path.
+    pub(crate) fn pointer_helper_site_suffix(&self) -> String {
+        if let Some(position) = self.helper_sites.iter().rposition(|site| site.names_pointer_storage()) {
+            return Self::format_helper_sites(self.helper_sites[position..].iter().copied());
+        }
+        self.helper_site_suffix()
+    }
+
+    /// Encode the checked path components without using native local or block positions.
+    fn format_helper_sites(sites: impl Iterator<Item = HelperSite>) -> String {
+        let mut suffix = String::new();
+        for site in sites {
+            site.append(&mut suffix);
+        }
+        if suffix.is_empty() {
+            suffix.push_str("_entry");
+        }
+        suffix
+    }
+
+    /// Identify a static helper's checked target independently of the unit's joined cell index.
+    pub(crate) fn static_helper_suffix(&self, slot: usize) -> String {
+        format!("{}{}", self.static_binding(slot), self.helper_site_suffix())
+    }
+
+    /// Identify a static helper that every input of one checked statement shares, such as the copier of one field.
+    /// Its declaration knows the statement but not the input, so the input's position is left out.
+    pub(crate) fn static_statement_suffix(&self, slot: usize) -> String {
+        let statement = self
+            .helper_sites
+            .iter()
+            .copied()
+            .filter(|site| site.leads_to_statement());
+        format!("{}{}", self.static_binding(slot), Self::format_helper_sites(statement))
+    }
+
+    /// Name a static by its checked storage and the decorated binding that owns it.
+    fn static_binding(&self, slot: usize) -> String {
+        static_binding_suffix(&self.program.statics[slot], &self.program.decorated_bindings)
+    }
+}

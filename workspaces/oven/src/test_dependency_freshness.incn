@@ -1044,13 +1044,22 @@ def verify_toolchain_interface_admission(scratch: Path, toolchain: Toolchain) ->
     standard = directory.joinpath("loaves/standard/debug/libstandard.rlib")
     write(standard, read(original)?)?
     write(record_path(standard), read(record_path(original))?)?
-    registry = directory.joinpath("registry/libregistry.rlib")
+    digest = "aeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeaeae"
+    identity = f"sha256:{digest}"
+    relative = f"entries/sha256-{digest}/artifacts/libregistry.rlib"
+    seed = scratch.joinpath("seed-registry")
+    registry = seed.joinpath(relative)
     write(registry, read(original)?)?
+    view = directory.joinpath("registry")
+    make_directory(view)?
+    io_result(view.joinpath("entries").symlink_to(seed.joinpath("entries")))?
+    selected_registry = JsonValue.object({
+        "path": JsonValue.string(relative),
+        "payload_digest": JsonValue.string(file_digest(original)?),
+    })
     write(
-        directory.joinpath("registry/closure.json"),
-        "{\"externs\":{\"registry producer\":{\"path\":\"libregistry.rlib\",\"payload_digest\":\"" + file_digest(
-            original,
-        )? + "\"}}}",
+        view.joinpath("closure.json"),
+        json_text(JsonValue.object({"externs": JsonValue.object({identity: selected_registry})}))?,
     )?
     document = JsonValue.object(
         {"schema": JsonValue.string("incan.toolchain/1"), "driver": JsonValue.string(toolchain.driver), "sysroot": JsonValue.string(
@@ -1074,7 +1083,9 @@ def verify_toolchain_interface_admission(scratch: Path, toolchain: Toolchain) ->
     verify_renamed_admission(scratch, original)?
     assert published_identity(copied)? == "runtime producer"
     assert published_identity(standard)? == "runtime producer"
-    assert published_identity(registry)? == "registry producer"
+    assert published_identity(view.joinpath(relative))? == identity
+    assert published_identity(registry)? == identity
+    assert not record_path(registry).exists()
     for payload in [copied, standard, registry]:
         write(payload, "changed payload")?
         match read_toolchain(directory):

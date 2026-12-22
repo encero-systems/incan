@@ -2,10 +2,10 @@
 
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_mir_plan_native::{
-    BinaryOp, Carrier, Constant, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind, TupleElement,
-    assign as plan_assign, carrier_index, place as plan_place,
+    BinaryOp, Carrier, Constant, EnumDeclaration, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind,
+    TupleElement, assign as plan_assign, carrier_index, place as plan_place,
 };
-use incan_semantics_core::body_ir::{LocalId, MatchArm, Pattern};
+use incan_semantics_core::body_ir::{LocalId, MatchArm, Operand as CheckedOperand, Pattern, Place as CheckedPlace};
 use incan_semantics_core::{IncanType, generic};
 
 use crate::frame::{
@@ -43,6 +43,27 @@ pub(crate) fn pattern_locals(pattern: &Pattern, visit: &mut impl FnMut(LocalId))
     }
 }
 
+/// Lend the scrutinee of a match that can finish its pattern tests before it runs any arm.
+pub(crate) fn guarded_scrutinee<'a>(scrutinee: &'a CheckedOperand, arms: &[MatchArm]) -> Option<&'a CheckedPlace> {
+    let CheckedOperand::Place(read) = scrutinee else {
+        return None;
+    };
+    (arms.iter().all(|arm| arm.guard.is_none()) && StaticObservation::selects_place(&read.place)).then_some(&read.place)
+}
+
+/// Retain the distinct result slots in the order used to pack and unpack the observer's result.
+fn match_bindings(arms: &[MatchArm]) -> Vec<LocalId> {
+    let mut bindings = Vec::new();
+    for arm in arms {
+        pattern_locals(&arm.pattern, &mut |local| {
+            if !bindings.contains(&local) {
+                bindings.push(local);
+            }
+        });
+    }
+    bindings
+}
+
 /// An owned binding can leave the guard in its concrete optional carrier, whose empty variant fills other arms.
 pub(crate) fn binding_carrier(ty: &IncanType) -> IncanType {
     generic(collections::as_str(CollectionTypeId::Option).into(), vec![ty.clone()])
@@ -70,30 +91,15 @@ impl StaticMatch {
         arms: &[MatchArm],
         span: &SourceSpan,
     ) -> Result<Self, String> {
-        let mut locals = Vec::new();
-        for arm in arms {
-            pattern_locals(&arm.pattern, &mut |local| {
-                if !locals.contains(&local) {
-                    locals.push(local);
-                }
-            });
-        }
-        let bindings: Vec<_> = locals
+        let bindings: Vec<_> = match_bindings(arms)
             .into_iter()
-            .map(|local| make_binding(builder, local))
+            .map(|local| {
+                let ty = builder.locals[table_position(builder.plan_local(local))].ty.clone();
+                let carrier = binding_layout(&ty, &builder.intrinsics)?;
+                Ok::<_, String>(Binding { local, ty, carrier })
+            })
             .collect::<Result<_, _>>()?;
-        let mut fields = vec![TupleElement::Int];
-        for binding in &bindings {
-            let PlanType::Enum(index, name) = &binding.carrier else {
-                return Err("invalid static match binding carrier".into());
-            };
-            fields.push(TupleElement::Enum(*index, name.clone()));
-        }
-        let layout = if bindings.is_empty() {
-            PlanType::Int
-        } else {
-            PlanType::Tuple(fields)
-        };
+        let layout = selection_layout(bindings.iter().map(|binding| &binding.carrier))?;
         let output = observation.emit(builder, layout.clone(), Vec::new(), span, |frame, source| {
             select_under_guard(frame, source, arms, &bindings, &layout, span)
         })?;
@@ -161,19 +167,35 @@ impl StaticMatch {
     }
 }
 
-/// Resolve the optional result slot by the concrete, previously demanded payload layout.
-fn make_binding(builder: &Builder, local: LocalId) -> Result<Binding, String> {
-    let ty = builder.locals[table_position(builder.plan_local(local))].ty.clone();
-    let (index, declaration) = builder
-        .intrinsics
+/// Resolve the optional result slot by the concrete payload that the checked match already demanded.
+pub(crate) fn binding_layout(ty: &PlanType, intrinsics: &[EnumDeclaration]) -> Result<PlanType, String> {
+    let (index, declaration) = intrinsics
         .iter()
         .enumerate()
         .find(|(_, decl)| {
-            decl.carrier == Carrier::Option && decl.variants[1].fields.as_slice() == std::slice::from_ref(&ty)
+            decl.carrier == Carrier::Option && decl.variants[1].fields.as_slice() == std::slice::from_ref(ty)
         })
         .ok_or_else(|| format!("invalid checked static match without binding layout for {ty:?}"))?;
-    let carrier = PlanType::Enum(carrier_index(plan_index(index)), declaration.name.clone());
-    Ok(Binding { local, ty, carrier })
+    Ok(PlanType::Enum(
+        carrier_index(plan_index(index)),
+        declaration.name.clone(),
+    ))
+}
+
+/// Share the exact guarded result layout between helper declaration and executable selection.
+pub(crate) fn selection_layout<'a>(carriers: impl Iterator<Item = &'a PlanType>) -> Result<PlanType, String> {
+    let mut carriers = carriers.peekable();
+    if carriers.peek().is_none() {
+        return Ok(PlanType::Int);
+    }
+    let mut fields = vec![TupleElement::Int];
+    for carrier in carriers {
+        let PlanType::Enum(index, name) = carrier else {
+            return Err("invalid static match binding carrier".into());
+        };
+        fields.push(TupleElement::Enum(*index, name.clone()));
+    }
+    Ok(PlanType::Tuple(fields))
 }
 
 /// Match under one guard. Retain the selected binding locals long enough to pack them into the owned arm result.
