@@ -9,7 +9,7 @@ use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, IncanType};
 
 use crate::symbols::canonical_builtin_constructor_identity;
 
-use super::{ContextModules, bir, call_argument_slot, walk_calls_mut};
+use super::{ContextModules, bir, call_argument_slot, walk_calls, walk_calls_mut};
 
 /// One physical frame in the authored unit.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -385,50 +385,6 @@ pub(super) fn retain(
     }
     slots.settle();
     publish_settled_slots(modules, &slots, &constructors, selected, restored);
-}
-
-/// Read callable flow through the same lexical, match and nested-callable blocks as invocation publication.
-/// The immutable walk borrows selected blocks without copying their statements or changing their checked facts.
-fn walk_calls(statements: &[bir::Statement], visit: &mut impl FnMut(&bir::Statement)) {
-    for statement in statements {
-        visit(statement);
-        match &statement.kind {
-            bir::StatementKind::Assign {
-                rvalue: bir::Rvalue::Match { arms, .. },
-                ..
-            } => {
-                for arm in arms {
-                    walk_calls(&arm.guard_stmts, visit);
-                    walk_calls(&arm.body_stmts, visit);
-                }
-            }
-            bir::StatementKind::Assign {
-                rvalue: bir::Rvalue::Closure { body, .. },
-                ..
-            } => walk_calls(&body.stmts, visit),
-            bir::StatementKind::Assign {
-                rvalue: bir::Rvalue::Generator { body, .. },
-                ..
-            } => walk_calls(&body.stmts, visit),
-            bir::StatementKind::If {
-                then_block, else_block, ..
-            } => {
-                walk_calls(&then_block.stmts, visit);
-                if let Some(block) = else_block {
-                    walk_calls(&block.stmts, visit);
-                }
-            }
-            bir::StatementKind::Loop { body } | bir::StatementKind::UnsafeRegion { body, .. } => {
-                walk_calls(&body.stmts, visit);
-            }
-            bir::StatementKind::Race { arms, .. } => {
-                for arm in arms {
-                    walk_calls(&arm.body.stmts, visit);
-                }
-            }
-            _ => {}
-        }
-    }
 }
 
 /// Apply the settled representation to fresh bodies and their bound defaults. Restored frames keep their ABI.
