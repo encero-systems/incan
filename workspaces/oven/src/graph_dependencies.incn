@@ -295,7 +295,7 @@ def prepare_project_graph(
         project=root.0,
         profile=profile,
         rustc=rustc,
-        registry=selected_source_registry(registry, root, facets, profile, toolchain.native_closures)?,
+        registry=selected_source_registry(registry, facets, profile, toolchain.native_closures)?,
         features=features.features,
         default_features=features.default_features,
         all_features=features.all_features,

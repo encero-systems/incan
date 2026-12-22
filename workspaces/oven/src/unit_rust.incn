@@ -1131,7 +1131,7 @@ def linked_registry(
         if len(facet.registry) > 0 or rust_facet(facet.project, false, reader)?.kind != "":
             mut registry = read_registry_units(Path(toolchain.registry_units), project, reader)?
             # An engine request prepares its own unit without the invoking process's in-memory project lock.
-            bind_installed_standard_registry(registry, Path(project), facets, toolchain.native_closures)?
+            bind_installed_standard_registry(registry, facets, toolchain.native_closures)?
             return Ok(registry)
     return Ok(RegistryUnits(units=[], search=[]))
 

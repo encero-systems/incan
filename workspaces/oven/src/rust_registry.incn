@@ -368,27 +368,23 @@ pub def selected_registry(
 
 pub def selected_source_registry(
     registry: RegistryUnits,
-    root: Path,
     facets: list[LocalFacet],
     profile: str,
     readings: NativeClosureInput,
 ) -> Result[RegistryUnits, str]:
     """Resolve and import source registry inputs after binding the selected standard generation."""
     mut source_registry = registry.clone()
-    bind_installed_standard_registry(source_registry, root, facets, readings)?
+    bind_installed_standard_registry(source_registry, facets, readings)?
     return selected_registry(source_registry, facets, profile)
 
 
 pub def bind_installed_standard_registry(
     mut registry: BorrowedMut[RegistryUnits],
-    root: Path,
     facets: Borrowed[list[LocalFacet]],
     readings: NativeClosureInput,
 ) -> Result[None, str]:
-    """Use installed registry bindings for a source graph rooted at a selected standard Loaf."""
-    if not standard_source_root(root)?:
-        return Ok(None)
-    return bind_standard_registry_facets(registry, root.parent(), facets, readings)
+    """Keep every reached standard producer's installed registry bindings, regardless of the consumer root."""
+    return bind_standard_registry_facets(registry, standard_library_dir()?, facets, readings)
 
 
 pub def bind_standard_registry_facets(
