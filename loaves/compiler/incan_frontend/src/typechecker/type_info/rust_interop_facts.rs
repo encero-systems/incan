@@ -2,7 +2,7 @@
 
 use super::{
     BTreeMap, CallableParam, CanonicalSymbolId, HashMap, HashSet, IncanType, ResolvedType, RustArgCoercionInfo,
-    RustTraitImportInfo, Span,
+    RustTraitImportInfo,
 };
 
 /// Rust interop decisions that must be preserved exactly across lowering.
@@ -176,8 +176,6 @@ pub(crate) struct RustDeclaredConversion {
     pub(crate) source: ResolvedType,
     /// Exact destination selected by this edge.
     pub(crate) destination: ResolvedType,
-    /// The authored edge's span, used to admit only declarations whose complete native edges were checked.
-    pub(crate) span: Span,
     /// The authored method identity, when source calls can reach this adapter through the wrapper.
     pub(crate) adapter: Option<CanonicalSymbolId>,
     /// Whether this edge can be applied without an explicit method call.

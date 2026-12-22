@@ -672,7 +672,7 @@ impl Builder<'_> {
             let start_node = self.graph.nodes.len();
             incoming = self.event(incoming, Event::Nothing, receiver.span);
             incoming = if self.checker.type_info.native_value_receiver(span) {
-                self.evaluate_native_value_receiver(receiver, span, start_node, incoming, &mut invocation)?
+                self.evaluate_native_value_receiver(receiver, start_node, incoming, &mut invocation)?
             } else {
                 let tracking = (&mut invocation, &mut reservations);
                 self.evaluate_borrowed_receiver(

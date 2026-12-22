@@ -252,7 +252,6 @@ impl Builder<'_> {
     pub(super) fn evaluate_native_value_receiver(
         &mut self,
         receiver: &Spanned<Expr>,
-        span: Span,
         start_node: usize,
         mut incoming: Vec<usize>,
         invocation: &mut Invocation,

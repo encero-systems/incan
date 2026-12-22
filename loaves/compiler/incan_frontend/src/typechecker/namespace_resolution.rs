@@ -504,38 +504,6 @@ impl TypeChecker {
         }
     }
 
-    /// Resolve one associated or instance member from a lexical type or value namespace.
-    fn resolve_lexical_namespace_member(
-        &self,
-        head: &str,
-        member: &str,
-    ) -> Result<ResolvedNamespaceMember, NamespaceResolutionFailure> {
-        let symbol_id = self
-            .symbols
-            .lookup(head)
-            .ok_or_else(|| NamespaceResolutionFailure::NotNamespace { head: head.to_string() })?;
-        let symbol = self
-            .symbols
-            .get(symbol_id)
-            .ok_or_else(|| NamespaceResolutionFailure::NotNamespace { head: head.to_string() })?;
-        let (type_name, type_info) = match &symbol.kind {
-            SymbolKind::Type(info) => (head, info),
-            SymbolKind::Variable(info) => self
-                .type_namespace_for_value(&info.ty)
-                .ok_or_else(|| NamespaceResolutionFailure::NotNamespace { head: head.to_string() })?,
-            SymbolKind::Static(info) => self
-                .type_namespace_for_value(&info.ty)
-                .ok_or_else(|| NamespaceResolutionFailure::NotNamespace { head: head.to_string() })?,
-            _ => return Err(NamespaceResolutionFailure::NotNamespace { head: head.to_string() }),
-        };
-        Self::resolved_nominal_member(type_name, type_info, member, vec![head.to_string()])
-    }
-
-    /// Select the nominal declaration that owns a value namespace.
-    fn type_namespace_for_value<'a>(&'a self, ty: &'a ResolvedType) -> Option<(&'a str, &'a TypeInfo)> {
-        self.observed_type_namespace_for_value(ty, &mut |_: &str| {})
-    }
-
     /// Read the value's nominal layout and report its spelling even when the layout has yet to be collected.
     fn observed_type_namespace_for_value<'a>(
         &'a self,

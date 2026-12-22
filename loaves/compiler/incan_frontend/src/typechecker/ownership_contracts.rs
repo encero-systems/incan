@@ -423,8 +423,7 @@ impl TypeChecker {
                 .explicit_input_calls
                 .of(&identity)
                 .any(|(_, call)| {
-                    ((call.kind == InputCallKind::Explicit
-                        && !self.refused_ownership_authorities.contains(&call.callee))
+                    (call.kind == InputCallKind::Explicit && !self.refused_ownership_authorities.contains(&call.callee))
                         || (call.kind == InputCallKind::Indirect
                             && (self
                                 .type_info
@@ -434,7 +433,7 @@ impl TypeChecker {
                                     self.function_input_mode(&parameter.ty).is_some_and(|(access, _)| {
                                         access == incan_semantics_core::IncanInputAccess::Owned
                                     })
-                                }))))
+                                })))
                 });
         let may_retain_lazy_result = self.lazy_result_bodies.remove(&identity);
         let may_replace_borrowed_iteration = self.iteration_replacement_bodies.remove(&identity);

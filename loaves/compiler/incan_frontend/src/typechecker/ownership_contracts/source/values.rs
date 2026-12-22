@@ -165,41 +165,6 @@ impl Builder<'_> {
         Ok(incoming)
     }
 
-    /// Mark constructor arguments whose selected stored field is itself a view type. This is the direct-field form of
-    /// the older generic-carrier projection below; both use the checked argument-slot binding and declaration order.
-    pub(super) fn constructor_view_fields(&self, span: Span) -> Option<Vec<bool>> {
-        let ty = self.checker.type_info.expr_type(span)?;
-        let (owner, arguments) = match ty {
-            ResolvedType::Named(owner) => (owner, &[][..]),
-            ResolvedType::Generic(owner, arguments) => (owner, arguments.as_slice()),
-            _ => return None,
-        };
-        let (parameters, fields, order) = match self.checker.lookup_type_info(owner)? {
-            TypeInfo::Model(info) => (&info.type_params, &info.fields, &info.field_order),
-            TypeInfo::Class(info) => (&info.type_params, &info.fields, &info.field_order),
-            TypeInfo::Newtype(info) => {
-                let underlying =
-                    substitute_resolved_type(&info.underlying, &type_param_subst_map(&info.type_params, arguments));
-                return Some(vec![self.checker.type_holds_borrow(&underlying)]);
-            }
-            _ => return None,
-        };
-        let substitution = type_param_subst_map(parameters, arguments);
-        let binding = self.selected_constructor_fields(span)?;
-        Some(
-            binding
-                .argument_slots
-                .iter()
-                .map(|slot| {
-                    order.get(*slot).and_then(|name| fields.get(name)).is_some_and(|field| {
-                        let ty = substitute_resolved_type(&field.ty, &substitution);
-                        self.checker.type_holds_borrow(&ty)
-                    })
-                })
-                .collect(),
-        )
-    }
-
     /// The field type each written constructor argument at `span` fills, in written order, with the owner's type
     /// arguments substituted; a newtype yields its substituted underlying type. `None` without a checked nominal owner
     /// or field binding.

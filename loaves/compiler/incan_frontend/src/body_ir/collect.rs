@@ -3,12 +3,12 @@
 
 use super::{
     BodyIrLoweringFacts, CanonicalSymbolId, CollectionTypeId, CompilerNodeId, DeriveId, FunctionDefaultSource,
-    FunctionDefaultSources, HashMap, HashSet, IncanPrimitiveType, IncanType, LocalFunctionDeclarations,
-    LocalReceiverMethod, ResolvedType, SemanticSourceTargetKind, TypeCheckInfo, ast, bir, checked_json, derives,
-    is_direct_native_enum, is_direct_replacement_checked_class, is_direct_replacement_checked_model,
-    is_direct_replacement_checked_newtype, is_direct_replacement_fieldless_enum, is_direct_replacement_value_enum,
-    lower_constant_initializer_body, lower_static_initializer_body, newtype_string_conversion, parameter_types,
-    partials, primitives, registry_descriptions, registry_effects, semantic_type_from_resolved, source_comparison,
+    FunctionDefaultSources, HashSet, IncanPrimitiveType, IncanType, LocalFunctionDeclarations, LocalReceiverMethod,
+    ResolvedType, SemanticSourceTargetKind, TypeCheckInfo, ast, bir, checked_json, derives, is_direct_native_enum,
+    is_direct_replacement_checked_class, is_direct_replacement_checked_model, is_direct_replacement_checked_newtype,
+    is_direct_replacement_fieldless_enum, is_direct_replacement_value_enum, lower_constant_initializer_body,
+    lower_static_initializer_body, newtype_string_conversion, parameter_types, partials, primitives,
+    registry_descriptions, registry_effects, semantic_type_from_resolved, source_comparison,
 };
 use crate::typechecker::ClassLayoutInfo;
 

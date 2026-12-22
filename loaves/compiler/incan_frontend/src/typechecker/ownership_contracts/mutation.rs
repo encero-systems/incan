@@ -609,14 +609,6 @@ impl MutationFacts {
             || !self.source.reassigned_locals.is_empty()
     }
 
-    /// Project the active callable's checked mutation facts into its canonical ownership graph.
-    ///
-    /// The source writer retains a copy only because checker-record reuse is a separate artifact lifecycle. All
-    /// same-run effect closure and call diagnostics consume this graph projection.
-    pub(in crate::typechecker) fn project_graph(&self, owner: &CanonicalSymbolId, graph: &mut super::flow::Graph) {
-        graph.mutation = self.graph_body(owner);
-    }
-
     /// Materialize one active callable's mutation projection for its canonical graph builder.
     fn graph_body(&self, owner: &CanonicalSymbolId) -> super::flow::MutationBody {
         super::flow::MutationBody {

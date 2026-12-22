@@ -184,7 +184,7 @@ pub(in crate::typechecker) struct TraitMethodEntry {
 type TraitMethodMatch = (String, Option<Vec<String>>, Vec<ResolvedType>, MethodInfo);
 
 enum AsyncFixtureYieldShape {
-    Valid { has_teardown: bool },
+    Valid,
     Missing,
     Invalid(Span),
     MissingValue(Span),
@@ -230,7 +230,7 @@ fn validate_async_fixture_yield_shape(body: &[Spanned<Statement>]) -> AsyncFixtu
         return AsyncFixtureYieldShape::MissingValue(yield_expr.span);
     }
 
-    AsyncFixtureYieldShape::Valid { has_teardown: true }
+    AsyncFixtureYieldShape::Valid
 }
 
 /// Return whether a function body contains any valued `return` statement.

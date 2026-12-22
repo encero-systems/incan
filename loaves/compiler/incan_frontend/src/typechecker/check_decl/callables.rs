@@ -595,7 +595,7 @@ impl TypeChecker {
             }
             if func.is_async() {
                 match validate_async_fixture_yield_shape(&func.body) {
-                    AsyncFixtureYieldShape::Valid { .. } => {}
+                    AsyncFixtureYieldShape::Valid => {}
                     AsyncFixtureYieldShape::Missing => {
                         self.errors
                             .push(errors::async_fixture_requires_yield(&func.name, fixture_span));
