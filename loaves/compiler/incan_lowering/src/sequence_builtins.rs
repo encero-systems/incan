@@ -529,16 +529,7 @@ pub fn lower_split_helper(
     }
     let selected =
         crate::strings::CheckedTextHelper::for_split(arguments).ok_or("unsupported Body IR text argument spread")?;
-    let operands = (0..selected.arity())
-        .map(|index| text_argument(builder, arguments, index, span))
-        .collect::<Result<Vec<_>, _>>()?;
-    let output = call_destination(builder, destination, selected.result().clone(), span)?;
-    let local = output.local;
-    builder
-        .claim_declared(selected.declare(span), span)?
-        .emit(builder, operands, output, span)?;
-    builder.owned.push(local);
-    Ok(())
+    crate::operand_borrows::lower_text_helper(builder, selected, &arguments[..selected.arity()], destination, span)
 }
 
 /// The two native signatures for joining owned strings, selected by the checked list input's carrier.
