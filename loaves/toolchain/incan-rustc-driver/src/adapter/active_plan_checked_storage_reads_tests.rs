@@ -133,6 +133,16 @@ static GRID: list[list[str]] = [["a"], ["b"]]
 static TABLE: dict[str, int] = {"k": 1}
 static SEEN: set[str] = {"s"}
 static STATE: State = State(names=["n", "m"], table={"k": 1}, seen={"s"})
+static SLICED: list[str] = ["a", "bb", "ccc", "dddd"]
+
+def sliced(start: int, stop: int, stride: int) -> int:
+    return len(SLICED[start:stop:stride])
+
+def reversed(stride: int) -> list[str]:
+    return SLICED[::stride]
+
+def projected(stop: int) -> list[str]:
+    return STATE.names[0:stop]
 
 def listed(name: str) -> str:
     ROWS.append(name)
@@ -187,6 +197,10 @@ def kept(name: str) -> int:
     return len(before)
 
 def main() -> int:
+    assert sliced(1, 4, 2) == 2
+    assert sliced(-3, -1, 1) == 2
+    assert reversed(-1) == ["dddd", "ccc", "bb", "a"]
+    assert projected(1) == ["n"]
     assert listed("c") == "c" and len(ROWS) == 1
     keyed("c")
     assert len(TABLE) == 3 and len(SEEN) == 2
