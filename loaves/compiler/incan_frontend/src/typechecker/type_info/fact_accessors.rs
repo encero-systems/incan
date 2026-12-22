@@ -74,7 +74,30 @@ impl TypeCheckInfo {
 
     /// The retained source body for this declaration, before lowering applies any checked decorator chain.
     pub fn selected_callable_body(&self, span: Span) -> Option<&incan_semantics_core::body_ir::Body> {
-        self.reused_callable_bodies.get(&span)
+        self.reused_callable_bodies.get(&span).map(|selected| &selected.body)
+    }
+
+    /// Lend producer meanings only for complete selected bodies whose physical inputs this checker admitted.
+    /// The caller captures these before releasing the owning source facts, and settles current call reads separately.
+    pub fn selected_callable_meanings(&self) -> impl Iterator<Item = (&incan_semantics_core::CompilerNodeId, &str)> {
+        self.reused_callable_bodies
+            .values()
+            .filter_map(|selected| Some((&selected.body.direct_call_id, selected.meaning.as_deref()?)))
+    }
+
+    /// Lend native proofs from physically admitted source owners before Body IR construction retires these facts.
+    /// Runtime preparation must still match each proof's complete prepared nominal scope.
+    pub fn selected_native_meanings(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &incan_semantics_core::CompilerNodeId,
+            &std::sync::Arc<incan_semantics_core::executable_representation::PreparedNativeMeaning>,
+        ),
+    > {
+        self.reused_callable_bodies
+            .values()
+            .filter_map(|selected| Some((&selected.body.direct_call_id, selected.native_meaning.as_ref()?)))
     }
 
     /// Return the final compiler-selected type of a binding introduced by an assignment statement.

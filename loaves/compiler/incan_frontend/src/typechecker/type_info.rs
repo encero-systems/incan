@@ -157,7 +157,7 @@ pub struct TypeCheckInfo {
     pub(crate) body_ir_baseline_inputs: Option<super::BodyIrBaselineInputs>,
     /// Complete accepted scalar bodies selected before checking, consumed only by the native Body IR bridge.
     /// Inspection never installs products, so semantic graph generation always retains full current source facts.
-    pub(crate) reused_callable_bodies: BTreeMap<Span, incan_semantics_core::body_ir::Body>,
+    pub(crate) reused_callable_bodies: BTreeMap<Span, SelectedCallableBody>,
     /// Physical function scope required by retained scalar lexical identities; absence means no lexical bindings.
     pub(crate) reused_callable_scopes: BTreeMap<Span, Option<usize>>,
     /// Exact parameter ownership retained beside reused scalar bodies for subsequent product publication.
@@ -298,4 +298,17 @@ pub(crate) struct CallSiteFacts {
     body_ir_self_method_result_type: Option<ResolvedType>,
     body_ir_self_method_params: Option<Vec<CallableParam>>,
     body_ir_inferred_method_identity: Option<CanonicalSymbolId>,
+}
+
+/// An admitted source body and the producer's meaning of those exact checked bytes. Both retire together when
+/// checking rejects the selected owner; representation passes must preserve selected bodies before lowering.
+#[derive(Debug, Clone)]
+pub(crate) struct SelectedCallableBody {
+    /// The complete accepted source frame; representation passes must preserve it.
+    pub(crate) body: incan_semantics_core::body_ir::Body,
+    /// The producer's docstring-free checked meaning, absent in older graph frames.
+    pub(crate) meaning: Option<String>,
+    /// The same owner's final native meaning and exact prepared scope, admitted with its physical inputs.
+    pub(crate) native_meaning:
+        Option<std::sync::Arc<incan_semantics_core::executable_representation::PreparedNativeMeaning>>,
 }

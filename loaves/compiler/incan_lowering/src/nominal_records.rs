@@ -80,7 +80,7 @@ pub struct RecordedLayouts {
     enums: HashMap<CanonicalSymbolId, (String, String)>,
     frames: HashMap<String, Arc<RecordedPlanFrames>>,
     /// The checked meaning and node placements of the unit's own frames that the graph doesn't know, by module.
-    pub(crate) authored_plan_frames: Arc<BTreeMap<String, Vec<PlanFrameWitness>>>,
+    pub(crate) authored_plan_frames: Arc<BTreeMap<String, Arc<crate::resident_executables::AuthoredFrameMeanings>>>,
     dependency_frames: HashMap<String, Arc<RecordedPlanFrames>>,
     pub(crate) executables: HashMap<String, crate::namespace_executable::NamespaceExecutableSources>,
     dependencies: Option<Arc<dyn PlanDependencySource>>,
@@ -324,7 +324,7 @@ impl RecordedLayouts {
             authored: self
                 .authored_plan_frames
                 .get(module)
-                .map(Vec::as_slice)
+                .map(|meanings| meanings.frames.as_slice())
                 .unwrap_or_default(),
         })
     }

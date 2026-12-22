@@ -589,6 +589,8 @@ impl<'a> Positions<'a> {
             contexts,
             constants,
         );
+        #[cfg(test)]
+        owner_records::PHYSICAL_DIGESTS.with(|count| count.set(count.get() + 1));
         let digest = postcard::to_io(&inputs, WireDigest::new(std::io::sink())).ok()?;
         Some(digest.finish().1)
     }

@@ -286,6 +286,8 @@ fn admit_fixture(
         module,
         source,
         keep_resident: false,
+        retained_meanings: None,
+        native_meanings: None,
     };
     layouts
         .admit_authored_modules([authored], custody)?

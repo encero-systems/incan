@@ -180,6 +180,10 @@ fn write_refusal_report(refusals: &[String]) -> Result<(), std::io::Error> {
 
 /// Checked owning modules and their source provenance, with one explicit native entry module.
 struct CheckedProgram {
+    /// Source projections of library owners, encoded once after their complete native meanings are available.
+    pending_graph_output: Option<graph_body_output::GraphBodyOutput>,
+    /// Authenticated individual native meanings captured before source checker facts retire.
+    native_meanings: incan_lowering::AdmittedNativeMeanings,
     /// Encoded exact documentation reads, for the native fact and checker graph publication.
     signature_documentation: Option<Vec<u8>>,
     /// Pure Incan library source spans to normalize after all checked diagnostics complete.
@@ -548,7 +552,7 @@ fn graph_body_inputs(
         path,
         bakery,
         &unit.project_root,
-        output.is_some() && unit.kind == UnitKind::Program && lowers,
+        output.is_some() && unit.kind.is_executable() && lowers,
     )?;
     Ok((records, Some(pages)))
 }

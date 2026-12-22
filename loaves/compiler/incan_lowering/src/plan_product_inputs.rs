@@ -71,11 +71,35 @@ pub fn namespace_plan_frames(
     frames
 }
 
+#[cfg(test)]
+thread_local! {
+    static FRAME_DIGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count actual plan-frame meaning computations on this test thread.
+#[cfg(test)]
+pub(crate) fn computed_frame_digests() -> usize {
+    FRAME_DIGESTS.with(std::cell::Cell::get)
+}
+
 /// Know one checked body by its meaning and its nodes' places in the source, under its role's record address. A body
 /// without a checked identity or a meaning has no such facts.
 pub(crate) fn plan_frame(body: &Body, owner: &str, lines: &[i64]) -> Option<PlanFrameWitness> {
-    let canonical = body.canonical.as_ref()?;
+    body.canonical.as_ref()?;
+    #[cfg(test)]
+    FRAME_DIGESTS.with(|count| count.set(count.get() + 1));
     let meaning = semantic_digest(body).ok()?;
+    plan_frame_with_meaning(body, owner, lines, meaning)
+}
+
+/// Place an authenticated full-frame meaning at the current source coordinates without recomputing it.
+pub(crate) fn plan_frame_with_meaning(
+    body: &Body,
+    owner: &str,
+    lines: &[i64],
+    meaning: String,
+) -> Option<PlanFrameWitness> {
+    let canonical = body.canonical.as_ref()?;
     let span = indexed_location(lines, &body.span, "");
     Some(PlanFrameWitness {
         owner: owner.to_owned(),

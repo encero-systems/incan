@@ -6,6 +6,11 @@ use super::{
     StableDeclarationId, TypeChecker, placement, produce_local, restore, unsupported,
 };
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static PHYSICAL_DIGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl TypeChecker {
     /// Return how many physical callable owners entered the body-check scope in the current test activation.
     #[cfg(test)]
@@ -152,6 +157,12 @@ impl TypeChecker {
         self.callable_declaration_reuse.contains_key(&owner)
     }
 
+    /// Count actual physical-input hashing on this test thread, including independent fresh checks.
+    #[cfg(test)]
+    pub(crate) fn computed_physical_input_digests() -> usize {
+        PHYSICAL_DIGESTS.with(std::cell::Cell::get)
+    }
+
     /// Fingerprint the current callable coordinates and checked native bindings before publishing its executable frame.
     pub fn graph_body_physical_inputs(&self, program: &Program, owner: Span) -> Option<[u8; 32]> {
         self.graph_body_inputs(program, owner, false).map(|value| value.0)
@@ -163,7 +174,9 @@ impl TypeChecker {
         self.completed_graph_body_digests.get(&owner).copied()
     }
 
-    /// The same native proof and its optional syntax-path-ordered coordinate map, built from one checkout of the facts.
+    /// The completed owner's native proof and optional syntax-path-ordered coordinates from the same activation.
+    /// A restored owner already authenticated these exact settled facts in `finish_graph_body_frames`; adding its
+    /// coordinates must not hash them again. A freshly checked owner still computes its publication proof here.
     pub fn graph_body_inputs(
         &self,
         program: &Program,
@@ -177,7 +190,9 @@ impl TypeChecker {
             self.available_final_record(owner)?,
         ];
         let positions = Positions::for_local(self, program, owner, local).ok()?;
-        let digest = positions.physical_inputs_in(&self.type_info, local, records, None)?;
+        let digest = self
+            .completed_graph_body_digest(owner)
+            .or_else(|| positions.physical_inputs_in(&self.type_info, local, records, None))?;
         let nodes = positions.nodes.physical_nodes();
         let geometry =
             if coordinates && nodes.len() <= incan_semantics_core::executable_representation::MAX_OWNER_COORDINATES {
@@ -292,6 +307,8 @@ impl TypeChecker {
                 frame.physical_inputs?,
                 frame.body.clone(),
                 frame.coordinates.clone(),
+                frame.meaning.clone(),
+                frame.native_meaning.clone(),
             ))
         });
         let layout = positions.bindings.scopes;
@@ -333,7 +350,9 @@ impl TypeChecker {
     /// Compare in the same completed module phase that produced the frame. Earlier callables have not seen the
     /// declaration and scope identities of their later siblings during statement admission.
     pub(in crate::typechecker) fn finish_graph_body_frames(&mut self, program: &Program) {
-        for (owner, expected, mut body, coordinates) in std::mem::take(&mut self.pending_graph_frames) {
+        for (owner, expected, mut body, coordinates, meaning, native_meaning) in
+            std::mem::take(&mut self.pending_graph_frames)
+        {
             let Some(local) = self.checked_body(owner).map(|view| &view.local) else {
                 continue;
             };
@@ -369,7 +388,14 @@ impl TypeChecker {
                     )
                     .is_some())
             {
-                self.type_info.reused_callable_bodies.insert(owner, body);
+                self.type_info.reused_callable_bodies.insert(
+                    owner,
+                    crate::typechecker::SelectedCallableBody {
+                        body,
+                        meaning,
+                        native_meaning,
+                    },
+                );
             }
             if let Some(digest) = current {
                 self.completed_graph_body_digests.insert(owner, digest);
