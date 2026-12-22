@@ -17,6 +17,7 @@ from intake import (
     read_digests,
     read_manifest_snapshot,
     read_project,
+    project_lock_file,
     remember_resolved_lock,
     restrict_git_pins,
 )
@@ -31,8 +32,6 @@ from lock_format import (
     OvenLock,
     graph_identity,
     lock_path,
-    lock_text,
-    read_lock,
     validate_mode,
     write_lock,
 )
@@ -246,7 +245,7 @@ pub def ensure_project_lock_with_admission(
             match result.resolved:
                 None => return Ok(None)
                 Some(resolved) =>
-                    remember_resolved_lock(reader, lock_path(root).0, lock_text(resolved)?)
+                    remember_resolved_lock(reader, lock_path(root).0, resolved)
                     if lock == "" or result.build_only:
                         return Ok(None)
                     return Ok(
@@ -289,14 +288,15 @@ def content_identity(path: Path) -> Result[str, str]:
 
 def select_active_build(root: Path, identity: str, reader: ManifestReader) -> Result[Option[str], str]:
     """
-    Select a settled lock's closure for this command. A lock of the active compiler build is selected from its file;
-    one from another build of this version selects the same producers sealed for the active build.
+    Select a settled lock's closure for this command, parsing its file once for every reader of the preparation. A lock
+    of the active compiler build is selected from its file; one from another build of this version selects the same
+    producers sealed for the active build.
     """
     path = lock_path(root)
-    mut known = read_lock(path)?
-    if known.toolchain.identity != identity:
-        _ = seal_for_build(known, identity)?
-        remember_resolved_lock(reader, path.0, lock_text(known)?)
+    if let Some(mut known) = project_lock_file(reader, path)?:
+        if known.toolchain.identity != identity:
+            _ = seal_for_build(known, identity)?
+            remember_resolved_lock(reader, path.0, known)
     return Ok(None)
 
 
@@ -395,8 +395,7 @@ def reconcile(
     """
     path = lock_path(root)
     mut existing: Option[OvenLock] = None
-    if path.is_file():
-        existing = Some(read_lock(path)?)
+    existing = project_lock_file(reader, path)?
     if (locked or check) and existing is None:
         return Err(f"{path.0} is missing; run `oven lock`")
     toolchain = load_toolchain()?
