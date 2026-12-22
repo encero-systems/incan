@@ -11,7 +11,7 @@ from files import read, write
 from observation import Ledger, PassReads, file_metadata, load_ledger, note_variable, observe, skipped_directory
 from toolchain import Toolchain
 from unit_freshness import Key, compiler_fingerprint, fingerprint
-from unit_publication import publication, published_identity, source_origins
+from unit_publication import publication, source_origins
 from invocation_identity import invocation_facts
 from local_admission import require_admitted_reads
 from lock_format import LOCK_NAME
@@ -217,11 +217,15 @@ pub def reconciled_rust_key(
     ledger.retain_file_digests = collecting
     ledger.captured_file_digests = captured_compiler_inputs()
     sources = recorded_sources(paths, project, ledger)?
-    identities = linked_identities(linked, arguments, content_symbols).map_err((error) => f"artifacts: {error}")?
+    identities = linked_identities(linked, arguments).map_err((error) => f"artifacts: {error}")?
     # 2. Only compilation facts, not output directories or manifest publication metadata, decide identity.
     command = fingerprint(invocation_facts(arguments, project, directory))?
     authored = fingerprint(sorted(sources))?
     mut native = fingerprint(sorted(identities.producers))?
+    content = fingerprint(sorted(identities.payloads))?
+    # Every consumer needs the exact linked metadata, including iteration's stable symbol namespace.
+    if content_symbols or len(identities.payloads) > 0:
+        native = fingerprint([native, content])?
     mut reported: Dict[str, str] = {}
     settings = environment_inputs(variables, environment, project, collecting, reported)
     mut observed: Option[CompilerObservations] = None
@@ -237,9 +241,6 @@ pub def reconciled_rust_key(
             return Err(reason)
     mut codegen = ""
     if content_symbols:
-        # Preserve the producer dependency and also pin the exact payload if that producer has multiple variants.
-        content = fingerprint(sorted(identities.payloads))?
-        native = fingerprint([native, content])?
         target = rust_codegen_target(arguments)
         codegen = "sha256:" + fingerprint([LIBRARY_CODEGEN_DOMAIN, target, command, authored, content, ambient])?
     else:
@@ -310,33 +311,28 @@ model LinkedIdentities:
     payloads: list[str] = []
 
 
-def linked_identities(linked: list[str], arguments: list[str], content_symbols: bool) -> Result[LinkedIdentities, str]:
+def linked_identities(linked: list[str], arguments: list[str]) -> Result[LinkedIdentities, str]:
     """Read each distinct publication once and bind each extern alias in both input projections."""
     paths = extern_paths(arguments)
     mut publications: Dict[str, tuple[str, str]] = {}
     for path in linked + paths:
         if path not in publications:
-            if content_symbols:
-                producer, payload = publication(Path(path))?
-                publications[path] = (producer, "sha256:" + payload)
-            else:
-                publications[path] = (published_identity(Path(path))?, "")
+            producer, payload = publication(Path(path))?
+            publications[path] = (producer, "sha256:" + payload)
     # Keep the existing producer dimensions, including linked publisher archives and named Rust aliases.
     mut producers = [publications[path][0] for path in linked + paths]
     mut payloads: list[str] = []
-    if content_symbols:
-        # Publisher-selected static archives bind their alias in the file name and appear in the command's -l flags.
-        externs = set(paths)
-        for path in linked:
-            if path not in externs:
-                payloads.append(f"archive {Path(path).name()}={publications[path][1]}")
+    # Publisher-selected static archives bind their alias in the file name and appear in the command's -l flags.
+    externs = set(paths)
+    for path in linked:
+        if path not in externs:
+            payloads.append(f"archive {Path(path).name()}={publications[path][1]}")
     for index in range(1, len(arguments)):
         if arguments[index - 1] == "--extern" and "=" in arguments[index]:
             binding = arguments[index].split("=")
             selected = publications["=".join(binding[1:])]
             producers.append(f"{binding[0]}={selected[0]}")
-            if content_symbols:
-                payloads.append(f"extern {binding[0]}={selected[1]}")
+            payloads.append(f"extern {binding[0]}={selected[1]}")
     return Ok(LinkedIdentities(producers=producers, payloads=payloads))
 
 
