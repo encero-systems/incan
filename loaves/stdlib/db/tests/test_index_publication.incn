@@ -4,6 +4,7 @@ from pub::incan_platform.store import begin_compared, commit, snapshot, stage_pu
 from pub::incan_platform.store.memory import root
 from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import failure
+from pub::incan_platform.store.segment_data import payload_copy_work
 from loaf.db import DbError, DbFailure, IndexKey, memory
 from loaf.errors import binary_index_error, store_error
 from loaf.field_index import IndexDefinition, family_definitions
@@ -23,7 +24,10 @@ def test_index_publication_keeps_all_memberships() -> Result[None, DbError]:
     database = memory()
     store = database.acquire()?
     family = store.family[IndexedRow]("indexed")?
+    # A staged declaration, a staged row's index projection and a staged `get` read their payloads in place.
+    copies = payload_copy_work()
     writer = database.write().acquire()?
+    _ = writer.declare(family)?
     _ = writer.declare(family)?
     limits = BatchLimits(records=8, bytes=65536)
     _ = writer.create_index(family, "by-name", "name", limits, unique=true)?
@@ -44,6 +48,7 @@ def test_index_publication_keeps_all_memberships() -> Result[None, DbError]:
         Err(error) => assert error.kind == DbFailure.Conflict
         Ok(_) => assert false, "duplicate unique membership published"
     assert conflict.get(family, duplicate).is_ok()
+    assert payload_copy_work() == copies, "a staged row read copied its payload"
     conflict.abort()
     current = database.read().acquire()?
     assert len(current.field_index(family, "by-tag")?.find(b"new", limits)?) == 0

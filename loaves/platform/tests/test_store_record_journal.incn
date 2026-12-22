@@ -21,7 +21,7 @@ from loaf.store.replay_control import JOURNAL_PREFIX
 from loaf.store.codec import (
     EXPECT_ANY, KIND_VALUE, Write, encoded_frames, frame_digest, leaf_entries, matches_value_frame,
 )
-from loaf.store.segment_data import StagedValue, payload_hash_work
+from loaf.store.segment_data import StagedValue, payload_copy_work, payload_hash_work
 from loaf.store.staged_values import stage_value
 from loaf.store.compaction import compact
 from loaf.store.files import index_failure
@@ -224,6 +224,14 @@ def verify_inline_value_digest() -> Result[None, str]:
     mut writes = begin_compared(store_result(snapshot(store))?)
     value = b"inline value"
     captured = StagedValue.create(value)
+    copies = payload_copy_work()
+    for _read in range(2):
+        match captured.payload_view():
+            Ok(Some(view)) => assert view.to_bytes() == value
+            _ => return Err("a staged value lent no view")
+    assert payload_copy_work() == copies, "reading a staged value copied its payload"
+    assert captured.copy_payload() == value
+    assert payload_copy_work() == (copies[0] + 1, copies[1] + len(value)), "an explicit copy went uncounted"
     before = payload_hash_work()
     known = captured.payload_digest()
     assert payload_hash_work() == (before[0] + 1, before[1] + len(value))

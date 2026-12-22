@@ -43,11 +43,17 @@ model PayloadDigest:
     framed: Option[tuple[bytes, bool, bytes]] = None
 
 
-model Payload:
-    """Immutable owned bytes or a leased mapping, with one shared digest state for the request."""
+model PayloadBytes:
+    """Owned payload bytes until the first view anchors them in place; afterwards only the anchored view."""
 
-    value: bytes
-    mapped: Option[MappedView]
+    owned: bytes = b""
+    view: Option[MappedView] = None
+
+
+model Payload:
+    """Immutable bytes, owned or behind a shared anchor, with one shared digest state for the request."""
+
+    content: RefCell[PayloadBytes]
     digest: Rc[RefCell[PayloadDigest]] = Rc.new(RefCell.new(PayloadDigest()))
 
 
@@ -58,20 +64,28 @@ pub class StagedValue:
 
     @staticmethod
     pub def create(value: bytes, mapped: Option[MappedView] = None) -> StagedValue:
-        """Take ownership of bytes or an immutable mapping; derive no digest until a consumer asks for it."""
-        return StagedValue(payload=Rc.new(Payload(value=value, mapped=mapped)))
+        """Take ownership of bytes or an immutable mapping; derive no digest and no anchor until a consumer asks."""
+        content = match mapped:
+            Some(view) => PayloadBytes(view=Some(view))
+            None => PayloadBytes(owned=value)
+        return StagedValue(payload=Rc.new(Payload(content=RefCell.new(content))))
 
     pub def copy_payload(self) -> bytes:
-        """Copy the owned byte field only when a consumer retains it independently of this staged write."""
+        """Copy the payload only when a consumer retains it independently of this staged write; counted."""
         payload = self.payload.as_ref()
-        return payload.value.clone()
+        content = payload.content.borrow()
+        HASH_WORK.record_copy(self.payload_length())
+        match content.deref().view:
+            Some(view) => return view.to_bytes()
+            None => return content.deref().owned.clone()
 
     pub def payload_length(self) -> int:
         """Return the encoded payload length without reading or copying its contents."""
         payload = self.payload.as_ref()
-        match payload.mapped:
+        content = payload.content.borrow()
+        match content.deref().view:
             Some(view) => return view.len()
-            None => return len(payload.value)
+            None => return len(content.deref().owned)
 
     pub def payload_digest(self) -> bytes:
         """Derive the value-only SHA-256 once and reuse it for comparison and inline frame encoding."""
@@ -107,43 +121,55 @@ pub class StagedValue:
     pub def update_payload(self, mut hasher: Sha256Hasher) -> None:
         """Feed the payload after a legacy frame prefix, whose preimage differs from the value-only identity."""
         payload = self.payload.as_ref()
-        match payload.mapped:
+        content = payload.content.borrow()
+        match content.deref().view:
             Some(view) => hasher.update_view(view)
-            None => hasher.update(payload.value)
+            None => hasher.update(content.deref().owned)
 
     pub def matches_payload(self, selected: MappedView) -> bool:
         """Compare a caller-bounded selected extent with this payload without copying either."""
         payload = self.payload.as_ref()
-        match payload.mapped:
+        content = payload.content.borrow()
+        match content.deref().view:
             Some(view) => return selected.0.as_bytes().starts_with(view.0.as_bytes())
-            None => return selected.0.as_bytes().starts_with(payload.value.as_slice())
+            None => return selected.0.as_bytes().starts_with(content.deref().owned.as_slice())
 
     pub def payload_view(self) -> Result[Option[MappedView], str]:
-        """Retain a view, copying owned bytes only here; propagate allocation errors and return None for an invalid extent."""
+        """
+        Share the payload as a view without copying it. The first view moves owned bytes behind a shared anchor, which
+        this value and every later view reuse.
+        """
         payload = self.payload.as_ref()
-        if let Some(view) = payload.mapped:
+        prior = payload.content.replace(PayloadBytes())
+        if let Some(view) = prior.view:
+            _ = payload.content.replace(PayloadBytes(view=Some(view)))
             return Ok(Some(view))
-        backing = MappedFile.owned(payload.value)?
-        return Ok(backing.view(0, backing.len()))
+        # Moving the bytes into the anchor fails only past the signed offset range, which no allocation reaches.
+        anchor = MappedFile.owned(prior.owned)?
+        view = anchor.view(0, anchor.len())
+        _ = payload.content.replace(PayloadBytes(view=view))
+        return Ok(view)
 
     pub def payload_text(self) -> Option[str]:
         """Decode the private UTF-8 payload without copying its input bytes."""
         payload = self.payload.as_ref()
-        match payload.mapped:
+        content = payload.content.borrow()
+        match content.deref().view:
             Some(view) =>
                 match from_utf8(view.0.as_bytes()):
                     Ok(text) => return Some(str(text))
                     Err(_) => return None
             None =>
-                match payload.value.decode("utf-8", "strict"):
-                    Ok(text) => return Some(text)
+                match from_utf8(content.deref().owned.as_slice()):
+                    Ok(text) => return Some(str(text))
                     Err(_) => return None
 
     pub def append_to(self, mut writer: SegmentWriter) -> Result[None, str]:
         """Stream the private payload into the existing writer without materializing a mapping."""
         payload = self.payload.as_ref()
-        match payload.mapped:
-            None => return writer.append(payload.value)
+        content = payload.content.borrow()
+        match content.deref().view:
+            None => return writer.append(content.deref().owned)
             Some(view) =>
                 match writer.file:
                     Some(file) =>
@@ -181,7 +207,7 @@ pub model Write:
         return Write(key=key, kind=kind, payload=value, expect=expect, shared=shared, legacy_digest=legacy_digest)
 
     pub def copy_payload(self) -> bytes:
-        """Copy the owned byte field only when a consumer retains it independently of this staged write."""
+        """Copy the payload only when a consumer retains it independently of this staged write; counted."""
         return self.payload.copy_payload()
 
     pub def payload_length(self) -> int:
@@ -205,7 +231,7 @@ pub model Write:
         return self.payload.matches_payload(selected)
 
     pub def payload_view(self) -> Result[Option[MappedView], str]:
-        """Retain a view, copying owned bytes only here; propagate allocation errors and return None for an invalid extent."""
+        """Share the payload as a view without copying it; the first view anchors owned bytes in place."""
         return self.payload.payload_view()
 
     pub def payload_text(self) -> Option[str]:
@@ -296,19 +322,30 @@ class SegmentWriter:
 
 
 model HashWork:
-    """Constant-size accounting of staged value and legacy frame hashing, excluding segment and index hashing."""
+    """Constant-size accounting of staged-payload digests (not segment or index hashing) and independent copies."""
 
     calls: int = 0
     bytes: int = 0
+    copies: int = 0
+    copied_bytes: int = 0
 
     def record(mut self, size: int) -> None:
         """Attribute one completed payload digest without retaining the payload or its identity."""
         self.calls += 1
         self.bytes += size
 
+    def record_copy(mut self, size: int) -> None:
+        """Attribute one independent payload copy, which reads through a view never make."""
+        self.copies += 1
+        self.copied_bytes += size
+
     def read(self) -> tuple[int, int]:
         """Return the process's completed digest calls and byte count."""
         return (self.calls, self.bytes)
+
+    def read_copies(self) -> tuple[int, int]:
+        """Return the process's independent payload copies and their byte count."""
+        return (self.copies, self.copied_bytes)
 
 
 static HASH_WORK: HashWork = HashWork()
@@ -317,3 +354,8 @@ static HASH_WORK: HashWork = HashWork()
 pub def payload_hash_work() -> tuple[int, int]:
     """Return this process's staged digest calls and bytes for publication work accounting."""
     return HASH_WORK.read()
+
+
+pub def payload_copy_work() -> tuple[int, int]:
+    """Return this process's independent staged-payload copies and their bytes."""
+    return HASH_WORK.read_copies()
