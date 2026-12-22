@@ -11,6 +11,7 @@ from relink_seed_standard import SEED_STANDARD_SOURCE
 from release_helpers import reclaim_release_scratch
 from release_receipts import REFERENCE_ORIGIN, phase
 from release_residents import ReleaseResidents
+from release_trace import traced_result
 from release_run import ReleasePaths, ReleaseRun, release_step
 from release_support import (
     BackgroundStep,
@@ -64,27 +65,23 @@ pub def finish_seed[T](run: ReleaseRun, worker: Option[ReferenceWorker], outcome
         (None, Ok(value)) => Ok((value, None))
         (None, Err(message)) => Err(message)
     # 2. A successful handoff requires both the census and retirement.
-    conductor = seed_conductor_bakery(run)
-    mut bakeries: list[Path] = []
-    if conductor.is_dir():
-        bakeries.append(conductor)
-    finished = residents.finish(result, bakeries)?
+    retirement = run.trace.begin("seed-resident-retirement")?
+    stopped = run.trace.finish_result(retirement, residents.retire())
+    finished = traced_result(result, stopped)?
     # 3. The later comparison reads the census log at the output root.
-    reclaim_release_scratch(run.paths.output, "reference-scratch", [scratch])?
+    cleanup = run.trace.begin("reference-scratch")?
+    run.trace.finish_result(cleanup, reclaim_release_scratch(run.paths.output, "reference-scratch", [scratch]))?
     return Ok(finished)
-
-
-pub def seed_conductor_bakery(run: ReleaseRun) -> Path:
-    """The projected seed conductor's private Bakery, registered for retirement before candidate production."""
-    return run.paths.output.joinpath("seed-conductor-bakery")
 
 
 def joined_reference[T](run: ReleaseRun, worker: ReferenceWorker, value: T) -> Result[tuple[T, Option[BaselineReport]], str]:
     """Announce the census, joining its worker even if the phase receipt cannot be written."""
     announced = phase(run, "reference-verification")
-    outcome = finish_reference_census(run, worker)
+    span = run.trace.begin("reference-join")
+    joined = finish_reference_census(run, worker)
     announced?
-    return Ok((value, Some(outcome?)))
+    outcome = run.trace.finish_result(span?, joined)?
+    return Ok((value, Some(outcome)))
 
 
 def cancelled_reference(worker: BackgroundStep, message: str) -> str:
@@ -101,7 +98,7 @@ pub def start_reference_census(run: ReleaseRun, environment: Dict[str, str]) -> 
     entry = io_result(census_entry(reference_cache(run), inputs).absolute())?
     write(run.paths.output.joinpath("reference-timings.tsv"), "")?
     executable = current_exe().map_err((error) => f"cannot locate the seed-built release command: {error}")?
-    worker = release_step(
+    mut worker = release_step(
         run,
         "reference-worker",
         executable.to_string_lossy().into_owned(),
@@ -119,6 +116,7 @@ pub def start_reference_census(run: ReleaseRun, environment: Dict[str, str]) -> 
         environment,
         20,
     )
+    worker.link_trace_child = true
     return Ok(ReferenceWorker(child=start_background_step(worker)?, entry=entry))
 
 

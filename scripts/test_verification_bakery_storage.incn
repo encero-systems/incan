@@ -41,7 +41,7 @@ def check_owned_retirement(home: Path, oven: Path, root: Path) -> Result[None, s
     assert owned_verification_builder(home, builder.0, false) is None
     match owned_verification_builder(home, builder.0, true):
         None => return Err("release-owned build Bakery was not selected")
-        Some(owned) => retire_used_builder_bakery(owned, oven)?
+        Some(owned) => retire_used_builder_bakery(owned, oven, None)?
     assert not builder.exists()
     assert neighbor.joinpath("artifact").is_file()
     assert home.joinpath("bakery/CURRENT").is_file()
