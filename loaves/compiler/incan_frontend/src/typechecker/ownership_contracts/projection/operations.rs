@@ -93,6 +93,9 @@ impl CheckedInputBody<'_> {
                 Statement::TupleUnpack(value) => {
                     self.visit_operation_expression(&value.value, parameters, execution, seen)?
                 }
+                Statement::ChainedAssignment(value) => {
+                    self.visit_operation_expression(&value.value, parameters, execution, seen)?
+                }
                 Statement::CompoundAssignment(value) => {
                     self.visit_operation_expression(&value.value, parameters, execution, seen)?
                 }

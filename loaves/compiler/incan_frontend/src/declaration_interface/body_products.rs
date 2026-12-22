@@ -240,8 +240,16 @@ impl CallableBodyProducts {
         })
     }
 
-    /// Encode only a complete validated private product set, using the callable codec's checksummed framing.
+    /// Encode legacy scalar test products with the original checksummed framing. Typed holder facts require
+    /// [`Self::crumb_fields`]; refusing them here prevents the legacy serde adapter from dropping ownership facts.
     pub fn to_bytes(&self) -> Result<Vec<u8>, LibraryManifestError> {
+        if self.entries.iter().any(|entry| {
+            [&entry.declaration, &entry.local, &entry.final_value]
+                .iter()
+                .any(|fields| !fields.held.is_empty())
+        }) {
+            return Err(invalid("value-held dependencies require typed Crumb callable products"));
+        }
         self.validate()?;
         encode_record(&serde_json::to_vec(self).map_err(|error| invalid(&error.to_string()))?)
     }

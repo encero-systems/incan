@@ -32,7 +32,7 @@ def selection(items: list[str], index: int) -> Result[int, str]:
         owner,
         ..BodyLocal::default()
     };
-    restore(&positions, &mut restored, &row)?;
+    restore(&positions, &mut restored, &row, &[])?;
     let Some(InputFlow::Checked { graph, .. }) = restored.protocols.explicit_input_flow.values().next() else {
         return Err("missing replayed closure graph".into());
     };
@@ -85,7 +85,7 @@ def snapshot() -> int:
         owner,
         ..BodyLocal::default()
     };
-    restore(&positions, &mut restored, &row)?;
+    restore(&positions, &mut restored, &row, &[])?;
     let Some(InputFlow::Checked { analysis, .. }) = restored.protocols.explicit_input_flow.values().next() else {
         return Err("missing replayed closure graph".into());
     };
@@ -155,17 +155,17 @@ fn restored_rust_field_requires_an_admitted_field_and_occurrence() -> Result<(),
         ..Default::default()
     };
     let mut identities = BTreeMap::new();
-    assert!(super::super::restore_local(&checker, &positions, &mut restored, &mut identities, row).is_err());
+    assert!(super::super::restore_local(&checker, &positions, &mut restored, &mut identities, row, &[]).is_err());
     let mut native = Vec::new();
     super::super::rust_artifacts_generated::project(&positions, &local.rust, &mut native)?;
     for field in &native {
-        super::super::restore_local(&checker, &positions, &mut restored, &mut identities, field)?;
+        super::super::restore_local(&checker, &positions, &mut restored, &mut identities, field, &[])?;
     }
     let mut forged = row.clone();
     forged[3] = forged[3].replace("::stderr", "::private");
-    assert!(super::super::restore_local(&checker, &positions, &mut restored, &mut identities, &forged).is_err());
+    assert!(super::super::restore_local(&checker, &positions, &mut restored, &mut identities, &forged, &[]).is_err());
     assert!(restored.rust.checked_layouts.is_empty());
-    super::super::restore_local(&checker, &positions, &mut restored, &mut identities, row)?;
+    super::super::restore_local(&checker, &positions, &mut restored, &mut identities, row, &[])?;
     assert_eq!(restored.references.resolved_identities.get(&owner), Some(&selected));
     let layout = restored
         .rust
@@ -228,7 +228,7 @@ fn restored_native_result_requires_the_same_checked_call() -> Result<(), Box<dyn
         .render_compact();
     let row = vec!["type-identity".into(), path, "root".into(), stable];
     let mut identities = BTreeMap::new();
-    assert!(super::super::restore_local(&checker, &positions, &mut local, &mut identities, &row).is_err());
+    assert!(super::super::restore_local(&checker, &positions, &mut local, &mut identities, &row, &[]).is_err());
     local.rust.checked_calls.insert(
         owner,
         crate::typechecker::type_info::RustCheckedCall {
@@ -246,8 +246,8 @@ fn restored_native_result_requires_the_same_checked_call() -> Result<(), Box<dyn
     );
     let mut wrong = row.clone();
     wrong[3] = wrong[3].replace("Args", "Other");
-    assert!(super::super::restore_local(&checker, &positions, &mut local, &mut identities, &wrong).is_err());
-    super::super::restore_local(&checker, &positions, &mut local, &mut identities, &row)?;
+    assert!(super::super::restore_local(&checker, &positions, &mut local, &mut identities, &wrong, &[]).is_err());
+    super::super::restore_local(&checker, &positions, &mut local, &mut identities, &row, &[])?;
     assert_eq!(
         local
             .expressions
@@ -303,7 +303,15 @@ fn restored_native_result_component_keeps_its_checked_abi_identity() -> Result<(
         |selector: &str, identity: &str| vec!["type-identity".into(), path.clone(), selector.into(), identity.into()];
     let mut identities = BTreeMap::new();
     assert!(
-        super::super::restore_local(&checker, &positions, &mut local, &mut identities, &row("1", &stable)).is_err()
+        super::super::restore_local(
+            &checker,
+            &positions,
+            &mut local,
+            &mut identities,
+            &row("1", &stable),
+            &[]
+        )
+        .is_err()
     );
     assert!(
         super::super::restore_local(
@@ -311,11 +319,19 @@ fn restored_native_result_component_keeps_its_checked_abi_identity() -> Result<(
             &positions,
             &mut local,
             &mut identities,
-            &row("0", &stable.replace("File", "Other"))
+            &row("0", &stable.replace("File", "Other")),
+            &[]
         )
         .is_err()
     );
-    super::super::restore_local(&checker, &positions, &mut local, &mut identities, &row("0", &stable))?;
+    super::super::restore_local(
+        &checker,
+        &positions,
+        &mut local,
+        &mut identities,
+        &row("0", &stable),
+        &[],
+    )?;
     assert_eq!(
         local
             .expressions
@@ -389,7 +405,7 @@ fn native_call_refinement_types_roundtrip() -> Result<(), Box<dyn std::error::Er
         ..BodyLocal::default()
     };
     for row in rows {
-        super::super::restore_local(&checker, &positions, &mut restored, &mut BTreeMap::new(), row)?;
+        super::super::restore_local(&checker, &positions, &mut restored, &mut BTreeMap::new(), row, &[])?;
     }
     assert_eq!(restored.calls.body_ir_call_result_types.get(&span), Some(&native));
     assert_eq!(restored.calls.body_ir_native_argument_types.get(&span), Some(&native));
@@ -427,7 +443,7 @@ fn native_value_types_roundtrip_by_local_identity() -> Result<(), Box<dyn std::e
         owner,
         ..BodyLocal::default()
     };
-    super::super::restore_local(&checker, &positions, &mut restored, &mut BTreeMap::new(), row)?;
+    super::super::restore_local(&checker, &positions, &mut restored, &mut BTreeMap::new(), row, &[])?;
     assert_eq!(restored.rust.value_native_types.get(&identity), Some(&native));
     Ok(())
 }
@@ -452,7 +468,7 @@ fn ordinary_place_alias_graph_replays_its_local_loan() -> Result<(), Box<dyn std
         owner,
         ..BodyLocal::default()
     };
-    restore(&positions, &mut local, row)?;
+    restore(&positions, &mut local, row, &[])?;
     let restored = local.protocols.explicit_input_flow.values().collect::<Vec<_>>();
     let [InputFlow::Checked { graph, analysis }] = restored.as_slice() else {
         return Err("missing checked ordinary place graph".into());
@@ -467,6 +483,7 @@ fn ordinary_place_alias_graph_replays_its_local_loan() -> Result<(), Box<dyn std
         Some(super::flow::ReadOnlyIndex::TupleSlot(0))
     ));
     assert!(analysis.conflicts.is_empty(), "{analysis:?}");
+    held_values_roundtrip()?;
     Ok(())
 }
 
@@ -499,7 +516,7 @@ fn invalid_graph_restore_requires_the_exact_analysis_fault() -> Result<(), Box<d
         owner,
         ..BodyLocal::default()
     };
-    restore(&positions, &mut local, &invalid)?;
+    restore(&positions, &mut local, &invalid, &[])?;
     assert!(matches!(
         local.protocols.explicit_input_flow.get(&graph.owner),
         Some(InputFlow::Invalid { graph, fault })
@@ -512,7 +529,7 @@ fn invalid_graph_restore_requires_the_exact_analysis_fault() -> Result<(), Box<d
         owner,
         ..BodyLocal::default()
     };
-    assert!(restore(&positions, &mut mismatched_local, &mismatched).is_err());
+    assert!(restore(&positions, &mut mismatched_local, &mismatched, &[]).is_err());
     assert!(mismatched_local.protocols.explicit_input_flow.is_empty());
 
     let mut relabeled = checked;
@@ -522,7 +539,7 @@ fn invalid_graph_restore_requires_the_exact_analysis_fault() -> Result<(), Box<d
         owner,
         ..BodyLocal::default()
     };
-    assert!(restore(&positions, &mut relabeled_local, &relabeled).is_err());
+    assert!(restore(&positions, &mut relabeled_local, &relabeled, &[]).is_err());
     assert!(relabeled_local.protocols.explicit_input_flow.is_empty());
     Ok(())
 }
@@ -553,7 +570,7 @@ fn owned_initializer_restore_requires_the_exact_source_event() -> Result<(), Box
         owner,
         ..BodyLocal::default()
     };
-    restore(&positions, &mut restored, &checked)?;
+    restore(&positions, &mut restored, &checked, &[])?;
     assert!(
         matches!(restored.protocols.explicit_input_flow.get(&graph.owner), Some(InputFlow::Checked { graph, .. }) if graph.owned_locals.len() == 1)
     );
@@ -577,7 +594,7 @@ fn owned_initializer_restore_requires_the_exact_source_event() -> Result<(), Box
             owner,
             ..BodyLocal::default()
         };
-        assert!(restore(&positions, &mut refused, &row).is_err());
+        assert!(restore(&positions, &mut refused, &row, &[]).is_err());
         assert!(refused.protocols.explicit_input_flow.is_empty());
     }
     Ok(())
@@ -621,7 +638,7 @@ fn operation_dependency_restore_requires_its_exact_analysis_fault() -> Result<()
             owner,
             ..BodyLocal::default()
         };
-        assert!(restore(&positions, &mut refused, &row).is_err());
+        assert!(restore(&positions, &mut refused, &row, &[]).is_err());
         assert!(refused.protocols.explicit_input_flow.is_empty());
 
         row[4] = "invalid".into();
@@ -630,7 +647,7 @@ fn operation_dependency_restore_requires_its_exact_analysis_fault() -> Result<()
             owner,
             ..BodyLocal::default()
         };
-        restore(&positions, &mut retained, &row)?;
+        restore(&positions, &mut retained, &row, &[])?;
         assert!(matches!(retained.protocols.explicit_input_flow.get(&graph.owner),
             Some(InputFlow::Invalid { graph: restored, fault: actual })
                 if actual == &fault && restored.operations.len() == altered.operations.len()));
@@ -640,7 +657,7 @@ fn operation_dependency_restore_requires_its_exact_analysis_fault() -> Result<()
             owner,
             ..BodyLocal::default()
         };
-        assert!(restore(&positions, &mut mismatched, &row).is_err());
+        assert!(restore(&positions, &mut mismatched, &row, &[]).is_err());
         assert!(mismatched.protocols.explicit_input_flow.is_empty());
     }
     Ok(())
@@ -668,7 +685,7 @@ fn invocation_evaluation_restore_requires_its_exact_analysis_fault() -> Result<(
         owner,
         ..BodyLocal::default()
     };
-    restore(&positions, &mut positive, &checked)?;
+    restore(&positions, &mut positive, &checked, &[])?;
     let mut positive_fields = Vec::new();
     super::project(&positions, &positive, &mut positive_fields)?;
     assert_eq!(positive_fields, vec![checked.clone()]);
@@ -695,7 +712,7 @@ fn invocation_evaluation_restore_requires_its_exact_analysis_fault() -> Result<(
             owner,
             ..BodyLocal::default()
         };
-        assert!(restore(&positions, &mut refused, &row).is_err());
+        assert!(restore(&positions, &mut refused, &row, &[]).is_err());
         assert!(refused.protocols.explicit_input_flow.is_empty());
         row[4] = "invalid".into();
         row.push(fault.0.into());
@@ -703,7 +720,7 @@ fn invocation_evaluation_restore_requires_its_exact_analysis_fault() -> Result<(
             owner,
             ..BodyLocal::default()
         };
-        restore(&positions, &mut retained, &row)?;
+        restore(&positions, &mut retained, &row, &[])?;
         let mut restored_fields = Vec::new();
         super::project(&positions, &retained, &mut restored_fields)?;
         assert_eq!(restored_fields, vec![row.clone()]);
@@ -715,7 +732,7 @@ fn invocation_evaluation_restore_requires_its_exact_analysis_fault() -> Result<(
             owner,
             ..BodyLocal::default()
         };
-        assert!(restore(&positions, &mut mismatched, &row).is_err());
+        assert!(restore(&positions, &mut mismatched, &row, &[]).is_err());
         assert!(mismatched.protocols.explicit_input_flow.is_empty());
     }
     Ok(())
@@ -738,11 +755,11 @@ fn checked_copy_restore_retains_exact_type_decisions() -> Result<(), Box<dyn std
         owner,
         ..BodyLocal::default()
     };
-    restore(&positions, &mut restored, &row)?;
+    restore(&positions, &mut restored, &row, &[])?;
     let mut roundtrip = Vec::new();
     super::project(&positions, &restored, &mut roundtrip)?;
     assert_eq!(roundtrip, vec![row.clone()]);
-    assert!(restore(&positions, &mut restored, &row).is_err());
+    assert!(restore(&positions, &mut restored, &row, &[]).is_err());
     let mut after_duplicate = Vec::new();
     super::project(&positions, &restored, &mut after_duplicate)?;
     assert_eq!(after_duplicate, roundtrip);
@@ -761,7 +778,7 @@ fn checked_copy_restore_retains_exact_type_decisions() -> Result<(), Box<dyn std
             owner,
             ..BodyLocal::default()
         };
-        assert!(restore(&positions, &mut refused, &malformed).is_err());
+        assert!(restore(&positions, &mut refused, &malformed, &[]).is_err());
         assert!(refused.protocols.explicit_input_copy.is_empty());
     }
     let mut callable = prefix.clone();
@@ -770,7 +787,7 @@ fn checked_copy_restore_retains_exact_type_decisions() -> Result<(), Box<dyn std
         owner,
         ..BodyLocal::default()
     };
-    restore(&positions, &mut retained_callable, &callable)?;
+    restore(&positions, &mut retained_callable, &callable, &[])?;
     let mut callable_fields = Vec::new();
     super::project(&positions, &retained_callable, &mut callable_fields)?;
     assert_eq!(callable_fields, vec![callable]);
@@ -780,7 +797,7 @@ fn checked_copy_restore_retains_exact_type_decisions() -> Result<(), Box<dyn std
         owner,
         ..BodyLocal::default()
     };
-    restore(&positions, &mut retained_empty, &empty)?;
+    restore(&positions, &mut retained_empty, &empty, &[])?;
     assert_eq!(retained_empty.protocols.explicit_input_copy.len(), 1);
     let mut empty_fields = Vec::new();
     super::project(&positions, &retained_empty, &mut empty_fields)?;
@@ -825,11 +842,11 @@ fn type_answers_restore_by_question_and_type() -> Result<(), Box<dyn std::error:
         "true",
     ])?;
     let mut restored = empty();
-    restore(&positions, &mut restored, &answers)?;
+    restore(&positions, &mut restored, &answers, &[])?;
     let mut fields = Vec::new();
     super::project(&positions, &restored, &mut fields)?;
     assert_eq!(fields, vec![answers.clone()]);
-    assert!(restore(&positions, &mut restored, &answers).is_err());
+    assert!(restore(&positions, &mut restored, &answers, &[]).is_err());
     for entries in [
         &["1", "moves", "int", "true"][..],
         &["1", "clones", "int", "maybe"],
@@ -839,7 +856,7 @@ fn type_answers_restore_by_question_and_type() -> Result<(), Box<dyn std::error:
     ] {
         let mut refused = empty();
         assert!(
-            restore(&positions, &mut refused, &row(entries)?).is_err(),
+            restore(&positions, &mut refused, &row(entries)?, &[]).is_err(),
             "restored {entries:?}"
         );
         assert!(refused.protocols.explicit_input_type_answers.is_empty());
@@ -872,7 +889,7 @@ fn legacy_input_schemas_are_not_restored() -> Result<(), Box<dyn std::error::Err
             owner,
             ..BodyLocal::default()
         };
-        assert!(restore(&positions, &mut restored, &legacy).is_err());
+        assert!(restore(&positions, &mut restored, &legacy, &[]).is_err());
         assert!(restored.protocols.explicit_input_flow.is_empty());
     }
     let mut legacy_copy = copy.clone();
@@ -881,9 +898,9 @@ fn legacy_input_schemas_are_not_restored() -> Result<(), Box<dyn std::error::Err
         owner,
         ..BodyLocal::default()
     };
-    assert!(restore(&positions, &mut restored, &legacy_copy).is_err());
+    assert!(restore(&positions, &mut restored, &legacy_copy, &[]).is_err());
     assert!(restored.protocols.explicit_input_copy.is_empty());
-    restore(&positions, &mut restored, flow)?;
+    restore(&positions, &mut restored, flow, &[])?;
     let mut projected = Vec::new();
     super::project(&positions, &restored, &mut projected)?;
     assert_eq!(projected, vec![flow.clone()]);
@@ -907,14 +924,14 @@ fn check_tuple_projection_schema(
         owner,
         ..BodyLocal::default()
     };
-    assert!(restore(positions, &mut restored, &tuple).is_err());
+    assert!(restore(positions, &mut restored, &tuple, &[]).is_err());
     assert!(restored.protocols.explicit_input_flow.is_empty());
     tuple[3] = "6".into();
     tuple[start + 5] = "00".into();
-    assert!(restore(positions, &mut restored, &tuple).is_err());
+    assert!(restore(positions, &mut restored, &tuple, &[]).is_err());
     assert!(restored.protocols.explicit_input_flow.is_empty());
     tuple[start + 5] = "0".into();
-    restore(positions, &mut restored, &tuple)?;
+    restore(positions, &mut restored, &tuple, &[])?;
     assert_eq!(restored.protocols.explicit_input_flow.len(), 1);
     Ok(())
 }
@@ -948,13 +965,13 @@ fn current_source_value_uses_restore_with_their_graph_events() -> Result<(), Box
     };
     let mut restored = empty();
     assert!(
-        restore(&positions, &mut restored, &uses).is_err(),
+        restore(&positions, &mut restored, &uses, &[]).is_err(),
         "classifications restored without their graph"
     );
-    restore(&positions, &mut restored, &graph)?;
-    restore(&positions, &mut restored, &uses)?;
+    restore(&positions, &mut restored, &graph, &[])?;
+    restore(&positions, &mut restored, &uses, &[])?;
     assert_eq!(checked(&restored), Some(classified));
-    assert!(restore(&positions, &mut restored, &uses).is_err());
+    assert!(restore(&positions, &mut restored, &uses, &[]).is_err());
     let read = uses
         .iter()
         .position(|token| token == "read")
@@ -962,8 +979,8 @@ fn current_source_value_uses_restore_with_their_graph_events() -> Result<(), Box
     let mut contradicted = uses.clone();
     contradicted[read] = "move".into();
     let mut refused = empty();
-    restore(&positions, &mut refused, &graph)?;
-    assert!(restore(&positions, &mut refused, &contradicted).is_err());
+    restore(&positions, &mut refused, &graph, &[])?;
+    assert!(restore(&positions, &mut refused, &contradicted, &[]).is_err());
     assert!(checker.produced_final_record(owner).is_some());
     Ok(())
 }
@@ -996,7 +1013,7 @@ fn parameter_requirements_preserve_conflicts_and_identity() -> Result<(), Box<dy
             owner,
             ..BodyLocal::default()
         };
-        super::super::restore_local(&checker, &positions, &mut local, &mut BTreeMap::new(), &row)?;
+        super::super::restore_local(&checker, &positions, &mut local, &mut BTreeMap::new(), &row, &[])?;
         let requirement = local
             .expressions
             .body_ir_parameter_requirements
@@ -1007,7 +1024,9 @@ fn parameter_requirements_preserve_conflicts_and_identity() -> Result<(), Box<dy
         let mut restored = Vec::new();
         super::super::project_expressions(&positions, &local, &mut restored)?;
         assert_eq!(restored, vec![row.clone()]);
-        assert!(super::super::restore_local(&checker, &positions, &mut local, &mut BTreeMap::new(), &row).is_err());
+        assert!(
+            super::super::restore_local(&checker, &positions, &mut local, &mut BTreeMap::new(), &row, &[]).is_err()
+        );
     }
     let mut wrong = row.clone();
     let body = checker.checked_body(owner).ok_or("missing checked owner")?;
@@ -1024,7 +1043,7 @@ fn parameter_requirements_preserve_conflicts_and_identity() -> Result<(), Box<dy
         owner,
         ..BodyLocal::default()
     };
-    assert!(super::super::restore_local(&checker, &positions, &mut local, &mut BTreeMap::new(), &wrong).is_err());
+    assert!(super::super::restore_local(&checker, &positions, &mut local, &mut BTreeMap::new(), &wrong, &[]).is_err());
     assert!(local.expressions.body_ir_parameter_requirements.is_empty());
     Ok(())
 }
@@ -1069,6 +1088,98 @@ fn generic_owners_and_their_callers_are_records() -> Result<(), Box<dyn std::err
             let moved = format!("# moved owner\n{source}");
             assert_eq!(fields, super::super::fixture_record(&moved, name, declaration)?);
             super::super::verify_fixture(&moved, name, fields)?;
+        }
+    }
+    Ok(())
+}
+
+/// Typed stores preserve a retained loan through encoded local and final records; omitting them loses the conflict.
+fn held_values_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+    use internal_models_native::{
+        CHECKER_PROFILE, CheckedFamily, checker_fields, decode_owned_record, encode_record, from_checker_fields,
+    };
+    let source = r#"class Reader:
+    pub text: str
+class View:
+    pub reader: Borrowed[Reader]
+def select(reader: Borrowed[Reader]) -> View from reader:
+    return View(reader=reader)
+def holds(value: Borrowed[Option[View]]) -> int:
+    return 1
+def consume(reader: Owned[Reader]) -> int:
+    return len(reader.text)
+def through() -> int:
+    reader = Reader(text="a")
+    kept = Some(select(reader))
+    gone = consume(reader)
+    return gone + holds(kept)
+"#;
+    let (program, checker, owner) = fixture(source, "through")?;
+    let view = checker.checked_body(owner).ok_or("missing holder owner")?;
+    let positions = Positions::for_local(&checker, &program, owner, &view.local)?;
+    let Some(InputFlow::Checked {
+        graph: fresh,
+        analysis: expected,
+    }) = view.local.protocols.explicit_input_flow.values().next()
+    else {
+        return Err("missing fresh held-value graph".into());
+    };
+    assert!(!expected.conflicts.is_empty());
+    for (fields, family) in [
+        (checker.produced_local_record(owner), CheckedFamily::Local),
+        (checker.produced_final_record(owner), CheckedFamily::Final),
+    ] {
+        let fields = fields.ok_or("missing holder record")?;
+        let record = from_checker_fields(fields, family).map_err(|error| format!("{error:?}"))?;
+        assert!(!record.held.is_empty());
+        assert!(!record.fields.iter().any(|field| field.selector == "held-values"));
+        let bytes = encode_record(&record).map_err(|error| format!("{error:?}"))?;
+        let decoded =
+            decode_owned_record(&bytes, CHECKER_PROFILE, &record.owner).map_err(|error| format!("{error:?}"))?;
+        let fields = checker_fields(&decoded).map_err(|error| format!("{error:?}"))?;
+        assert_eq!(fields.held, record.held);
+        let mut local = BodyLocal {
+            owner,
+            ..BodyLocal::default()
+        };
+        for row in &fields.rows {
+            if row.first().is_some_and(|family| family == "input-flow") {
+                restore(&positions, &mut local, row, &[])?;
+            }
+        }
+        let Some(InputFlow::Checked { analysis: missing, .. }) = local.protocols.explicit_input_flow.values().next()
+        else {
+            return Err("missing graph without stores".into());
+        };
+        assert!(
+            missing.conflicts.is_empty(),
+            "the negative control still retains the holder loan"
+        );
+        let mut with_stores = BodyLocal {
+            owner,
+            ..BodyLocal::default()
+        };
+        for row in &fields.rows {
+            if row.first().is_some_and(|family| family == "input-flow") {
+                restore(&positions, &mut with_stores, row, &fields.held)?;
+            }
+        }
+        super::super::held_values::finish(&with_stores, &fields.held)?;
+        let Some(InputFlow::Checked { graph, analysis }) = with_stores.protocols.explicit_input_flow.values().next()
+        else {
+            return Err("missing restored held-value graph".into());
+        };
+        assert_eq!(format!("{:?}", graph.held), format!("{:?}", fresh.held));
+        assert_eq!(analysis.live_before, expected.live_before);
+        assert_eq!(analysis.live_after, expected.live_after);
+        assert_eq!(analysis.held_before, expected.held_before);
+        assert_eq!(format!("{:?}", analysis.conflicts), format!("{:?}", expected.conflicts));
+        assert!(super::super::held_values::finish(&local, &fields.held).is_err());
+        if family == CheckedFamily::Final {
+            super::super::verify_fixture(source, "through", fields.clone())?;
+            let mut missing = fields;
+            missing.held.clear();
+            assert!(super::super::verify_fixture(source, "through", missing).is_err());
         }
     }
     Ok(())

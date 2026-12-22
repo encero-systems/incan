@@ -11,6 +11,8 @@ use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess};
 
 mod closure_captures;
 mod dominance;
+mod held_values;
+pub(in crate::typechecker) use held_values::HeldStore;
 mod mutation;
 mod operations;
 mod validation;
@@ -301,6 +303,8 @@ pub(in crate::typechecker) struct Graph {
     pub(in crate::typechecker) pattern_reads: BTreeMap<usize, HirSourceSpan>,
     /// Owned locals whose values keep one or more checked source loans alive through their last value use.
     pub dependent_locals: BTreeMap<CanonicalSymbolId, Vec<LoanId>>,
+    /// Value stores retain source loans independently of the holder's concrete syntax.
+    pub held: BTreeMap<usize, HeldStore>,
     /// Aggregate expression spans whose physical value stores the retained references.
     pub dependent_values: BTreeSet<HirSourceSpan>,
     /// Canonical owned destinations are distinct from local aliases and invocation-bounded argument owners.
@@ -381,6 +385,7 @@ impl Graph {
             builtin_store_reads: BTreeSet::new(),
             pattern_reads: BTreeMap::new(),
             dependent_locals: BTreeMap::new(),
+            held: BTreeMap::new(),
             dependent_values: BTreeSet::new(),
             owned_locals: BTreeMap::new(),
             value_uses: BTreeMap::new(),
@@ -424,6 +429,8 @@ pub(in crate::typechecker) struct Analysis {
     pub snapshot_captures: BTreeSet<LoanId>,
     /// Transfer nodes that consume a read-only local alias at its last use and so move the alias's source.
     pub handed_over: BTreeSet<usize>,
+    /// Loans stored by each value before an event, retained for exact holder diagnostics.
+    pub held_before: Vec<BTreeMap<CanonicalSymbolId, BTreeSet<LoanId>>>,
 }
 
 /// The analysis that [`analyze`] settled for one body. Only it creates one, and nothing changes it later, so its
@@ -550,6 +557,7 @@ fn analyze_validated(
     moves: &BTreeSet<usize>,
 ) -> Result<Analysis, InvalidGraph> {
     let (mut live_before, mut live_after) = liveness(graph, validated);
+    let held_before = held_values::retain(graph, validated, &mut live_before, &mut live_after);
     let states = incoming_states(graph, &live_before, &live_after, moves);
     let dominance = Dominance::build(graph);
     let mut conflicts = BTreeSet::new();
@@ -580,6 +588,7 @@ fn analyze_validated(
         conflicts: conflicts.into_iter().collect(),
         snapshot_captures,
         handed_over,
+        held_before,
     })
 }
 
@@ -627,6 +636,9 @@ fn liveness(graph: &Graph, validated: &Validated) -> (Vec<BTreeSet<LoanId>>, Vec
                     input.insert(loan);
                 }
                 _ => {}
+            }
+            if let Some(store) = graph.held.get(&node) {
+                input.extend(store.loans.iter().copied());
             }
             retain_parents(&mut input, validated);
             if input != before[node] || output != after[node] {

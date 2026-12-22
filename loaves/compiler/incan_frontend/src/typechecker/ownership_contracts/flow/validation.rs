@@ -65,6 +65,18 @@ pub(super) fn validate_local_destinations(graph: &Graph) -> Result<(), InvalidGr
 
 /// Validate the event and provenance invariants shared by both access views of the graph.
 pub(super) fn validate_events(graph: &Graph) -> Result<Validated, InvalidGraph> {
+    for (node, store) in &graph.held {
+        if *node >= graph.nodes.len()
+            || !graph.permissions.contains_key(&Root::Binding(store.local.clone()))
+            || store.loans.iter().any(|loan| loan.0 >= graph.loans.len())
+            || store
+                .from
+                .iter()
+                .any(|source| !graph.permissions.contains_key(&Root::Binding(source.clone())))
+        {
+            return Err(InvalidGraph("held value has no checked store or source"));
+        }
+    }
     if graph.entry >= graph.nodes.len() {
         return Err(InvalidGraph("missing entry node"));
     }

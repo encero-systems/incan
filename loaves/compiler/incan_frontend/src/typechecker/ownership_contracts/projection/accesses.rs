@@ -534,6 +534,22 @@ impl SourceAccesses<'_, '_> {
                     self.expression(value, false)?;
                 }
             }
+            Expr::Set(elements) => {
+                for value in elements {
+                    self.retained_source(value, false)?;
+                }
+            }
+            Expr::Dict(entries) => {
+                for entry in entries {
+                    match entry {
+                        crate::ast::DictEntry::Pair(key, value) => {
+                            self.retained_source(key, false)?;
+                            self.retained_source(value, false)?;
+                        }
+                        crate::ast::DictEntry::Spread(value) => self.expression(value, false)?,
+                    }
+                }
+            }
             Expr::ListComp(comprehension) => self.comprehension(&comprehension.clauses, &[&comprehension.expr])?,
             Expr::DictComp(comprehension) => {
                 self.comprehension(&comprehension.clauses, &[&comprehension.key, &comprehension.value])?
@@ -580,6 +596,10 @@ impl SourceAccesses<'_, '_> {
                 // An indexed place evaluates its subscript before the retained access to the element.
                 if matches!(expression.node, Expr::Index(..)) {
                     self.place_evaluation(expression)?;
+                }
+                if let Some((place, _)) = self.place(expression)? {
+                    let loans = self.proof.graph.stored_dependencies(&place).to_vec();
+                    self.closure_capture_accesses(expression.span, &loans)?;
                 }
                 let expected = if value_use.kind == flow::ValueUseKind::Read {
                     flow::Access::Read

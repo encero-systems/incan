@@ -11,7 +11,7 @@ use super::{
 impl Builder<'_> {
     /// Bind a checked local loan to its exact source or transfer an owned value. Reassignment through a borrowed
     /// local writes through without retargeting it.
-    pub(super) fn assignment(
+    pub(super) fn assignment_value(
         &mut self,
         assignment: &AssignmentStmt,
         span: Span,
@@ -126,12 +126,18 @@ impl Builder<'_> {
         {
             self.constrained.insert(Root::Binding(root.clone()));
         }
-        self.write_name(root, assignment.binding, assignment.name_span, incoming)
+        self.write_value_name(
+            root,
+            assignment.binding,
+            assignment.name_span,
+            &assignment.value,
+            incoming,
+        )
     }
 
     /// Retain the checked access of a destination after its value has been evaluated. Aliases write through the
     /// active loan, existing owners are replaced, and new owners simply enter the graph.
-    fn write_name(
+    pub(super) fn write_name(
         &mut self,
         root: CanonicalSymbolId,
         binding: BindingKind,
@@ -467,13 +473,6 @@ impl Builder<'_> {
             self.retain_dependent_local(assignment, root, result.loans, "generic result local")?;
             return Ok((result.incoming, true));
         }
-        if let Expr::List(entries) = &assignment.value.node
-            && let Some((incoming, loans)) = self.dependent_list(entries, &incoming)?
-        {
-            self.retain_dependent_local(assignment, root, loans, "reference-carrying list")?;
-            self.graph.dependent_values.insert(assignment.value.span);
-            return Ok((incoming, true));
-        }
         // A Result or Option local keeps the source alias until `?` or a match consumes it; a tuple local keeps the
         // whole carrier through its last use without making its borrowed element directly nameable.
         let Some(relation) = self.call_relation(&assignment.value)? else {
@@ -526,6 +525,7 @@ impl Builder<'_> {
         loans: Vec<LoanId>,
         subject: &str,
     ) -> Result<(), Unavailable> {
+        self.root(root, assignment.name_span)?;
         if loans
             .iter()
             .any(|id| matches!(self.graph.loans[id.0].source.root, Root::Temporary { .. }))
@@ -646,6 +646,7 @@ impl Builder<'_> {
         }
         let incoming = self.evaluate_place(&assignment.object, incoming)?;
         let incoming = self.expression(&assignment.value, incoming, true)?;
+        let incoming = self.store_held_value(&assignment.value, &path.place, false, incoming)?;
         Ok(self.event(
             incoming,
             Event::Access {
@@ -680,6 +681,7 @@ impl Builder<'_> {
         let incoming = self.evaluate_place(&assignment.object, incoming)?;
         let incoming = self.expression(&assignment.index, incoming, false)?;
         let incoming = self.expression(&assignment.value, incoming, true)?;
+        let incoming = self.store_held_value(&assignment.value, &path.place, false, incoming)?;
         Ok(self.event(
             incoming,
             Event::Access {
@@ -882,6 +884,7 @@ impl Builder<'_> {
                 pattern.span,
             );
         }
+        let poll = self.store_held_pattern(pattern, iter, poll)?;
         Ok((header, poll))
     }
 
@@ -983,13 +986,7 @@ impl Builder<'_> {
             Statement::Return(value) => self.return_statement(statement.span, value.as_ref(), incoming),
             Statement::Assignment(assignment) => self.assignment(assignment, statement.span, incoming),
             Statement::TupleUnpack(unpack) => self.tuple_unpack(unpack, incoming),
-            Statement::ChainedAssignment(chain) => self.write_multiple_names(
-                &chain.value,
-                &chain.targets,
-                &chain.target_spans,
-                chain.binding,
-                incoming,
-            ),
+            Statement::ChainedAssignment(chain) => self.chained_assignment(chain, incoming),
             Statement::FieldAssignment(assignment) => self.field_assignment(assignment, incoming),
             Statement::IndexAssignment(assignment) => self.index_assignment(assignment, statement.span, incoming),
             Statement::CompoundAssignment(assignment) => self.compound_assignment(assignment, statement.span, incoming),

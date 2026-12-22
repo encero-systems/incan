@@ -106,7 +106,11 @@ pub(super) fn conflicts(graph: &Graph, analysis: &Analysis, facts: &TypeCheckInf
                 }
                 error = error.with_related_span(graph.loans[loan.0].span, "conflicting borrow starts here");
                 if let Some(use_) = use_ {
-                    error = error.with_related_span(use_.span, "this reachable use keeps the borrow live");
+                    let message = use_.holder.as_ref().map_or_else(
+                        || "this reachable use keeps the borrow live".to_owned(),
+                        |holder| format!("this use of '{}' keeps the borrow live", holder.declaration_name),
+                    );
+                    error = error.with_related_span(use_.span, message);
                 }
                 error.with_hint("Finish the dependent use before accessing the overlapping place")
             }
@@ -573,9 +577,32 @@ pub(super) fn dependent_use(graph: &Graph, analysis: &Analysis, conflict: usize,
                     return Some(DependentUse {
                         span: node.span,
                         loan: used,
+                        holder: None,
                     });
                 }
                 ancestor = graph.loans[id.0].parent;
+            }
+        }
+        let place = match &node.event {
+            Event::Access { place, .. } => Some(place),
+            Event::Borrow(used) => graph.loans.get(used.0).map(|loan| &loan.source),
+            Event::Nothing => None,
+        };
+        if let Some(Root::Binding(holder)) = place.map(|place| &place.root)
+            && let Some(loans) = analysis.held_before.get(index).and_then(|held| held.get(holder))
+        {
+            for &used in loans {
+                let mut ancestor = Some(used);
+                while let Some(id) = ancestor {
+                    if id == loan {
+                        return Some(DependentUse {
+                            span: node.span,
+                            loan: used,
+                            holder: Some(holder.clone()),
+                        });
+                    }
+                    ancestor = graph.loans[id.0].parent;
+                }
             }
         }
         pending.extend(node.successors.iter().copied());
@@ -587,4 +614,5 @@ pub(super) fn dependent_use(graph: &Graph, analysis: &Analysis, conflict: usize,
 pub(super) struct DependentUse {
     pub(super) span: Span,
     loan: LoanId,
+    holder: Option<incan_semantics_core::CanonicalSymbolId>,
 }

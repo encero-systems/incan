@@ -292,7 +292,12 @@ fn restore_read_only_indices(reader: &mut Reader<'_>, graph: &mut flow::Graph) -
 }
 
 /// Decode one complete ownership protocol row. Neither missing owners nor duplicate rows can introduce authority.
-pub(super) fn restore(positions: &Positions, local: &mut BodyLocal, row: &[String]) -> Result<(), NodeBindingError> {
+pub(super) fn restore(
+    positions: &Positions,
+    local: &mut BodyLocal,
+    row: &[String],
+    held: &[internal_models_native::CheckedHeldStore],
+) -> Result<(), NodeBindingError> {
     let anchor = positions.span(&row[1])?;
     let mut reader = Reader::new(positions, &row[4..]);
     let version = row.get(3).map(String::as_str);
@@ -325,7 +330,9 @@ pub(super) fn restore(positions: &Positions, local: &mut BodyLocal, row: &[Strin
             restore_call_input_overlaps(&mut reader, local, anchor, schema)?;
         }
         ("input-local", "mode") => restore_input_local(&mut reader, local, anchor, schema)?,
-        ("input-flow", "graph") => restore_input_flow(&mut reader, local, anchor, schema, capture_layout)?,
+        ("input-flow", "graph") => {
+            restore_input_flow(&mut reader, local, anchor, schema, capture_layout, &row[1], held)?
+        }
         ("input-flow", "pattern-reads") if schema == 1 => {
             value_uses::restore_pattern_reads(&mut reader, value_uses::graph(local, anchor)?)?;
         }
@@ -574,6 +581,8 @@ fn restore_input_flow(
     anchor: Span,
     schema: usize,
     capture_layout: CaptureLayout,
+    graph_anchor: &str,
+    held: &[internal_models_native::CheckedHeldStore],
 ) -> Result<(), NodeBindingError> {
     if !matches!(schema, 5 | 6 | 9 | 10) {
         return Err(NodeBindingError::Unsupported("input-flow record schema"));
@@ -597,6 +606,7 @@ fn restore_input_flow(
             if schema >= 10 {
                 restore_read_only_indices(reader, &mut graph)?;
             }
+            super::held_values::restore_graph(reader.positions, &mut graph, graph_anchor, held)?;
             let owner = graph.owner.clone();
             let analysis = flow::analyze(&graph);
             let flow = if checked {
