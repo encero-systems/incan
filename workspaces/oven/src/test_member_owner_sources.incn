@@ -8,6 +8,7 @@ from compiler_source_projection import compiled_owner_source, project_source, si
 from files import make_directory, write
 from lowering_record_fixtures import stop_example_engine
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from semantic_text import positioned_source, split_documentation
 from std.testing import fixture as test_fixture
 
 
@@ -27,6 +28,48 @@ pub def sides(square: Square) -> list[int]:
     return [square.side, square.side, square.side, square.side]
 """
 
+# Owners whose statements continue over lines, hold strings that look like code, sit in a guarded block or trail the
+# module without a declaration or a final newline.
+const LAYOUT: str = """\"\"\"Module documentation.\"\"\"
+
+from std.fs import Path
+
+
+@derive(Eq)
+@derive(Clone)
+pub model Box:
+    \"\"\"A box.\"\"\"
+
+    side: int = (
+        3  # inside brackets
+    )
+    label: str = \"\"\"def not_an_owner():
+    pass\"\"\"
+
+
+# Between owners.
+def plain(value: int,
+          other: int) -> int:
+    \"\"\"Add two values.\"\"\"
+    return value + \\
+        other
+
+
+def placeholder() -> str:
+    \"\"\"Only documentation, kept as the value.\"\"\"
+
+
+when feature("extra"):
+    def guarded() -> int:
+        return 1
+
+    def second() -> int:
+        \"\"\"Documented.\"\"\"
+        pass
+
+
+@trailing"""
+
 const ENTRIES: str = """[project]
 name = "member_source_app"
 version = "0.1.0"
@@ -38,7 +81,11 @@ second = "src/second.incn"
 
 
 pub def test_members_select_their_exact_declaring_source() -> Result[None, str]:
-    """Same-named members bind to their own nominal, preserving granular stored field and default sources."""
+    """
+    Same-named members bind to their own nominal, preserving granular stored field and default sources. Positioned
+    code keeps every code position of a module whatever its layout, and each owner's record is exactly the semantic
+    text and documentation of its own slice.
+    """
     path = "src/shapes.incn"
     mut source = SHAPES + "\n\npub model Other:\n    property perimeter -> int:\n        return 17\n"
     source += "\n\ndef perimeter() -> int:\n    return 23\n"
@@ -55,6 +102,19 @@ pub def test_members_select_their_exact_declaring_source() -> Result[None, str]:
     ]:
         owner = compiled_owner_source(projection, "shapes", member, identity)?
         assert owner.key.facet == facet, f"{identity} selected {owner.key.facet}"
+    positioned = LAYOUT.replace("  # inside brackets", "").replace("# Between owners.", "")
+    assert positioned_source(LAYOUT, true) == (positioned, "# inside brackets\n# Between owners.")
+    layout = project_source("member_source_app", "src/layout.incn", LAYOUT)?
+    mut documented: list[tuple[str, str]] = []
+    for owner in layout.owners:
+        if owner.key.facet.startswith("field:") or owner.key.facet.startswith("default:"):
+            continue
+        semantic, documentation = split_documentation(LAYOUT[owner.start:owner.end])
+        assert owner.text == semantic, f"{owner.key.facet} projected\n{owner.text}\nnot\n{semantic}"
+        if documentation != "":
+            documented.append((owner.key.facet, documentation))
+    assert layout.header.text == "from std.fs import Path\nwhen feature(\"extra\"):\n@trailing", layout.header.text
+    assert layout.documentation == documented + [("", "\"\"\"Module documentation.\"\"\"")]
     missing = "member/property:shapes::perimeter#in(model:shapes::Missing)[0]"
     assert compiled_owner_source(projection, "shapes", "perimeter", missing).is_err()
 
