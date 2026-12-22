@@ -1,6 +1,6 @@
 //! Other immediate static observers retain the same checked read boundary as formatting and length.
 
-/// A conversion owns its answer once; lengths and pure comparisons lend, while an iteration retains its snapshot.
+/// A conversion owns its answer once; immediate observations and a proven read-only loop lend their static inputs.
 #[test]
 fn static_observers_avoid_intermediate_snapshots() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"static TEXT: str = "old"
@@ -44,6 +44,6 @@ def iterated() -> int:
         .iter()
         .map(|name| super::static_reads::copies(&plan, name))
         .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(counts, [1, 0, 0, 0, 1, 1], "{names:?}");
+    assert_eq!(counts, [1, 0, 0, 0, 1, 0], "{names:?}");
     Ok(())
 }

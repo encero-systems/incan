@@ -358,7 +358,7 @@ fn initialize_cursor(builder: &mut Builder, iterator: &Place, span: &SourceSpan)
 
 /// Retain cursor storage for Body IR's borrowed builtin iterable materialization, shared or exclusive: the native
 /// iterator of a hashed collection the loop leaves unchanged, or a position.
-fn initialize_list_iterator(
+pub(crate) fn initialize_list_iterator(
     builder: &mut Builder,
     iterator: &Place,
     source: &SourceOperand,
@@ -418,6 +418,7 @@ pub fn list_next(
         (None, Some(element)) => element,
         (None, None) => match &ty {
             PlanType::FrozenCollection(_, arguments) => arguments.first().cloned(),
+            ty if crate::static_loop_slices::element(ty)?.is_some() => crate::static_loop_slices::element(ty)?,
             _ => collection_arguments(&ty).into_iter().next(),
         }
         .ok_or("unsupported Body IR noncollection IterNext")?,
@@ -469,7 +470,9 @@ fn poll_cursor(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let length = temporary(builder, PlanType::Int, span);
-    if let Some((view, element)) = slice_view(builder, receiver, span) {
+    if crate::static_loop_slices::element(ty)?.is_some() {
+        crate::static_loop_slices::length(builder, receiver, length.clone(), span)?;
+    } else if let Some((view, element)) = slice_view(builder, receiver, span) {
         slice_length(builder, view, &element, length.clone(), span)?;
     } else if let PlanType::FrozenCollection(name, elements) = ty {
         let value = borrow_frozen_receiver(builder, receiver.clone(), span)?;
@@ -519,6 +522,9 @@ fn bind_item(
     position: Operand,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    if crate::static_loop_slices::element(ty)?.is_some() {
+        return crate::static_loop_slices::bind(builder, &receiver, target, position, span);
+    }
     if let PlanType::FrozenCollection(name, elements) = ty {
         return bind_frozen_item(builder, receiver, name, elements, target, element, position, span);
     }

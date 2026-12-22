@@ -59,7 +59,19 @@ impl LoopWalk {
         let checked = usize::try_from(iterator.local - builder.local_offset - 1)
             .ok()
             .and_then(|local| builder.checked_local_types.get(local));
-        let Some((kind, arguments)) = checked.and_then(walked_collection) else {
+        let guarded = builder
+            .static_loop_candidates
+            .get(&iterator.local)
+            .and_then(|source| source.place.global())
+            .and_then(|global| match &global.ty {
+                IncanType::Generic { base, args } => match collections::from_str(base)? {
+                    CollectionTypeId::Dict => Some((StoredSequenceKind::Dict, args.as_slice())),
+                    CollectionTypeId::Set => Some((StoredSequenceKind::Set, args.as_slice())),
+                    _ => None,
+                },
+                _ => None,
+            });
+        let Some((kind, arguments)) = guarded.or_else(|| checked.and_then(walked_collection)) else {
             return Ok(None);
         };
         let (item, option) = StoredHashWalk::item(kind, arguments)?;

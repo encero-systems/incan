@@ -35,7 +35,7 @@ fn spelled(template: &str, (shared, exclusive): (&str, &str)) -> String {
 
 /// Check and build one library module's Body IR. A refused Rust reference spelling is set aside, so the plans of both
 /// spellings can be compared.
-fn body_ir_module(source: &str) -> Result<bir::BodyIrModule, Box<dyn std::error::Error>> {
+pub(super) fn body_ir_module(source: &str) -> Result<bir::BodyIrModule, Box<dyn std::error::Error>> {
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = TypeChecker::new();
@@ -73,14 +73,30 @@ fn planned(source: &str) -> Result<BTreeMap<String, String>, Box<dyn std::error:
 /// Check, build and lower one library module into its unit plan.
 pub(super) fn lowered(source: &str) -> Result<incan_lowering::Plan, Box<dyn std::error::Error>> {
     let module = body_ir_module(source)?;
+    lower_modules(source, std::slice::from_ref(&module))
+}
+
+/// Lower already checked modules, including linked-storage fixtures, through the ordinary unit planner.
+pub(super) fn lower_modules(
+    source: &str,
+    modules: &[bir::BodyIrModule],
+) -> Result<incan_lowering::Plan, Box<dyn std::error::Error>> {
     let inputs = incan_lowering::SourceInputs {
-        sources: vec![source.to_owned()],
-        files: vec!["app.incn".to_owned()],
+        sources: modules.iter().map(|_| source.to_owned()).collect(),
+        files: (0..modules.len())
+            .map(|index| {
+                if index == 0 {
+                    "app.incn".into()
+                } else {
+                    format!("producer{index}.incn")
+                }
+            })
+            .collect(),
         ..Default::default()
     };
     let mut published = Vec::new();
     let plan = match incan_lowering::unit_plan(
-        std::slice::from_ref(&module),
+        modules,
         &inputs,
         0,
         "library",

@@ -838,6 +838,9 @@ pub fn lifted_frame<'a>(
         step_element: None,
         anchor: None,
         iteration_locals: Default::default(),
+        static_loop_candidates: Default::default(),
+        static_loop_elided: Default::default(),
+        static_loop_owners: Vec::new(),
         step_bindings: Vec::new(),
         step_clauses: Vec::new(),
         scoped_locals,
@@ -948,9 +951,8 @@ pub fn lower_generator_expression(
 }
 
 /// Borrow a stored list source for a lazy expression, while moving independently owned sources as before.
-///
-/// A borrowed list's lazy cursor is `list_methods::borrowed_list_generator_call`, whose slice view refuses by name
-/// until `operand_borrows::list_slice_view` is in Rust.
+/// A generator's source dependency remains live across suspension; a static requires retained lock support rather
+/// than silently replacing that dependency with a whole-list snapshot.
 fn generator_source_value(builder: &mut Builder, source: &SourceOperand, span: &SourceSpan) -> Result<Operand, String> {
     if let SourceOperand::Place(read) = source {
         let root = scalar_place(builder, &read.place, span)?;
