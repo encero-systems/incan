@@ -10,16 +10,18 @@ use incan_semantics_core::body_ir::{
     Place as SourcePlace, PlaceElem, PlaceOperand,
 };
 use incan_semantics_core::stable_identity::StableDeclarationId;
-use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess};
+use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, IncanType};
 
 use crate::call_arguments::{SlotPolicy, call_argument_operand, ordered_slot_operands};
 use crate::callable_calls::deliver_callable_result;
 use crate::checked_values::scalar_operand;
+use crate::computed_statics::has_native_static_cell;
 use crate::explicit_arguments::reference_contract;
 use crate::frame::{Builder, forget_owned, read_place, temporary, value_type};
 use crate::helper_sites::HelperSite;
 use crate::plan_indices::plan_index;
 use crate::static_observations::StaticObservation;
+use crate::static_reach::{callable_literal, statics_reached};
 use crate::static_storage::snapshot_owns;
 
 /// The ordinary inputs a static helper receives, and the checked arguments rebased into its frame.
@@ -103,6 +105,89 @@ pub(crate) fn has_static_loan(arguments: &[ArgumentElement]) -> bool {
     arguments.iter().filter_map(ArgumentElement::as_one).any(|value| {
         matches!(value, SourceOperand::Place(read) if read.fact == OwnershipFact::MutBorrow && read.place.global().is_some())
     })
+}
+
+/// Refuse a call that keeps a static exclusively locked while a Callable argument is proven to reach that static.
+///
+/// A call holds the exclusive guard of each static it lends mutably for as long as it runs, and the callee may call
+/// any Callable argument meanwhile. A Callable bound to one checked literal of this frame is followed through every
+/// source body it calls: one that names a locked static, or reads a static whose lock comes earlier in the global
+/// order, is refused. A Callable whose body is not known here is accepted; the runtime refuses its same-thread
+/// relock by name. Any call that lends no static mutably returns after one pass over its arguments.
+pub(crate) fn prove_locked_callables(
+    module: &BodyIrModule,
+    builder: &Builder,
+    arguments: &[ArgumentElement],
+    receiver: bool,
+) -> Result<(), String> {
+    let mut locked = Vec::new();
+    for value in arguments.iter().filter_map(ArgumentElement::as_one) {
+        if let SourceOperand::Place(read) = value
+            && read.fact == OwnershipFact::MutBorrow
+            && let Some(global) = read.place.global()
+        {
+            locked.push(&global.identity);
+        }
+    }
+    let Some(name) = locked.first().map(|identity| identity.declaration_name.as_str()) else {
+        return Ok(());
+    };
+    let Some(frame) = builder.body_identity.as_ref().and_then(|identity| {
+        module
+            .bodies
+            .iter()
+            .find(|body| body.canonical.as_ref() == Some(identity))
+    }) else {
+        return Ok(());
+    };
+    let last = locked.iter().filter_map(|identity| lock_order(identity)).max();
+    for (position, value) in arguments.iter().enumerate() {
+        let Some(SourceOperand::Place(read)) = value.as_one() else {
+            continue;
+        };
+        let Some(literal) = read.place.local_id().and_then(|local| callable_literal(frame, local)) else {
+            continue;
+        };
+        let reach = statics_reached(module, frame, &literal.stmts, Some(&literal.result));
+        let statics = &builder.program.statics;
+        let refused = reach.iter().find_map(|(identity, reached)| {
+            if locked.contains(&identity) {
+                return Some((identity, reached, None));
+            }
+            let locks = statics
+                .iter()
+                .find(|declaration| &declaration.canonical == identity)
+                .is_some_and(has_native_static_cell);
+            (locks && lock_order(identity).is_none_or(|order| Some(order) <= last)).then_some((
+                identity,
+                reached,
+                Some(()),
+            ))
+        });
+        let Some((identity, reached, earlier)) = refused else {
+            continue;
+        };
+        // Name the argument as written: a method's receiver is not one of them.
+        let argument = position + usize::from(!receiver);
+        let used = if reached.changes { "changes" } else { "reads" };
+        let through = reached
+            .path
+            .iter()
+            .map(|callee| format!(" through `{callee}`"))
+            .collect::<String>();
+        let order = if earlier.is_some() {
+            format!(", whose lock is taken before `{name}`'s")
+        } else {
+            String::new()
+        };
+        return Err(format!(
+            "this call keeps static `{name}` locked for its whole run, and the Callable passed as argument {argument} \
+             {used} `{}`{order}{through}; take the value into a local, make the call on the local, and store it back \
+             into `{name}`",
+            identity.declaration_name
+        ));
+    }
+    Ok(())
 }
 
 /// Resolve each root once, initialize outside all guards, then lock by declaration identity to avoid lock inversion.

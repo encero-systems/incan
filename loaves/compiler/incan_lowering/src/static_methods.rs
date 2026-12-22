@@ -193,6 +193,7 @@ pub fn lower_static_method_body(
     }
     let selected = computed_static_type(builder, &read.place, global)?;
     let index = owner_method_index(module, target, &selected, builder)?;
+    crate::static_reach::refuse_method_reach(module, &module.bodies[index], &global.identity)?;
     let body = instantiated_method_declaration(module, builder, target, index, arguments, span)?;
     let frame = crate::call_arguments::CallFrame {
         signature: body.as_ref(),
