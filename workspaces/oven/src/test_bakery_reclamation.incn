@@ -18,6 +18,7 @@ from pub::incan_platform.store import begin, commit, delete, get, put
 from store_path_conversion import snapshot
 from files import json_text, make_directory, write as write_file
 from scratch import scratch_directory
+from unit_freshness import fingerprint
 from pub::incan_platform.error_text import store_result
 
 
@@ -95,6 +96,7 @@ pub def test_a_full_selector_cache_drops_the_selector_used_longest_ago() -> Resu
     adds another selector and when collection finds one too many. The order of the keys decides nothing.
     """
     verify_legacy_registration_import()?
+    verify_owner_less_slot_is_adopted()?
     scratch = scratch_directory()?
     store = scratch.path().joinpath("bakery")
     identities = [digest_of(f"{position + 100}") for position in range(STANDALONE_CACHE_LIMIT)]
@@ -150,6 +152,23 @@ def verify_legacy_registration_import() -> Result[None, str]:
     after = registration_work()
     assert after.slots == before.slots and after.memberships == before.memberships
     assert after.units - before.units == 1
+    return Ok(None)
+
+
+def verify_owner_less_slot_is_adopted() -> Result[None, str]:
+    """A legacy slot whose directory had no owner file is replaced by its project's next registration."""
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    project = scratch.path().joinpath("project")
+    make_directory(project)?
+    old = digest_of("b1")
+    legacy = store.joinpath("roots").joinpath(fingerprint([project.0])?[:32])
+    write(legacy.joinpath("legacy-slot"), f"program\tapp\nsequence=3\n{old}\n")?
+    assert unit_uses(store, Some([old]))?.get(old, 0) > 0, "the import dropped the owner-less slot"
+    new = digest_of("b2")
+    register_root(store, project.0, "program\tapp", [new])?
+    assert len(unit_uses(store, Some([old]))?) == 0, "the project's result left its owner-less legacy slot in place"
+    assert unit_uses(store, Some([new]))?.get(new, 0) > 0
     return Ok(None)
 
 
