@@ -595,11 +595,21 @@ fn read_only_string_calls_borrow_the_callers_storage() -> Result<(), Box<dyn std
     )?;
     let sliced = named_body(&module, "sliced", "missing sliced string callee")?;
     assert!(
-        sliced.locals.iter().any(|local| {
+        !sliced.locals.iter().any(|local| {
             matches!(local.origin, bir::LocalOrigin::Temporary)
                 && local.ty == super::IncanType::Primitive(super::IncanPrimitiveType::Str)
         }),
         "{sliced:#?}"
+    );
+    assert!(
+        sliced.block.stmts.iter().any(|statement| {
+            matches!(&statement.kind, bir::StatementKind::Call { args, .. }
+            if matches!(args.first(), Some(bir::ArgumentElement::One(bir::Operand::Place(read)))
+                if read.fact == bir::OwnershipFact::Borrow
+                    && read.place.local_id() == Some(sliced.params[0].local)
+                    && matches!(read.place.projection.as_slice(), [bir::PlaceElem::Slice { .. }])))
+        }),
+        "a sliced string must reach its observer as the caller's borrowed projection: {sliced:#?}"
     );
     assert_string_callers_lend(&module)?;
     assert_parameter_access(
