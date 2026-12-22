@@ -2,7 +2,7 @@
 
 use incan_mir_plan_native::{
     CalleeKind, FieldProjection, ListLeaf, Local, Place, PlanType, Projection, RvalueKind, SourceSpan, StatementKind,
-    TerminatorKind, place, source_span,
+    TerminatorKind, TupleElement, place, source_span,
 };
 use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
@@ -146,6 +146,54 @@ fn explicit_inputs_borrow_existing_storage_and_reborrow_exclusively() -> Result<
         };
         assert_eq!(storage.local, owner.local);
         assert!(storage.projection == Projection::Deref(types[index].clone()));
+    }
+    // Rust generic references must borrow indexed nominal and tuple storage through the same checked accessors.
+    for (leaf, element) in [
+        (ListLeaf::Int, PlanType::Int),
+        (ListLeaf::Model(0, "Row".into()), PlanType::Model(0, "Row".into())),
+        (
+            ListLeaf::Tuple(vec![TupleElement::Int]),
+            PlanType::Tuple(vec![TupleElement::Int]),
+        ),
+    ] {
+        for root in [PlanType::List(leaf.clone(), 1), PlanType::ListMutRef(leaf.clone(), 1)] {
+            let module = BodyIrModule::declarations_only("indexed_loans".into());
+            let mut builder = synthetic_builder(
+                synthetic_program_context(&module, Arc::default()),
+                SyntheticFrame {
+                    locals: vec![local(PlanType::Unit), local(root)],
+                    parameter_count: 0,
+                    file: "explicit_arguments.incn".into(),
+                    module_identity: "indexed_loans".into(),
+                    unions: Vec::new(),
+                    intrinsics: Vec::new(),
+                    name: "take_element".into(),
+                    owned: Vec::new(),
+                },
+            );
+            let _ = builder.new_block(&span);
+            let mut source = SourcePlace::from_local(LocalId(0));
+            source
+                .projection
+                .push(PlaceElem::Index(Box::new(Operand::Constant(Constant::Int(0)))));
+            let reference = crate::layout_types::mutable_receiver_type(element.clone())?;
+            crate::call_arguments::call_argument_operand(
+                &mut builder,
+                &Operand::place(source, OwnershipFact::MutBorrow, false),
+                &reference,
+                &span,
+                false,
+                IncanInputAccess::Inferred,
+            )?;
+            assert_eq!(
+                builder
+                    .externals
+                    .iter()
+                    .filter(|call| call.path.ends_with("borrow_list_mut"))
+                    .count(),
+                1
+            );
+        }
     }
     Ok(())
 }

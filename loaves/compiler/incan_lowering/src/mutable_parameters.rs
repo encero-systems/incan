@@ -3,10 +3,13 @@
 use incan_mir_plan_native::{
     Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan, assign as plan_assign,
 };
+use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{Operand as SourceOperand, OwnershipFact};
 
 use crate::carrier_operands::element_operand;
 use crate::checked_values::{clone_nominal_operand, scalar_place};
+use crate::element_borrows::indexed_reference_operand;
+use crate::element_places::is_element_place;
 use crate::frame::{Builder, place_type, read_place, retain_invocation_loan, temporary, value_type};
 use crate::lists::parameter_storage_type;
 use crate::options::clone_tuple_operand;
@@ -16,8 +19,9 @@ use crate::tuples::is_tuple_type;
 
 /// Borrow the checked argument as an exclusive reference of type `reference`.
 ///
-/// A checked place is borrowed in place or copied according to its ownership fact. A literal acquires storage of the
-/// parameter's referent type through the ordinary checked value conversion and lends it for the invocation.
+/// A checked place is borrowed in place or copied according to its ownership fact. Indexed exclusive loans use the
+/// same checked collection accessors as explicit inputs. An indexed value read or literal acquires independent
+/// storage of the parameter's referent type through the ordinary checked conversion and lends it for the invocation.
 pub fn mutable_argument(
     builder: &mut Builder,
     value: &SourceOperand,
@@ -26,6 +30,12 @@ pub fn mutable_argument(
 ) -> Result<Operand, String> {
     let referent = exclusive_referent(reference).ok_or("invalid Body IR mutable parameter reference")?;
     let source = match value {
+        SourceOperand::Place(read) if is_element_place(builder, &read.place)? => {
+            if read.fact == OwnershipFact::MutBorrow {
+                return indexed_reference_operand(builder, read, reference, IncanInputAccess::Exclusive, span);
+            }
+            temporary_argument(builder, value, referent, span)?
+        }
         SourceOperand::Place(read) => argument_source(builder, read, &referent, span)?,
         SourceOperand::Constant(_) => temporary_argument(builder, value, referent, span)?,
     };
