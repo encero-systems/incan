@@ -1,0 +1,74 @@
+"""Check Counter ranking and single-search updates through the public collections facade."""
+
+from std.collections import Counter
+
+
+def ranked_model(counter: Counter[int]) -> list[Tuple[int, int]]:
+    """Rank pairs by descending count with a sort over (negated count, first-seen position)."""
+    pairs = counter.items()
+    keys = sorted([(-pairs[index][1], index) for index in range(len(pairs))])
+    return [pairs[key[1]] for key in keys]
+
+
+def test_most_common_matches_a_stable_ranking_for_every_bound() -> None:
+    """Every bound from zero past the number of values returns a prefix of the stable ranking."""
+    counter = Counter[int].from_iter([(index * 7919) % 97 for index in range(3000)] + [5, 5, 5, 11])
+    expected = ranked_model(counter)
+    assert counter.most_common() == expected
+    assert counter.most_common(-3) == expected
+    for bound in range(len(expected) + 3):
+        assert counter.most_common(bound) == expected[:bound]
+    assert Counter[int]().most_common() == []
+    assert Counter[int]().most_common(2) == []
+
+
+def test_most_common_breaks_ties_by_first_seen_order() -> None:
+    """Equal counts keep first-seen order, and a bound keeps the earliest of a run of ties."""
+    counter = Counter[str].from_iter(["red", "blue", "green", "blue", "red", "green", "green", "gold"])
+    assert counter.most_common() == [("green", 3), ("red", 2), ("blue", 2), ("gold", 1)]
+    assert counter.most_common(2) == [("green", 3), ("red", 2)]
+    assert counter.most_common(1) == [("green", 3)]
+    assert counter.most_common(0) == []
+    assert counter.keys() == ["red", "blue", "green", "gold"]
+
+
+def test_counter_updates_keep_counts_and_first_seen_order() -> None:
+    """Increments, decrements and set keep non-negative counts and drop values that reach zero."""
+    mut counter = Counter[str]()
+    counter.increment("a")
+    counter.increment("b", 3)
+    counter.increment("c", 0)
+    assert counter.items() == [("a", 1), ("b", 3)]
+    counter.increment("a", 0)
+    counter.decrement("b")
+    counter.decrement("missing", 4)
+    assert counter.items() == [("a", 1), ("b", 2)]
+    counter.decrement("a", 5)
+    assert counter.items() == [("b", 2)]
+    counter.set("d", 4)
+    counter.set("b", 0)
+    counter.update(["e", "d"])
+    counter.subtract(["d", "e", "e"])
+    assert counter.items() == [("d", 4)]
+    assert counter.total() == 4
+    assert negative_increment() raises ValueError
+
+
+def negative_increment() -> None:
+    """Increment a counted value by a negative amount."""
+    mut counter = Counter[str].from_iter(["d"])
+    counter.increment("d", -1)
+
+
+def test_counter_combinations_keep_their_results() -> None:
+    """Sums, floored differences and strict differences keep first-seen order and positive counts."""
+    left = Counter[str].from_iter(["a", "b", "b", "c"])
+    right = Counter[str].from_iter(["b", "c", "c", "d"])
+    assert left.plus(right).items() == [("a", 1), ("b", 3), ("c", 3), ("d", 1)]
+    assert left.minus(right).items() == [("a", 1), ("b", 1)]
+    assert right.minus(left).items() == [("c", 1), ("d", 1)]
+    assert left.subtract_strict(right).is_err()
+    smaller = Counter[str].from_iter(["b", "a"])
+    match left.subtract_strict(smaller):
+        Ok(remaining) => assert remaining.items() == [("b", 1), ("c", 1)]
+        Err(message) => assert false, message

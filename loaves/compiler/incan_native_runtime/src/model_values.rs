@@ -2,7 +2,7 @@
 
 use std::fmt::{Debug, Display};
 
-use incan_std_data::json::__private::{parse_or_error, stringify_or_raise};
+use incan_std_primitives::json::{parse_or_error, stringify_or_raise};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 

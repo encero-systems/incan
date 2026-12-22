@@ -135,12 +135,10 @@ def admit(
 ) -> Result[tuple[RowSet, int], BinaryError]:
     """Hand the native codec the view's bytes, each supplied description D-encoded, and the registered kinds."""
     mut request = RowRequest.from_view(view.0, require_sealed, exact)
-    # Encoding the caller's own descriptions is boundary work, not the request's, so it has its own allowance.
-    mut boundary = Budget
-        .create(bytes=9223372036854775807, elements=9223372036854775807, depth=9223372036854775807)
-        .map_err((e) => primitive(e, 0))?
+    # Native admission receives only the allowance left after preparing the caller's descriptions.
     for description in supplied:
-        request.supply(encode(description.metadata, boundary).map_err((e) => primitive(e, 0))?)
+        budget.charge_elements(1).map_err((e) => primitive(e, 0))?
+        request.supply(encode(description.metadata, budget).map_err((e) => primitive(e, 0))?)
     for registration in registry.registered():
         request.register(registration.kind, registration.shape == NominalKind.Record)
     bytes_left, elements_left = budget.codec_allowance()

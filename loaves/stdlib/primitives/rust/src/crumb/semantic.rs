@@ -658,20 +658,35 @@ mod tests {
         assert_eq!(missing.decoded, b"\x01\x10invalid_selector\x09\x00\x00");
     }
 
+    /// Each resource refuses independently just below actual admission work; the exact allowance accepts.
     #[test]
     fn row_envelopes_charge_every_read_owned_resource_limit() -> Result<(), &'static str> {
         let nested = "43524d4201010185080600a201410604046b696e6403065265636f7264076e6f6d696e616c04076e6f64653030000470617468030d6578616d706c652e4e6f6465300a70726f70657274696573060001005d060606616273656e74030872657175697265640963616e6f6e6963616c010102696404066669656c6431046e616d65030576616c75650a70726f706572746965730600047479706503137265636f72644036653666363436353330333100a201410604046b696e6403065265636f7264076e6f6d696e616c04076e6f64653031000470617468030d6578616d706c652e4e6f6465310a70726f70657274696573060001005d060606616273656e74030872657175697265640963616e6f6e6963616c010102696404066669656c6431046e616d65030576616c75650a70726f706572746965730600047479706503137265636f72644036653666363436353330333200a201410604046b696e6403065265636f7264076e6f6d696e616c04076e6f64653032000470617468030d6578616d706c652e4e6f6465320a70726f70657274696573060001005d060606616273656e74030872657175697265640963616e6f6e6963616c010102696404066669656c6431046e616d65030576616c75650a70726f706572746965730600047479706503137265636f72644036653666363436353330333300a201410604046b696e6403065265636f7264076e6f6d696e616c04076e6f64653033000470617468030d6578616d706c652e4e6f6465330a70726f70657274696573060001005d060606616273656e74030872657175697265640963616e6f6e6963616c010102696404066669656c6431046e616d65030576616c75650a70726f706572746965730600047479706503137265636f72644036653666363436353330333400a201410604046b696e6403065265636f7264076e6f6d696e616c04076e6f64653034000470617468030d6578616d706c652e4e6f6465340a70726f70657274696573060001005d060606616273656e74030872657175697265640963616e6f6e6963616c010102696404066669656c6431046e616d65030576616c75650a70726f706572746965730600047479706503137265636f726440366536663634363533303335009101410604046b696e6403065265636f7264076e6f6d696e616c04076e6f64653035000470617468030d6578616d706c652e4e6f6465350a70726f70657274696573060001004c060606616273656e74030872657175697265640963616e6f6e6963616c010102696404066669656c6431046e616d65030576616c75650a70726f70657274696573060004747970650302693801001301001001000d01000a0100070100040100010701ed2917a7e3da6c25739cb0874c2916a609f0db6db34cd9546a30da1b1f64fdb5";
-        let statuses: Vec<u8> = [r#"{"bytes":59893}"#, r#"{"elements":4205}"#, r#"{"depth":6}"#]
-            .iter()
-            .map(|limits| {
-                let result = evaluate_semantic_case(
-                    "binary_decode".to_string(),
-                    format!(r#"{{"input_hex":"{nested}","limits":{limits}}}"#),
-                );
-                assert_eq!(result.kind, 0);
-                result.decoded.first().copied().ok_or("missing row decode status")
-            })
-            .collect::<Result<_, _>>()?;
+        // Admission no longer repeats every description; these counts cover the work it actually performs.
+        let mut request = super::row_entry::RowRequest::new(
+            incan_crumb_codec::crumb::columns::hex(nested).ok_or("invalid nested row hex")?,
+            true,
+            true,
+        );
+        let (bytes, elements, depth) = (39_352, 2_648, 128);
+        request.allow(bytes, elements, depth);
+        let admitted = request.admit();
+        assert!(admitted.admitted(), "{admitted:?}");
+        assert_eq!((admitted.bytes_charged, admitted.elements_charged), (bytes, elements));
+        let statuses: Vec<u8> = [
+            (bytes - 1, elements, depth, "bytes"),
+            (bytes, elements - 1, depth, "elements"),
+            (bytes, elements, 6, "depth"),
+        ]
+        .into_iter()
+        .map(|(bytes, elements, depth, cause)| {
+            request.allow(bytes, elements, depth);
+            let result = request.admit();
+            assert_eq!(result.category, "limit_exceeded", "{cause}: {result:?}");
+            assert_eq!(result.cause, cause);
+            u8::from(!result.admitted())
+        })
+        .collect();
         assert_eq!(statuses, [1, 1, 1], "a nested sealed row escaped a read-owned limit");
         Ok(())
     }

@@ -39,9 +39,9 @@ pub def field_index(
     return Err(failure(BinaryFailure.MissingField, origin))
 
 
-def location(
-    field: StoredField,
-    index: RecordIndex,
+pub def location(
+    field: Borrowed[StoredField],
+    index: Borrowed[RecordIndex],
     mut budget: Budget,
 ) -> Result[Option[tuple[MappedView, int]], BinaryError]:
     """Required-field rank is precomputed; eligible rank scans only the bitmap, never earlier offsets."""

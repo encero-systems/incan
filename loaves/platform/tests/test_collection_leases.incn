@@ -1,13 +1,19 @@
 """A collection shares an old manifest across independent live view registrations."""
 
+from rust::std::mem import drop
 from rust::std::env import current_exe
 from rust::std::process import Command, exit
 from std.datetime.runtime import Duration
 from std.primitives.environ import read
 from std.tempfile import TemporaryDirectory
 from loaf.error_text import io_result, store_io_result, store_result
-from loaf.store import Snapshot, begin, check_retained, commit_group, get, lease, put, snapshot, view_snapshot
-from loaf.store.collection import collect_layouts
+from loaf.store import (
+    Lookup, Snapshot, begin, check_retained, claim, commit, commit_group, get, lease, locate_value,
+    owned, put, read_counts, read_frame, snapshot, view_snapshot,
+)
+from loaf.store.collection import (
+    PayloadMarking, PayloadWitnesses, collect_layouts, collect_records, collect_selected_records, payload_frame,
+)
 from loaf.store.disk import root as disk_root
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, observe_work
@@ -233,6 +239,19 @@ pub def test_collection_reads_one_manifest_for_its_live_views() -> Result[None, 
     # A newer selection needs only the generation boundary, even when obsolete token bytes are unusable.
     store_io_result(root.joinpath("RETAINED").store_write_bytes(b"1\n\xff"))?
     store_result(check_retained(current))?
+    held = store_result(claim(root, "active producer"))?
+    claims = root.joinpath("claims")
+    entries = store_io_result(claims.store_children())?
+    assert len(entries) == 1
+    entry = entries[0]
+    _ = store_result(collect_layouts(root))?
+    assert entry.is_file(), "collection unlinked a live claim"
+    drop(held)
+    _ = store_result(collect_layouts(root))?
+    assert not entry.exists(), "collection retained an ended claim"
+    renewed = store_result(claim(root, "active producer"))?
+    assert entry.is_file(), "the next claimant could not register again"
+    drop(renewed)
     return Ok(None)
 
 

@@ -1,0 +1,159 @@
+"""Retain column fields independently of the admitted set and its other descriptions."""
+
+from loaf.primitives.crumb import Budget, CrumbError
+from loaf.primitives.crumb.column_errors import ColumnError
+from loaf.primitives.crumb.column_projection import ColumnField
+from loaf.primitives.crumb.column_reader import read_columns
+from loaf.primitives.crumb.column_types import BlockEncoding, ColumnChoice, GroupChoice
+from loaf.primitives.crumb.column_writer import write_columns
+from loaf.primitives.crumb.descriptions import Description, DescriptionMode
+from loaf.primitives.crumb.records import RowRecord
+from loaf.primitives.crumb.registrations import KindRegistry
+from loaf.primitives.crumb.types import AbsentPolicy
+from loaf.primitives.crumb.values import IntegerValue, Metadata, MetadataEntry, Value, ValueField
+from loaf.primitives.views import MappedFile, MappedView
+
+
+def retained_field() -> Result[ColumnField, str]:
+    """The returned numeric projection outlives the byte buffer, mapping owner and containing set."""
+    mut budget = crumb_result(Budget.create(bytes=16777216, elements=1048576, depth=128))?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    declared = description(b"record\x00", [member(b"field1", "i64")])
+    mut records: list[RowRecord] = []
+    for number in range(257):
+        field = ValueField(
+            identity=b"field1",
+            canonical=true,
+            absent=AbsentPolicy.Required,
+            value=Value.Integer(IntegerValue.Signed(number.wrapping_resize[i128]())),
+        )
+        records.append(RowRecord(key=b"record\x00", value=Value.Record([field])))
+    choices = [GroupChoice(columns=[ColumnChoice(blocks=[BlockEncoding.FrameOfReference, BlockEncoding.ZigzagDelta])])]
+    mut descriptions: list[Description] = [declared]
+    for key in [b"spare1\x00", b"spare2\x00", b"spare3\x00", b"spare4\x00", b"spare5\x00", b"spare6\x00"]:
+        descriptions.append(description(key, [member(b"spare1", "i64")]))
+    raw = crumb_result(write_columns(descriptions, records, registry, true, choices, budget)).map_err(
+        (error) => f"encode packed fixture: {error}",
+    )?
+    rows = column_result(read_columns(backing(raw)?, [], registry, true, budget)).map_err(
+        (error) => f"admit packed fixture: {error}",
+    )?
+    assert rows.len() == 257
+    assert rows.is_sealed()
+    assert rows.read_record(-1, budget).is_err()
+    assert rows.read_record(257, budget).is_err()
+    assert rows.field(0, b"absent", budget).is_err()
+    mut selection = crumb_result(Budget.create(bytes=512, elements=512, depth=64))?
+    return column_result(rows.field(256, b"field1", selection)).map_err((error) => f"retain packed fixture: {error}")
+
+
+def test_retained_column_field_outlives_its_set() -> Result[None, str]:
+    """Packed fields retain backing and decode correctly after every outer owner leaves scope."""
+    field = retained_field().map_err((error) => f"select packed field: {error}")?
+    mut budget = crumb_result(Budget.create(bytes=4096, elements=4096, depth=64))?
+    match column_result(field.read(budget)).map_err((error) => f"read packed field: {error}")?:
+        Value.Integer(value) =>
+            assert value == IntegerValue.Signed(256i128)
+        _ => return Err("retained numeric field lost its type")
+    for encoding in [BlockEncoding.Indexed, BlockEncoding.Runs]:
+        member = retained_enum_field(encoding).map_err((error) => f"select enum field: {error}")?
+        mut read_budget = crumb_result(Budget.create(bytes=128, elements=32, depth=16))?
+        match column_result(member.read(read_budget)).map_err((error) => f"read enum field: {error}")?:
+            Value.Integer(value) => assert value == IntegerValue.Signed(7i128)
+            _ => return Err("retained enum field lost its type")
+    return Ok(None)
+
+
+def retained_enum_field(encoding: BlockEncoding) -> Result[ColumnField, str]:
+    """Retain a small enum member beside a larger member through either admitted block encoding."""
+    variant = Metadata.Map([
+        MetadataEntry(key="id", value=Metadata.Binary(b"case01")),
+        MetadataEntry(key="name", value=Metadata.Text("Choice")),
+        MetadataEntry(key="fields", value=Metadata.List([member(b"field1", "i8"), member(b"field2", "binary")])),
+        MetadataEntry(key="properties", value=Metadata.Map([])),
+    ])
+    declared = Description(
+        metadata=Metadata.Map([
+            MetadataEntry(key="kind", value=Metadata.Text("Enum")),
+            MetadataEntry(key="nominal", value=Metadata.Binary(b"choice\x00")),
+            MetadataEntry(key="path", value=Metadata.Text("example.Choice")),
+            MetadataEntry(key="variants", value=Metadata.List([variant])),
+            MetadataEntry(key="properties", value=Metadata.Map([])),
+        ]),
+        mode=DescriptionMode.Inline,
+    )
+    fields = [
+        ValueField(
+            identity=b"field1", canonical=true, absent=AbsentPolicy.Required,
+            value=Value.Integer(IntegerValue.Signed(7i128)),
+        ),
+        ValueField(
+            identity=b"field2", canonical=true, absent=AbsentPolicy.Required,
+            value=Value.Binary([1u8 for _ in range(1024)]),
+        ),
+    ]
+    row = RowRecord(key=b"choice\x00", value=Value.Enum(b"case01", fields))
+    choices = [GroupChoice(columns=[ColumnChoice(blocks=[encoding])])]
+    mut budget = crumb_result(Budget.create(bytes=1048576, elements=65536, depth=64))?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    raw = crumb_result(write_columns([declared], [row], registry, false, choices, budget))?
+    admitted = column_result(read_columns(backing(raw)?, [], registry, false, budget))?
+    assert admitted.field(0, b"absent", budget).is_err()
+    return column_result(admitted.field(0, b"field1", budget))
+
+
+def member(identity: bytes, storage: str, absent: str = "required") -> Metadata:
+    """A complete stored field contract, independent of the production admission helpers."""
+    return Metadata.Map(
+        [
+            MetadataEntry(key="id", value=Metadata.Binary(identity)),
+            MetadataEntry(key="name", value=Metadata.Text("stored")),
+            MetadataEntry(key="type", value=Metadata.Text(storage)),
+            MetadataEntry(key="canonical", value=Metadata.Boolean(true)),
+            MetadataEntry(key="absent", value=Metadata.Text(absent)),
+            MetadataEntry(key="properties", value=Metadata.Map([])),
+        ],
+    )
+
+
+def description(key: bytes, members: list[Metadata]) -> Description:
+    """Declaration order intentionally remains caller-controlled for identity-order tests."""
+    return Description(
+        metadata=Metadata.Map(
+            [
+                MetadataEntry(key="kind", value=Metadata.Text("Record")),
+                MetadataEntry(key="nominal", value=Metadata.Binary(key)),
+                MetadataEntry(key="path", value=Metadata.Text("example.Stored")),
+                MetadataEntry(key="fields", value=Metadata.List(members)),
+                MetadataEntry(key="properties", value=Metadata.Map([])),
+            ],
+        ),
+        mode=DescriptionMode.Inline,
+    )
+
+
+def backing(data: bytes) -> Result[MappedView, str]:
+    """Let the owning handle leave scope before any read, retaining only its independent view anchor."""
+    owner = MappedFile.owned(data)?
+    return require_view(owner.view(0, owner.len()))
+
+
+def require_view(value: Option[MappedView]) -> Result[MappedView, str]:
+    """A missing setup range is a test error, never a successful format refusal."""
+    match value:
+        Some(view) => return Ok(view)
+        None => return Err("missing test view")
+
+
+def crumb_result[T](result: Result[T, CrumbError]) -> Result[T, str]:
+    """Preserve a Crumb fixture construction error in the test result."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+def column_result[T](result: Result[T, ColumnError]) -> Result[T, str]:
+    """Preserve a column admission or projection error in the test result."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

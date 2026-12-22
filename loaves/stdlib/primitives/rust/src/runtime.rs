@@ -1,7 +1,7 @@
 //! Async runtime entry helpers for generated programs.
 //!
-//! Generated user programs should depend on `incan_std_async`, not directly on Tokio. This module provides the small
-//! runtime bootstrap surface needed by the compiler.
+//! Generated programs reach this module through the native runtime or `incan_std_async::runtime`, never Tokio
+//! directly. It provides the small runtime bootstrap surface the compiler needs.
 
 use std::fmt;
 use std::future::Future;

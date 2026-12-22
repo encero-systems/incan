@@ -14,6 +14,8 @@ from std.encoding._shared import (
     _ascii_bytes,
     _ascii_text,
     _encoding_error,
+    _decode_input,
+    _pad_input,
     _read_source_bytes,
     _read_source_text,
     _read_stream_bytes,
@@ -23,7 +25,7 @@ from std.encoding._shared import (
 pub from std.fs import Path
 pub from std.io import BytesIO
 from std.io import _BytesIO
-from std.primitives import decode_utf8 as _decode_utf8, encode_utf8 as _encode_utf8
+from std.primitives import encode_utf8 as _encode_utf8
 
 const _STD_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 const _HEX_ALPHABET: str = "0123456789ABCDEFGHIJKLMNOPQRSTUV"
@@ -252,16 +254,13 @@ def _decode_base32(text: str, alphabet: str, lower_alphabet: str, lenient: bool)
     Padding does not carry data. Once padding starts, all remaining characters must also be padding, and only the RFC
     4648 padding counts for a final quantum are valid.
     """
-    clean = _clean_input(text, lenient)
+    clean = _decode_input(text, lenient)
     if len(clean) == 0:
         return Ok(b"")
     if not lenient and len(clean) % 8 != 0:
         return Err(_error("invalid_length", "base32 input length must be a multiple of 8", len(clean)))
-    mut padded = clean.clone()
-    if lenient:
-        while len(padded) % 8 != 0:
-            padded += "="
 
+    padded = _pad_input(clean, 8)
     encoded = _encode_utf8(padded)
     alphabet_bytes = _encode_utf8(alphabet)
     lower_alphabet_bytes = _encode_utf8(lower_alphabet)
@@ -294,17 +293,6 @@ def _decode_base32(text: str, alphabet: str, lower_alphabet: str, lenient: bool)
                 # Eight complete bits are available, so emit one decoded byte.
                 _write_byte(out, (buffer // _pow2(bits)) % 256)?
     return Ok(out.getvalue())
-
-
-def _clean_input(text: Borrowed[str], lenient: bool) -> str:
-    """Return text unchanged for strict mode or without ASCII whitespace in lenient mode."""
-    mut out: list[u8] = []
-    for code in _encode_utf8(text):
-        if not lenient or (code != 9 and code != 10 and code != 13 and code != 32):
-            byte: u8 = code.wrapping_resize()
-            out.append(byte)
-    _, cleaned = _decode_utf8(out, false)
-    return cleaned
 
 
 def _decode_byte(

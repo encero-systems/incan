@@ -17,7 +17,7 @@ from std.encoding._shared import (
     _ascii_bytes,
     _ascii_text,
     _encoding_error,
-    _is_ascii_whitespace,
+    _decode_input,
     _read_source_bytes,
     _read_source_text,
     _read_stream_bytes,
@@ -237,7 +237,7 @@ def _decode_base58(text: str, alphabet: str, lenient: bool) -> Result[bytes, Enc
     This is the inverse of `_encode_base58`: each input digit multiplies the current byte list by 58 and carries the new
     digit through a little-endian base-256 representation.
     """
-    clean = _clean_input(text, lenient)
+    clean = _decode_input(text, lenient)
     if len(clean) == 0:
         return Ok(b"")
 
@@ -272,7 +272,7 @@ def _decode_base58(text: str, alphabet: str, lenient: bool) -> Result[bytes, Enc
     return Ok(out.getvalue())
 
 
-def _decode_char(ch: str, alphabet: str, position: int) -> Result[int, EncodingError]:
+def _decode_char(ch: str, alphabet: Borrowed[str], position: int) -> Result[int, EncodingError]:
     """
     Map one Base58 alphabet character to its digit value.
     """
@@ -280,19 +280,6 @@ def _decode_char(ch: str, alphabet: str, position: int) -> Result[int, EncodingE
         if character == ch:
             return Ok(index)
     return Err(_error("invalid_character", "character is not in the base58 alphabet", position))
-
-
-def _clean_input(text: str, lenient: bool) -> str:
-    """
-    Return text unchanged for strict mode or without ASCII whitespace in lenient mode.
-    """
-    if not lenient:
-        return text
-    mut out = ""
-    for ch in text:
-        if not _is_ascii_whitespace(ch):
-            out += ch
-    return out
 
 
 def _byte(value: int) -> bytes:

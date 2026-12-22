@@ -68,7 +68,7 @@ pub trait Iterator[T]:
         def __next__(mut self) -> Option[int]:
             if self.current >= self.end:
                 return None
-            value = self.current
+            value = self.current.clone()
             self.current += 1
             return Some(value)
     ```

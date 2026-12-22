@@ -55,14 +55,19 @@ pub def publication_error(transaction: str, error: StoreError) -> DbError:
 
 pub def store_error(op: str, error: StoreError) -> DbError:
     """Translate stable substrate failure categories into database failures."""
-    kind = match error.kind:
+    return failure(store_kind(error.kind), op, error.object)
+
+
+def store_kind(kind: StoreFailure) -> DbFailure:
+    """The database failure a store failure kind is reported as."""
+    return match kind:
         StoreFailure.Integrity => DbFailure.Corruption
         StoreFailure.Format => DbFailure.Format
         StoreFailure.Conflict => DbFailure.Conflict
         StoreFailure.Io => DbFailure.Io
         StoreFailure.Expired => DbFailure.Unavailable
         StoreFailure.Busy => DbFailure.Busy
-    return failure(kind, op, error.object)
+        StoreFailure.Resource => DbFailure.Resource
 
 
 pub def binary_index_error(field: str, error: DataError) -> DbError:
@@ -70,10 +75,8 @@ pub def binary_index_error(field: str, error: DataError) -> DbError:
     match error:
         DataError.Limit(_) => return failure(DbFailure.Resource, "index bytes", field)
         DataError.Source(cause) =>
-            kind = match cause.code:
-                "io" => DbFailure.Io
-                "expired" => DbFailure.Unavailable
-                "busy" => DbFailure.Busy
-                _ => DbFailure.Corruption
+            kind = match StoreFailure.from_value(cause.code):
+                Some(store) => store_kind(store)
+                None => DbFailure.Corruption
             return failure(kind, "index bytes", cause.object)
         _ => return codec_error("index bytes", field, CrumbError.invalid_input(error.message()))

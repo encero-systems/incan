@@ -2,7 +2,7 @@
 
 from loaf.primitives.crumb.budget import Budget
 from loaf.primitives.crumb.errors import CrumbError
-from loaf.primitives.crumb.hash_stream import HashOutput, OutputMode
+from loaf.primitives.crumb.hash_stream import HashOutput, OutputMode, charge_characters
 from loaf.primitives.crumb.metadata import emit_metadata
 from loaf.primitives.crumb.values import Metadata, MetadataEntry
 
@@ -79,7 +79,7 @@ pub def properties(value: Metadata) -> Result[None, CrumbError]:
 
 pub def encode(value: Metadata, mut budget: Budget) -> Result[bytes, CrumbError]:
     """Encode D itself, without the description-hash domain prefix; reuse exact key/number rules."""
-    mut output = HashOutput.create(OutputMode.Capture)
+    mut output = HashOutput.create(OutputMode.Encode)
     emit_metadata(value, output, budget)?
     captured = output.captured(budget)?
     match captured:
@@ -89,9 +89,7 @@ pub def encode(value: Metadata, mut budget: Budget) -> Result[bytes, CrumbError]
 
 def charge_text(value: str, mut budget: Budget) -> Result[None, CrumbError]:
     """Reserve a UTF-8 upper bound before retaining one metadata name or text value."""
-    for _ in range(4):
-        budget.charge_bytes(len(value))?
-    return Ok(None)
+    return charge_characters(len(value), 4, budget)
 
 
 pub def charge_copy(value: Metadata, mut budget: Budget) -> Result[None, CrumbError]:
