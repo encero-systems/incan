@@ -1008,18 +1008,20 @@ def reclaim(run: ReleaseRun, label: str, paths: list[Path]) -> Result[None, str]
     return run.trace.finish_result(span, reclaim_release_scratch(run.paths.output, label, paths))
 
 
-def complete_receipt(
+pub def complete_receipt(
     run: ReleaseRun, counts: Option[Counts], verification: JsonValue,
     driver_evidence: DriverReceipts,
 ) -> Result[None, str]:
     """Measure the full run, remove passing-only work trees unless retained, and publish final evidence."""
     mut oven_tests = JsonValue.null()
-    runs = io_result(run.paths.output.joinpath("ci").glob("run.*"))?
-    if len(runs) == 1 and runs[0].joinpath("oven-tests.json").is_file():
-        oven_tests = read_json(runs[0].joinpath("oven-tests.json"))?
-        _ = io_result(
-            runs[0].joinpath("oven-tests.json").copy(run.paths.output.joinpath("oven-tests.json"), true, true),
-        )?
+    # A stage installs its archive without installed CI, so its output has no `ci` folder to read.
+    if not run.options.build_stage:
+        runs = io_result(run.paths.output.joinpath("ci").glob("run.*"))?
+        if len(runs) == 1 and runs[0].joinpath("oven-tests.json").is_file():
+            oven_tests = read_json(runs[0].joinpath("oven-tests.json"))?
+            _ = io_result(
+                runs[0].joinpath("oven-tests.json").copy(run.paths.output.joinpath("oven-tests.json"), true, true),
+            )?
     before_cleanup = measure_release_tree_bytes(run)?
     record_release_tree_bytes(run.paths.output.joinpath("timings.tsv"), "before-cleanup/", before_cleanup)?
     phase(run, "cleanup")?
