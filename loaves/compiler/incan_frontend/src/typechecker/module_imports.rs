@@ -258,9 +258,23 @@ impl TypeChecker {
     ///
     /// Cross-module public signatures may reference types and traits from modules collected later, including cyclic
     /// interfaces such as `session -> dataset -> session`. Shells live in the module-keyed import-resolution cache,
-    /// never in the consumer's lexical symbol table, so sibling modules may export the same spelling safely.
+    /// never in the consumer's lexical symbol table, so sibling modules may export the same spelling safely. Their
+    /// declaration identities are already known from the parsed graph: an early signature must not lose a nominal's
+    /// owner merely because its module's full layout is collected later.
     pub(super) fn predeclare_dependency_interfaces(&mut self, dependencies: &[(&str, &Program)], public_only: bool) {
+        let previous_module_path = self.current_module_path.clone();
         for (module_name, dep_ast) in dependencies {
+            let path = self
+                .dependency_module_path_segments
+                .get(*module_name)
+                .cloned()
+                .unwrap_or_else(|| vec![(*module_name).to_string()]);
+            self.set_current_module_path(Some(path));
+            let identities = Arc::make_mut(
+                self.dependency_direct_member_identities
+                    .entry((*module_name).to_string())
+                    .or_default(),
+            );
             let members = Arc::make_mut(
                 self.dependency_member_symbols
                     .entry((*module_name).to_string())
@@ -271,10 +285,14 @@ impl TypeChecker {
                     continue;
                 }
                 if let Some(symbol) = Self::dependency_interface_shell(decl) {
+                    if let Some(identity) = self.symbols.mint_identity(&symbol) {
+                        identities.entry(symbol.name.clone()).or_insert(identity);
+                    }
                     members.entry(symbol.name).or_insert(symbol.kind);
                 }
             }
         }
+        self.set_current_module_path(previous_module_path);
     }
 
     /// Seed one dependency's temporary interface lookup view from its own declaration shells.

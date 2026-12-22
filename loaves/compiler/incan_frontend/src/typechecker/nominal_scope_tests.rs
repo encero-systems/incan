@@ -101,6 +101,7 @@ fn assert_alias_target_revision(checker: &mut TypeChecker) -> Result<(), Box<dyn
 /// facts.
 #[test]
 fn nominal_scope_inventory_matches_fresh_inputs() -> Result<(), Box<dyn std::error::Error>> {
+    forward_nominal_imports_keep_their_declaration()?;
     // ---- Both constructors initialize the same semantic context ----
     for checker in [TypeChecker::new(), TypeChecker::default()] {
         assert_eq!(checker.current_yield_context, super::YieldContext::Disallowed);
@@ -434,5 +435,41 @@ fn dependency_interfaces_preserve_decorated_generic_calls() -> Result<(), Box<dy
         &legacy.dependency_interface_snapshot(),
         &shared.dependency_interface_snapshot(),
     );
+    Ok(())
+}
+
+/// Signatures collected before their nominal dependency retain its declaration even when the caller never imports it.
+fn forward_nominal_imports_keep_their_declaration() -> Result<(), Box<dyn std::error::Error>> {
+    let failure = program("pub model Failure:\n    pub detail: str\n")?;
+    let store = program("from errors import Failure\n\npub def result() -> Result[int, Failure]:\n    return Ok(1)\n")?;
+    let convert = program(
+        "from errors import Failure\n\npub def convert[T](value: Result[T, Failure]) -> int:\n    return 1\n\npub def fixed(value: Result[int, Failure]) -> int:\n    return 2\n",
+    )?;
+    let facade = program("pub from store import result\n")?;
+    let consumer = program(
+        "from facade import result\nfrom convert import convert, fixed\n\ndef main() -> int:\n    return convert(result()) + fixed(result())\n",
+    )?;
+    for dependencies in [
+        [
+            ("store", &store),
+            ("errors", &failure),
+            ("convert", &convert),
+            ("facade", &facade),
+        ],
+        [
+            ("errors", &failure),
+            ("convert", &convert),
+            ("store", &store),
+            ("facade", &facade),
+        ],
+    ] {
+        let mut checker = TypeChecker::default();
+        for (name, _) in dependencies {
+            checker.register_dependency_module_path_segments(name, vec![name.to_string()]);
+        }
+        checker
+            .check_test_program_with_imports(&consumer, &dependencies)
+            .map_err(|errors| format!("{} first: {errors:?}", dependencies[0].0))?;
+    }
     Ok(())
 }

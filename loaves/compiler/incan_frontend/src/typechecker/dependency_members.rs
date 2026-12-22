@@ -771,6 +771,10 @@ impl TypeChecker {
                 .get(&key)
                 .and_then(|direct| direct.get(&target_name))
                 .is_some()
+                || self
+                    .dependency_direct_member_identities
+                    .get(&key)
+                    .is_some_and(|members| members.contains_key(&target_name))
             {
                 return Ok(self
                     .dependency_direct_member_identities
