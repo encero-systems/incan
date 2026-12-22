@@ -86,7 +86,7 @@ def relocated_check(incan: str, command: list[str], project: Path, fixture: Fixt
     stop_home = bakery.joinpath("stop-home")
     stop = invoke(incan, ["owner", "stop"], copy, [selected, f"INCAN_HOME={stop_home.0}"], Some("oven"))?
     if stop.code != Some(0):
-        return Err(f"cannot retire check Bakery {bakery.0}: {stop.stderr}")
+        return Err(f"cannot retire check Bakery {bakery.0}: {stop.exit_text()}")
     io_result(bakery.remove_tree())?
     checked = fresh?
     label = "the check of a copy at another path"

@@ -1,6 +1,7 @@
 """Compile compatible program cases together, bisecting refusals down to isolated cases."""
 
 from std.fs import Path
+from command_report import CommandReport
 from families import command, read_program
 from files import make_directory, read, write
 from fixture import MINIMAL_MANIFEST, Fixture, fixture_files, materialize, materialize_files
@@ -397,12 +398,12 @@ def compile_groups(
                 retry = discovery.settled_group(index, pool_outcome(index), built, notes)
                 discovery.submit(pool, retry, [], partition, projects, true)
     # 3. Outcomes are recorded once every request settled.
-    results = close_pool(pool)
+    mut results = close_pool(pool)
     for index in discovery.own.keys():
         outcomes[discovery.own[index]] = results[index]
     for build, group in discovery.taken:
         first, selected = discovery.executions[build]
-        record_entries(group, selected, first, results, outcomes)
+        record_entries(group, selected, first, results, build, outcomes)
     return discovery.sharing
 
 
@@ -613,7 +614,7 @@ pub def compilation_refusal(result: Result[Outcome, str]) -> tuple[str, str]:
         Err(reason) => return (f"combined compilation refused: {reason}", "")
         Ok(outcome) =>
             evidence = outcome.stdout + outcome.stderr
-            if "contract invocation timed out" in outcome.stderr:
+            if outcome.timeout is not None:
                 return ("combined compilation exceeded its deadline", evidence)
             if outcome.code != Some(0) and refuses_entries(outcome.stderr):
                 return (str(SHARED_ENTRIES_REFUSED), evidence)
@@ -636,13 +637,19 @@ def record_entries(
     group: GroupProject,
     selected: list[str],
     first: int,
-    results: list[Result[Outcome, str]],
+    mut results: list[Result[Outcome, str]],
+    build: int,
     mut outcomes: dict[str, Result[Outcome, str]],
 ) -> None:
     """Record the fresh executions of `group`'s cases, which `selected` names from request `first` of `results` on."""
     names = set([candidate.fixture.case_name() for candidate in group.entries])
+    mut prerequisite: Option[CommandReport] = None
+    if let Ok(compilation) = results[build]:
+        prerequisite = Some(compilation.report())
     for offset in range(len(selected)):
         if selected[offset] in names:
+            if let Ok(mut execution) = results[first + offset]:
+                execution.prerequisite = prerequisite
             outcomes[selected[offset]] = results[first + offset]
 
 
