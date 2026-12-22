@@ -1,7 +1,7 @@
 //! Graph executable provenance and nominal-scope attachments around the shared checked Body IR.
 
 use super::{Cell, CheckedNamespaceError, Project, read_fields, restore_executable_module_value, to_atom, to_cell};
-use incan_semantics_core::body_ir::{Body, BodyIrModule, SharedIdentities};
+use incan_semantics_core::body_ir::{Body, BodyIrModule, EncodedIdentityScope, SharedIdentities};
 use incan_semantics_core::executable_representation::{
     EXECUTABLE_REPRESENTATION_VERSION, EncodedOwnerRepresentation, MAX_OWNER_COORDINATES, PreparedNativeMeaning,
     executable_scope_directory, visit_executable_namespace_scopes,
@@ -19,6 +19,7 @@ use super::executable::decorated::{DecoratedBindingRow, DecoratedPositions, Stat
 mod decorated_growth_tests;
 pub mod nominal_planning;
 mod planning_roster;
+mod scope_bytes;
 
 pub use planning_roster::{
     NamespaceDefaultRows, NamespacePlanRoster, PositionedDeclarations, encode_namespace_plan_roster,
@@ -67,11 +68,16 @@ pub struct ExecutableScopeRecords {
     /// Scope slots for visible owners followed by their embedded initializer and default bodies.
     pub slots: Vec<usize>,
     /// Exact typed source-module records by complete value digest.
-    pub values: BTreeMap<String, Vec<u8>>,
+    pub values: BTreeMap<String, Arc<EncodedIdentityScope>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PACK_DIGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl ExecutableScopeRecords {
-    /// Serialize each distinct nonempty map once for the matching namespace and standalone owners.
+    /// Lend unchanged source records and encode only distinct scopes without their own publication proof.
     pub fn pack(source: &str, module: &mut BodyIrModule) -> Result<Self, CheckedNamespaceError> {
         let source = source.to_owned();
         let (maps, slots) = executable_scope_directory(module);
@@ -82,6 +88,11 @@ impl ExecutableScopeRecords {
                 digests.push(None);
                 continue;
             }
+            if let Some(record) = map.encoded_scope(&source) {
+                digests.push(Some(record.digest.clone()));
+                values.insert(record.digest.clone(), Arc::clone(record));
+                continue;
+            }
             let NamespaceAtom::Mapping(entries) = to_atom(map.project()) else {
                 return Err(CheckedNamespaceError::Restore(
                     "expected checked executable scope mapping".into(),
@@ -89,8 +100,16 @@ impl ExecutableScopeRecords {
             };
             let encoded =
                 internal_models::encode_executable_scope(&source, entries).map_err(CheckedNamespaceError::Codec)?;
+            #[cfg(test)]
+            PACK_DIGESTS.with(|count| count.set(count.get() + 1));
             let digest = hex::encode(Sha256::digest(&encoded));
-            if values.insert(digest.clone(), encoded).is_some() {
+            let record = Arc::new(EncodedIdentityScope {
+                source: source.clone(),
+                digest: digest.clone(),
+                bytes: Arc::new(encoded),
+            });
+            map.retain_encoded_scope(Arc::clone(&record));
+            if values.insert(digest.clone(), record).is_some() {
                 return Err(CheckedNamespaceError::Invalid(
                     "distinct executable scopes share an encoded identity".into(),
                 ));
@@ -115,9 +134,12 @@ pub fn open_graph_executable_scope(
     if hex::encode(Sha256::digest(encoded)) != digest {
         return Err(scope_digest_mismatch());
     }
-    let entries = internal_models::decode_executable_scope(&encoded.to_vec(), &source.to_owned())
-        .map_err(CheckedNamespaceError::Codec)?;
-    restore_executable_scope_entries(entries)
+    let encoded = encoded.to_vec();
+    let entries =
+        internal_models::decode_executable_scope(&encoded, &source.to_owned()).map_err(CheckedNamespaceError::Codec)?;
+    let bindings = restore_executable_scope_entries(entries)?;
+    retain_scope_record(&bindings, source, digest, Arc::new(encoded));
+    Ok(bindings)
 }
 
 /// Keep the selected scope encoded in the leased store view until decoding its requested bindings.
@@ -133,7 +155,24 @@ pub fn open_mapped_graph_executable_scope(
         return Err(NamespacePlanningError::Admission(scope_digest_mismatch().to_string()));
     }
     let entries = internal_models::decode_executable_scope_view(reader, view, &source.to_owned())?;
-    restore_executable_scope_entries(entries).map_err(|error| NamespacePlanningError::Projection(error.to_string()))
+    let bindings = restore_executable_scope_entries(entries)
+        .map_err(|error| NamespacePlanningError::Projection(error.to_string()))?;
+    retain_scope_record(&bindings, source, digest, scope_bytes::mapped(view));
+    Ok(bindings)
+}
+
+/// Keep the existing immutable payload owner with its decoded bindings; a mapped range retains its own backing.
+fn retain_scope_record(
+    bindings: &SharedIdentities,
+    source: &str,
+    digest: &str,
+    bytes: Arc<dyn AsRef<[u8]> + Send + Sync>,
+) {
+    bindings.retain_encoded_scope(Arc::new(EncodedIdentityScope {
+        source: source.to_owned(),
+        digest: digest.to_owned(),
+        bytes,
+    }));
 }
 
 /// The refusal of a scope value whose bytes are not the ones its selected digest names.
@@ -792,6 +831,58 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
     let source = "src/domain.incn";
     let identity = "function:domain::total";
     let packed = ExecutableScopeRecords::pack(source, &mut module)?;
+    let before = PACK_DIGESTS.with(std::cell::Cell::get);
+    let retained = ExecutableScopeRecords::pack(source, &mut module)?;
+    assert_eq!(
+        PACK_DIGESTS.with(std::cell::Cell::get),
+        before,
+        "retained scopes must not hash again"
+    );
+    assert_eq!(packed.digests, retained.digests);
+    assert_eq!(packed.values, retained.values);
+    let mut mixed = module.clone();
+    let mut edited = mixed.bodies.first().ok_or("missing mixed scope body")?.clone();
+    Arc::make_mut(&mut edited.named_type_identities).make_mut();
+    mixed.bodies.insert(0, edited);
+    let mixed = ExecutableScopeRecords::pack(source, &mut mixed)?;
+    assert_eq!(mixed.values, packed.values);
+    assert_eq!(
+        PACK_DIGESTS.with(std::cell::Cell::get),
+        before,
+        "a fresh first owner must retain an equal later owner's encoded scope proof"
+    );
+    for (digest, bytes) in &packed.values {
+        assert!(Arc::ptr_eq(
+            bytes,
+            retained.values.get(digest).ok_or("missing retained scope bytes")?
+        ));
+        let decoded = open_graph_executable_scope(bytes, source, digest)?;
+        let original = decoded.encoded_scope(source).ok_or("restored scope lost its record")?;
+        assert_eq!(original.as_slice(), bytes.as_slice());
+        assert!(decoded.encoded_scope("src/other.incn").is_none());
+        scope_bytes::verify_mutations(&decoded, source)?;
+        let mut changed = Arc::clone(&decoded);
+        Arc::make_mut(&mut changed).make_mut();
+        assert!(
+            changed.encoded_scope(source).is_none(),
+            "mutable bindings invalidate their encoded record"
+        );
+        assert!(
+            decoded.encoded_scope(source).is_some(),
+            "copy-on-write preserves the original owner"
+        );
+    }
+    let mut independent = module.clone();
+    visit_executable_namespace_scopes(&mut independent, |scope| {
+        Arc::make_mut(scope).make_mut();
+    });
+    let fresh = ExecutableScopeRecords::pack(source, &mut independent)?;
+    assert_eq!(fresh.digests, packed.digests);
+    assert_eq!(
+        fresh.values, packed.values,
+        "retained records must be byte-equal to independent encoding"
+    );
+    assert_eq!(PACK_DIGESTS.with(std::cell::Cell::get) - before, fresh.values.len());
     let body = module.bodies.first_mut().ok_or("missing executable frame test body")?;
     let slot = packed.slots.first().ok_or("missing executable owner scope slot")?;
     let scope = packed.digests.get(*slot).and_then(Option::as_deref);
