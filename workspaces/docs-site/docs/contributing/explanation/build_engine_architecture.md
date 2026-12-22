@@ -1001,7 +1001,7 @@ This distinction is necessary for inexpensive test forks and LSP snapshots. A lo
 | --- | --- | --- | --- |
 | `incan` or `oven` CLI | Argument validation, terminal streams, request interest, run child where applicable | Nothing beyond its command | Command or child finishes |
 | Engine service | Scheduling, active interests, resource tokens, publication coordination, snapshot/claim handles | Store descriptor, bounded protocol buffers, worker descriptors, filesystem-observer control state; no decoded program/Loaf/ABI closure | Explicit stop, or 600 s with no client, worker, effect or pinned-reader interest; an engine that a test run started ends as soon as it has none |
-| Compiler worker | One serialized compiler activation at a time; per-record compiler calls and one rustc session at a time | Executable/runtime code and small protocol state only | Retired on unsafe cleanup, crash, incompatible generation, excess idle footprint, or 10 s idle |
+| Compiler worker | One serialized compiler activation at a time; per-record compiler calls and one rustc session at a time | Executable/runtime code, bounded protocol state, and verified module reuse state; after 2 minutes idle, release scratch while preserving reusable modules | Retired on unsafe cleanup, crash, incompatible generation, unreachable endpoint, excess idle footprint, or 10 s idle; editor checks and successful saved builds extend retention to 15 minutes after the last such activation |
 | Program/test process | Program runtime and its own effects | Its own application state | Program exits or explicit cancellation |
 | LSP/MCP client | Document versions and small snapshot/cursor descriptors | Its document state and requested snapshot handles | Client/session ends |
 
