@@ -437,6 +437,7 @@ pub(crate) fn cell_items(
     items.extend(callback_items(cell, native, exports, span));
     for name in methods.into_iter().flatten() {
         items.push(guarded_method_item(
+            cell,
             native,
             &method_target(plan, cell.slot, name)?,
             span,
@@ -448,6 +449,7 @@ pub(crate) fn cell_items(
 /// Emit a normal Rust body that keeps the actual read/write guard alive throughout the selected planned method call.
 /// Only the selected method's body is replaced with planned MIR.
 fn guarded_method_item(
+    cell: &StaticCell,
     native: &StaticNativeName,
     method: &CallableDeclaration<'_>,
     span: Span,
@@ -483,7 +485,7 @@ fn guarded_method_item(
         ),
         span,
     );
-    let guard = static_read_or_write(lock, mutable, span);
+    let guard = static_read_or_write(lock, cell, mutable, span);
     let reference = expression(
         ast::ExprKind::AddrOf(
             ast::BorrowKind::Ref,
@@ -615,16 +617,6 @@ fn storage_items(
             span,
         )
     };
-    let recover_lock = |value: Box<ast::Expr>| {
-        call(
-            &["std", "result", "Result", "unwrap_or_else"],
-            vec![
-                value,
-                path_expr(&["std", "sync", "PoisonError", "into_inner"], true, span),
-            ],
-            span,
-        )
-    };
 
     // ---- static S: LazyLock<RwLock<T>> = LazyLock::new(cell_fn) ----
     let storage_item = declarations::item(
@@ -666,14 +658,18 @@ fn storage_items(
             Vec::new(),
             Some(declarations::ty(&loan_type, span)),
             vec![tail(
-                call(&["incan_native_runtime", "static_loop_guard"], vec![lock()], span),
+                call(
+                    &["incan_native_runtime", "static_loop_guard"],
+                    vec![lock(), owner_literal(cell, span)],
+                    span,
+                ),
                 span,
             )],
             span,
         ));
     }
     if load {
-        let guard = call(&["incan_native_runtime", "static_cell_read"], vec![lock()], span);
+        let guard = static_read_or_write(lock(), cell, false, span);
         let current = expression(
             ast::ExprKind::AddrOf(ast::BorrowKind::Ref, ast::Mutability::Not, deref(guard, span)),
             span,
@@ -691,7 +687,7 @@ fn storage_items(
     }
 
     // ---- Replace the current value with the same lock recovery ----
-    let guard = recover_lock(call(&["std", "sync", "RwLock", "write"], vec![lock()], span));
+    let guard = static_read_or_write(lock(), cell, true, span);
     let assignment = expression(
         ast::ExprKind::Assign(deref(guard, span), path_expr(&["value"], false, span), span),
         span,
@@ -778,7 +774,7 @@ fn callback_item(
         ),
         span,
     );
-    let guard = static_read_or_write(lock, mutability == ast::Mutability::Mut, span);
+    let guard = static_read_or_write(lock, cell, mutability == ast::Mutability::Mut, span);
     let guarded = expression(
         ast::ExprKind::AddrOf(ast::BorrowKind::Ref, mutability, deref(guard, span)),
         span,
@@ -908,17 +904,29 @@ fn semi(value: Box<ast::Expr>, span: Span) -> ast::Stmt {
     }
 }
 
-/// Reuse an active loop's shared guard; exclusive operations retain the ordinary poisoned-lock recovery.
-fn static_read_or_write(lock: Box<ast::Expr>, mutable: bool, span: Span) -> Box<ast::Expr> {
-    if !mutable {
-        return call(&["incan_native_runtime", "static_cell_read"], vec![lock], span);
-    }
+/// Take a static's guard through the runtime, which records it for this thread: a read reuses an active loop's
+/// shared guard, and either mode fails naming the static rather than wait for a lock this thread holds.
+fn static_read_or_write(lock: Box<ast::Expr>, cell: &StaticCell, mutable: bool, span: Span) -> Box<ast::Expr> {
+    let operation = if mutable {
+        "static_cell_write"
+    } else {
+        "static_cell_read"
+    };
     call(
-        &["std", "result", "Result", "unwrap_or_else"],
-        vec![
-            call(&["std", "sync", "RwLock", "write"], vec![lock], span),
-            path_expr(&["std", "sync", "PoisonError", "into_inner"], true, span),
-        ],
+        &["incan_native_runtime", operation],
+        vec![lock, owner_literal(cell, span)],
+        span,
+    )
+}
+
+/// The cell's native initializer name, which the runtime decodes only to name the static in a failure.
+fn owner_literal(cell: &StaticCell, span: Span) -> Box<ast::Expr> {
+    expression(
+        ast::ExprKind::Lit(ast::token::Lit::new(
+            ast::token::LitKind::Str,
+            Symbol::intern(&cell.initializer),
+            None,
+        )),
         span,
     )
 }

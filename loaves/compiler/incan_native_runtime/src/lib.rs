@@ -51,7 +51,9 @@ use std::io::Write;
 pub use loop_views::{
     EnumeratedListView, SortedListView, ZippedListView, enumerate_list_view, sorted_list_view, zip_list_view,
 };
-pub use static_loans::{StaticReadGuard, static_cell_read, static_guard_value, static_loop_guard};
+pub use static_loans::{
+    StaticReadGuard, StaticWriteGuard, static_cell_read, static_cell_write, static_guard_value, static_loop_guard,
+};
 
 pub use async_::{run_async_entry, run_future_entry, run_result_future_entry};
 pub use builtins::{
