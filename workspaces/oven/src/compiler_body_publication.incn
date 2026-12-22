@@ -269,6 +269,7 @@ pub def prepare_compiled_bodies(
     )?
     record_work(Operation.EngineGraphStaging, "compiled-body-staging", staging_bodies)
     staging_lowering = begin_work()
+    mut completed_plan_events = take(inputs.completed_plan_events)
     lowering = prepare_optional_lowering_records(
         staged.transaction,
         staged.source,
@@ -289,7 +290,7 @@ pub def prepare_compiled_bodies(
         inputs.cutoff,
         authenticated.scopes,
         take(inputs.plan_admissions),
-        take(inputs.completed_plan_events), body_roots,
+        completed_plan_events, body_roots,
         inputs.provider_shapes, authenticated.project_sources,
     )?
     record_work(Operation.EngineGraphStaging, "compiled-lowering-staging", staging_lowering)
@@ -646,7 +647,7 @@ def prepare_optional_lowering_records(
     cutoff: EditCutoff = EditCutoff(),
     scopes: Borrowed[ExecutableScopeInputs],
     plan_admissions: Option[PlanModuleAdmissions],
-    completed_plan_events: Option[CompletedPlanEvents], mut body_roots: BorrowedMut[BodyRootSelection],
+    mut completed_plan_events: Option[CompletedPlanEvents], mut body_roots: BorrowedMut[BodyRootSelection],
     provider_shapes: Borrowed[ProviderCallShapeSelection],
     project_sources: Borrowed[Dict[str, str]],
 ) -> Result[Result[LoweringStage, StaleRetention], str]:
@@ -657,7 +658,7 @@ def prepare_optional_lowering_records(
     if let Some(report) = plan_output:
         no_refusals: Option[PlanRefusalReport] = None
         events, refusals = match completed_plan_events:
-            Some(current) => take_completed_plan_events(current, report)?
+            Some(mut current) => take_completed_plan_events(current, report)?
             None => (lowering_events(report)?, no_refusals)
         mut fresh = set([value.identity for value in outputs.values])
         notes = admission_report.unwrap_or(report)
@@ -694,12 +695,13 @@ def prepare_optional_lowering_records(
                 roots, witnesses, events, observed, body_roots.admissions,
             )
             _ => []
+        mut lowering_report = LoweringReport(path=report, bodies=witnesses, events=events, refusals=refusals)
         work = prepare_lowering_records(
             projections,
             prepared,
             source,
             orders,
-            LoweringReport(path=report, bodies=witnesses, events=events, refusals=refusals),
+            lowering_report,
             outputs.fallbacks,
             rechecked,
             origin,
@@ -1125,7 +1127,7 @@ def prepare_lowering_records(
     mut prepared: Transaction,
     mut source: PreparedBodyRecordSource,
     mut orders: LoweringOrders,
-    report: LoweringReport,
+    mut report: LoweringReport,
     fallbacks: list[CompiledBodyFallback],
     rechecked: list[str],
     origin: str,

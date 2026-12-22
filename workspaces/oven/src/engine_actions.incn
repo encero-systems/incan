@@ -97,7 +97,7 @@ pub model GraphAttempts:
 
 
 pub def finish_request(
-    store: Path, mut admission: SnapshotAdmission, pending: Pending, mut channel: BorrowedMut[Channel],
+    store: Path, mut admission: SnapshotAdmission, mut pending: Pending, mut channel: BorrowedMut[Channel],
     mut receipts: BorrowedMut[ReceiptProjectionCache],
 ) -> Result[Ready, str]:
     """
@@ -107,8 +107,7 @@ pub def finish_request(
     begin_command()
     serve_from(pending.directory)
     collect_reasons()
-    mut action = pending.clone()
-    settled = settled_request(store, admission, action, channel, receipts)
+    settled = settled_request(store, admission, pending, channel, receipts)
     notes = "\n".join(collected_reasons())
     served()
     end_command()
