@@ -81,5 +81,58 @@ fn structural_proof_records_are_identical_across_nominal_maps() -> Result<(), Bo
             }
         }
     }
+    forwarded_proof_records(&template)?;
+    Ok(())
+}
+
+/// Compare proof bytes with independently collected forwarded adoptions in both insertion orders.
+fn forwarded_proof_records(template: &internal_models_native::CheckerFields) -> Result<(), Box<dyn std::error::Error>> {
+    let source = "type First = newtype int\ntype Other = newtype int\n";
+    let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+    let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let mut baseline = None;
+    for index in 0..64 {
+        let mut checker = TypeChecker::new();
+        checker
+            .check_test_program(&program)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let names = if index % 2 == 0 {
+            ["First", "Other"]
+        } else {
+            ["Other", "First"]
+        };
+        for name in names {
+            let id = checker.symbols.lookup(name).ok_or("missing rusttype")?;
+            let symbol = checker.symbols.get_mut(id).ok_or("missing rusttype symbol")?;
+            let SymbolKind::Type(TypeInfo::Newtype(info)) = &mut symbol.kind else {
+                return Err("not a newtype".into());
+            };
+            info.is_rusttype = true;
+            info.underlying = ResolvedType::RustPath(format!("demo::{name}"));
+            checker
+                .type_info
+                .rust
+                .rusttype_forwarded_trait_adoptions
+                .insert((name.into(), "Send".into()));
+        }
+        checker.native_queries.rust_record_reads.take();
+        assert_eq!(
+            checker.native_thread_safety(&ResolvedType::RustPath("demo::First".into()), "Send"),
+            Some(true)
+        );
+        let mut fields = template.clone();
+        checker
+            .native_queries
+            .rust_record_reads
+            .borrow()
+            .project(&mut fields.rows);
+        fields.rows[1..].sort();
+        let record = from_checker_fields(&fields, CheckedFamily::Final).map_err(|error| format!("{error:?}"))?;
+        let encoded = encode_record(&record).map_err(|error| format!("{error:?}"))?;
+        match &baseline {
+            Some(previous) => assert!(&encoded == previous, "forwarded proof observations changed"),
+            None => baseline = Some(encoded),
+        }
+    }
     Ok(())
 }
