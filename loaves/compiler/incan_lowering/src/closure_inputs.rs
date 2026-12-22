@@ -18,14 +18,12 @@ use crate::tuples::tuple_has_owners;
 /// Give each slot that a loop of the closure polls the storage that a function's loop gives it, so a comprehension in a
 /// closure iterates as one in a function does.
 pub(crate) fn lay_out_cursors(lifted: &mut Builder, statements: &[Statement]) -> Result<(), String> {
-    let mut storage = FrameStorage::of_closure(statements);
-    storage.polls.sort_unstable();
-    storage.polls.dedup();
+    let storage = FrameStorage::of_closure(statements);
     for &slot in &storage.polls {
         let local = slot + lifted.local_offset;
         let declared = &mut lifted.locals[table_position(local)].ty;
         *declared = storage.cursor(slot, declared.clone())?;
-        lifted.iteration_locals.push(local);
+        lifted.iteration_locals.insert(local);
     }
     Ok(())
 }

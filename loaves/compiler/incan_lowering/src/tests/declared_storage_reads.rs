@@ -214,6 +214,14 @@ fn a_changing_loop_declares_the_borrow_of_each_item() -> Result<(), String> {
         );
         assert_eq!(calls_of(&function, "incan_native_runtime::get_list"), 0, "{kind}");
     }
+    // One cursor can be polled at several control-flow sites; its storage still settles exactly once.
+    let mut body = changing_loop(integer());
+    let StatementKind::Loop { body: nested } = &mut Arc::make_mut(&mut body.block).stmts[1].kind else {
+        return Err("fixture has no loop".into());
+    };
+    nested.stmts.push(nested.stmts[0].clone());
+    let storage = crate::frame_storage_inputs::FrameStorage::of(&body);
+    assert_eq!(storage.polls.len(), 1, "one classification per cursor slot");
     Ok(())
 }
 
