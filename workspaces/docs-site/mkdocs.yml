@@ -339,6 +339,7 @@ nav:
           - Benchmarks & profiling (repository): contributing/how-to/benchmarks_and_profiling.md
           - Trace compiler invocations: contributing/how-to/trace-compiler-invocations.md
           - Profile native compilation: contributing/how-to/profile-native-compilation.md
+          - Verify compiler defect contracts: contributing/how-to/verify-compiler-defect-contracts.md
           - Verify foreign-definition identities: contributing/how-to/verify-foreign-definition-identities.md
           - Build and verify a release locally: contributing/how-to/build-a-release-locally.md
           - Oven Alpha benchmark protocol: contributing/how-to/oven_alpha_benchmark.md

@@ -1,40 +1,31 @@
-//! Sparse Unicode scalar checkpoints for one unchanged string in a native loop.
+//! Unicode scalar boundaries for one unchanged string in a native loop.
 
 use incan_lang::indexing::normalize_slice_bounds;
-use incan_lang::strings::{StringAccessError, str_char_at, str_slice};
+use incan_lang::strings::{StringAccessError, str_slice};
 
-/// One byte checkpoint per chunk bounds the number of characters each seek decodes.
-const SCALARS_PER_CHECKPOINT: usize = 32;
-
-/// Read a string and the checkpoints retained for its unchanged contents.
+/// Read a string and the byte offsets retained for its unchanged contents.
 struct Positions<'a> {
     text: &'a str,
     count: usize,
-    checkpoints: &'a [usize],
+    offsets: &'a [usize],
 }
 
 impl<'a> Positions<'a> {
-    /// Fill an empty loop cache once. Its first entry is the total, and ASCII needs no byte checkpoints.
+    /// Record every non-ASCII boundary in one pass so later seeks need no UTF-8 decoding. ASCII needs only a count.
     fn new(text: &'a str, cache: &'a mut Vec<usize>) -> Self {
         if cache.is_empty() {
             if text.is_ascii() {
                 cache.push(text.len());
             } else {
                 cache.push(0);
-                let mut count = 0;
-                for (offset, _) in text.char_indices() {
-                    if count % SCALARS_PER_CHECKPOINT == 0 {
-                        cache.push(offset);
-                    }
-                    count += 1;
-                }
-                cache[0] = count;
+                cache.extend(text.char_indices().map(|(offset, _)| offset));
+                cache[0] = cache.len() - 1;
             }
         }
         Self {
             text,
             count: cache[0],
-            checkpoints: &cache[1..],
+            offsets: &cache[1..],
         }
     }
 
@@ -47,16 +38,10 @@ impl<'a> Positions<'a> {
         if scalar >= self.count {
             return None;
         }
-        if self.checkpoints.is_empty() {
+        if self.offsets.is_empty() {
             return Some(scalar);
         }
-        let start = *self.checkpoints.get(scalar / SCALARS_PER_CHECKPOINT)?;
-        let (offset, _) = self
-            .text
-            .get(start..)?
-            .char_indices()
-            .nth(scalar % SCALARS_PER_CHECKPOINT)?;
-        Some(start + offset)
+        self.offsets.get(scalar).copied()
     }
 
     /// Count the string's scalar positions in the language's integer carrier.
@@ -73,9 +58,14 @@ pub(crate) fn indexed_str_char_at(s: &str, position: i64, cache: &mut Vec<usize>
     } else {
         position
     };
-    let byte = positions.byte(scalar).ok_or(StringAccessError::IndexOutOfRange)?;
-    let suffix = s.get(byte..).ok_or(StringAccessError::IndexOutOfRange)?;
-    str_char_at(suffix, 0)
+    let first = positions.byte(scalar).ok_or(StringAccessError::IndexOutOfRange)?;
+    let last = scalar
+        .checked_add(1)
+        .and_then(|next| positions.byte(next))
+        .ok_or(StringAccessError::IndexOutOfRange)?;
+    s.get(first..last)
+        .map(str::to_owned)
+        .ok_or(StringAccessError::IndexOutOfRange)
 }
 
 /// Count the Unicode scalars in the unchanged text whose positions the loop caches.
@@ -113,13 +103,12 @@ pub(crate) fn indexed_str_slice(
 
 #[cfg(test)]
 mod tests {
-    use super::{indexed_str_char_at, indexed_str_len, indexed_str_slice, str_char_at, str_slice};
-    use incan_lang::strings::str_len;
+    use super::{Positions, indexed_str_char_at, indexed_str_len, indexed_str_slice};
+    use incan_lang::strings::{str_char_at, str_len, str_slice};
 
-    /// Reuse one index for arbitrary signed reads and slices across checkpoint boundaries, with direct access as the
-    /// oracle.
+    /// Match direct scalar reads and show one recorded boundary per Unicode scalar, with no table for ASCII.
     #[test]
-    fn cached_scalar_access_preserves_signed_bounds_and_steps() {
+    fn cached_scalar_access_preserves_signed_bounds_and_steps() -> Result<(), std::num::TryFromIntError> {
         let ascii = "abcefg".repeat(12);
         let unicode = "Aé🙂e\u{301}Z".repeat(12);
         let positions = [0, -65, 33, i64::MAX, 31, -1, 32, i64::MIN, 71, 72];
@@ -140,6 +129,15 @@ mod tests {
                 }
             }
             assert_eq!(indexed_str_len(text, &mut cache), str_len(text));
+            let positions = Positions::new(text, &mut cache);
+            let mut visits = 0;
+            for (index, (offset, _)) in text.char_indices().enumerate() {
+                assert_eq!(positions.byte(i64::try_from(index)?), Some(offset));
+                visits += 1;
+            }
+            assert_eq!(positions.count, visits);
+            assert_eq!(positions.offsets.len(), if text.is_ascii() { 0 } else { visits });
         }
+        Ok(())
     }
 }
