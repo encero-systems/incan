@@ -532,7 +532,7 @@ pub fn read_list_element(
 }
 
 /// Read each retained slice bound once, retaining the distinction between omitted and written zero.
-fn sequence_slice_bounds(
+pub(crate) fn sequence_slice_bounds(
     builder: &mut Builder,
     projection: &PlaceElem,
     span: &SourceSpan,
