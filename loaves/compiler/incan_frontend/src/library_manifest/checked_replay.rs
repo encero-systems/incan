@@ -419,7 +419,7 @@ fn finish_replayed_export(
             projection,
             canonical: Some(canonical),
             source_signature: identity.source_signature.clone(),
-            type_origins: origins.into(),
+            type_origins: std::sync::Arc::new(origins.into()),
         },
         kind: shape,
     })

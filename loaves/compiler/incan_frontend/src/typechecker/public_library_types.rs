@@ -72,6 +72,27 @@ impl std::hash::Hash for PublicLibraryTypeIdentity {
 }
 
 impl PublicLibraryTypeIdentity {
+    /// Borrow the accepted provider and declaration of a foreign origin. Consumer dependency aliases carry no
+    /// authority here; the selected artifact's package must be the canonical declaration's package.
+    pub(crate) fn nominal_origin_inputs(&self) -> Option<(&LoafIdentity, &CanonicalSymbolId)> {
+        let provider = self.selected_provider.as_ref()?;
+        let canonical = self.canonical.as_ref()?;
+        let incan_semantics_core::SymbolOrigin::Package { library, .. } = &canonical.origin else {
+            return None;
+        };
+        (library == &provider.name).then_some((provider, canonical))
+    }
+
+    /// Project an accepted foreign binding into the origin its public type leaves retain. Non-exportable scoped
+    /// identities are rejected by the same canonical publication projection as every eager origin reader.
+    pub(crate) fn nominal_origin(&self) -> Option<crate::library_manifest::NominalTypeOriginExport> {
+        let (provider, canonical) = self.nominal_origin_inputs()?;
+        Some(crate::library_manifest::NominalTypeOriginExport {
+            provider: provider.clone(),
+            canonical: crate::library_manifest::CanonicalIdentityExport::from_canonical(&provider.name, canonical)?,
+        })
+    }
+
     /// Whether every field is equal, including the consumer route and source path that equality leaves out.
     pub(super) fn is_same_row(&self, other: &Self) -> bool {
         self.dependency_key == other.dependency_key
