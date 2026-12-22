@@ -1,8 +1,8 @@
 //! Checked Rust interop artifacts: layouts, enums, conversions, calls, signatures and iteration hooks.
 
 use super::{
-    BTreeMap, CallableParam, CanonicalSymbolId, HashMap, HashSet, IncanType, ResolvedType, RustArgCoercionInfo,
-    RustTraitImportInfo,
+    BTreeMap, BTreeSet, CallableParam, CanonicalSymbolId, HashMap, HashSet, IncanType, ResolvedType,
+    RustArgCoercionInfo, RustTraitImportInfo,
 };
 
 /// Rust interop decisions that must be preserved exactly across lowering.
@@ -85,8 +85,9 @@ pub struct RustInteropArtifacts {
     ///
     /// Body IR keeps such a rusttype a transparent alias (`is_direct_native_rusttype_alias`): Rust coherence treats
     /// the alias as the foreign backing type, which already implements the trait. The typechecker records only
-    /// non-generic trait paths that metadata proved.
-    pub rusttype_forwarded_trait_adoptions: HashSet<(String, String)>,
+    /// non-generic trait paths that metadata proved. Ordered by source name and trait path because short-circuit
+    /// native proofs observe candidate metadata.
+    pub rusttype_forwarded_trait_adoptions: BTreeSet<(String, String)>,
     /// Rust-boundary coercion decisions for method return values, keyed by the call expression span.
     ///
     /// Checker working state: recorded when metadata shows a `rusttype` method's actual Rust return type requires
