@@ -11,6 +11,21 @@ pub const RECLAIM_VERIFICATION_WORK: str = "INCAN_RELEASE_RECLAIM_VERIFICATION_W
 pub const TEST_DEPENDENCY_VIEW_PROJECT: str = "OVEN_TEST_DEPENDENCY_VIEW_PROJECT"
 
 
+pub def loaf_test_environment(shared: Dict[str, str], root: Path, loaf: Path) -> Dict[str, str]:
+    """
+    The environment one Loaf's own tests run with: the step's shared selections, and for a Loaf inside the checkout's
+    `loaves/stdlib` tree, at any depth, that root.
+
+    A standard Loaf claims the `std` scope, which a compiler admits only under the selected standard library, so its
+    own sources are tested as that library's. Every other Loaf, and Oven's own sources, keep the step's selection.
+    """
+    mut environment = shared.clone()
+    stdlib = root.joinpath("loaves/stdlib").0
+    if loaf.0.startswith(stdlib + "/"):
+        environment["INCAN_STDLIB"] = stdlib
+    return environment
+
+
 pub def disposable_verification_views() -> bool:
     """Select read-only dependency placement only in verification work the release owns and will reclaim."""
     return get_or(str(RECLAIM_VERIFICATION_WORK), "") == "1"

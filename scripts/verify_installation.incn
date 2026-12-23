@@ -65,6 +65,7 @@ from verification_options import (
     RETIRE_BUILDER_BAKERY,
     TEST_DEPENDENCY_VIEW_PROJECT,
     disposable_verification_views,
+    loaf_test_environment,
     parse_verification_options,
 )
 from rust_std_dispatch import require_rust_std_dispatch
@@ -798,7 +799,7 @@ def run_rust_facets(installation: Installation) -> Result[int, str]:
         mut arguments = ["test", project.0, "--profile", "release"]
         if relative == "loaves/stdlib/data":
             arguments.append("--rust-only")
-        mut environment_for_project = environment.clone()
+        mut environment_for_project = loaf_test_environment(environment, installation.root, project)
         if private_dependencies:
             environment_for_project[str(TEST_DEPENDENCY_VIEW_PROJECT)] = project.0
         planned.append(

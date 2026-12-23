@@ -52,6 +52,7 @@ from verify_installation import (
     verification_phase_plans,
     verification_trace_environment,
 )
+from verification_options import loaf_test_environment
 
 const GIB: int = 1073741824
 const EXECUTION_ROOT: str = "OVEN_TEST_EXECUTION_ROOT"
@@ -293,6 +294,41 @@ def test_log_names_sort_in_invocation_order() -> Result[None, str]:
     assert log_name(1234, Path("/r/test_x.incn")) == "1234-test_x.log"
     return Ok(None)
 
+
+def test_a_standard_loaf_s_own_tests_run_under_the_stdlib_root_it_belongs_to() -> Result[None, str]:
+    """
+    A standard Loaf claims the `std` scope, which a compiler admits only under the selected standard library:
+
+    1. A Loaf under `loaves/stdlib` runs its own tests with that root as `INCAN_STDLIB`, beside the step's selections.
+    2. Oven's own sources and every other Loaf keep the step's selections alone.
+    3. The rule holds at any depth inside the stdlib tree, as for `loaves/stdlib/derive/incan_derive`.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    fixture(root)?
+    write(root, "loaves/stdlib/data/tests/test_rows.incn", "")?
+    write(root, "loaves/group_a/stdlib/tests/test_named_alike.incn", "")?
+    evidence = root.joinpath("evidence")
+    planned = invocations(root, evidence, evidence.joinpath("oven-tests"), 2, "/builder/bakery")?
+    stdlib = root.joinpath("loaves/stdlib").0
+    mut standard = 0
+    for item in planned:
+        if item.loaf == root.joinpath("loaves/stdlib/data").0:
+            # 1. The standard Loaf.
+            assert item.environment == {"INCAN_BAKERY": "/builder/bakery", "INCAN_STDLIB": stdlib}, item.loaf
+            standard += 1
+        else:
+            # 2. Oven's own sources and the other Loaves.
+            assert "INCAN_STDLIB" not in item.environment, item.loaf
+            assert item.environment["INCAN_BAKERY"] == "/builder/bakery"
+    assert standard == 1
+    remove_worker_projects(planned)?
+    # 3. A Loaf nested deeper in the stdlib tree gets the root too; a Loaf named alike elsewhere does not.
+    nested = loaf_test_environment({}, root, root.joinpath("loaves/stdlib/derive/incan_derive"))
+    assert nested == {"INCAN_STDLIB": stdlib}
+    assert len(loaf_test_environment({}, root, root.joinpath("loaves/group_a/stdlib/derive"))) == 0
+    assert len(loaf_test_environment({}, root, root.joinpath("loaves/stdlib_extra/derive"))) == 0
+    return Ok(None)
 
 def test_invocations_follow_the_declared_order_and_package_ownership() -> Result[None, str]:
     """Private Oven projects run first, then every Loaf test from its owner, with compiler-scale reservations."""
