@@ -148,8 +148,24 @@ pub class RegistrationIndex:
 
     pub def allocate(mut self, project: str, label: str) -> Result[int, StoreError]:
         """Allocate an operation without changing the last successful result or its use rank."""
-        key = slot_key(project, label)
         mut slot = self.slot(project, label)?
+        return self.advance(slot)
+
+    pub def start(mut self, project: str, label: str, identities: list[str]) -> Result[tuple[int, bool], StoreError]:
+        """
+        Order an operation of this slot that may use `identities`: its sequence, and whether it repeats the slot's
+        committed result. When that result already names exactly `identities` and no operation is pending on the
+        slot, the operation writes nothing and takes the committed sequence: a later operation still allocates above
+        it, and `confirm` orders it only if it ends with another result. Otherwise it allocates as `allocate` does.
+        """
+        mut slot = self.slot(project, label)?
+        if repeats(slot, identities):
+            return Ok((slot.committed, true))
+        return Ok((self.advance(slot)?, false))
+
+    def advance(mut self, mut slot: RegistrationSlot) -> Result[int, StoreError]:
+        """Allocate the slot's next operation in one commit, keeping its result and use rank."""
+        key = slot_key(slot.project, slot.label)
         slot.allocated += 1
         mut writing = begin(self.selected)
         stage_put(writing, key, encode_slot(key, slot, slot.published)?)
@@ -161,9 +177,32 @@ pub class RegistrationIndex:
     ) -> Result[None, StoreError]:
         """
         Allocate and publish an already committed result in one transaction: its sequence is the next one. `legacy`
-        names the legacy directory this project's slots had before the import, which this result adopts.
+        names the legacy directory this project's slots had before the import, which this result adopts. A result
+        the slot already holds, with no operation pending on it, writes nothing.
         """
         old = self.slot(project, label)?
+        if repeats(old, identities):
+            return Ok(None)
+        return self.publish(old, project, label, old.allocated + 1, identities, legacy)
+
+    pub def confirm(
+        mut self, project: str, label: str, observed: int, identities: list[str], legacy: str = "",
+    ) -> Result[None, StoreError]:
+        """
+        Complete an operation that `start` ordered at `observed` as a repeat, without an allocation.
+
+        1. A result a later operation committed stays.
+        2. The slot still holding the result it started from, and naming `identities`, writes nothing.
+        3. Any other result is ordered at this commit, as `register` orders it.
+        """
+        old = self.slot(project, label)?
+        # 1. A later operation allocated above `observed` and committed.
+        if old.committed > observed:
+            return Ok(None)
+        # 2. Nothing committed since the start, so this is the result the slot already holds.
+        if old.published and old.committed == observed and old.identities == canonical_units(identities):
+            return Ok(None)
+        # 3.
         return self.publish(old, project, label, old.allocated + 1, identities, legacy)
 
     pub def replace(
@@ -190,8 +229,7 @@ pub class RegistrationIndex:
             adopted = self.legacy_slot(legacy, label)?
         next = RegistrationSlot(
             project=project, label=label, allocated=max([old.allocated, sequence]), committed=sequence,
-            used=used, identities=sorted([identity for identity in set(identities)]),
-            published=true,
+            used=used, identities=canonical_units(identities), published=true,
         )
         # 2. Memberships and the slot are one atomic replacement, including a decreasing old unit rank.
         mut writing = begin(self.selected)
@@ -361,6 +399,19 @@ pub class RegistrationIndex:
             self.note_replaced_use(identity, prior, members)
             stage_members(writing, identity, members)?
         return Ok(None)
+
+
+def repeats(slot: Borrowed[RegistrationSlot], identities: list[str]) -> bool:
+    """
+    Whether `slot` already holds a committed result naming exactly `identities` and no operation is pending on it,
+    so publishing that result again would change only its sequence and use rank.
+    """
+    return slot.published and slot.allocated == slot.committed and slot.identities == canonical_units(identities)
+
+
+def canonical_units(identities: list[str]) -> list[str]:
+    """A slot's identities as it stores them: each once, in order."""
+    return sorted([identity for identity in set(identities)])
 
 
 def slot_key(project: str, label: str) -> str:

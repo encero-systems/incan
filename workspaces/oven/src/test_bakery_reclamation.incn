@@ -10,6 +10,8 @@ from std.json import JsonValue
 from bakery import claim, find, seal, staging
 from bakery_roots import collect, project_roots, register_root
 from bakery_registration import Registration, unit_uses
+from pub::incan_platform.store.files import observe_work
+from pub::incan_platform.trace import Clock, Operation, WorkObserver, begin as begin_span
 from pub::incan_platform.store.registrations import registration_work
 from bakery_selection_roots import stale_standalone_selectors
 from engine_program_records import NativeUnit, STANDALONE_CACHE_LIMIT, STANDALONE_PROGRAM_PREFIX
@@ -20,6 +22,8 @@ from files import json_text, make_directory, write as write_file
 from scratch import scratch_directory
 from unit_freshness import fingerprint
 from pub::incan_platform.error_text import store_result
+
+static store_work: dict[str, int] = {}
 
 
 pub def test_collection_compacts_once_dead_frames_reach_half_the_live_ones() -> Result[None, str]:
@@ -126,6 +130,63 @@ pub def test_a_full_selector_cache_drops_the_selector_used_longest_ago() -> Resu
     stale = stale_standalone_selectors(store_result(snapshot(store))?, live, {}, unit_uses(store)?)?
     assert stale == [first], f"collection would drop {stale}"
     return Ok(None)
+
+
+pub def test_a_result_the_slot_already_holds_publishes_nothing() -> Result[None, str]:
+    """
+    An operation whose units its slot's committed result already names, and a registration of the result a slot
+    holds, publish nothing and sync nothing. Such an operation still yields to a result a later operation commits.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    project = scratch.path().joinpath("project")
+    make_directory(project)?
+    label = "unit-v2\tlibrary\tcore\tvariant"
+    facts = "rust-facts\tselection"
+    held = digest_of("c1")
+    first = count_store_work(() => register_unit(store, project.0, label, facts, held))?
+    assert first.0 > 0 and first.1 > 0, "the observer saw no publication of a first result"
+    repeated = count_store_work(() => register_unit(store, project.0, label, facts, held))?
+    assert repeated == (0, 0), f"a repeated result made {repeated.0} publications and {repeated.1} durable syncs"
+    # A repeat started before a later operation's commit does not replace that result.
+    stale = Registration.start(store, project.0, label, [held])?
+    newer = digest_of("c2")
+    later = Registration.start(store, project.0, label, [newer])?
+    later.commit([newer])?
+    stale.commit([held])?
+    for root in project_roots(store)?:
+        if root.project == project.0:
+            assert root.registrations[label] == [newer], f"the slot holds {root.registrations[label]}"
+    return Ok(None)
+
+
+def register_unit(store: Path, project: str, label: str, facts: str, identity: str) -> Result[None, str]:
+    """Complete one operation of `label` and register `facts`, each naming `identity`."""
+    operation = Registration.start(store, project, label, [identity])?
+    operation.commit([identity])?
+    return register_root(store, project, facts, [identity])
+
+
+def count_store_work(work: Callable[() -> Result[None, str]]) -> Result[tuple[int, int], str]:
+    """The store publications and durable syncs `work` performs."""
+    store_work = {}
+    observe_work(WorkObserver(start=Some(observed_start), finish=Some(observed_finish)))
+    result = work()
+    observe_work(WorkObserver())
+    result?
+    return Ok((
+        store_work.get(Operation.StorePublication.value(), 0), store_work.get(Operation.StoreDurableSync.value(), 0),
+    ))
+
+
+def observed_start() -> Option[Clock]:
+    """Start a store operation's span on the platform clock."""
+    return begin_span(true)
+
+
+def observed_finish(operation: Operation, _key: str, _clock: Option[Clock], _bytes: int) -> None:
+    """Count one finished store operation by kind."""
+    store_work[operation.value()] = store_work.get(operation.value(), 0) + 1
 
 
 def verify_legacy_registration_import() -> Result[None, str]:
