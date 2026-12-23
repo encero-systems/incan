@@ -68,6 +68,7 @@ from verification_options import (
     disposable_verification_views,
     loaf_test_environment,
     parse_verification_options,
+    standard_library_environment,
 )
 from rust_std_dispatch import require_rust_std_dispatch
 
@@ -883,26 +884,29 @@ def run_driver_integration(installation: Installation) -> Result[None, str]:
             .joinpath("loaves/toolchain/incan-rustc-driver/tests/verify_runtime_requirements.incn")
             .copy(runtime_program, true, true),
     )?
-    require_step(
-        command_step(
-            installation,
-            "driver-runtime-requirements",
-            installation.oven.0,
-            [
-                "run",
-                runtime_program.0,
-                "--",
-                driver.0,
-                sysroot.0,
-                helper.0,
-                installation.root.0,
-                runtime_unit.0,
-                executables.joinpath("r").0,
-            ],
-            installation.root,
-            evidence.joinpath("runtime.log"),
-        ),
-    )?
+    # The native helper describes the checkout's own standard primitives, which only that library admits.
+    mut runtime_requirements = command_step(
+        installation,
+        "driver-runtime-requirements",
+        installation.oven.0,
+        [
+            "run",
+            runtime_program.0,
+            "--",
+            driver.0,
+            sysroot.0,
+            helper.0,
+            installation.root.0,
+            runtime_unit.0,
+            executables.joinpath("r").0,
+        ],
+        installation.root,
+        evidence.joinpath("runtime.log"),
+    )
+    runtime_requirements.environment = standard_library_environment(
+        command_environment(installation), installation.root,
+    )
+    require_step(runtime_requirements)?
     return Ok(None)
 
 
