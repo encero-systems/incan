@@ -706,29 +706,38 @@ impl PlanReader {
         types: &[crate::plan::PlanType],
         site: ExternalSite<'_>,
     ) -> Result<&crate::plan::ExternalFunction, super::PlanError> {
-        let positions = match site {
-            ExternalSite::Signature => self.indexes.externals(path),
-            ExternalSite::Call(span) => self.indexes.externals_at(&self.externals, path, span),
+        let at_site = match site {
+            ExternalSite::Signature => None,
+            ExternalSite::Call(span) => {
+                Some(self.checked_rows(self.indexes.externals_at(&self.externals, path, span), types))
+            }
         };
-        let index = positions
-            .iter()
-            .copied()
-            .find(|&index| {
-                let external = &self.externals[index];
-                let inferred = self
-                    .inferred_externals
-                    .as_deref()
-                    .is_some_and(|indices| indices.binary_search(&index).is_ok());
-                let checked_types = if inferred {
-                    &[]
-                } else {
-                    external.type_arguments.as_slice()
-                };
-                checked_types == types
-            })
+        let declared = self.checked_rows(self.indexes.externals(path), types);
+        let index = external_row(&self.externals, at_site, declared)
             .ok_or_else(|| super::PlanError::UnknownCallee(path.into()))?;
         self.query_inputs.track_external(tcx, index, site);
         Ok(&self.externals[index])
+    }
+
+    /// The external rows among `positions` whose checked type arguments are `types`, in record order.
+    fn checked_rows<'p>(
+        &'p self,
+        positions: &'p [usize],
+        types: &'p [crate::plan::PlanType],
+    ) -> impl Iterator<Item = usize> + 'p {
+        positions.iter().copied().filter(move |&index| {
+            let external = &self.externals[index];
+            let inferred = self
+                .inferred_externals
+                .as_deref()
+                .is_some_and(|indices| indices.binary_search(&index).is_ok());
+            let checked_types = if inferred {
+                &[]
+            } else {
+                external.type_arguments.as_slice()
+            };
+            checked_types == types
+        })
     }
 
     /// Select only the owner emitted for this Plan function. The process dispatcher and macro-generated items
@@ -931,6 +940,24 @@ fn stable_partition(value: &str) -> usize {
     usize::try_from(hash % NATIVE_CGU_PARTITIONS).unwrap_or_default()
 }
 
+/// Select the external row a lookup reads: at a call site, the site's own row; otherwise, or when the site has no row
+/// of its own, the declaration's first row. Lowering keeps a site's own row only where its path and type arguments
+/// have more than one ABI, so a call site without a row reads the shared row only when every declared row has one
+/// ABI; a missing site of a declaration with several ABIs selects no other site's equation.
+fn external_row(
+    externals: &[crate::plan::ExternalFunction],
+    at_site: Option<impl Iterator<Item = usize>>,
+    mut declared: impl Iterator<Item = usize>,
+) -> Option<usize> {
+    let call = at_site.is_some();
+    if let Some(row) = at_site.and_then(|mut rows| rows.next()) {
+        return Some(row);
+    }
+    let first = declared.next()?;
+    let abi = |index: usize| (&externals[index].parameters, &externals[index].return_type);
+    (!call || declared.all(|index| abi(index) == abi(first))).then_some(first)
+}
+
 impl std::ops::Deref for PlanReader {
     type Target = Plan;
 
@@ -946,3 +973,7 @@ mod checked_source_tests;
 #[cfg(test)]
 #[path = "active_plan_positioned_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "active_plan_external_rows_tests.rs"]
+mod external_rows_tests;

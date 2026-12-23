@@ -149,14 +149,14 @@ pub(crate) fn declare_compiled_runtime_frames(
             .body_position(module, &program.body_indices, &external.path)?
             .is_some()
         {
-            externals.values.push(external);
+            externals.merge(vec![external])?;
             continue;
         }
         if redirects.binds(&external) {
             continue;
         }
         let Some(binding) = declare_runtime_frame_call(&tables, &external)? else {
-            externals.values.push(external);
+            externals.merge(vec![external])?;
             continue;
         };
         if let Some(adapter) = binding.adapter {
