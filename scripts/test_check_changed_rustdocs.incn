@@ -66,6 +66,18 @@ def test_the_undocumented_methods_of_an_inherent_impl_are_still_reported() -> No
     assert undocumented(source) == ["5: fn `run`", "8: fn `raw`"], str(undocumented(source))
 
 
+def test_rust_text_inside_a_string_literal_is_not_an_item() -> None:
+    """A fixture's functions inside raw, ordinary and multiline strings are text; the code around them still counts."""
+    source = (
+        "/// Fixture.\nconst SOURCE: &str = r#\"\npub trait Speak {\n    fn speak(&self) -> i64;\n}\n"
+        + "pub fn picked() -> Token {\n    Token\n}\n\"#;\n\n"
+        + "/// Doc.\nfn quoted() -> &'static str {\n    \"head \\\" \\\\\n    fn escaped() {}\"\n}\n"
+        + "/// Doc.\nfn hashed() -> &'static str {\n    r##\"\"# \"\nfn kept() {}\n\"##\n}\n"
+        + "fn after() -> char {\n    '\"'\n}\nfn last() {}"
+    )
+    assert undocumented(source) == ["22: fn `after`", "25: fn `last`"], str(undocumented(source))
+
+
 def undocumented(source: str) -> list[str]:
     """The findings for `source` with every line changed."""
     lines = source.split("\n")
