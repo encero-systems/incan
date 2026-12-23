@@ -1,6 +1,6 @@
 """
-Keep physical collection marks in working memory while they fit a bounded share of the operation's allowance, and on
-scratch storage, with only one live-segment counter in memory, once they outgrow it.
+Keep physical collection marks, their counts and bound names in working memory while they fit a bounded share of the
+operation's allowance, and on scratch storage, with only one live-segment counter in memory, once they outgrow it.
 """
 
 from rust::std::cell import RefCell
@@ -17,9 +17,13 @@ from loaf.store.work_budget import MARK_MEMORY_BYTES, WorkBudget, inventory_byte
 
 
 model MarkTable:
-    """The names and counts a namespace holds in memory, their charged bytes, and whether they moved to scratch."""
+    """
+    The names, counts and bound names a namespace holds in memory, their charged bytes, and whether they moved to
+    scratch.
+    """
 
     names: dict[str, int] = {}
+    bound: dict[str, str] = {}
     bytes: int = 0
     spilled: bool = false
 
@@ -42,7 +46,8 @@ pub def collection_marks_written() -> int:
 
 pub class CollectionNames:
     """
-    One operation's exact physical-name membership and optional counts, released with its scratch owner.
+    One operation's exact physical-name membership, with an optional count or one bound name for each, released with
+    its scratch owner.
 
     Names and counts stay in a charged in-memory table up to a quarter of the operation's remaining allowance, at most
     `MARK_MEMORY_BYTES`. The first name that does not fit moves the whole table to scratch storage once, and the
@@ -126,6 +131,29 @@ pub class CollectionNames:
         self.dirty = true
         return Ok(None)
 
+    pub def bind(self, name: str, target: str) -> Result[None, StoreError]:
+        """Record the one name `name` resolves to, such as a page's replacement; a name is bound once."""
+        if self.contains(name):
+            return Err(failure(StoreFailure.Integrity, name, "collection bound a name twice; report this store"))
+        if self.keep(name, 0, target)?:
+            return Ok(None)
+        return self.write(name, 0, target)
+
+    pub def bound(self, name: str) -> Result[Option[str], StoreError]:
+        """The name `name` was bound to, if any."""
+        if not self.spilled():
+            table = self.table.replace(MarkTable())
+            found = table.bound.get(name)
+            _ = self.table.replace(table)
+            return Ok(found)
+        path = self.path(name)
+        if not path.is_file():
+            return Ok(None)
+        cells = self.read_row(path, "collection bound name")?
+        if text(path.value, cells[0])? != name:
+            return Err(failure(StoreFailure.Integrity, path.value, "collection binding names another page"))
+        return Ok(Some(text(path.value, cells[2])?))
+
     pub def value(self, name: str) -> Result[int, StoreError]:
         """Read the exact total, including the one scalar still owned by the active counter cache."""
         if not self.spilled():
@@ -168,13 +196,15 @@ pub class CollectionNames:
         _ = self.table.replace(table)
         return moved
 
-    def keep(self, name: str, amount: int) -> Result[bool, StoreError]:
+    def keep(self, name: str, amount: int, target: str = "") -> Result[bool, StoreError]:
         """Hold a new name in memory while it fits the allowance; otherwise move the table to scratch once."""
         mut table = self.table.replace(MarkTable())
         if table.spilled:
             _ = self.table.replace(table)
             return Ok(false)
-        charge = inventory_bytes(name) + 16
+        mut charge = inventory_bytes(name) + 16
+        if target != "":
+            charge += inventory_bytes(target)
         if table.bytes + charge <= self.allowance:
             match self.work.reserve(charge, "collection mark table"):
                 Err(error) =>
@@ -182,13 +212,15 @@ pub class CollectionNames:
                     return Err(error)
                 Ok(_) => pass
             table.names[name] = amount
+            if target != "":
+                table.bound[name] = target
             table.bytes += charge
             _ = self.table.replace(table)
             return Ok(true)
         released = table.bytes.clone()
         _ = self.table.replace(MarkTable(spilled=true))
         for held in table.names.keys():
-            self.write(held, table.names[held])?
+            self.write(held, table.names[held], table.bound.get(held).unwrap_or(""))?
         self.work.release(released)?
         return Ok(false)
 
@@ -204,13 +236,13 @@ pub class CollectionNames:
         digest = hexlify(sha256.digest(name.encode("utf-8")))
         return self.directory.joinpath(digest[:2]).joinpath(digest)
 
-    def write(self, name: str, amount: int) -> Result[None, StoreError]:
+    def write(self, name: str, amount: int, target: str = "") -> Result[None, StoreError]:
         """Bound one typed marker's encoding scratch before creating it; no payload bytes enter these rows."""
-        charge = 4096 + len(name) * 32
+        charge = 4096 + (len(name) + len(target)) * 32
         self.work.reserve(charge, "collection physical mark encoding")?
         path = self.path(name)
         ensure_directory(path.parent())?
-        data = self.shape.encode(name, [Value.Text(name), integer(amount)])?
+        data = self.shape.encode(name, [Value.Text(name), integer(amount), Value.Text(target)])?
         path.store_write_bytes(data).map_err((error) => io_failure(path, error))?
         marks_written += 1
         return self.work.release(charge)
@@ -220,15 +252,19 @@ pub class CollectionNames:
         path = self.path(name)
         if not path.is_file():
             return Ok(0)
-        size = path.store_stat().map_err((error) => io_failure(path, error))?.length
-        charge = reserve_decode(self.work, size, "collection live-segment counter")?
-        data = path.store_read_bytes().map_err((error) => io_failure(path, error))?
-        cells = self.shape.decode(path.value, data)?
+        cells = self.read_row(path, "collection live-segment counter")?
         if text(path.value, cells[0])? != name:
             return Err(failure(StoreFailure.Integrity, path.value, "collection counter names another segment"))
-        value = number(path.value, cells[1])?
+        return number(path.value, cells[1])
+
+    def read_row(self, path: StorePath, purpose: str) -> Result[list[Value], StoreError]:
+        """Decode one spilled row within a reservation released once its cells are owned."""
+        size = path.store_stat().map_err((error) => io_failure(path, error))?.length
+        charge = reserve_decode(self.work, size, purpose)?
+        data = path.store_read_bytes().map_err((error) => io_failure(path, error))?
+        cells = self.shape.decode(path.value, data)?
         self.work.release(charge)?
-        return Ok(value)
+        return Ok(cells)
 
 
 pub class CollectionNameCursor:
@@ -270,9 +306,9 @@ pub class CollectionNameCursor:
 
 
 def name_shape() -> StoreRow:
-    """Describe a private membership and optional live-byte scalar in the existing typed-row format."""
-    return StoreRow.define(b"gcmrk1\x00", "incan.store.collection-name/1", [
-        ("name", "string"), ("amount", "i64"),
+    """Describe a private membership, its optional live-byte scalar and bound name in the existing typed-row format."""
+    return StoreRow.define(b"gcmrk2\x00", "incan.store.collection-name/2", [
+        ("name", "string"), ("amount", "i64"), ("bound", "string"),
     ])
 
 
