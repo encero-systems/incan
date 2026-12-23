@@ -1207,9 +1207,21 @@ fn publish_rows(
         .map_err(|error| format!("cannot publish compiled graph output {}: {error}", path.display()))
 }
 
+/// Digits of the ordinal that leads every compiled row name and keeps the canonical publication order.
+const ROW_ORDINAL_DIGITS: usize = 8;
+
 /// Address one independently written compiler output in canonical publication order.
 fn compiled_row_path(output: &Path, index: usize, suffix: &str) -> PathBuf {
-    output.join(format!("{index:08}{suffix}"))
+    output.join(format!("{index:0width$}{suffix}", width = ROW_ORDINAL_DIGITS))
+}
+
+/// Whether `name` names a compiled row: its ordinal, then its `.crumb` suffix with any row address before it.
+#[cfg(test)]
+pub(super) fn is_compiled_row_name(name: &[u8]) -> bool {
+    name.len() > ROW_ORDINAL_DIGITS
+        && name[..ROW_ORDINAL_DIGITS].iter().all(u8::is_ascii_digit)
+        && name[ROW_ORDINAL_DIGITS] == b'.'
+        && name.ends_with(b".crumb")
 }
 
 #[cfg(all(test, unix))]
