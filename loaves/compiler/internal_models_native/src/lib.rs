@@ -73,6 +73,7 @@ mod library_typed_row;
 /// Typed vocabulary registration and provider grammar records.
 pub mod library_vocabulary_facts;
 pub use internal_models_bindings::render_compiler_facts;
+pub mod lowered_inputs;
 pub mod manifest_cache;
 pub mod namespace_headers;
 pub mod namespace_layout_records;
