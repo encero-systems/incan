@@ -15,7 +15,7 @@ from lowering_record_fixtures import (
     lowering_example_run,
     proof_count,
     stop_example_engine,
-    verify_generic_runtime_batches,
+    verify_generic_runtime_demand,
 )
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
@@ -47,7 +47,7 @@ pub def test_unrelated_edit_reuses_runtime_list_instances() -> Result[None, str]
     planned = proof_count(cold, "plan_function_evaluations")?
     assert proof_count(edited, "plan_function_reuses")? == planned - 1, diagnostic
     assert proof_count(edited, "native_interface_evaluations")? == 1, diagnostic
-    return verify_generic_runtime_batches()
+    return verify_generic_runtime_demand()
 
 
 def unrelated_edit_reports(
@@ -87,9 +87,11 @@ def unrelated_edit_reports(
     assert plan == cold_plan, f"warm and cold plans differ after the unrelated edit of {name}"
     assert executable == cold_executable, f"warm and cold executables differ after the unrelated edit of {name}"
     if count_attempts:
+        # One lowering attempt opens per start and per resume after a runtime demand (#3532):
+        # the list program meets one runtime batch, so a warm unrelated edit lowers in exactly the cold build's attempts.
         cold_attempts = lowering_attempts(cold_trace)?
         assert cold_attempts == 2, f"independently cold lowering attempts: {cold_attempts}"
-        assert warm_attempts == 1, f"steady lowering attempts: {warm_attempts}"
+        assert warm_attempts == cold_attempts, f"steady lowering attempts: {warm_attempts}"
         removed = text.replace(utf8_demand(), "").replace("value + 1", "value + 2")
         _ = compare_runtime_demand_edit(binary, source, warm_store, removed, "4\nb\n43", "removed")?
         added = text.replace("value + 1", "value + 3")

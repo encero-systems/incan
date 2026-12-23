@@ -610,8 +610,13 @@ def compiler_trace_count(trace: Option[Path], kind: str, event: str) -> Result[i
     return Ok(attempts)
 
 
-pub def verify_generic_runtime_batches() -> Result[None, str]:
-    """Replay two ordered runtime batches across an unrelated edit and compare the independent native result."""
+pub def verify_generic_runtime_demand() -> Result[None, str]:
+    """
+    Keep a generic body's runtime demand across an unrelated edit and compare the independent native result.
+
+    Operations are declared before native demand (#3532), so the ordinary and the generic UTF-8 call meet one runtime
+    batch together: each request lowers in one start and one resume.
+    """
     scratch = scratch_directory()?
     root = scratch.path()
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
@@ -644,17 +649,18 @@ pub def verify_generic_runtime_batches() -> Result[None, str]:
     fresh_trace = Some(attempt_trace(root, "fresh-trace")?)
     _ = lowering_example_run(binary, source, fresh_store, output, trace=fresh_trace)?
     stop_example_engine(binary, fresh_store)?
-    assert warm_plan == read_bytes(plan)?, "two-batch plans differ"
-    assert warm_executable == read_bytes(executable)?, "two-batch executables differ"
+    assert warm_plan == read_bytes(plan)?, "generic runtime demand plans differ"
+    assert warm_executable == read_bytes(executable)?, "generic runtime demand executables differ"
     fresh_attempts = lowering_attempts(fresh_trace)?
-    assert seed_attempts == 3 and fresh_attempts == 3, f"two-batch ordinary lowering spans: {seed_attempts}, {fresh_attempts}"
-    assert steady_attempts == 1, f"two-batch steady lowering spans: {steady_attempts}"
+    spans = f"{seed_attempts}, {fresh_attempts}"
+    assert seed_attempts == 2 and fresh_attempts == 2, f"generic runtime demand lowering spans: {spans}"
+    assert steady_attempts == seed_attempts, f"generic runtime demand steady lowering spans: {steady_attempts}"
     assert steady_carriers == 2 and steady_unions == 2, f"steady carrier and union passes: {steady_carriers}, {steady_unions}"
     return Ok(None)
 
 
 def generic_runtime_source() -> str:
-    """The ordinary UTF-8 call loads its provider before generic lowering demands the exact linked spelling."""
+    """An ordinary and a generic UTF-8 call, which demand the same runtime provider in one batch."""
     unrelated = "def unrelated(value: int) -> int:\n    return value + 1\n\n\n"
     generic = "def pick[T](items: list[T]) -> T:\n    println(len(\"generic\".encode(\"utf-8\")))\n    return items[0]\n\n\n"
     entry = "def main() -> None:\n    println(len(\"text\".encode(\"utf-8\")))\n"
