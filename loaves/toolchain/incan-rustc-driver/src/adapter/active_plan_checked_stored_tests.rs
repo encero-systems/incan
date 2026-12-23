@@ -508,7 +508,8 @@ fn verify_frozen_operations(native: &CheckedNativeCompilation) -> Result<(), Box
             "iterate_frozen_byte_keys",
             "incan_native_runtime::frozen_dict_byte_keys",
         ),
-        ("format_baked_field", "incan_native_runtime::format_frozen"),
+        // The frozen field is lent to the interpolation in place, not formatted into a copy first.
+        ("format_baked_field", "incan_std_primitives::frozen::FrozenStr::as_str"),
     ] {
         verify_body_externals(native, body, &[accessor])?;
     }
