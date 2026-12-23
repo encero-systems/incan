@@ -51,6 +51,56 @@ pub def registration_work() -> RegistrationWork:
     return WORK
 
 
+pub model RegistrationRead:
+    """One registration row read and the committed view that selected it, for a measured request to name."""
+
+    pub store: str
+    pub generation: int
+    pub manifest: str
+    pub view: str
+    pub key: str
+
+
+class RegistrationReads:
+    """The rows registration operations read while one measured request observes them."""
+
+    enabled: bool = false
+    items: list[RegistrationRead] = []
+
+    pub def begin(mut self, enabled: bool) -> None:
+        """Clear earlier reads and set whether this request names the rows it reads."""
+        self.items = []
+        self.enabled = enabled
+
+    pub def note(mut self, selected: Borrowed[Snapshot], key: str) -> None:
+        """When observing, pair the row's key with the view it is read from."""
+        if self.enabled:
+            self.items.append(RegistrationRead(
+                store=selected.root.value, generation=selected.generation, manifest=selected.digest,
+                view=selected.view, key=key,
+            ))
+
+    pub def finish(mut self) -> list[RegistrationRead]:
+        """Stop observing and return the reads in order."""
+        self.enabled = false
+        result = list(self.items)
+        self.items = []
+        return result
+
+
+static READS: RegistrationReads = RegistrationReads()
+
+
+pub def observe_registration_reads(enabled: bool) -> None:
+    """Begin naming the rows registration operations read, for a request that asked for proof."""
+    READS.begin(enabled)
+
+
+pub def finish_registration_reads() -> list[RegistrationRead]:
+    """End the observation and return each row read with the view that selected it."""
+    return READS.finish()
+
+
 pub class RegistrationIndex:
     """
     The sole registration authority after one atomic import, serialized by the caller's registration lock.
@@ -69,7 +119,7 @@ pub class RegistrationIndex:
 
     pub def ready(self) -> Result[bool, StoreError]:
         """Whether the complete legacy import was selected by a committed transaction."""
-        return Ok(get(self.selected, READY)? is not None)
+        return Ok(self.read(READY)? is not None)
 
     pub def migrate(mut self, slots: list[RegistrationSlot]) -> Result[None, StoreError]:
         """Publish slots, memberships and the ready root together; interruption selects all of them or none."""
@@ -162,7 +212,7 @@ pub class RegistrationIndex:
         mut uses: dict[str, int] = {}
         for identity in set(identities):
             key = UNIT + identity
-            if let Some(data) = get(self.selected, key)?:
+            if let Some(data) = self.read(key)?:
                 WORK.units += 1
                 uses[identity] = number(key, order_shape().decode(key, data)?[0])?
         return Ok(uses)
@@ -173,7 +223,7 @@ pub class RegistrationIndex:
         # Marker rows are read only while an imported legacy slot still waits.
         waiting = len(keys_with_prefix(self.selected, LEGACY)?) > 0
         for key in keys_with_prefix(self.selected, SLOT)?:
-            if let Some(data) = get(self.selected, key)?:
+            if let Some(data) = self.read(key)?:
                 WORK.slots += 1
                 mut slot = decode_slot(key, data.clone())?
                 slot.legacy = waiting and self.imported_as(key, data)?
@@ -190,6 +240,7 @@ pub class RegistrationIndex:
         mut writing = begin(self.selected)
         # Collect affected membership rows once, even when several removed slots used the same unit.
         mut affected: dict[str, list[tuple[str, int]]] = {}
+        mut prior_members: dict[str, list[tuple[str, int]]] = {}
         for slot in slots:
             key = slot_key(slot.project, slot.label)
             stage_delete(writing, key)
@@ -199,8 +250,11 @@ pub class RegistrationIndex:
                 members = match affected.get(identity):
                     Some(prior) => prior
                     None => self.members(identity)?
+                if identity not in prior_members:
+                    prior_members[identity] = members
                 affected[identity] = [(member, used) for member, used in members if member != key]
         for identity in affected.keys():
+            self.note_replaced_use(identity, prior_members[identity], affected[identity])
             stage_members(writing, identity, affected[identity])?
         self.selected = commit(writing)?
         return Ok(None)
@@ -212,18 +266,35 @@ pub class RegistrationIndex:
         self.selected = snapshot(root)?
         return Ok(None)
 
+    def read(self, key: str) -> Result[Option[bytes], StoreError]:
+        """Read one row of the selected view, naming it to a measured request."""
+        READS.note(self.selected, key)
+        return get(self.selected, key)
+
     def slot(self, project: str, label: str) -> Result[RegistrationSlot, StoreError]:
         """Read this exact slot or construct its unallocated initial state."""
         key = slot_key(project, label)
-        if let Some(data) = get(self.selected, key)?:
+        if let Some(data) = self.read(key)?:
             WORK.slots += 1
             return decode_slot(key, data)
         return Ok(RegistrationSlot(project=project, label=label))
 
+    def note_replaced_use(
+        self, identity: str, prior: list[tuple[str, int]], members: list[tuple[str, int]],
+    ) -> None:
+        """
+        Name the unit's use row when this commit replaces it with other bytes, which the store authenticates before
+        replacing. The row exists exactly while the unit has members and holds their latest stamp.
+        """
+        if len(prior) == 0:
+            return
+        if len(members) == 0 or max([used for _, used in members]) != max([used for _, used in prior]):
+            READS.note(self.selected, UNIT + identity)
+
     def members(self, identity: str) -> Result[list[tuple[str, int]], StoreError]:
         """Open one typed membership row; unrelated units contribute no work."""
         key = MEMBERS + identity
-        if let Some(data) = get(self.selected, key)?:
+        if let Some(data) = self.read(key)?:
             WORK.memberships += 1
             cells = member_shape().decode(key, data)?
             names = texts(key, cells[0])?
@@ -235,10 +306,8 @@ pub class RegistrationIndex:
 
     def order(self) -> Result[int, StoreError]:
         """Read the committed order, which starts above every imported legacy file timestamp."""
-        if let Some(data) = get(self.selected, READY)?:
-            match order_shape().decode(READY, data.clone()):
-                Ok(cells) => return number(READY, cells[0])
-                Err(_) => return development_build_row(READY, data)
+        if let Some(data) = self.read(READY)?:
+            return number(READY, order_shape().decode(READY, data)?[0])
         return Err(invalid(READY))
 
     def imported_as(self, key: str, row: bytes) -> Result[bool, StoreError]:
@@ -246,19 +315,17 @@ pub class RegistrationIndex:
         Whether this slot row is still exactly the one imported from a legacy directory with no owner: its marker
         records the imported row's digest, so a slot another Oven removed and wrote again is never taken for legacy.
         """
-        if let Some(data) = get(self.selected, LEGACY + key)?:
-            match legacy_shape().decode(LEGACY + key, data.clone()):
-                Ok(cells) => return Ok(text(LEGACY + key, cells[0])? == row_digest(row))
-                Err(_) => return Ok(development_build_row(LEGACY + key, data)? == 1)
+        if let Some(data) = self.read(LEGACY + key)?:
+            return Ok(text(LEGACY + key, legacy_shape().decode(LEGACY + key, data)?[0])? == row_digest(row))
         return Ok(false)
 
     def legacy_slot(self, legacy: str, label: str) -> Result[Option[RegistrationSlot], StoreError]:
         """The imported slot of this legacy directory and label, while it is still exactly as imported."""
         key = slot_key(legacy, label)
         # A registration naming no waiting legacy slot reads only the absent marker.
-        if get(self.selected, LEGACY + key)? is None:
+        if self.read(LEGACY + key)? is None:
             return Ok(None)
-        if let Some(data) = get(self.selected, key)?:
+        if let Some(data) = self.read(key)?:
             if self.imported_as(key, data.clone())?:
                 WORK.slots += 1
                 mut found = decode_slot(key, data)?
@@ -283,13 +350,15 @@ pub class RegistrationIndex:
         key = slot_key(old.project, old.label)
         mut affected = old.identities + next.identities
         for name in retired:
-            if let Some(data) = get(self.selected, name)?:
+            if let Some(data) = self.read(name)?:
                 affected.extend(decode_slot(name, data)?.identities)
         leaving = set([key] + retired)
         for identity in set(affected):
-            mut members = [(name, used) for name, used in self.members(identity)? if name not in leaving]
+            prior = self.members(identity)?
+            mut members = [(name, used) for name, used in prior if name not in leaving]
             if identity in next.identities:
                 members.append((key, next.used))
+            self.note_replaced_use(identity, prior, members)
             stage_members(writing, identity, members)?
         return Ok(None)
 
@@ -327,21 +396,6 @@ def legacy_shape() -> StoreRow:
 def row_digest(row: bytes) -> str:
     """Name one encoded slot row by its content."""
     return hexlify(sha256.digest(row))
-
-
-def development_build_row(key: str, data: bytes) -> Result[int, StoreError]:
-    """
-    Transitional, for removal before the release: read the two rows one development build of this line wrote, which
-    no release ever wrote. Its ready root held the order beside a count of legacy slots, and its legacy markers held
-    the number 1 instead of the imported row's digest. Returns the order, or the marker's 1. The table's next commit
-    writes the ready root in its one form again; such a marker stays until its slot is adopted or retired.
-    """
-    if key == READY:
-        counted = StoreRow.define(
-            b"regrd1\x00", "incan.store.registration-ready/1", [("order", "i64"), ("legacy", "i64")],
-        )
-        return number(READY, counted.decode(READY, data)?[0])
-    return number(key, order_shape().decode(key, data)?[0])
 
 
 def encode_order(order: int) -> Result[bytes, StoreError]:

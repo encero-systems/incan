@@ -149,9 +149,11 @@ pub def tombstone_revision(key: str) -> Result[str, StoreError]:
 
 
 pub def matches_value_frame(write: Borrowed[Write], location: Location) -> Result[bool, StoreError]:
-    """Whether a staged value supplies the exact full key and bytes authenticated in this live index location."""
-    if location.tombstone or location.is_shared() or write.shared or write.kind != KIND_VALUE:
+    """Compare a staged value with its key's authenticated framed or whole shared payload."""
+    if location.tombstone or write.kind != KIND_VALUE:
         return Ok(false)
+    if location.is_shared():
+        return Ok(write.payload_length() == location.length and write.payload_digest() == location.digest)
     key = write.key.encode("utf-8")
     if location.length != 8 + len(key) + write.payload_length():
         return Ok(false)

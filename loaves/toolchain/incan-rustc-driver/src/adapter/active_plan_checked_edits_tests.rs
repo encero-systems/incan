@@ -3,7 +3,6 @@
 use super::{
     NATIVE_STATE, admit_fixture, check_fixture_for, checked_fixture_callbacks, compilation_arguments, issue_fixture,
 };
-use crate::adapter::{Callbacks, active_plan};
 use incan_driver::unit::UnitKind;
 use incan_lowering::{
     BodyCustody, PreparedOrdinaryFrames, RecordedLayouts, SourceInputs, namespace_nominal_frames, namespace_plan_frames,
@@ -11,9 +10,6 @@ use incan_lowering::{
 use incan_mir_plan_native::with_native_positions;
 use incan_semantics_core::native_positions::NativePositionMap;
 use incan_semantics_core::semantic_digest::body_semantic_digest;
-use rustc_driver::{Callbacks as RustcCallbacks, Compilation};
-use rustc_interface::interface;
-use rustc_middle::ty::TyCtxt;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
@@ -45,48 +41,11 @@ fn compile_checked_edit(directory: &Path) -> Result<(), Box<dyn std::error::Erro
     );
     let session = session.to_str().ok_or("invalid checked fixture session path")?;
     args.extend(["-C".to_owned(), format!("incremental={session}")]);
-    let (native, checked) = checked_fixture_callbacks(directory)?;
-    let mut callbacks = EditQueries(native);
+    let (mut callbacks, checked) = checked_fixture_callbacks(directory)?;
     rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(&args, &mut callbacks))
         .map_err(|_| "checked edit's native session refused")?;
     std::fs::write(directory.join(OPENED), checked.executables.opened()?.to_string())?;
     Ok(())
-}
-
-/// Keep the same native callbacks and ensure rustc demands both owners' optimized MIR before sampling.
-struct EditQueries(Callbacks);
-
-impl RustcCallbacks for EditQueries {
-    /// Install the normal MIR provider and its checked input alias owners.
-    fn config(&mut self, config: &mut interface::Config) {
-        self.0.config(config);
-    }
-
-    /// Declare both checked callable signatures through the normal native declaration producer.
-    fn after_crate_root_parsing(
-        &mut self,
-        compiler: &interface::Compiler,
-        krate: &mut rustc_ast::Crate,
-    ) -> Compilation {
-        self.0.after_crate_root_parsing(compiler, krate)
-    }
-
-    /// Admit external metadata and release the preflight reader under the normal placement rules.
-    fn after_expansion(&mut self, compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> Compilation {
-        self.0.after_expansion(compiler, tcx)
-    }
-
-    /// Demand the same two downstream nodes in each session, before the normal verdict report reads them.
-    fn after_analysis(&mut self, compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> Compilation {
-        let reader = active_plan().unwrap_or_else(|why| tcx.dcx().fatal(why.to_string()));
-        for name in ["other", "answer"] {
-            let owner = reader
-                .item(tcx, name)
-                .unwrap_or_else(|| tcx.dcx().fatal(format!("missing checked edit owner {name}")));
-            let _ = tcx.optimized_mir(owner);
-        }
-        self.0.after_analysis(compiler, tcx)
-    }
 }
 
 /// Read the installed query report's existing color and provider status for an exact rustc owner.

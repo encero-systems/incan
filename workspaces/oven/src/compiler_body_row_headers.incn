@@ -1,0 +1,12 @@
+"""The addressing facts carried by selected evaluations, without their checker or executable payloads."""
+
+from pub::internal_models.records import RecordKey
+
+
+pub model CompiledRowHeader:
+    """A selected owner or namespace address; an empty owner identifies a namespace."""
+
+    pub module: str
+    pub identity: str = ""
+    pub name: str = ""
+    pub declaration: Option[RecordKey] = None

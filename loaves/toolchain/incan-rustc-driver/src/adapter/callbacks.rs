@@ -210,12 +210,8 @@ impl Callbacks {
             &selection.sysroot,
             &selection.host,
         )
-        .unwrap_or_else(|error| compiler.sess.dcx().fatal(error));
-        let reach = if expands_macros {
-            reach
-        } else {
-            reach.for_registration(selection.toolchain.as_deref())
-        };
+        .unwrap_or_else(|error| compiler.sess.dcx().fatal(error))
+        .for_unit(expands_macros, selection.toolchain.as_deref());
         if selection.retire || !reach.macros.is_empty() {
             self.deferred = Some(reach);
         }
@@ -409,9 +405,6 @@ impl rustc_driver::Callbacks for Callbacks {
         }
         if let Err(error) = plan.observe_checked_report(tcx) {
             tcx.dcx().fatal(error);
-        }
-        if let Err(error) = super::query_report::write(tcx, &plan) {
-            tcx.dcx().fatal(format!("cannot write native query report: {error}"));
         }
         incan_platform_clock::release_free_heap();
         if self.development {

@@ -22,6 +22,8 @@ from pub::internal_models import (
     CompiledNamespaceValue,
     decode_compiled_body_row,
 )
+from compiler_body_row_headers import CompiledRowHeader
+from compiler_publication_reuse import PublicationReuse
 from files import read, read_bytes, read_json
 from error_text import json_result
 from pub::incan_platform.error_text import io_result
@@ -90,7 +92,7 @@ pub def compiled_library_owner_sources(path: Path) -> Result[set[str], str]:
     return Ok(set(sources.keys()))
 
 
-def compiled_import_closures(path: Path) -> Result[Dict[str, list[str]], str]:
+pub def compiled_import_closures(path: Path) -> Result[Dict[str, list[str]], str]:
     """Read the bounded, closed source inventory emitted by the checking invocation."""
     order = path.joinpath(IMPORT_ORDER_FILE)
     size = io_result(io_result(order.stat())?.size())?
@@ -127,6 +129,14 @@ pub def read_compiled_body_outputs(path: Path) -> Result[CompiledBodyOutputs, st
 
 
 pub def read_compiled_body_rows(path: Path) -> Result[CompiledBodyRows, str]:
+    """Authenticate a complete compiler sidecar when no selected evaluation can carry a row."""
+    mut reuse = PublicationReuse()
+    return read_selected_compiled_body_rows(path, reuse)
+
+
+pub def read_selected_compiled_body_rows(
+    path: Path, mut reuse: BorrowedMut[PublicationReuse],
+) -> Result[CompiledBodyRows, str]:
     """Read every bounded compiler row and its selected project source bindings, one sidecar file at a time."""
     if not path.is_dir():
         return Err("compiled body output is not a row directory")
@@ -146,14 +156,8 @@ pub def read_compiled_body_rows(path: Path) -> Result[CompiledBodyRows, str]:
     has_members = path.0.endswith(method_lookup_suffix()) and member_file in entries
     project_modules_file = path.joinpath(PROJECT_SOURCE_MODULES_FILE).0
     has_project_modules = PROJECT_SOURCE_MODULES_MARKER in path.name()
-    mut values: list[CompiledBodyValue] = []
-    mut fallbacks: list[CompiledBodyFallback] = []
-    mut namespaces: list[CompiledNamespaceValue] = []
+    mut rows = CompiledRows()
     mut project_sources: Dict[str, str] = {}
-    mut eligible_owners: set[str] = set()
-    mut previous_namespace = ""
-    mut previous_value = ""
-    mut previous_fallback = ""
     for entry in entries:
         if (
             entry in [rust_witness_file, documentation_file]
@@ -167,46 +171,86 @@ pub def read_compiled_body_rows(path: Path) -> Result[CompiledBodyRows, str]:
             continue
         if not row.is_file() or not row.name().endswith(".crumb"):
             return Err("compiled body output contains a non-row entry")
+        if let Some(header) = reuse.retain(row.name()):
+            rows.retained(header)?
+            continue
         size = io_result(io_result(row.stat())?.size())?
         if size <= 0 or size > MAX_COMPILED_BODY_ROW_BYTES:
             return Err("compiled body output row exceeds its bound")
         encoded = row.read_bytes().map_err((error) => f"cannot read compiled body row: {error.message()}")?
         output = decode_compiled_body_row(encoded).map_err((error) => f"compiled body output refused: {error:?}")?
-        match output:
-            CompiledBodyOutput.Namespace(value) =>
-                if len(values) > 0 or len(fallbacks) > 0 or value.module <= previous_namespace:
-                    return Err("compiled namespace rows are not in canonical order")
-                previous_namespace = value.module
-                namespaces.append(value)
-            CompiledBodyOutput.LegacyNamespace(module) =>
-                # Older compilers emitted no package-root set. Their callable rows still stand independently.
-                if len(values) > 0 or len(fallbacks) > 0 or module <= previous_namespace:
-                    return Err("compiled namespace rows are not in canonical order")
-                previous_namespace = module
-            CompiledBodyOutput.Value(value) =>
-                if len(fallbacks) > 0:
-                    return Err("compiled body value follows a fallback row")
-                order = value.module + "\n" + value.identity
-                if order <= previous_value:
-                    return Err("compiled body value rows are not in canonical order")
-                previous_value = order
-                eligible_owners.add(order)
-                values.append(value)
-            CompiledBodyOutput.Fallback(fallback) =>
-                identity = match fallback.identity:
-                    Some(value) => value
-                    None => ""
-
-                order = fallback.module + "\n" + fallback.name + "\n" + identity
-                if order <= previous_fallback:
-                    return Err("compiled body fallback rows are not in canonical order")
-                if identity != "" and fallback.module + "\n" + identity in eligible_owners:
-                    return Err("compiled body fallback duplicates an eligible owner")
-                previous_fallback = order
-                fallbacks.append(fallback)
+        rows.append(output)?
     return Ok(
         CompiledBodyRows(
-            outputs=CompiledBodyOutputs(namespaces=namespaces, values=values, fallbacks=fallbacks),
+            outputs=rows.outputs(),
             project_sources=project_sources,
         ),
     )
+
+
+class CompiledRows:
+    """Own the canonical ordering and mutually exclusive eligible/fallback census for one sidecar."""
+
+    namespaces: list[CompiledNamespaceValue] = []
+    values: list[CompiledBodyValue] = []
+    fallbacks: list[CompiledBodyFallback] = []
+    eligible: set[str] = set()
+    previous_namespace: str = ""
+    previous_value: str = ""
+    previous_fallback: str = ""
+
+    pub def retained(mut self, header: Borrowed[CompiledRowHeader]) -> Result[None, str]:
+        """Include a carried row in the same canonical ordering and duplicate checks as fresh output."""
+        if header.identity == "":
+            return self.namespace(header.module)
+        return self.owner(header.module, header.identity)
+
+    pub def append(mut self, output: CompiledBodyOutput) -> Result[None, str]:
+        """Keep decoded rows only after the same canonical checks used for retained addresses."""
+        match output:
+            CompiledBodyOutput.Namespace(value) =>
+                self.namespace(value.module)?
+                self.namespaces.append(value)
+            CompiledBodyOutput.LegacyNamespace(module) =>
+                # Legacy rows supply ordering but cannot restore a whole namespace.
+                self.namespace(module)?
+            CompiledBodyOutput.Value(value) =>
+                self.owner(value.module, value.identity)?
+                self.values.append(value)
+            CompiledBodyOutput.Fallback(value) =>
+                self.fallback(value)?
+                self.fallbacks.append(value)
+        return Ok(None)
+
+    def namespace(mut self, module: str) -> Result[None, str]:
+        """Require namespaces to precede every eligible or refused owner, in strictly increasing module order."""
+        if self.previous_value != "" or self.previous_fallback != "" or module <= self.previous_namespace:
+            return Err("compiled namespace rows are not in canonical order")
+        self.previous_namespace = module
+        return Ok(None)
+
+    def owner(mut self, module: str, identity: str) -> Result[None, str]:
+        """Reserve one eligible identity before fallbacks, including an owner whose evaluations stayed selected."""
+        order = module + "\n" + identity
+        if self.previous_fallback != "":
+            return Err("compiled body value follows a fallback row")
+        if order <= self.previous_value:
+            return Err("compiled body value rows are not in canonical order")
+        self.previous_value = order
+        self.eligible.add(order)
+        return Ok(None)
+
+    def fallback(mut self, value: Borrowed[CompiledBodyFallback]) -> Result[None, str]:
+        """Refuse duplicate fallbacks and an eligible/refused pair for one exact module and identity."""
+        identity = value.identity.unwrap_or("")
+        order = value.module + "\n" + value.name + "\n" + identity
+        if order <= self.previous_fallback:
+            return Err("compiled body fallback rows are not in canonical order")
+        if identity != "" and value.module + "\n" + identity in self.eligible:
+            return Err("compiled body fallback duplicates an eligible owner")
+        self.previous_fallback = order
+        return Ok(None)
+
+    pub def outputs(self) -> CompiledBodyOutputs:
+        """Transfer only fresh payloads; carried evaluations remain in the selected graph."""
+        return CompiledBodyOutputs(namespaces=self.namespaces, values=self.values, fallbacks=self.fallbacks)

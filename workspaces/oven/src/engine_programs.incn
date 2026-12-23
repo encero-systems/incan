@@ -520,12 +520,13 @@ def obtain_record_program(
     selected_bodies = take(selected.pages)
     checking = take(selected.ranked)
     recompile = projected.changes_plan_inputs(source_origin(ready))?
+    declarations_changed = projected.changes_declarations(source_origin(ready))
     drop(take(projected.moved))
     drop(take(projected.dependency_modules))
     mut produced = match library:
         true => recorded_library(
             request, binary, native_key, selected_bodies, checking, records, plan_report, recompile,
-            selected.body_selection.plan_reads, documents,
+            selected.body_selection.plan_reads, documents, declarations_changed,
         )?
         false => obtain_executable(
             ready, toolchain, binary, native_key, true, Some(request.store), true, Some(selected_bodies), checking,
@@ -594,6 +595,7 @@ def settle_record_program(
     mut body_evaluations = 0
     mut body_reuses = 0
     mut body_ir_evaluations = 0
+    mut carried_evaluations: list[RecordKey] = []
     mut checker_counts = CheckerRecordCounts()
     mut demand_work = LoweringDemandWork()
     mut lowering_work: Option[LoweringWork] = None
@@ -615,16 +617,23 @@ def settle_record_program(
         body_evaluations = bodies.checking_evaluations
         body_reuses = bodies.body_reuses
         body_ir_evaluations = bodies.body_ir_evaluations
+        carried_evaluations = bodies.carried_evaluations
     # The plan-module selection is recorded with the request: the next one selects again only the slots that changed.
+    retiring = begin_work()
     selected.stage_next_plan_selection(request_transaction)?
     selected.interface.publish(request_transaction, graph, plan_report)?
     # Each slot keeps one indexed output: the request's new evaluations retire the outputs they replace.
     retire_compiler_versions(graph, request_transaction, origin, CHECKER_PROFILE)?
     retire_executable_predecessors(graph, request_transaction, origin, CHECKER_PROFILE)?
     retire_compiler_versions(graph, request_transaction, origin, LOWERING_PROFILE)?
+    record_work(Operation.EngineGraphStaging, "program-profile-retirement", retiring)
+    superseding = begin_work()
     supersede_outputs(graph, request_transaction, selected.body_selection.plan_reads)?
+    record_work(Operation.EngineGraphStaging, "program-output-supersession", superseding)
     kept_bodies = [body.identity for body in selected.body_selection.retained]
+    reconciling = begin_work()
     reconciliation = reconcile_staged_graph(graph, request_transaction, reached.direct, set(kept_bodies))?
+    record_work(Operation.EngineGraphStaging, "program-reader-reconciliation", reconciling)
     mut validations = 0
     if unmarked:
         stage_put(request_transaction, trust_mark_key(origin, request.unit.source), b"")
@@ -667,6 +676,7 @@ def settle_record_program(
             graph_base=reconciliation.base,
             changed_records=take(projected.keys),
             kept_bodies=kept_bodies,
+            carried_evaluations=carried_evaluations,
             graph_readers=reconciliation.readers,
             sealed=indexed.sealed,
         ),
@@ -1196,7 +1206,7 @@ def standalone_selector(epoch: Borrowed[BuildEpoch], producer: str) -> Result[Op
         return Ok(None)
     source = Path(epoch.roots[0])
     prefix = source.parent().0 + "/"
-    mut inputs = ["incan.engine.standalone-inputs/2", producer, source.name(), epoch.selection.profile]
+    mut inputs = ["incan.engine.standalone-inputs/3", producer, source.name(), epoch.selection.profile]
     inputs.extend([f"admitted:{item}" for item in epoch.admitted])
     mut bindings: list[str] = []
     for input in epoch.inputs:
@@ -1255,6 +1265,7 @@ def indexed_program(
                     binary = executable_view(Path(epoch.roots[0]).parent(), epoch.selection.profile, "bin", unit.binary)
                     local_unit = NativeUnit(
                         identity=unit.identity, payload=unit.payload, binary=binary.0, warnings=unit.warnings,
+                        position_sources=unit.position_sources,
                     )
                     return Ok(Some((local_unit, entry_only)))
 
@@ -1281,6 +1292,7 @@ pub def index_program(
                 None => begin(current)
             descriptor = NativeUnit(
                 identity=unit.identity, payload=unit.payload, binary=Path(unit.binary).name(), warnings=unit.warnings,
+                position_sources=unit.position_sources,
             )
             stage_put(transaction, key, descriptor.encoded(key, entry_only=entry_only)?, EXPECT_REPAIR)
             for overflow in displaced_standalone_selectors(current, store, key)?:

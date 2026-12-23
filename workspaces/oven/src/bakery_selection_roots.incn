@@ -119,10 +119,11 @@ pub def stale_standalone_selectors(
     mut reachable: list[tuple[int, str]] = []
     for key in store_result(keys_with_prefix(current, STANDALONE_PROGRAM_PREFIX))?:
         if let Some(data) = store_result(get(current, key))?:
-            unit = decode_program(key, data)?
-            if unit.identity in live and unit.warnings not in expired:
-                reachable.append((uses.get(unit.identity, 0), key))
-                continue
+            # A row this Oven does not write selects nothing, so it is stale.
+            if let Ok(unit) = decode_program(key, data):
+                if unit.identity in live and unit.warnings not in expired:
+                    reachable.append((uses.get(unit.identity, 0), key))
+                    continue
         stale.append(key)
     return Ok(stale + beyond_latest(reachable, STANDALONE_CACHE_LIMIT))
 
@@ -133,12 +134,15 @@ pub def displaced_standalone_selectors(current: Snapshot, store: Path, added: st
     if len(others) < STANDALONE_CACHE_LIMIT:
         return Ok([])
     mut units: list[tuple[str, str]] = []
+    mut unreadable: list[str] = []
     for key in others:
         if let Some(data) = store_result(get(current, key))?:
-            units.append((key, decode_program(key, data)?.identity))
+            match decode_program(key, data):
+                Ok(unit) => units.append((key, unit.identity))
+                Err(_) => unreadable.append(key)
     uses = unit_uses(store, Some([identity for _, identity in units]))?
     dated = [(uses.get(identity, 0), key) for key, identity in units]
-    return Ok(beyond_latest(dated, STANDALONE_CACHE_LIMIT - 1))
+    return Ok(unreadable + beyond_latest(dated, STANDALONE_CACHE_LIMIT - 1))
 
 
 def beyond_latest(dated: list[tuple[int, str]], limit: int) -> list[str]:

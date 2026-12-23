@@ -127,6 +127,8 @@ pub model ReusableEvaluation:
     pub value: bytes
     pub value_digest: str
     pub receipt: ReadReceipt
+    # The content root that names the receipt, which a later read of one of its witnesses reports as its demand.
+    pub receipt_root: str
     pub receipt_bytes: int
     pub namespace: int
     pub location: Option[Location] = None
@@ -420,7 +422,8 @@ def select_evaluation(
         if let Ok(request) = checked_row_request(output, len(value)):
             selected_witnesses[value_key] = (request, value_digest)
     return Ok(Some(ReusableEvaluation(value=value, value_digest=value_digest, receipt=receipt,
-        receipt_bytes=receipt_bytes, namespace=evaluation.namespace, location=location, holder=holder)))
+        receipt_root=evaluation.receipt_root, receipt_bytes=receipt_bytes, namespace=evaluation.namespace,
+        location=location, holder=holder)))
 
 
 pub def retained_lowering_value(
@@ -546,6 +549,7 @@ pub model NamespaceRecord:
     pub value: bytes = b""
     pub value_digest: str = ""
     pub rank_certificate: str
+    pub namespace: int = 0
     pub location: Option[Location] = None
     pub holder: Option[Snapshot] = None
 
@@ -594,7 +598,7 @@ pub def select_namespace_records(
             match select_evaluation(selected, key, profile, verified, true, cutoff, slots.plan_reach)?:
                 Some(full) =>
                     records.append(NamespaceRecord(key=key, value_digest=full.value_digest, location=full.location,
-                        rank_certificate=full.receipt.preparation.rank_certificate, holder=full.holder))
+                        rank_certificate=full.receipt.preparation.rank_certificate, namespace=full.namespace, holder=full.holder))
                 None => pass
         else:
             evaluation = match completed.get(output):
@@ -606,7 +610,7 @@ pub def select_namespace_records(
                 Some(found) if not found.tombstone => found
                 _ => return Err("selected compiler evaluation is incomplete")
             records.append(NamespaceRecord(key=key, value_digest=evaluation.value_digest, location=Some(location),
-                rank_certificate=certificate))
+                rank_certificate=certificate, namespace=evaluation.namespace))
     return Ok(records)
 
 pub def reusable_checker_records(

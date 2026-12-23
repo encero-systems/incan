@@ -109,7 +109,11 @@ struct PublishedNamespace {
 impl PublishedNamespace {
     /// Keep a bounded mapped body from the same atomic output Oven will admit.
     fn retain(self, output: &Path, index: usize, selected: &GraphBodyRecords) -> Result<(), String> {
-        let path = compiled_row_path(output, index);
+        let path = compiled_row_path(
+            output,
+            index,
+            &internal_models::compiled_namespace_row_suffix(&self.header.source),
+        );
         let view = internal_models_native::compiled_body_rows::published_namespace_view(&path)?;
         let digest = hex::encode(Sha256::digest(view.0.as_bytes()));
         let body = internal_models_native::checker_records::published_namespace_body(&view)
@@ -703,6 +707,7 @@ impl GraphBodyOutput {
     }
 
     /// Encode every eligible triple and explicit fallback through the shared schema, then atomically publish it.
+    /// Incan-owned address suffixes let Oven keep selected evaluations without opening repeated payloads.
     pub(super) fn publish(
         mut self,
         selected: &incan_frontend::checker_records::GraphBodyRecords,
@@ -761,14 +766,14 @@ impl GraphBodyOutput {
                 }
                 let mut codec = internal_models_native::compiled_body_rows::CompiledBodyRowEncoder::default();
                 let mut index = 0;
-                let mut write = |row: Result<Vec<u8>, internal_models_native::CodecFault>| {
+                let mut write = |row: Result<Vec<u8>, internal_models_native::CodecFault>, suffix: &str| {
                     let row = row.map_err(|error| {
                     format!(
                         "compiled graph output refused: {error:?} ({body_count} owner rows, {body_ir_bytes} raw Body IR bytes)"
                     )
                 })?;
                     let position = index;
-                    let page = compiled_row_path(directory, position);
+                    let page = compiled_row_path(directory, position, suffix);
                     std::fs::write(&page, row)
                         .map_err(|error| format!("cannot write compiled graph output {}: {error}", page.display()))?;
                     index += 1;
@@ -776,32 +781,40 @@ impl GraphBodyOutput {
                 };
                 for namespace in self.namespaces {
                     let (namespace, resident) = namespace.encode()?;
-                    let position = write(codec.namespace(std::borrow::Cow::Owned(namespace)))?;
+                    let suffix = internal_models::compiled_namespace_row_suffix(&namespace.module);
+                    let position = write(codec.namespace(std::borrow::Cow::Owned(namespace)), &suffix)?;
                     if let Some(resident) = resident {
                         retained.push((position, resident));
                     }
                 }
                 for value in self.values {
-                    write(codec.value(std::borrow::Cow::Owned(internal_models::CompiledBodyValue {
-                        module: value.module,
-                        name: value.name,
-                        identity: value.identity,
-                        declaration: value.declaration,
-                        local: value.local,
-                        r#final: value.final_value,
-                        body_ir: value.body_ir,
-                        dependency_reads: value.dependency_reads,
-                        scope_names: value.scope_names,
-                    })))?;
+                    let suffix = internal_models::compiled_owner_row_suffix(&value.module, &value.identity);
+                    write(
+                        codec.value(std::borrow::Cow::Owned(internal_models::CompiledBodyValue {
+                            module: value.module,
+                            name: value.name,
+                            identity: value.identity,
+                            declaration: value.declaration,
+                            local: value.local,
+                            r#final: value.final_value,
+                            body_ir: value.body_ir,
+                            dependency_reads: value.dependency_reads,
+                            scope_names: value.scope_names,
+                        })),
+                        &suffix,
+                    )?;
                 }
                 for fallback in self.fallbacks {
-                    write(codec.fallback(&internal_models::CompiledBodyFallback {
-                        module: fallback.module,
-                        name: fallback.name,
-                        identity: fallback.identity,
-                        reason: fallback.reason,
-                        dependency_reads: fallback.dependency_reads,
-                    }))?;
+                    write(
+                        codec.fallback(&internal_models::CompiledBodyFallback {
+                            module: fallback.module,
+                            name: fallback.name,
+                            identity: fallback.identity,
+                            reason: fallback.reason,
+                            dependency_reads: fallback.dependency_reads,
+                        }),
+                        ".crumb",
+                    )?;
                 }
                 Ok(())
             },
@@ -1194,9 +1207,21 @@ fn publish_rows(
         .map_err(|error| format!("cannot publish compiled graph output {}: {error}", path.display()))
 }
 
+/// Digits of the ordinal that leads every compiled row name and keeps the canonical publication order.
+const ROW_ORDINAL_DIGITS: usize = 8;
+
 /// Address one independently written compiler output in canonical publication order.
-fn compiled_row_path(output: &Path, index: usize) -> PathBuf {
-    output.join(format!("{index:08}.crumb"))
+fn compiled_row_path(output: &Path, index: usize, suffix: &str) -> PathBuf {
+    output.join(format!("{index:0width$}{suffix}", width = ROW_ORDINAL_DIGITS))
+}
+
+/// Whether `name` names a compiled row: its ordinal, then its `.crumb` suffix with any row address before it.
+#[cfg(test)]
+pub(super) fn is_compiled_row_name(name: &[u8]) -> bool {
+    name.len() > ROW_ORDINAL_DIGITS
+        && name[..ROW_ORDINAL_DIGITS].iter().all(u8::is_ascii_digit)
+        && name[ROW_ORDINAL_DIGITS] == b'.'
+        && name.ends_with(b".crumb")
 }
 
 #[cfg(all(test, unix))]
