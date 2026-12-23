@@ -489,11 +489,27 @@ def directory_bytes(directory: Path) -> Result[int, str]:
     return Ok(total)
 
 
+def entry_bytes(path: Path) -> Result[int, str]:
+    """The logical length of one regular file, and zero for a link or any other entry, read without following links."""
+    match symlink_metadata(RustPath.new(path.0)):
+        Ok(metadata) =>
+            if metadata.is_file():
+                return Ok(int(metadata.len()))
+            return Ok(0)
+        Err(error) => return Err(f"cannot measure release entry {path.0}: {error}")
+
+
 pub def reclaim_paths(paths: list[Path]) -> Result[int, str]:
     """Reclaim selected release scratch, including sealed directories, and report its measured logical bytes."""
     mut reclaimed = 0
     for path in paths:
         if not path.exists() and not path.is_symlink():
+            continue
+        if path.is_symlink() or not path.is_dir():
+            # A selected file, such as a lock beside a home's directories, or a link is removed itself and counts its
+            # own length; a link's target is never followed or counted.
+            reclaimed += entry_bytes(path)?
+            io_result(path.unlink())?
             continue
         reclaimed += tree_bytes(path)?
         remove_retained_tree(path.0).map_err((error) => f"cannot remove release scratch {path.0}: {error}")?

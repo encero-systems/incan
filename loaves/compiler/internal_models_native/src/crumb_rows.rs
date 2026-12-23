@@ -1,5 +1,6 @@
 //! Bounded public-Crumb row setup shared by the compiler's record models.
 use crate::encoded_descriptions::encoded_descriptions;
+use crate::lowered_inputs::LoweredInput;
 use crate::record_lengths::record_length;
 use internal_models_bindings::{
     AbsentPolicy, Budget, Description, DescriptionMode, KindRegistry, MappedView, Metadata, MetadataEntry, RowRecord,
@@ -224,5 +225,6 @@ pub fn admit_rows_view(
         return Err("encoded Crumb rows exceed their byte boundary".into());
     }
     let registry: KindRegistry = empty_registry(budget).map_err(|error| crumb_message(&error))?;
-    read_rows(view, descriptions, &registry, false, budget).map_err(|error| binary_message(&error))
+    let mut held = Some(descriptions);
+    read_rows(view, LoweredInput::lowered(&mut held), &registry, false, budget).map_err(|error| binary_message(&error))
 }

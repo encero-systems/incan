@@ -232,3 +232,26 @@ def test_passing_census_releases_fixture_work_after_retaining_verdicts() -> Resu
     assert not scratch.exists()
     assert evidence.joinpath("contracts.log").is_file() and evidence.joinpath("counts.json").is_file()
     return Ok(None)
+
+
+def test_fixed_point_reclaims_the_home_files_beside_a_kept_bakery() -> Result[None, str]:
+    """Reclaim a build home's files, such as its lock and view files, with its directories when its Bakery stays."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    paths = release_paths(temporary.path().joinpath("out"))
+    built_bakery = paths.home.joinpath("bakery")
+    toolchains = paths.home.joinpath("toolchains")
+    for directory in [built_bakery, toolchains, paths.lane, paths.source]:
+        make_directory(directory)?
+        write(directory.joinpath("artifact"), "build output")?
+    lock = paths.home.joinpath(".native-support.incan.lock")
+    view = paths.home.joinpath("bakery.view")
+    write(lock, "")?
+    write(view, "view")?
+    retired = fixed_point_retirement(paths, Some(built_bakery.0))?
+    assert set([path.0 for path in retired]) == set([paths.lane.0, paths.source.0, toolchains.0, lock.0, view.0])
+    reclaim_release_scratch(paths.output, "fixed-point-work", retired)?
+    assert not lock.exists() and not view.exists() and not toolchains.exists() and not paths.lane.exists()
+    assert built_bakery.joinpath("artifact").is_file()
+    timings = read(paths.output.joinpath("timings.tsv"))?
+    assert "bytes/reclaimed/fixed-point-work\t40\n" in timings
+    return Ok(None)

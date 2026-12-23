@@ -32,6 +32,7 @@ test_release_source.incn	tool:git,file:scripts/registry-checksums.json	-	-
 test_release_storage.incn	-	-	-
 test_release_native_admission.incn	-	-	-
 test_release_support.incn	tool:/bin/sh,tool:/bin/ps,tool:/bin/kill,tool:/bin/sleep,tool:sleep,file:.github/workflows/release.yml,file:scripts/registry-checksums.json,file:scripts/release_deployment_memory.incn,file:loaves/platform/src/probes.incn	-	-
+test_release_tool_protocols.incn	-	-	-
 test_release_verifier_teardown.incn	tool:/bin/sh,tool:/bin/ps,tool:/bin/sleep,tool:awk,tool:touch	-	-
 test_relink_candidate_manifest.incn	-	-	-
 test_relink_driver.incn	tool:/bin/sh,tool:/bin/ps,tool:cat,tool:chmod,tool:dirname,tool:git,tool:mkdir	-	-

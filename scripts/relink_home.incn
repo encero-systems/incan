@@ -41,9 +41,9 @@ pub def build_relink_tools(context: NativeContext, support: bool) -> Result[Reli
     and both link it. The source question did not establish that the home's Oven matches this tree. If the seed pair
     cannot build them, the home keeps its current installation.
     """
-    mut plans = [tool_build_plan(context, "oven", false, "relink-conductor-build")?]
+    mut plans = [own_bakery(tool_build_plan(context, "oven", false, "relink-conductor-build")?)]
     if support:
-        plans.append(shared_support_plan(candidate_tools(context)?, context.home, None)?)
+        plans.append(own_bakery(shared_support_plan(candidate_tools(context)?, context.home, None)?))
     match build_tools_beside(context, plans):
         Ok(built) =>
             mut tools = RelinkTools(conductor=Some(built[0]))
@@ -57,6 +57,16 @@ pub def build_relink_tools(context: NativeContext, support: bool) -> Result[Reli
             generations = "An Oven and a compiler of different generations cannot; "
             cure = "relink a home installed from a release bundle."
             return Err(stopped + replaced + failed + generations + cure + f"\n{reason}")
+
+
+def own_bakery(plan: NativeBuildPlan) -> NativeBuildPlan:
+    """
+    `plan` building in its home's own Bakery: an ambient `INCAN_BAKERY`, such as the build Bakery a release's installed
+    verification reuses, never selects where a relink builds its tools.
+    """
+    mut selected = plan.clone()
+    selected.child.remove_environment.append("INCAN_BAKERY")
+    return selected
 
 
 pub def candidate_tools(prepared: NativeContext) -> Result[NativeContext, str]:

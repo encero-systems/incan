@@ -1,0 +1,36 @@
+"""Verify that a release compares the driver protocols its seed's tools and its candidate name."""
+
+from release_tool_protocols import changed_protocols, protocol_names
+
+const CHECKER: str = "pub const CHECKER_PROFILE: &str = \"incan.checker-free-functions/25\";\n"
+const CAPABILITIES: str = """const PLAN_ONLY: str = "incan.driver-capabilities/1"
+const WITH_LIBRARY_LOCAL: str = "incan.driver-capabilities/2"
+# A comment naming "incan.not a protocol/3" and a path "incan.a/b" is not an identifier.
+"""
+
+
+def test_protocol_names_are_the_quoted_versioned_identifiers() -> None:
+    """Each quoted `incan.NAME/N` is read once; text that is not one is not."""
+    assert protocol_names(CHECKER + CAPABILITIES + CHECKER) == [
+        "incan.checker-free-functions/25",
+        "incan.driver-capabilities/1",
+        "incan.driver-capabilities/2",
+    ]
+
+
+def test_a_moved_checker_profile_is_a_changed_protocol() -> None:
+    """A release that moves the checker profile needs tools of the candidate's generation."""
+    seed = protocol_names(CHECKER + CAPABILITIES)
+    qualified = protocol_names(CHECKER.replace("/25", "/32") + CAPABILITIES)
+    assert changed_protocols(seed, qualified) == [
+        "incan.checker-free-functions/25",
+        "incan.checker-free-functions/32",
+    ]
+
+
+def test_a_new_capability_schema_is_a_changed_protocol_and_equal_names_are_not() -> None:
+    """A capability the candidate adds changes the protocols; the same identifiers on both sides do not."""
+    seed = protocol_names(CAPABILITIES)
+    added = protocol_names(CAPABILITIES + "const WITH_PROVIDER_COUNT: str = \"incan.driver-capabilities/3\"\n")
+    assert changed_protocols(seed, added) == ["incan.driver-capabilities/3"]
+    assert changed_protocols(seed, protocol_names(CAPABILITIES)) == []
