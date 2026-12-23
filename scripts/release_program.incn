@@ -633,11 +633,19 @@ def candidate_support_closure(context: NativeContext, helper: Path) -> Result[No
     Replace the source closure's support providers with the candidate's own, as a home relink rebuilds its support
     crates after its driver changes (`rebuild_standard`). The seed's support reader published them in its generation's
     forms, such as its Rust ABI cache version and registry units; the candidate's tools read only their own.
+
+    Support production refuses a home that still names a runtime or holds a standard Loaf, so the source closure's
+    standard Loaves move to the evidence first and the home is readmitted without its providers. The candidate standard
+    packages publish every standard Loaf again.
     """
     mut support = context.clone()
     support.evidence = context.evidence.joinpath("candidate-support")
     make_directory(support.evidence)?
     withdraw_support_providers(context.home)?
+    loaves = context.home.joinpath(TOOLCHAIN_DIRECTORY).joinpath("loaves")
+    if loaves.is_dir():
+        _ = io_result(loaves.rename(support.evidence.joinpath("source-closure-loaves")))?
+    readmit_build_home(support, helper, "candidate-support-home-readmit")?
     publish_support(support, helper)?
     return require_unique_runtime_root(context)
 
