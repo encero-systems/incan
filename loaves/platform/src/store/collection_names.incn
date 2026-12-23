@@ -36,6 +36,10 @@ model NameMemo:
     present: bool = false
 
 
+# Tables opened together on one allowance share half of what remains, whatever their count; the other half stays
+# with the work they serve, such as the index path a walk holds open.
+const TABLES_PART_DIVISOR: int = 2
+
 static marks_written: int = 0
 
 
@@ -49,9 +53,10 @@ pub class CollectionNames:
     One operation's exact physical-name membership, with an optional count or one bound name for each, released with
     its scratch owner.
 
-    Names and counts stay in a charged in-memory table up to a quarter of the operation's remaining allowance, at most
-    `MARK_MEMORY_BYTES`. The first name that does not fit moves the whole table to scratch storage once, and the
-    namespace continues there; a small collection creates no mark files.
+    Names and counts stay in a charged in-memory table up to an equal part of half the operation's remaining
+    allowance, shared with the tables opened beside it, and at most `MARK_MEMORY_BYTES`. The first name that does not
+    fit moves the whole table to scratch storage once, and the namespace continues there; a small collection creates
+    no mark files.
     """
 
     directory: StorePath
@@ -66,9 +71,12 @@ pub class CollectionNames:
     dirty: bool = false
 
     @staticmethod
-    pub def open(directory: StorePath, work: WorkBudget) -> CollectionNames:
-        """Start an empty namespace without listing or materializing its names."""
-        allowance = min([MARK_MEMORY_BYTES, work.remaining() // 4])
+    pub def open(directory: StorePath, work: WorkBudget, together: int) -> CollectionNames:
+        """
+        Start an empty namespace without listing or materializing its names. `together` counts the tables its opener
+        keeps on this allowance at once, this one included; they share half of what remains in equal parts.
+        """
+        allowance = min([MARK_MEMORY_BYTES, work.remaining() // TABLES_PART_DIVISOR // max([together, 1])])
         return CollectionNames(directory=directory, work=work, shape=name_shape(), allowance=allowance)
 
     pub def contains(self, name: str) -> bool:

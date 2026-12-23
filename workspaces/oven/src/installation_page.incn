@@ -126,6 +126,15 @@ pub def close_scope() -> None:
     SCOPE.close()
 
 
+pub def release_scope() -> None:
+    """
+    End this command's lease on the catalog revision it read. Collection and its status preview count every live
+    lease as a reader, and the catalog is the home's own Bakery, so a held lease would keep that revision's expired
+    units for one more pass. A later read leases the revision current then.
+    """
+    SCOPE.forget()
+
+
 pub def admitted_identity(directory: Path) -> Result[Option[str], str]:
     """Name the immutable page admitted for an installation without opening that page or any installed input."""
     view = store_result(snapshot(installation_catalog()?))?

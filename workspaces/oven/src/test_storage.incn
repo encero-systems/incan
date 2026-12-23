@@ -9,6 +9,7 @@ from std.fs import Path
 from std.json import JsonValue
 from bakery import claim, find, prior_size, seal, staging
 from bakery_records import staging_root
+from bakery_registration import registration_index, registration_lock
 from bakery_roots import register_root
 from files import make_directory, parse_json, read, write as write_file
 from scratch import scratch_directory
@@ -25,7 +26,7 @@ from trace_adapter import count_work, finish_counting
 from home_paths import BakeryLocation, select_bakery
 from storage_policy import StoragePolicy, read_policy
 from store_status import STATUS_SCHEMA, status_document, status_text, store_status
-from pub::incan_platform.error_text import io_result
+from pub::incan_platform.error_text import io_result, store_result
 
 const RESERVE: int = 6442450944
 const DAY: int = 86400
@@ -81,6 +82,13 @@ def decided() -> bool:
     match take_decision():
         None => return false
         Some(_) => return true
+
+
+def registrations(store: Path) -> Result[int, str]:
+    """How many project slots the Bakery's registration index holds, read under the registration lock."""
+    guard = registration_lock(store)?
+    index = registration_index(store)?
+    return Ok(len(store_result(index.slots())?))
 
 
 def baked(store: Path, identity: str) -> Result[bool, str]:
@@ -165,6 +173,7 @@ pub def test_a_write_past_the_reserve_stops_with_a_decision_and_removes_nothing(
     make_directory(removed)?
     register_root(store, removed.0, "program\ttool", [tool])?
     remove_dir_all(removed.0).map_err((error) => str(error))?
+    assert registrations(store)? == 1, "the orphaned project's registration was not recorded"
     # 2. Refused before staging, with the reserve, shortfall and collectable bytes stated.
     observe_free_space(store, RESERVE + 1000)
     identity = digest_of("a2")
@@ -193,8 +202,7 @@ pub def test_a_write_past_the_reserve_stops_with_a_decision_and_removes_nothing(
     assert "wait" not in action_names(document), "a wait was advertised with no concurrent reservation"
     # 3. A refusal never removes reusable content or retires a registration.
     assert baked(store, tool)?, "admission pressure removed a reusable unit"
-    roots = io_result(store.joinpath("roots").iterdir())?
-    assert len([root for root in roots if root.is_dir()]) == 1
+    assert registrations(store)? == 1, "a refused bake retired or added a registration"
     observe_free_space(store, RESERVE + 5000)
     admitted = staging(store, identity, 4000)?
     assert admitted.is_dir()
