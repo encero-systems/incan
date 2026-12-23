@@ -76,9 +76,11 @@ pub def required_graph_frames(report: JsonValue, store: Path) -> Result[GraphFra
             "retired-profile",
             "installation-page",
             "installation-record",
+            "registration-row",
         ]:
             return Err(f"unknown graph selector {role}")
-        # The installed toolchain's selection lives in the home's catalog; every other selection is in the work Bakery.
+        # The installed toolchain's selection lives in the home's catalog, a registration row in the Bakery's
+        # registration index, and every other selection in the work Bakery.
         if not selected_store(role, directory, store)?:
             result.unknown.append(f"independent store root required for {directory}: {role} {key}")
             continue
@@ -105,6 +107,8 @@ def selected_store(role: str, directory: str, store: Path) -> Result[bool, str]:
     """Whether a demand names the store its role selects from, found independently of the measured report."""
     if role in ["installation-page", "installation-record"]:
         return Ok(directory == installation_catalog()?.0)
+    if role == "registration-row":
+        return Ok(directory == store.joinpath("registrations").0)
     return Ok(directory == store.0)
 
 

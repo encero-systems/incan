@@ -16,7 +16,8 @@ from pub::internal_models.records import (
 )
 from compiler_evaluation_history import RETAINED_PREFIX, retained_evaluation
 from compiler_plan_reads import PlanReads
-from benchmark_graph_frames import required_graph_frames
+from bakery_registration import Registration
+from benchmark_graph_frames import require_graph_read_budget, required_graph_frames
 from graph_read_demands import GraphDemand, begin_graph_demands, finish_graph_demands, note_graph_demand
 from scratch import scratch_directory
 from store_path_conversion import snapshot
@@ -102,6 +103,46 @@ pub def test_graph_oracle_budgets_a_retained_evaluation_row_only_where_it_exists
         None => return Err("fixture's retained row is absent")
     assert len(frames.lengths) == 1, "a missing retained row was budgeted a frame"
     return Ok(None)
+
+
+pub def test_a_registration_names_every_row_it_reads() -> Result[None, str]:
+    """
+    A measured request that starts and commits a registration reads rows at each generation it selects, and each row
+    it reads is a selection the oracle resolves in the Bakery's registration index.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    selected = store_result(commit(put(begin(store_result(snapshot(store))?), "anchor", b"a")))?
+    project = scratch.path().joinpath("project").0
+    begin_graph_demands(true)
+    note_graph_demand("capture-mode", selected, "".join(list.repeat("a", 64)))
+    measure_frame_reads(true)
+    begin_request_reads()
+    registration = Registration.start(store, project, "program\tapp")?
+    registration.commit([])?
+    end_request_reads()
+    reads = finish_frame_reads()
+    demands = finish_graph_demands()
+    rows = [demand for demand in demands if demand.role == "registration-row"]
+    assert len(rows) > 0, "a registration named none of the rows it read"
+    assert len(set([demand.generation for demand in rows])) >= 2, "start and commit read one generation"
+    for demand in rows:
+        assert demand.store == store.joinpath("registrations").0, f"registration row named in {demand.store}"
+    mut frames: list[JsonValue] = []
+    mut bytes = 0
+    for read in reads:
+        frames.append(JsonValue.object({
+            "revision": JsonValue.string(read.revision), "key": JsonValue.string(read.key),
+            "reads": JsonValue.int(read.reads), "frame_bytes": JsonValue.int(read.frame_bytes),
+        }))
+        bytes += read.frame_bytes
+    report = JsonValue.object({
+        "graph_demands": JsonValue.array([item.to_json() for item in demands]),
+        "store_reads": JsonValue.array(frames),
+        "store_frames_read": JsonValue.int(len(reads)),
+        "store_frame_bytes": JsonValue.int(bytes),
+    })
+    return require_graph_read_budget(report, store, "registration")
 
 
 pub def test_request_reads_share_authentication_without_hiding_a_new_revision() -> Result[None, str]:
