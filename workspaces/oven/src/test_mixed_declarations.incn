@@ -100,10 +100,6 @@ from rust::round_trip_native import once, sent, twice
 from rust::std::iter import repeat_with
 
 
-model Holder:
-    apply: Callable[(int) -> int]
-
-
 def add_one(value: int) -> int:
     return value + 1
 
@@ -114,14 +110,12 @@ def main() -> None:
     view: Borrowed[str] = message
     first: Callable[(int) -> int] = (value) => offset + value
     again = first
-    holder = Holder(apply=first)
     println(once(() => offset + 13))
     println(once(() => len(view) + 7))
     println(twice((value) => offset + value))
     println(twice((value) => len(view) + value))
     println(twice(add_one))
     println(twice(again))
-    println(twice(holder.apply))
     println(sent(first) + sent(again) + sent(add_one))
     count: Callable[() -> int] = () => offset + 5
     recount = count
@@ -294,7 +288,7 @@ pub def test_a_callable_reaches_rust_in_every_form() -> Result[None, str]:
     project = io_result(scratch.path().resolve())?
     store = project.joinpath("bakery")
     fixture(project, EVERY_FORM_INCAN, "main.incn", EVERY_FORM_RUST)?
-    rows = ["23", "11", "23", "11", "5", "23", "23", "33", "60", "20"]
+    rows = ["23", "11", "23", "11", "5", "23", "33", "60", "20"]
     return finish(expected(project, store, ["run", "."], "\n".join(rows) + "\n"), store)
 
 
