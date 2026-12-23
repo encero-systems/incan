@@ -30,14 +30,22 @@ pub(super) fn requested() -> Option<PathBuf> {
 }
 
 /// Append rustc's color and disk-load bit for authored functions and native type aliases to the existing report.
-/// Include provider execution so that green after evaluation and green after reuse stay distinguishable.
-pub(super) fn write(tcx: TyCtxt<'_>, plan: &PlanReader) -> std::io::Result<()> {
+/// Include provider execution so that green after evaluation and green after reuse stay distinguishable. Code
+/// generation has asked for every query it needs when this runs, so an optimized body taken from the previous session
+/// is green and one built again is red. It reads colors and starts no query of its own.
+pub(super) fn write(tcx: TyCtxt<'_>) -> Result<(), String> {
     let Some(path) = requested() else {
         return Ok(());
     };
     if !tcx.sess.opts.unstable_opts.query_dep_graph || !tcx.dep_graph.is_fully_enabled() {
         return Ok(());
     }
+    let plan = super::rustc_queries::active_plan().map_err(|error| error.to_string())?;
+    write_rows(tcx, &plan, &path).map_err(|error| format!("cannot write native query report: {error}"))
+}
+
+/// Append one row per reported query of each authored function and native alias.
+fn write_rows(tcx: TyCtxt<'_>, plan: &PlanReader, path: &std::path::Path) -> std::io::Result<()> {
     let mut rows = Vec::new();
     for item in tcx.hir_crate_items(()).free_items() {
         let def = item.owner_id.def_id;

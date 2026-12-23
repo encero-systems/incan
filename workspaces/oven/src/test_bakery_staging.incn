@@ -9,9 +9,10 @@ from std.environ import get_or
 from std.fs import Path
 from bakery_records import staging_root
 from bakery_roots import collect, ended_staging
-from engine_client_fixtures import client_project, running, traced_pid
+from engine_client_fixtures import client_project, running, traced, traced_pid
 from engine_protocol_fixtures import linked_home, owner_stop
 from files import make_directory, write
+from governed_macro_fixtures import REGISTERED, governed_project
 from pub::incan_platform.error_text import io_result
 from scratch import scratch_directory
 from storage_admission import tree_bytes
@@ -42,6 +43,46 @@ build-script = false
     return Ok(None)
 
 
+pub def test_only_a_macro_library_from_outside_the_toolchain_takes_the_governed_compiler() -> Result[None, str]:
+    """
+    1. A program that registers only the toolchain's macro libraries compiles in process: no handoff, no staging.
+    2. The same program registering one macro library its project authors compiles in the governed compiler.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    home = linked_home(root.joinpath("home"))?
+    store = root.joinpath("bakery")
+    binary = installed_binary()
+    verified = compare_registrations(binary, home, store, root)
+    stopped = owner_stop(binary, home, store)
+    verified?
+    return stopped
+
+
+def compare_registrations(binary: str, home: Path, store: Path, root: Path) -> Result[None, str]:
+    """Build each project with a trace of its own and count its governed compilers and handoffs."""
+    for name in ["toolchain", "authored"]:
+        governed = name == "authored"
+        project = root.joinpath(name)
+        source = match governed:
+            true => governed_project(project)?
+            false => client_project(project)?
+        trace = root.joinpath(f"trace-{name}")
+        make_directory(trace)?
+        mut command = build(binary, home, store, source)
+        built = command.env("INCAN_ENGINE_TRACE", trace.0).output().map_err((error) => str(error))?
+        if not built.status.success():
+            return Err(str(from_utf8(built.stderr).map_err((error) => str(error))?))
+        started = traced(trace, "native macro compiler started:")?
+        handoffs = traced(trace, "native macro handoff serialized for ")?
+        expected = match governed:
+            true => 1
+            false => 0
+        assert len(started) == expected and len(handoffs) == expected, f"{name}: {started} {handoffs}"
+        assert len(staging_paths(store)?) == expected, f"{name}: {staging_paths(store)?}"
+    return Ok(None)
+
+
 pub def test_collection_preserves_active_native_staging_and_reclaims_it_after_term() -> Result[None, str]:
     """
     1. Start a governed compiler and keep its grant for an edit.
@@ -54,7 +95,7 @@ pub def test_collection_preserves_active_native_staging_and_reclaims_it_after_te
     store = root.joinpath("bakery")
     trace = root.joinpath("trace")
     make_directory(trace)?
-    source = client_project(root.joinpath("project"))?
+    source = governed_project(root.joinpath("project"))?
     binary = installed_binary()
     verified = prove_term(binary, home, store, trace, source)
     stopped = owner_stop(binary, home, store)
@@ -75,7 +116,7 @@ def prove_term(binary: str, home: Path, store: Path, trace: Path, source: Path) 
     exchange = staged[0]
     packet = exchange.joinpath("in/request.rustc-handoff")
     assert not packet.exists()
-    write(source, "def main() -> None:\n    println(\"edited request\")\n")?
+    write(source, REGISTERED + "\n\ndef main() -> None:\n    println(\"edited request\")\n    _ = offset()\n")?
     mut edit = build(binary, home, store, source)
     edit.env("INCAN_ENGINE_TRACE", trace.0).process_group(0).stdout(Stdio.null()).stderr(Stdio.null())
     send_signal("STOP", pid)?

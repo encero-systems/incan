@@ -8,8 +8,8 @@ request on the new view.
 """
 
 from rust::std::rc import Rc
-from pub::incan_platform.store import Lookup, Snapshot, Transaction, begin_compared, get, lookup
-from pub::incan_platform.store.codec import KIND_VALUE, Write
+from pub::incan_platform.store import Lookup, Snapshot, Transaction, begin_compared, get, locate_value, lookup
+from pub::incan_platform.store.codec import KIND_VALUE, Write, matches_value_frame
 from pub::internal_models import decode_read_receipt_view
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.namespace_order import checking_basis_key
@@ -19,7 +19,8 @@ from compiler_graph_records import (
     DirectReader, InputReaders, decode_record_key, evaluation_keys, evaluation_record_key, namespace_order_key,
     is_retired_profile_key, output_index_key, select_edit_readers, supersede_outputs, witness_request, witnesses_validate,
 )
-from compiler_graph_rows import read_pointer
+from compiler_graph_rows import read_evaluation, read_pointer
+from compiler_receipt_projections import authenticated_receipt, validate_receipt_authority
 from compiler_owner_retirement import OWNER_FAMILIES, retire_stale_readers
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_source_projection import position_only_frame_read
@@ -62,6 +63,7 @@ model SourceComparison:
 pub def settle_on_moved_view(
     base: Snapshot, current: Snapshot, mut transaction: Transaction, changed: Borrowed[list[RecordKey]],
     kept: Borrowed[set[str]],
+    carried: list[RecordKey] = [],
 ) -> Result[MovedView, str]:
     """
     Validate `transaction`, staged against `base`, against the locked `current` view. When every read holds, retire its
@@ -73,6 +75,7 @@ pub def settle_on_moved_view(
     if sources.profile_moved:
         return Ok(MovedView(stale=sources.conflicts, profile_moved=true))
     mut stale = sources.conflicts.clone()
+    stale.extend(carried_evaluation_changes(base, current, transaction, carried, sources.already_current)?)
     mut validated = 0
     # Full publication already has the index writes. Inspect each receipt once and release it before the next.
     for staged in transaction.writes:
@@ -95,6 +98,112 @@ pub def settle_on_moved_view(
     retired = retire_stale_readers(current, transaction, unseen, unkept, sources.already_current)?
     transaction.compared = Some(current.index)
     return Ok(MovedView(validated=validated, retired=retired))
+
+
+def carried_evaluation_changes(
+    base: Snapshot, current: Snapshot, transaction: Borrowed[Transaction], carried: list[RecordKey],
+    already_current: Borrowed[set[str]],
+) -> Result[list[str], str]:
+    """Check omitted evaluations only on a view move; unchanged metadata opens no value or receipt payload."""
+    if len(carried) == 0:
+        return Ok([])
+    mut keys: list[str] = []
+    mut validation = CarriedReadValidation.open(current, transaction.writes, already_current)
+    for key in carried:
+        encoded = encode_record_key(key)?
+        slot = output_index_key(CHECKER_PROFILE, encoded)?
+        pointer = store_result(get(current, slot))?
+        match pointer:
+            Some(value) =>
+                if read_pointer(value)? != encoded:
+                    return Ok([encoded])
+            None => return Ok([encoded])
+        keys.append(encoded)
+        validation.remember_current(encoded)
+    for key in keys:
+        address = evaluation_record_key(CHECKER_PROFILE, key)
+        before = match store_result(get(base, address))?:
+            Some(value) => value
+            None => return Err("a carried evaluation is absent from its selected generation")
+        after = match store_result(get(current, address))?:
+            Some(value) => value
+            None => return Ok([key])
+        if before == after:
+            continue
+        old = read_evaluation(before)?
+        new = read_evaluation(after)?
+        if old.output != key or new.output != key or old.profile != CHECKER_PROFILE or new.profile != CHECKER_PROFILE:
+            return Err("a carried evaluation has mismatched authority")
+        if old.value_digest != new.value_digest or old.namespace != new.namespace:
+            return Ok([key])
+        prior = decode_read_receipt_view(authenticated_receipt(base, old.receipt_root)?)?
+        receipt = decode_read_receipt_view(authenticated_receipt(current, new.receipt_root)?)?
+        validate_receipt_authority(prior.scope.profile, encode_record_key(prior.preparation.output)?, old)?
+        validate_receipt_authority(receipt.scope.profile, encode_record_key(receipt.preparation.output)?, new)?
+        if prior.preparation.rank_certificate != receipt.preparation.rank_certificate:
+            return Ok([key])
+        if not validation.holds(new.receipt_root, receipt)?:
+            return Ok([key])
+    return Ok([])
+
+
+class CarriedReadValidation:
+    """Own the moved view's shared read verification and staged-write comparison for changed receipts."""
+
+    current: Snapshot
+    writes: list[Rc[Write]]
+    positions: Dict[str, int] = {}
+    indexed: bool = false
+    staged_current: Dict[str, bool] = {}
+    current_outputs: Dict[str, bool] = {}
+    verified: Dict[str, tuple[RecordRequest, str]] = {}
+
+    @staticmethod
+    pub def open(
+        current: Snapshot, writes: Borrowed[list[Rc[Write]]], already_current: Borrowed[set[str]],
+    ) -> CarriedReadValidation:
+        """Share immutable payload handles; their last writes are indexed only if a changed receipt needs them."""
+        return CarriedReadValidation(
+            current=current, writes=writes.clone(),
+            staged_current={key: true for key in already_current},
+        )
+
+    pub def remember_current(mut self, key: str) -> None:
+        """Keep the already checked slot binding for other carried evaluations that read this product."""
+        self.current_outputs[key] = true
+
+    pub def holds(mut self, root: str, receipt: Borrowed[ReadReceipt]) -> Result[bool, str]:
+        """Accept current evidence only when its suppliers survive this publication with the same bytes."""
+        if not witnesses_validate(self.current, root, receipt, self.verified, set())?:
+            return Ok(false)
+        for witness in receipt.witnesses:
+            key = encode_record_key(witness_request(witness).key)?
+            if not self.staged_matches(key)?:
+                return Ok(false)
+            if let ReadWitness.Found(_, _) = witness:
+                if key not in self.current_outputs:
+                    self.current_outputs[key] = output_current(self.current, key)?
+                if not self.current_outputs[key]:
+                    return Ok(false)
+        return Ok(true)
+
+    def staged_matches(mut self, key: str) -> Result[bool, str]:
+        """Compare a demanded staged write with its authenticated index revision, without copying its payload."""
+        if not self.indexed:
+            self.positions = {self.writes[index].as_ref().key: index for index in range(len(self.writes))}
+            self.indexed = true
+        if key not in self.positions:
+            return Ok(true)
+        if key in self.staged_current:
+            return Ok(self.staged_current[key])
+        let write: Borrowed[Write] = self.writes[self.positions[key]].as_ref()
+        location = store_result(locate_value(self.current, key))?
+        mut equal = location is None and write.kind != KIND_VALUE
+        if write.kind == KIND_VALUE:
+            if let Some(selected) = location:
+                equal = store_result(matches_value_frame(write, selected))?
+        self.staged_current[key] = equal
+        return Ok(equal)
 
 
 pub def holding_evaluations(current: Snapshot, transaction: Borrowed[Transaction]) -> Result[Option[Transaction], str]:

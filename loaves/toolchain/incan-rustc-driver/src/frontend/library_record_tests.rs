@@ -150,8 +150,8 @@ impl Library {
         for entry in fs::read_dir(self.graph_output(name))? {
             let path = entry?.path();
             let numbered = path
-                .file_stem()
-                .is_some_and(|stem| stem.as_encoded_bytes().iter().all(u8::is_ascii_digit));
+                .file_name()
+                .is_some_and(|name| super::graph_body_output::is_compiled_row_name(name.as_encoded_bytes()));
             if !numbered {
                 continue;
             }

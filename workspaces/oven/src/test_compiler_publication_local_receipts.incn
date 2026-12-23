@@ -49,7 +49,8 @@ pub def test_publication_local_receipt_keeps_semantic_demands_and_reads_one_fram
         (Some(spans), Some(lowering)) =>
             expected = encode_read_receipt(receipt)?
             assert encode_read_receipt(spans.as_ref())? == expected
-            assert encode_read_receipt(lowering.as_ref())? == expected
+            assert encode_read_receipt(lowering.receipt.as_ref())? == expected
+            assert lowering.root == published.receipt_root, "lowering lost the root that names its local receipt"
         _ => return Err("one publication stage did not receive its local receipt")
     missing = evaluation_record_key(CHECKER_PROFILE, encode_record_key(missing_key)?)
     # A miss in the current view reads the one row that would name a generation still holding the evaluation.
@@ -83,7 +84,9 @@ pub def test_publication_local_receipt_keeps_semantic_demands_and_reads_one_fram
     replacement = checked_receipt(changed, new_key, dependency)?
     updated = publish_evaluation(changed, "local-publication", rank, b"new local product", replacement)?
     match local_receipts.for_lowering(updated.snapshot, new_key, EditCutoff())?:
-        Some(current) => assert encode_read_receipt(current.as_ref())? == encode_read_receipt(replacement)?
+        Some(current) =>
+            assert encode_read_receipt(current.receipt.as_ref())? == encode_read_receipt(replacement)?
+            assert current.root == updated.receipt_root, "a newly selected local receipt has another root"
         None => return Err("the newly published local version was not selected")
 
     malformed = store_result(commit(put(begin(updated.snapshot), updated.evaluation_key, b"invalid evaluation")))?

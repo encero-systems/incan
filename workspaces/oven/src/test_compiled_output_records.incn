@@ -3,7 +3,7 @@ callee contract, and a rechecked namespace reads the imports whose bodies were r
 
 from compiler_projection_cache import editable_dependency_projection_key, projection_cache
 from compiler_source_projection import compiled_owner_source
-from checker_record_fixtures import empty_checker_record, executable_namespace, executable_owner
+from checker_record_fixtures import compiled_owner_rows, empty_checker_record, executable_namespace, executable_owner
 from compiler_body_rows import PROJECT_SOURCE_MODULES_FILE, PROJECT_SOURCE_MODULES_MARKER
 from compiler_graph_record_fixtures import required
 from store_selection_records import read_binding
@@ -95,6 +95,18 @@ from rust::incan_authority import (
 from rust::incan_semantics_core import encode_checked_declaration_identity
 from pub::incan_platform.error_text import io_result, store_result
 
+from pub::internal_models import GraphNamespaceValue, encode_graph_namespace_value
+from compiler_body_authentication import authenticate_compiled_bodies
+from compiler_body_keys import body_key
+from compiler_body_projection import root
+from compiler_body_publication import BodyPublicationSelection
+from compiler_body_values import CoveredBodyOwners, select_body_inventory_except, select_namespace_inventory_except
+from compiler_graph_records import EditCutoff, ReceiptProjectionCache, edit_cutoff, evaluation_authority, evaluation_record_key
+from files import read, write
+from graph_read_demands import begin_graph_demands, finish_graph_demands
+from unit_compiler import CompletedPlanEvents
+from engine_lowering_evidence import PlanRefusalReport
+
 
 def check_positioned_namespace_products() -> Result[None, str]:
     """Check the physical graph values across a shift in the native symbol and a real change to one member."""
@@ -153,6 +165,7 @@ def staged_namespace_values(row: CompiledNamespaceValue, stable: str) -> Result[
 
 pub def test_successful_compile_outputs_publish_reusable_body_pairs() -> Result[None, str]:
     """A successful sidecar witnesses editable-package sources and project declaration signatures for the next edit."""
+    verify_selected_publication_work()?
     check_positioned_namespace_products()?
     scratch = scratch_directory()?
     root = scratch.path().joinpath("project")
@@ -1097,3 +1110,181 @@ pub def test_a_published_namespace_has_a_header_beside_its_frame() -> Result[Non
     assert reusable_evaluation(edited.snapshot, interface_key, CHECKER_PROFILE)?.is_none()
     assert reusable_evaluation(edited.snapshot, layout_key, CHECKER_PROFILE)?.is_none()
     return Ok(None)
+
+
+def verify_selected_publication_work() -> Result[None, str]:
+    """Keep unaffected evaluations, refresh every default reader and compare all stored compiler products with cold."""
+    scratch = scratch_directory()?
+    project = scratch.path().joinpath("project")
+    main = project.joinpath("src/main.incn")
+    provider = scratch.path().joinpath("provider/src/lib.incn")
+    io_result(main.parent().mkdir(true, true))?
+    io_result(provider.parent().mkdir(true, true))?
+    source = (
+        'from pub::provider import value\n\ndef a() -> int:\n    return 1\n\n'
+        + 'def b() -> int:\n    return value()\n\ndef c() -> int:\n    return value()\n'
+    )
+    provider_text = 'pub def value(number: int = 1) -> int:\n    return number\n'
+    write(main, source)?
+    write(provider, provider_text)?
+    unit = UnitDescription(source=main.0, project_root=project.0, source_root=main.parent().0,
+        package="publication", version="0.1.0", profile="debug", declared_features=[], active_features=[],
+        loaves=[UnitLoaf(key="provider", name="provider", dir=provider.parent().parent().0,
+            standard=false, source_root=Some(provider.parent().0))],
+        rust_crates=[], contract_models=[], c_headers=[])
+    empty = store_result(store_snapshot(memory_root()))?
+    rows = owners()?
+    cold_output = compiled_owner_rows(scratch.path(), "prime", rows)?
+    prime = prepare_compiled_bodies(begin(empty), unit, cold_output)?
+    assert prime.bodies == 3
+    graph = store_result(commit(prime.transaction))?
+
+    # 1. A body-only edit reaches its own owner; two restored readers keep their completed receipts.
+    edited_source = source.replace("return 1", "return 2")
+    write(main, edited_source)?
+    projected = project_source("publication", "src/main.incn", edited_source)?
+    changed = projected.owners[0].key
+    captured = publish_source_projection(graph, projected)?
+    cutoff = edit_cutoff(captured.snapshot, [changed], [CHECKER_PROFILE])?
+    assert invalid_body_owners(captured.snapshot, [changed], CHECKER_PROFILE)? == [rows[0].identity]
+    selected = select_body_inventory_except(captured.snapshot, CHECKER_PROFILE, "publication",
+        [rows[0].identity], cutoff=cutoff)?
+    restored = [record.identity for record in selected]
+    assert len(restored) == 2
+    authenticated = authenticate_compiled_bodies(unit, compiled_owner_rows(scratch.path(), "body-auth", rows)?,
+        selected, restored, restored, CoveredBodyOwners(), {}, Some(captured.snapshot), cutoff)?
+    assert len(authenticated.outputs.values) == 1, "a body edit authenticated unrelated owner payloads"
+    assert len(authenticated.reuse.owners) == 2
+    rechecked = authenticate_compiled_bodies(unit, compiled_owner_rows(scratch.path(), "native-rechecked", rows)?,
+        selected, [], [], CoveredBodyOwners(), {}, Some(captured.snapshot), cutoff)?
+    assert len(rechecked.outputs.values) == 1 and len(rechecked.reuse.owners) == 2
+    assert rechecked.owner_evaluations == 3 and rechecked.body_ir_evaluations == 3, "native work was hidden"
+    report = scratch.path().joinpath("body-plan")
+    io_result(report.mkdir(true, true))?
+    publish_binary(report.joinpath("fallback.refusal"), encode_lowering_refusal(
+        LoweringRefusal(identity="fallback", function="fallback", refusal="full-source fallback"))?)?
+    begin_graph_demands(true)
+    body_edit = prepare_compiled_bodies(begin(captured.snapshot), unit,
+        compiled_owner_rows(scratch.path(), "body-stage", rows)?,
+        CompiledBodyInputs(restored=restored, restored_body_ir=restored, changed_sources=[changed], cutoff=cutoff,
+            plan_output=Some(report), report_roots=true,
+            completed_plan_events=Some(CompletedPlanEvents.from_census(report.0, [], Some(PlanRefusalReport(present=true))))),
+        BodyPublicationSelection(selected=Some(captured.snapshot), retained=selected))?
+    demands = finish_graph_demands()
+    mut omitted: set[str] = set()
+    for record in selected:
+        for key in record.authority.keys:
+            omitted.add(evaluation_record_key(CHECKER_PROFILE, encode_record_key(key)?))
+    reopened = len([item for item in demands if item.key in omitted])
+    assert reopened == 0, f"lowering reopened {reopened} carried evaluations"
+    assert len(body_edit.selected_body_roots.unwrap_or([])) == 3, "carried roots disappeared from the report"
+    assert body_edit.bodies == 1, "a body edit staged unrelated owners"
+    warm = store_result(commit(body_edit.transaction))?
+    verify_receipts(graph, warm, rows, [true, false, false])?
+
+    # 2. Changing a default reaches both readers, even when their checked result bytes stay equal.
+    write(provider, provider_text.replace("= 1", "= 2"))?
+    provider_projection = project_source("provider", "lib", read(provider)?)?
+    signature = signature_record(provider_projection.owners[0]).key
+    provider_edit = publish_source_projection(warm, provider_projection)?
+    current = provider_edit.snapshot
+    readers = invalid_body_owners(current, [signature], CHECKER_PROFILE)?
+    assert readers == [rows[1].identity, rows[2].identity], "the edited default lost a reader"
+    reader_cutoff = edit_cutoff(current, [signature], [CHECKER_PROFILE])?
+    unaffected = select_body_inventory_except(current, CHECKER_PROFILE, "publication", readers, cutoff=reader_cutoff)?
+    retained = [record.identity for record in unaffected]
+    assert retained == [rows[0].identity]
+    checked = authenticate_compiled_bodies(unit, compiled_owner_rows(scratch.path(), "default-auth", rows)?,
+        unaffected, retained, retained, CoveredBodyOwners(), {}, Some(current), reader_cutoff)?
+    assert len(checked.outputs.values) == 2 and len(checked.reuse.owners) == 1
+    refreshed = prepare_compiled_bodies(begin(current), unit, compiled_owner_rows(scratch.path(), "default-stage", rows)?,
+        CompiledBodyInputs(restored=retained, restored_body_ir=retained,
+            changed_sources=[signature], cutoff=reader_cutoff),
+        BodyPublicationSelection(selected=Some(current), retained=unaffected))?
+    assert refreshed.bodies == 2, "the default edit did not stage every reader"
+    final = store_result(commit(refreshed.transaction))?
+    verify_receipts(warm, final, rows, [false, true, true])?
+
+    # 3. Stored Local, Final and Body IR products equal those of a cold publication of these exact inputs.
+    fresh = store_result(store_snapshot(memory_root()))?
+    rebuilt = prepare_compiled_bodies(begin(fresh), unit, compiled_owner_rows(scratch.path(), "cold", rows)?)?
+    cold = store_result(commit(rebuilt.transaction))?
+    for value in rows:
+        for family, fields in [("local", value.local), ("final", value.final), ("body-ir", value.final)]:
+            key = body_key(family, "publication", value.identity, "checked", root(fields)?)
+            assert store_result(get(final, encode_record_key(key)?))? == store_result(get(cold, encode_record_key(key)?))?
+    return verify_namespace_publication(unit, scratch.path())
+
+
+def verify_namespace_publication(unit: UnitDescription, directory: Path) -> Result[None, str]:
+    """Keep a namespace's selected rank evidence without reopening its completed receipt; reject a changed rank."""
+    module = "src/main.incn"
+    record = encode_graph_namespace_value(GraphNamespaceValue(
+        module=module, interface=b"namespace interface", identity_proof=b"fixture identity",
+        body_ir=executable_namespace(module)?, lowering_inputs=[], package_roots=[], call_reads=[],
+    )).map_err((error) => f"{error:?}")?
+    namespace = CompiledNamespaceValue(module=module, interface=b"", body_ir=b"", dependencies=[],
+        semantic_interface=b"01234567890123456789012345678901", published_record=record, call_contracts=Some([]))
+    empty = store_result(store_snapshot(memory_root()))?
+    seeded = prepare_compiled_bodies(begin(empty), unit,
+        compiled_owner_rows(directory, "namespace-prime", [], [namespace])?)?
+    graph = store_result(commit(seeded.transaction))?
+    cutoff = EditCutoff(active=true)
+    mut receipts = ReceiptProjectionCache.empty()
+    inventory = select_namespace_inventory_except(graph, CHECKER_PROFILE, "publication", [], receipts,
+        use_references=true, cutoff=cutoff)?
+    assert module in inventory.ranks
+    before = match evaluation_authority(graph, namespace_key("publication", module), CHECKER_PROFILE)?:
+        Some(value) => value
+        None => return Err("the fixture namespace has no completed evaluation")
+    authenticated = authenticate_compiled_bodies(unit, compiled_owner_rows(directory, "namespace-auth", [], [namespace])?,
+        [], [], [], CoveredBodyOwners(), {}, Some(graph), cutoff, inventory.ranks)?
+    assert len(authenticated.outputs.namespaces) == 0 and module in authenticated.reuse.namespaces
+    kept = prepare_compiled_bodies(begin(graph), unit,
+        compiled_owner_rows(directory, "namespace-stage", [], [namespace])?, CompiledBodyInputs(cutoff=cutoff),
+        BodyPublicationSelection(selected=Some(graph), namespace_ranks=inventory.ranks))?
+    published = store_result(commit(kept.transaction))?
+    after = match evaluation_authority(published, namespace_key("publication", module), CHECKER_PROFILE)?:
+        Some(value) => value
+        None => return Err("the retained fixture namespace lost its evaluation")
+    assert before[0].receipt_root == after[0].receipt_root
+    incorrect = {
+        module: (before[0].namespace + 1, before[1].preparation.rank_certificate),
+    }
+    rebound = authenticate_compiled_bodies(unit, compiled_owner_rows(directory, "namespace-rebound", [], [namespace])?,
+        [], [], [], CoveredBodyOwners(), {}, Some(graph), cutoff, incorrect)?
+    assert len(rebound.outputs.namespaces) == 1 and len(rebound.reuse.namespaces) == 0
+    return Ok(None)
+
+
+def verify_receipts(before: Snapshot, after: Snapshot, rows: list[CompiledBodyValue], changed: list[bool]) -> Result[None, str]:
+    """Require every affected reader to receive new evidence and every unaffected evaluation to keep its receipt."""
+    for index in range(len(rows)):
+        value = rows[index]
+        for family, fields in [("local", value.local), ("final", value.final), ("body-ir", value.final)]:
+            key = body_key(family, "publication", value.identity, "checked", root(fields)?)
+            old = match evaluation_authority(before, key, CHECKER_PROFILE)?:
+                Some(found) => found
+                None => return Err("the prior fixture evaluation is absent")
+            new = match evaluation_authority(after, key, CHECKER_PROFILE)?:
+                Some(found) => found
+                None => return Err("the fixture evaluation was lost")
+            assert (old[0].receipt_root != new[0].receipt_root) == changed[index], family + ": " + value.name
+    return Ok(None)
+
+
+def owners() -> Result[list[CompiledBodyValue], str]:
+    """Two independent callers read the same editable provider's signature and default."""
+    mut values: list[CompiledBodyValue] = []
+    for name in ["a", "b", "c"]:
+        identity = "function:main::" + name
+        mut dependencies: list[CompiledBodyDependencyRead] = []
+        if name != "a":
+            dependencies.append(CompiledBodyDependencyRead(package=Some("provider"), module="lib",
+                name="value", identity="function:pub::provider::value", reference_subject="expr:main#0..1"))
+        values.append(CompiledBodyValue(module="src/main.incn", name=name, identity=identity,
+            declaration=empty_checker_record(identity, CheckedFamily.Declaration)?,
+            local=empty_checker_record(identity, CheckedFamily.Local)?,
+            final=empty_checker_record(identity, CheckedFamily.Final)?,
+            body_ir=executable_owner("src/main.incn", name, identity)?, dependency_reads=dependencies))
+    return Ok(values)

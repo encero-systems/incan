@@ -306,20 +306,26 @@ impl CheckedUnit<'_> {
             recorded_layouts: recorded,
             dependency_diagnostics: Arc::clone(&program.dependencies.diagnostics),
         };
-        let mut attempt = PreparedOrdinaryFrames::start_borrowed(
-            &program.modules,
-            selected,
-            &program.sources,
-            stores,
-            i64::try_from(program.entry)?,
-            kind,
-        )?;
+        // Each attempt is one lowering of the checked modules, as on the plan route; a runtime demand found by an
+        // attempt resumes it as the next one.
+        let mut attempt = {
+            let _attempt = lowering_attempt_span(program.modules.len());
+            PreparedOrdinaryFrames::start_borrowed(
+                &program.modules,
+                selected,
+                &program.sources,
+                stores,
+                i64::try_from(program.entry)?,
+                kind,
+            )?
+        };
         let (mut frames, mut tables) = loop {
             match attempt {
                 CheckedDeclarationAttempt::Ready(ready) => break *ready,
                 CheckedDeclarationAttempt::NeedsRuntime(continuation, requests) => {
                     let prepared = prepare_runtime_requirements(program, &program.dependencies.loaves, &requests)?;
                     let selected = apply_runtime_requirements(program, &requests, prepared)?;
+                    let _attempt = lowering_attempt_span(program.modules.len());
                     attempt = continuation.resume(&RuntimeInputs {
                         modules: &program.modules,
                         sources: &program.sources,
@@ -572,6 +578,11 @@ impl DeferredTrial<'_> {
 struct TrialDeclarations {
     native: CheckedNativeCompilation,
     published_unions: Vec<incan_semantics_core::body_ir::NativeUnionDeclaration>,
+}
+
+/// The trace span of one lowering attempt over the checked modules, named as the plan route names its attempts.
+fn lowering_attempt_span(modules: usize) -> tracing::span::EnteredSpan {
+    tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::lower_program", modules).entered()
 }
 
 /// Stage the selected library surface while its authored bodies and exact native declarations remain available.

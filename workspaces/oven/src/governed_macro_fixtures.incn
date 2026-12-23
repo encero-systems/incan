@@ -1,0 +1,72 @@
+"""
+A program that takes the governed native compiler: it registers a Rust library whose macro library the project
+authors. The program expands no macro; a macro library from outside the toolchain is enough to keep it governed.
+"""
+
+from std.fs import Path
+from files import make_directory, write
+
+# The import every governed entry starts with. `offset()` is zero, written by the project's own macro.
+pub const REGISTERED: str = "from rust::registered import offset\n"
+# The entry a governed project starts with, which prints what `client_project`'s entry prints.
+const GOVERNED_ENTRY: str = """from rust::registered import offset
+
+
+def main() -> None:
+    println("admitted")
+    _ = offset()
+"""
+const MANIFEST: str = """[project]
+name = "governed_registration_probe"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+registered = { loaf = "governed_registration_offset", path = "./registered" }
+
+[workspace]
+members = ["registered", "zero"]
+"""
+const REGISTERED_MANIFEST: str = """[project]
+name = "governed_registration_offset"
+version = "0.1.0"
+
+[dependencies]
+zero = { loaf = "governed_registration_zero", path = "../zero" }
+
+[rust]
+type = "lib"
+edition = "2024"
+"""
+const ZERO_MANIFEST: str = """[project]
+name = "governed_registration_zero"
+version = "0.1.0"
+
+[rust]
+type = "proc-macro"
+edition = "2024"
+"""
+const REGISTERED_SOURCE: str = "pub fn offset() -> i64 {\n    zero::zero!()\n}\n"
+const ZERO_SOURCE: str = """use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn zero(_: TokenStream) -> TokenStream {
+    "0".parse().unwrap()
+}
+"""
+
+
+pub def governed_project(project: Path) -> Result[Path, str]:
+    """Write the project and its two Rust members, and return its entry, which prints `admitted`."""
+    for directory in ["src", "registered/src", "zero/src"]:
+        make_directory(project.joinpath(directory))?
+    write(project.joinpath("loaf.toml"), MANIFEST)?
+    write(project.joinpath("registered/loaf.toml"), REGISTERED_MANIFEST)?
+    write(project.joinpath("registered/src/lib.rs"), REGISTERED_SOURCE)?
+    write(project.joinpath("zero/loaf.toml"), ZERO_MANIFEST)?
+    write(project.joinpath("zero/src/lib.rs"), ZERO_SOURCE)?
+    source = project.joinpath("src/main.incn")
+    write(source, GOVERNED_ENTRY)?
+    return Ok(source)

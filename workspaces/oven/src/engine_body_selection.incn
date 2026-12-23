@@ -8,6 +8,7 @@ from compiler_captured_sources import PreparedSourceInputs, prepare_captured_sou
 from compiler_graph_records import EditReaders, select_edit_readers
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_signature_documentation import SignatureDocSelection
+from compiler_source_projection import PlanReading, source_family
 from engine_capture import CapturedInput
 from graph_read_demands import note_graph_demand
 from engine_overlay import is_editor_view
@@ -131,8 +132,12 @@ pub def select_bodies(
         ]
     else:
         invalid = reached_body_owners(reached.direct, CHECKER_PROFILE)
-    recheck_provider_callers = not listing_refusals and len(changed_shapes) > 0 and len(reached_body_owners(
-        [input for input in reached.direct if input.input in changed_shapes], CHECKER_PROFILE,
+    # A change the plans read but a hit keeps (`PlanReading.RecheckedOnHit`) rechecks the checked readers it reaches.
+    rechecked = [
+        key for key in reading.projected.keys if source_family(key)?.plan_reading() == PlanReading.RecheckedOnHit
+    ]
+    recheck_provider_callers = not listing_refusals and len(rechecked) > 0 and len(reached_body_owners(
+        [input for input in reached.direct if input.input in rechecked], CHECKER_PROFILE,
     ).checking) > 0
     record_work(Operation.EngineSelect, "edit-readers", selecting)
     return Ok(BodySelection(reading=reading, invalid=invalid, reached=reached, provider_shapes=provider_shapes,

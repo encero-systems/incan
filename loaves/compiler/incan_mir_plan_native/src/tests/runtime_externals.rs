@@ -14,6 +14,7 @@ use crate::records::codec::{encode_record_plan, restore_record_plan};
 use crate::records::function::{
     decode_product, decode_runtime, encode_product, encode_runtime, place_product_record, product_nominals,
 };
+use crate::records::unit_interface::UnitTable;
 use crate::types::{ListLeaf, PlanType, source_span};
 
 /// Round-trip runtime, package function and method calls, and refuse uncertified external identities.
@@ -200,6 +201,38 @@ fn a_unit_interface_keeps_a_linked_crate_external() -> Result<(), String> {
             "an interface naming {name} restored in a unit that does not link it"
         );
     }
+    Ok(())
+}
+
+/// A runtime table past its writer allowance is refused with the table, its row count, the bytes the writer charged
+/// and the allowance, so a unit whose interface can't be stored says how far over it is.
+#[test]
+fn an_oversized_unit_table_names_its_rows_and_bytes() -> Result<(), String> {
+    let (_, runtime) = facet_caller();
+    let mut plan = Plan::new(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        source_span("records.incn", 1, 1),
+    );
+    plan.externals = (0..40)
+        .map(|site| ExternalFunction {
+            span: source_span("records.incn", site + 1, 5),
+            ..runtime[0].clone()
+        })
+        .collect();
+    let mut retained = plan.clone();
+    assert!(UnitTable::Runtime.encode_within(&plan, &mut retained, 1 << 20).is_ok());
+    let refused = UnitTable::Runtime.encode_within(&plan, &mut retained, 4096);
+    let Err(reason) = refused else {
+        return Err("a runtime table past its allowance was written".into());
+    };
+    assert!(
+        reason.starts_with("unit-runtime of 40 rows: Crumb request limit exceeded: bytes (charged ")
+            && reason.ends_with(" of an allowance of 4096 bytes and 4194304 elements)"),
+        "{reason}"
+    );
     Ok(())
 }
 
