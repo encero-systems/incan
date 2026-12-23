@@ -495,8 +495,10 @@ pub def compiler_generation_record(
 ) -> SourceProjectionRecord:
     """
     What every checked owner in this origin was checked under: the compiler generation, and the package registries
-    that the stored selectors in its records name, together with the selected dependency interfaces. A capture-only
-    native hit stages this same value, so it cannot leave checked records from another selection under these names.
+    that the stored selectors in its records name, together with the dependency keys and the packages they name. A
+    capture-only native hit stages this same value, so it cannot leave checked records from another selection under
+    these names. A dependency's interface identity is not part of it: only whole checked namespaces read the
+    package's shared interface slot (`dependency_interface_record`).
     """
     key = source_key(SourceFamily.CompilerGeneration, origin, "toolchain", "compiler")
     return SourceProjectionRecord(
