@@ -3,6 +3,7 @@
 from rust::std::collections import HashMap
 from std.primitives.crumb import operation_budget
 from std.primitives.crumb.descriptions import Description, DescriptionMode
+from std.primitives.crumb.encoding_errors import BinaryFailure
 from std.primitives.crumb.records import RowRecord
 from std.primitives.crumb.registrations import KindRegistry
 from std.primitives.crumb.row_reader import read_rows
@@ -22,6 +23,9 @@ pub class StoreRow:
     identity: bytes
     description: Description
     fields: list[bytes]
+    path: str = ""
+    # The forms older toolchains wrote under the same key, which this form replaced and no longer reads.
+    previous: list[StoreRow] = []
 
     @staticmethod
     pub def define(identity: bytes, name: str, fields: list[tuple[str, str]]) -> StoreRow:
@@ -38,7 +42,14 @@ pub class StoreRow:
         ])
         return StoreRow(
             identity=identity, description=Description(metadata=metadata, mode=DescriptionMode.Reference),
-            fields=field_ids,
+            fields=field_ids, path=name,
+        )
+
+    pub def replacing(self, previous: list[StoreRow]) -> StoreRow:
+        """This form, naming the older forms it replaced so a row still in one of them is refused by name."""
+        return StoreRow(
+            identity=self.identity, description=self.description, fields=self.fields, path=self.path,
+            previous=previous,
         )
 
     pub def selector(self) -> str:
@@ -106,9 +117,12 @@ pub class StoreRow:
         registry = KindRegistry.create([], budget).map_err(
             (error) => failure(StoreFailure.Integrity, key, error.message()),
         )?
-        rows = read_rows(view, self.descriptions(nested), registry, false, budget).map_err(
-            (error) => failure(StoreFailure.Integrity, key, error.message()),
-        )?
+        rows = match read_rows(view, self.descriptions(nested), registry, false, budget):
+            Ok(found) => found
+            Err(error) =>
+                if error.kind == BinaryFailure.MissingDescription:
+                    return Err(self.other_form(key, view, nested))
+                return Err(failure(StoreFailure.Integrity, key, error.message()))
         if rows.len() != 1 or rows.key(0) != self.identity or rows.record_field_count(0) != len(self.fields):
             return Err(failure(StoreFailure.Integrity, key, "wrong store row shape"))
         # 2. Field identities carry the declared order across the physical ordering.
@@ -120,6 +134,25 @@ pub class StoreRow:
                 (error) => failure(StoreFailure.Integrity, key, error.message()),
             )?)
         return Ok(values)
+
+    def other_form(self, key: str, view: MappedView, nested: Borrowed[list[StoreRow]]) -> StoreError:
+        """
+        Refuse a row whose stored description is not this form, naming both forms and what to do. A row in a form
+        this one replaced was written by an older toolchain; any other form, by a newer one.
+        """
+        for older in self.previous:
+            if older.select_view(key, view, [], nested.clone()).is_ok():
+                return failure(
+                    StoreFailure.Integrity, key,
+                    f"this row is in the form {older.path} that an older toolchain wrote, and this toolchain reads "
+                    + f"{self.path}: open the store once with the toolchain that wrote it, or remove the store to "
+                    + "rebuild it",
+                )
+        return failure(
+            StoreFailure.Integrity, key,
+            f"this row is in a form this toolchain does not know, written by a newer toolchain; this toolchain "
+            + f"reads {self.path}: use the newer toolchain, or upgrade Oven",
+        )
 
     def descriptions(self, nested: Borrowed[list[StoreRow]]) -> list[Description]:
         """Supply the closed record declarations used by the root and its typed child fields."""
