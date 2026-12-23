@@ -19,6 +19,7 @@ from release_support import (
     append_timing,
     begin_step_trace,
     cancel_background_step,
+    described_executable,
     finish_background_step,
     log_tail,
     reserved_admitted,
@@ -167,7 +168,7 @@ pub def build_tools_beside(context: NativeContext, plans: list[NativeBuildPlan])
     mut placed: list[NativeBuildPlan] = []
     mut apart: set[str] = set()
     for plan in plans:
-        match described_executable(plan):
+        match described_executable(plan.child):
             Some(executable) =>
                 apart.add(executable.0)
                 placed.append(with_output(plan, executable))
@@ -184,43 +185,6 @@ pub def build_tools_beside(context: NativeContext, plans: list[NativeBuildPlan])
         run_build_plans(context, [plan])?
         built.append(complete_build_plan(plan)?)
     return Ok(built)
-
-
-def described_executable(plan: NativeBuildPlan) -> Option[Path]:
-    """
-    The executable a program build plan's builder says it writes, asked with `describe-unit --executable` in the
-    plan's own environment; None when the plan is no program build or the builder cannot say. Only `oven` answers that
-    command, so a builder installed as `incan` is asked through the `oven` beside it.
-    """
-    arguments = plan.child.arguments
-    if len(arguments) < 2 or arguments[0] != "build":
-        return None
-    oven = Path(plan.child.executable).parent().joinpath("oven")
-    mut command = Command.new(plan.child.executable)
-    if oven.is_file():
-        command = Command.new(oven.0)
-    command.arg("describe-unit")
-    command.arg(arguments[1])
-    command.arg("--executable")
-    for argument in arguments[2:]:
-        command.arg(argument)
-    for key in sorted([key for key in plan.child.environment.keys()]):
-        command.env(key, plan.child.environment[key])
-    for key in plan.child.remove_environment:
-        command.env_remove(key)
-    if let Some(directory) = plan.child.directory:
-        command.current_dir(directory.0)
-    match command.output():
-        Err(_) => return None
-        Ok(output) =>
-            if not output.status.success():
-                return None
-            # The path is the answer's last line; a traced builder may write its reasoning before it.
-            lines = RustString.from_utf8_lossy(output.stdout).into_owned().strip().split("\n")
-            answer = lines[len(lines) - 1].strip()
-            if not answer.startswith("/"):
-                return None
-            return Some(Path(answer))
 
 
 def with_output(plan: NativeBuildPlan, output: Path) -> NativeBuildPlan:
