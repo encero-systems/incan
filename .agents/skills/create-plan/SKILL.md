@@ -9,6 +9,8 @@ description: Drafts implementation plans with TDD, documentation updates, and re
 
 Apply when scoping **implementation** (not RFC-only drafting): bugs, features, compiler/library behavior, tests, or user-facing docs tied to that work.
 
+This skill plans **one** bounded change. When the work belongs to a project plan written with `create-project-plan`, plan exactly one of its slices: take the goal, owned files, non-goals, and acceptance items from that slice, and do not re-decide them here. If planning the slice shows the project plan is wrong, say so and stop; the project plan is revised first.
+
 **Identify the repository root** from the user’s path or context (`incan/`, `IncQL/`, etc.). If unclear, ask. Follow that repo’s **`AGENTS.md`** and **`CONTRIBUTING.md`** (repository root) for authoritative commands and boundaries.
 
 ## Plan output shape
@@ -22,7 +24,7 @@ Produce a **single markdown plan** (paste into Plan mode or a `.plan.md` file):
 - **Concrete file paths** as markdown links to real paths in that repo.
 - **Documentation** subsection when the change is user-visible (see below).
 - **Code docs / rustdocs** subsection when the change introduces or reshapes public/shared APIs, compiler snapshot bridges, or subtle boundary helpers.
-- **Acceptance contract** subsection for milestone, RFC-wide, release, or compiler-boundary work.
+- **Acceptance contract** subsection: the project plan's items this change carries, or a contract of its own for compiler-boundary work that has no project plan.
 - **Gate** subsection with **exact commands** from this skill’s [Verification](#verification) section, adapted to the repo.
 - **Success criteria** checklist.
 - Optional **mermaid** only when a small diagram clarifies a pipeline or data flow.
@@ -30,7 +32,7 @@ Produce a **single markdown plan** (paste into Plan mode or a `.plan.md` file):
 
 Do **not** edit the plan file after the user asks to **execute** the plan unless they explicitly request plan updates.
 
-If the task is clearly parallelizable after planning, hand off execution to `orchestrate-parallel-work` rather than embedding full worker-orchestration rules in the plan itself.
+A plan says what to build and how to prove it. How it is executed, including any worker orchestration, stays out of the plan.
 
 ## Pattern intake
 
@@ -46,16 +48,9 @@ Plans should name these items explicitly. If there is no close precedent, say so
 
 ## Acceptance contract
 
-For milestone, RFC-wide, release, or compiler-boundary work, define the acceptance contract before coding. This is not a release-branch checklist; it is the up-front contract that tells implementers which tests, downstream checks, and docs are needed before the work can be called done.
+The acceptance contract for milestone, RFC-wide, and release work is defined once, in the project plan (`create-project-plan`, *Acceptance contract*). When this change is a slice of such a plan, list the contract items the slice carries and how each is proven. Do not restate or redefine the contract.
 
-Include:
-
-- the direct/local behavior under test;
-- each boundary that can observe the same behavior: import, reexport/facade, package consumer, dependency-owned type, test batch, vocab/desugarer, formatter, or Rust metadata;
-- downstream acceptance lanes such as IncQL when the changed surface is exercised there;
-- performance/progress expectations when touching prewarm, metadata, test runner, CI, or cache behavior;
-- docs, rustdocs, generated references, release notes, and RFC lifecycle work;
-- boundaries explicitly not applicable, with the reason.
+For compiler-boundary work that has no project plan, write the contract here before coding, using the item list in that same section.
 
 For small local fixes, state `acceptance contract: local only` only when the behavior cannot cross any of those boundaries. If a bug crossed a boundary, local-only coverage is not enough.
 
