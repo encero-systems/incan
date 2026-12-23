@@ -7,6 +7,7 @@ from rust::std::os::unix::process import CommandExt
 from rust::std::path import Path as RustPath
 from rust::std::process import Child, Command, ExitStatus, Stdio
 from rust::std::rc import Rc
+from rust::std::string import String as RustString
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.encoding.hex import hexlify
@@ -139,6 +140,43 @@ pub model Step:
     pub timeout_seconds: int
     pub trace: Option[ReleaseTrace] = None
     pub link_trace_child: bool = false
+
+
+pub def described_executable(step: Step) -> Option[Path]:
+    """
+    The executable a program build step's builder says it writes, asked with `describe-unit --executable` in the
+    step's own environment; None when the step is no program build or the builder cannot say. Only `oven` answers that
+    command, so a builder installed as `incan` is asked through the `oven` beside it.
+    """
+    arguments = step.arguments
+    if len(arguments) < 2 or arguments[0] != "build":
+        return None
+    oven = Path(step.executable).parent().joinpath("oven")
+    mut command = Command.new(step.executable)
+    if oven.is_file():
+        command = Command.new(oven.0)
+    command.arg("describe-unit")
+    command.arg(arguments[1])
+    command.arg("--executable")
+    for argument in arguments[2:]:
+        command.arg(argument)
+    for key in sorted([key for key in step.environment.keys()]):
+        command.env(key, step.environment[key])
+    for key in step.remove_environment:
+        command.env_remove(key)
+    if let Some(directory) = step.directory:
+        command.current_dir(directory.0)
+    match command.output():
+        Err(_) => return None
+        Ok(output) =>
+            if not output.status.success():
+                return None
+            # The path is the answer's last line; a traced builder may write its reasoning before it.
+            lines = RustString.from_utf8_lossy(output.stdout).into_owned().strip().split("\n")
+            answer = lines[len(lines) - 1].strip()
+            if not answer.startswith("/"):
+                return None
+            return Some(Path(answer))
 
 
 pub model ReservedStep:

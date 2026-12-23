@@ -47,6 +47,7 @@ from release_support import (
     check_baseline,
     begin_step_trace,
     counts_json,
+    described_executable,
     digest,
     reclaim_paths,
     require_step,
@@ -859,8 +860,11 @@ def run_driver_integration(installation: Installation) -> Result[None, str]:
     helper_build.environment = builder_environment(installation, release_builder_bakery())
     if disposable_verification_views():
         helper_build.environment[str(TEST_DEPENDENCY_VIEW_PROJECT)] = helper_source.parent().parent().0
+    # The helper is a program declared beside Oven's `main`, so the build names its executable; the builder says where.
+    helper = match described_executable(helper_build):
+        Some(executable) => executable
+        None => return Err(f"the installed Oven cannot say where it writes {helper_source.0}")
     require_step(helper_build)?
-    helper = installation.root.joinpath("workspaces/oven/target/incan/release/bin/oven")
     if not helper.is_file():
         return Err(f"native description helper was not built: {helper.0}")
 
