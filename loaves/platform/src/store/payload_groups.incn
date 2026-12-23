@@ -78,7 +78,8 @@ pub def retain_payload_groups(
             logical = name[:len(name) - len(GROUP_SUFFIX)]
             if not group_name(logical):
                 return Err(invalid(entry, "invalid payload group record name"))
-            if not lock_entry(directory.joinpath(logical)).exists():
+            # An ended lease listed earlier in this pass already retired its record, which the listing can still name.
+            if not lock_entry(directory.joinpath(logical)).exists() and entry.exists():
                 entry.store_unlink().map_err((error) => io_failure(entry, error))?
     return Ok(None)
 

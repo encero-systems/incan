@@ -323,6 +323,72 @@ def hand_over(root: StorePath, staged: StorePath, contents: list[bytes]) -> Resu
     return Ok((work, [entry.digest for entry in prepared]))
 
 
+pub def test_collection_retires_an_abandoned_group_listed_before_its_record() -> Result[None, str]:
+    """
+    A producer that exits during preparation leaves its group's lease and record. Collection retires both, also when the
+    directory lists the lease first: retiring it removes the record, which the same listing still names afterwards.
+    """
+    directory = io_result(TemporaryDirectory.try_new())?
+    root = disk_root(directory.path().joinpath("store").0)
+    store_io_result(root.store_mkdir(true, true))?
+    mut abandoned = 0
+    while not lease_listed_first(root)?:
+        assert abandoned < 32, "the directory never listed an abandoned lease before its record"
+        abandon_group(root, abandoned)?
+        abandoned += 1
+    assert store_result(collect_records(root, (_key, _value) => Ok([])))?.payloads == abandoned
+    no_payload_registrations(root)?
+    return Ok(None)
+
+
+def abandon_group(root: StorePath, number: int) -> Result[None, str]:
+    """Leave one group as an exited producer does: its lease and record named, the lease held by nobody."""
+    source = root.joinpath(f"abandoned-{number}")
+    store_io_result(source.store_write_bytes(f"abandoned preparation {number}".encode("utf-8")))?
+    prepared = store_result(prepare_payloads(root, [PayloadInput(path=source)]))?
+    leases = payload_lease_directory(root)
+    mut live: list[StorePath] = []
+    for entry in store_io_result(leases.store_children())?:
+        if entry.name().startswith(".group-") and entry.name().endswith(".incan.lock"):
+            logical = leases.joinpath(entry.name()[1:len(entry.name()) - 11])
+            if let ReaderStatus.Live = store_io_result(probe_reader(logical))?:
+                live.append(entry)
+    assert len(live) == 1, "preparation did not enroll exactly one live group"
+    lease = live[0]
+    record = leases.joinpath(lease.name()[1:len(lease.name()) - 11] + ".crumb")
+    # Name each file again in the other order every time, so a directory listed in creation order also shows a lease
+    # before its record.
+    mut names = [lease, record]
+    if number % 2 == 1:
+        names = [record, lease]
+    kept = [root.joinpath("kept-first"), root.joinpath("kept-second")]
+    for position in range(2):
+        hard_link(names[position].value, kept[position].value).map_err((error) => str(error))?
+    drop(prepared)
+    assert not lease.exists() and not record.exists(), "the last owner did not retire its group"
+    for position in range(2):
+        hard_link(kept[position].value, names[position].value).map_err((error) => str(error))?
+        store_io_result(kept[position].store_unlink())?
+    return Ok(None)
+
+
+def lease_listed_first(root: StorePath) -> Result[bool, str]:
+    """Whether the lease directory lists some group's lease before that group's record."""
+    leases = payload_lease_directory(root)
+    if not leases.is_dir():
+        return Ok(false)
+    mut waiting: set[str] = set()
+    for entry in store_io_result(leases.store_children())?:
+        name = entry.name()
+        if name.startswith(".group-") and name.endswith(".incan.lock"):
+            waiting.add(name[1:len(name) - 11])
+        elif name.startswith("group-") and name.endswith(".crumb"):
+            logical = name[:len(name) - 6]
+            if logical in waiting:
+                return Ok(true)
+    return Ok(false)
+
+
 def await_file(path: StorePath) -> Result[None, str]:
     """Bound the two processes' rendezvous even when one side fails early."""
     started = Instant.now()
