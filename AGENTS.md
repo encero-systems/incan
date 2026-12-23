@@ -304,7 +304,8 @@ Skills are reusable workflows in `.agents/skills/`. Use them by name when the ta
 | Skill | Trigger | What it does |
 | --- | --- | --- |
 | `/start-work` | Starting work on an issue or RFC | Creates branch, gathers context from issue/RFC, checks learnings; does **not** commit (maintainer-only commits unless explicitly asked) |
-| `/create-plan` | Drafting an implementation plan before coding | TDD-oriented plan with doc updates and verification commands for encero-workspace repos |
+| `/create-project-plan` | Planning a release, dev line, milestone, or RFC-wide effort | Destination, non-goals, acceptance contract, open decisions, and slices; plans only, never implements |
+| `/create-plan` | Drafting an implementation plan before coding | TDD-oriented plan for one change or one project-plan slice, with doc updates and verification commands |
 | `/test` | Writing tests for a change | Guides test selection, provides correct patterns per compiler stage |
 | `/write-commit-message` | Drafting a commit message | Formats `chore\|bugfix\|feature - <issue_id(s)> <description>` per workspace convention |
 | `/create-pr-description` | Drafting a PR description | Fills in the repo's PR template from the current git diff |
@@ -344,7 +345,7 @@ Skills are reusable workflows in `.agents/skills/`. Use them by name when the ta
 | Skill | Trigger | What it does |
 | --- | --- | --- |
 | `/orchestrate-parallel-work` | Delegating to parallel sub-agents | Splits a task into non-overlapping, worktree-isolated slices with orchestrator-led integration |
-| `/ralph-loop` | High-thoroughness autonomous implementation | Plan/do/check/act loop across worker worktrees through to ship-ready commit/PR artifacts |
+| `/ralph-loop` | High-thoroughness autonomous implementation | Executes a project plan's slices: plan/do/check/act loop across worker worktrees through to ship-ready commit/PR artifacts |
 
 **Other**
 
