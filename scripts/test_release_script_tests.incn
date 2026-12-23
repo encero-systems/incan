@@ -7,7 +7,7 @@ from rust::std::env::consts import OS
 from pub::incan_platform.probes import process_table
 from check_support import io_result, make_directory, read
 from check_test_support import write
-from release_script_tests import GATE, INVENTORY, ScriptTests
+from release_script_tests import GATE, INVENTORY, OVEN_TEST_STATE_ROOT, ScriptTests
 
 const EMPTY: str = "def marker() -> str:\n    return \"this is not a test\"\n"
 const PASSING: str = "def test_fixture_passes() -> None:\n    println(\"passing fixture output\")\n"
@@ -109,6 +109,21 @@ def test_a_failing_script_test_refuses_and_keeps_each_files_result() -> Result[N
     results = read(logs.joinpath("results.tsv"))?
     assert "test_fail.incn\tFAIL\ttest_fail.log\n" in results, results
     assert "test_pass.incn\tPASS\ttest_pass.log\n" in results, results
+    return Ok(None)
+
+
+def test_a_script_test_does_not_inherit_the_verifier_s_test_state_root() -> Result[None, str]:
+    """The Oven gate's test-state root stays the verifier's: no script test plans into it or removes it."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    gate = fixture(temporary.path())?
+    write(gate.root, "scripts/test_pass.incn", PASSING)?
+    logs = gate.evidence.joinpath(GATE)
+    scratch = temporary.path().joinpath("scratch")
+    make_directory(scratch)?
+    planned = gate.plan([gate.root.joinpath("scripts/test_pass.incn")], logs, scratch, "")?
+    assert len(planned) == 1
+    assert str(OVEN_TEST_STATE_ROOT) in planned[0].remove_environment, str(planned[0].remove_environment)
+    assert str(OVEN_TEST_STATE_ROOT) not in planned[0].environment
     return Ok(None)
 
 
