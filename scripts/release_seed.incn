@@ -5,7 +5,7 @@ from std.json import JsonValue
 from build_toolchain_pin import PIN_FILE, BuildToolchainPin
 from check_support import json_result, required_text
 from publish_build_toolchain import valid_digest
-from release_helpers import read_json
+from release_helpers import SEED_GENERATION_SOURCES, command_text, read_json
 from release_pin import pinned_reference, pinned_seed_source
 from release_receipts import RELEASE_RECEIPT
 from release_run import ReleaseSeed
@@ -15,6 +15,31 @@ pub const STAGE_INSTALLED: str = "stage-installed"
 pub const STAGE_INSTALLATION_SCHEMA: str = "incan.stage-installation/1"
 
 const BUNDLE_ARCHIVE: str = "toolchain.tar.zst"
+
+
+pub def pinned_source(pin: BuildToolchainPin, target: str) -> Result[str, str]:
+    """The seed commit the pin names for this host: its stage when it has one, else the published seed."""
+    if let Some(stage) = pin.stage:
+        return Ok(stage.source)
+    return pinned_seed_source(pin, target, "")
+
+
+pub def projected_seed_source(repository: Path, projected: str, pinned: str) -> Result[str, str]:
+    """
+    Settle the seed commit the script launcher matched against the one the pin names.
+
+    The launcher takes the nearest commit whose native sources match the installed generation. Several commits can
+    match; when the pinned one is among them, it is the seed. Any other match is refused, naming both commits.
+    """
+    if projected == "" or projected == pinned:
+        return Ok(projected)
+    arguments = ["-C", repository.0, "diff", "--name-only", projected, pinned, "--"]
+    if command_text("git", arguments + [path for path in SEED_GENERATION_SOURCES])?.strip() == "":
+        return Ok(pinned)
+    return Err(
+        f"the installed seed matches commit {projected}, whose native sources differ from the pinned seed {pinned}"
+            + f"\n  = help: pass --seed-source {pinned} if the installed seed was built from the pinned commit",
+    )
 
 
 pub def select_release_seed(

@@ -47,6 +47,7 @@ from release_support import (
     check_baseline,
     begin_step_trace,
     counts_json,
+    described_executable,
     digest,
     reclaim_paths,
     require_step,
@@ -65,7 +66,9 @@ from verification_options import (
     RETIRE_BUILDER_BAKERY,
     TEST_DEPENDENCY_VIEW_PROJECT,
     disposable_verification_views,
+    loaf_test_environment,
     parse_verification_options,
+    standard_library_environment,
 )
 from rust_std_dispatch import require_rust_std_dispatch
 
@@ -798,7 +801,7 @@ def run_rust_facets(installation: Installation) -> Result[int, str]:
         mut arguments = ["test", project.0, "--profile", "release"]
         if relative == "loaves/stdlib/data":
             arguments.append("--rust-only")
-        mut environment_for_project = environment.clone()
+        mut environment_for_project = loaf_test_environment(environment, installation.root, project)
         if private_dependencies:
             environment_for_project[str(TEST_DEPENDENCY_VIEW_PROJECT)] = project.0
         planned.append(
@@ -858,8 +861,11 @@ def run_driver_integration(installation: Installation) -> Result[None, str]:
     helper_build.environment = builder_environment(installation, release_builder_bakery())
     if disposable_verification_views():
         helper_build.environment[str(TEST_DEPENDENCY_VIEW_PROJECT)] = helper_source.parent().parent().0
+    # The helper is a program declared beside Oven's `main`, so the build names its executable; the builder says where.
+    helper = match described_executable(helper_build):
+        Some(executable) => executable
+        None => return Err(f"the installed Oven cannot say where it writes {helper_source.0}")
     require_step(helper_build)?
-    helper = installation.root.joinpath("workspaces/oven/target/incan/release/bin/oven")
     if not helper.is_file():
         return Err(f"native description helper was not built: {helper.0}")
 
@@ -878,26 +884,29 @@ def run_driver_integration(installation: Installation) -> Result[None, str]:
             .joinpath("loaves/toolchain/incan-rustc-driver/tests/verify_runtime_requirements.incn")
             .copy(runtime_program, true, true),
     )?
-    require_step(
-        command_step(
-            installation,
-            "driver-runtime-requirements",
-            installation.oven.0,
-            [
-                "run",
-                runtime_program.0,
-                "--",
-                driver.0,
-                sysroot.0,
-                helper.0,
-                installation.root.0,
-                runtime_unit.0,
-                executables.joinpath("r").0,
-            ],
-            installation.root,
-            evidence.joinpath("runtime.log"),
-        ),
-    )?
+    # The native helper describes the checkout's own standard primitives, which only that library admits.
+    mut runtime_requirements = command_step(
+        installation,
+        "driver-runtime-requirements",
+        installation.oven.0,
+        [
+            "run",
+            runtime_program.0,
+            "--",
+            driver.0,
+            sysroot.0,
+            helper.0,
+            installation.root.0,
+            runtime_unit.0,
+            executables.joinpath("r").0,
+        ],
+        installation.root,
+        evidence.joinpath("runtime.log"),
+    )
+    runtime_requirements.environment = standard_library_environment(
+        command_environment(installation), installation.root,
+    )
+    require_step(runtime_requirements)?
     return Ok(None)
 
 
