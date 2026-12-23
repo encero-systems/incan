@@ -1,11 +1,11 @@
 //! Closed generic instances: their frames, native layouts and the plan inventories they extend.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
-    Carrier, EnumDeclaration, ExternalFunction, Function, FunctionSlot, GenericLoan, PlanType, SpanFile, StaticCell,
-    UnitNominals, carrier_position,
+    Carrier, EnumDeclaration, ExternalFunction, Function, FunctionSlot, GenericLoan, PlanType, SourceSpan, SpanFile,
+    StaticCell, UnitNominals, carrier_position,
 };
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{Body, BodyIrModule, DecoratedInitialization};
@@ -638,29 +638,51 @@ impl ExternalBatch<'_> {
         merge_indexed(self.values, self.index, additions)
     }
 
-    /// Take the whole ordered roster when it is replaced by a settled one.
+    /// Take the whole ordered roster when it is replaced by a settled one, with every folded site after the rows, so
+    /// merging the roster again folds them again.
     pub(crate) fn take(&mut self) -> Vec<ExternalFunction> {
-        *self.index = ExternalIndex::default();
-        std::mem::take(self.values)
+        let mut index = std::mem::take(self.index);
+        let mut values = std::mem::take(self.values);
+        let folded = index.unfold_all(&values);
+        values.extend(folded);
+        values
     }
 }
 
 /// A call site's exact source coordinates, sharing the file's existing allocation.
 type ExternalCallSite = (SpanFile, i64, i64);
 
-/// Positions of each native path and call site's signatures in the settled declaration prefix. Separate sites
-/// retain independent const-argument equations even when their explicit type arguments agree.
+/// Positions of each native path and call site's signatures in the settled declaration prefix, and per path and type
+/// arguments what a merge decides on. A path and type arguments with one ABI keep one row, whichever site declared
+/// it first, and only the further sites' coordinates; once a site declares another ABI for them, every site keeps its
+/// own row and const-argument equation.
 #[derive(Default)]
 pub struct ExternalIndex {
     /// Settled row positions grouped by native path and exact source call coordinates.
     pub positions: BTreeMap<String, BTreeMap<ExternalCallSite, Vec<usize>>>,
     /// Length of the declaration prefix already represented in the index.
     pub indexed: usize,
+    /// The declarations of each path, one entry per type arguments.
+    declarations: BTreeMap<String, Vec<ExternalDeclaration>>,
+}
+
+/// The indexed rows of one path and type arguments, and the call sites folded into its row.
+struct ExternalDeclaration {
+    type_arguments: Vec<PlanType>,
+    /// The first indexed row, which further sites with its ABI share.
+    row: Option<usize>,
+    /// Whether every indexed row has the first row's ABI.
+    one_abi: bool,
+    /// Further call sites with the first row's ABI, kept in call-site order.
+    folded: BTreeSet<ExternalCallSite>,
 }
 
 impl ExternalIndex {
-    /// Release a linkage producer's unsettled suffix and remove only its indexed positions.
+    /// Release a linkage producer's unsettled suffix and remove only its indexed positions. Sites folded into a
+    /// released row are released after the suffix, in call-site order, so the caller sees every declaration the
+    /// suffix stood for.
     pub(crate) fn split_off(&mut self, externals: &mut Vec<ExternalFunction>, start: usize) -> Vec<ExternalFunction> {
+        let mut touched = BTreeSet::new();
         while self.indexed > start {
             self.indexed -= 1;
             let external = &externals[self.indexed];
@@ -677,50 +699,160 @@ impl ExternalIndex {
                     self.positions.remove(path);
                 }
             }
+            touched.insert(path.clone());
         }
-        externals.split_off(start)
+        let mut released = externals.split_off(start);
+        for path in touched {
+            let Some(mut declarations) = self.declarations.remove(&path) else {
+                continue;
+            };
+            for declaration in &mut declarations {
+                declaration.row = None;
+                declaration.one_abi = true;
+            }
+            let mut remaining: Vec<usize> = self
+                .positions
+                .get(&path)
+                .into_iter()
+                .flat_map(|sites| sites.values().flatten().copied())
+                .collect();
+            remaining.sort_unstable();
+            for position in remaining {
+                record_row(&mut declarations, externals, position);
+            }
+            for declaration in &mut declarations {
+                if declaration.row.is_none() && !declaration.folded.is_empty() {
+                    let template = released
+                        .iter()
+                        .find(|row| row.path == path && row.type_arguments == declaration.type_arguments)
+                        .cloned();
+                    let sites = std::mem::take(&mut declaration.folded);
+                    if let Some(row) = template {
+                        released.extend(at_sites(row, sites));
+                    }
+                }
+            }
+            declarations.retain(|declaration| declaration.row.is_some() || !declaration.folded.is_empty());
+            if !declarations.is_empty() {
+                self.declarations.insert(path, declarations);
+            }
+        }
+        released
+    }
+
+    /// Index the rows appended since the last lookup.
+    fn catch_up(&mut self, externals: &[ExternalFunction]) {
+        while self.indexed < externals.len() {
+            let external = &externals[self.indexed];
+            self.positions
+                .entry(external.path.clone())
+                .or_default()
+                .entry(external_call_site(external))
+                .or_default()
+                .push(self.indexed);
+            let declarations = self.declarations.entry(external.path.clone()).or_default();
+            record_row(declarations, externals, self.indexed);
+            self.indexed += 1;
+        }
+    }
+
+    /// Release every folded site as a row of its own, after the rows, each declaration's sites in call-site order.
+    fn unfold_all(&mut self, externals: &[ExternalFunction]) -> Vec<ExternalFunction> {
+        let mut released = Vec::new();
+        for declaration in self.declarations.values_mut().flatten() {
+            if let Some(row) = declaration.row {
+                let sites = std::mem::take(&mut declaration.folded);
+                released.extend(at_sites(externals[row].clone(), sites));
+            }
+        }
+        released
     }
 }
 
-/// Merge by native path and call site, preserving declaration order and each site's const-argument equation.
-/// Repeated declarations at one site must agree on their instantiated ABI; rustc validates distinct sites separately.
+/// Count one indexed row in its path's declarations.
+fn record_row(declarations: &mut Vec<ExternalDeclaration>, externals: &[ExternalFunction], position: usize) {
+    let external = &externals[position];
+    let at = match declarations
+        .iter()
+        .position(|declaration| declaration.type_arguments == external.type_arguments)
+    {
+        Some(at) => at,
+        None => {
+            declarations.push(ExternalDeclaration {
+                type_arguments: external.type_arguments.clone(),
+                row: None,
+                one_abi: true,
+                folded: BTreeSet::new(),
+            });
+            declarations.len() - 1
+        }
+    };
+    let declaration = &mut declarations[at];
+    match declaration.row {
+        None => declaration.row = Some(position),
+        Some(row) => declaration.one_abi &= same_abi(&externals[row], external),
+    }
+}
+
+/// Rebuild a declaration's row at each folded call site.
+fn at_sites(row: ExternalFunction, sites: BTreeSet<ExternalCallSite>) -> impl Iterator<Item = ExternalFunction> {
+    sites.into_iter().map(move |(file, line, column)| ExternalFunction {
+        span: SourceSpan { file, line, column },
+        ..row.clone()
+    })
+}
+
+/// Merge by native path and type arguments, preserving declaration order. A further site with the same ABI is folded
+/// into the retained row; a site with another ABI keeps its own row, and so does every site of that path and type
+/// arguments from then on, so each keeps its const-argument equation. Folded sites are released after that row in
+/// call-site order. Repeated declarations at one site must agree.
 pub fn merge_indexed(
     externals: &mut Vec<ExternalFunction>,
     index: &mut ExternalIndex,
     additions: Vec<ExternalFunction>,
 ) -> Result<(), String> {
-    for external in additions {
-        while index.indexed < externals.len() {
-            index
-                .positions
-                .entry(externals[index.indexed].path.clone())
-                .or_default()
-                .entry(external_call_site(&externals[index.indexed]))
-                .or_default()
-                .push(index.indexed);
-            index.indexed += 1;
-        }
+    let mut pending = std::collections::VecDeque::from(additions);
+    while let Some(external) = pending.pop_front() {
+        index.catch_up(externals);
+        let site = external_call_site(&external);
         let mut found = false;
-        if let Some(positions) = index
-            .positions
-            .get(&external.path)
-            .and_then(|sites| sites.get(&external_call_site(&external)))
-        {
+        if let Some(positions) = index.positions.get(&external.path).and_then(|sites| sites.get(&site)) {
             for position in positions {
                 let retained = &externals[*position];
                 if retained.type_arguments == external.type_arguments {
-                    if retained.parameters != external.parameters || retained.return_type != external.return_type {
+                    if !same_abi(retained, &external) {
                         return Err(conflicting_external_signatures(retained, &external));
                     }
                     found = true;
                 }
             }
         }
-        if !found {
-            externals.push(external);
+        if found {
+            continue;
         }
+        let declaration = index.declarations.get_mut(&external.path).and_then(|declarations| {
+            declarations
+                .iter_mut()
+                .find(|declaration| declaration.type_arguments == external.type_arguments)
+        });
+        if let Some(declaration) = declaration
+            && let Some(row) = declaration.row
+        {
+            if declaration.one_abi && same_abi(&externals[row], &external) {
+                declaration.folded.insert(site);
+                continue;
+            }
+            let sites = std::mem::take(&mut declaration.folded);
+            pending.extend(at_sites(externals[row].clone(), sites));
+        }
+        externals.push(external);
     }
     Ok(())
+}
+
+/// Whether two declarations of one path and type arguments instantiate the same native ABI.
+fn same_abi(retained: &ExternalFunction, external: &ExternalFunction) -> bool {
+    retained.parameters == external.parameters && retained.return_type == external.return_type
 }
 
 /// Index the same physical call coordinates the native adapter uses to select a checked const-argument equation.
@@ -789,7 +921,7 @@ fn entry_error(module: &BodyIrModule, ty: &PlanType) -> bool {
 mod tests {
     use incan_mir_plan_native::{ExternalFunction, PlanType, source_span};
 
-    use super::{ExternalIndex, merge_indexed};
+    use super::{ExternalBatch, ExternalIndex, merge_indexed};
 
     /// Replacing the unsettled suffix keeps valid prefix order and compares against new signatures.
     #[test]
@@ -827,13 +959,55 @@ mod tests {
             &mut index,
             vec![second_site.clone(), second_site.clone()],
         )?;
-        assert_eq!(externals.last(), Some(&second_site));
-        assert_eq!(externals.len(), 3);
-        let mut other_extent = second_site;
+        // A further site with the same ABI shares the first row until another ABI makes every site its own row.
+        assert_eq!(externals.len(), 2);
+        let mut other_extent = second_site.clone();
         other_extent.return_type = PlanType::Bool;
         other_extent.span = source_span("linkage.incn", 3, 1);
         merge_indexed(&mut externals, &mut index, vec![other_extent.clone()])?;
-        assert_eq!(externals.last(), Some(&other_extent));
+        assert_eq!(&externals[2..], [other_extent, second_site]);
+        Ok(())
+    }
+
+    /// Many call sites of one declaration keep one row. Once a site declares another ABI for the same path and type
+    /// arguments, every site keeps its own row and const-argument equation, the sites folded earlier included. A
+    /// released suffix and a taken roster return their folded sites, and merging them again folds them again.
+    #[test]
+    fn one_declaration_keeps_one_row_across_its_call_sites() -> Result<(), String> {
+        let at = |line, return_type| ExternalFunction {
+            path: "native::extent".into(),
+            type_arguments: vec![PlanType::Int],
+            parameters: Vec::new(),
+            return_type,
+            span: source_span("sites.incn", line, 5),
+        };
+        let sites =
+            |lines: std::ops::RangeInclusive<i64>| lines.map(|line| at(line, PlanType::Int)).collect::<Vec<_>>();
+        let mut externals = Vec::new();
+        let mut index = ExternalIndex::default();
+        merge_indexed(&mut externals, &mut index, sites(1..=50))?;
+        assert_eq!(externals, [at(1, PlanType::Int)]);
+        let released = index.split_off(&mut externals, 0);
+        assert_eq!(released, sites(1..=50));
+        let mut batch = ExternalBatch {
+            values: &mut externals,
+            index: &mut index,
+        };
+        batch.merge(released)?;
+        assert_eq!(batch.values.len(), 1);
+        let taken = batch.take();
+        assert_eq!(taken, sites(1..=50));
+        batch.merge(taken)?;
+        assert_eq!(batch.values.len(), 1);
+        batch.merge(vec![at(51, PlanType::Bool), at(52, PlanType::Int)])?;
+        let mut lines: Vec<_> = externals.iter().map(|row| row.span.line).collect();
+        lines.sort_unstable();
+        assert_eq!(lines, (1..=52).collect::<Vec<_>>());
+        assert!(
+            externals
+                .iter()
+                .all(|row| (row.return_type == PlanType::Bool) == (row.span.line == 51))
+        );
         Ok(())
     }
 }

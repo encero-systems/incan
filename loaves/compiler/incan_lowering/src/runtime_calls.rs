@@ -569,7 +569,7 @@ pub fn retain_runtime_instances(
     let pending = index.split_off(externals, external_start);
     for external in pending {
         if settled_native(redirects, &external) || redirects.deferred.contains_key(&external.path) {
-            externals.push(external);
+            crate::frame_instances::merge_indexed(externals, index, vec![external])?;
             continue;
         }
         if redirects.binds(&external) {
@@ -604,7 +604,7 @@ pub fn retain_runtime_instances(
             continue;
         }
         settle_native(redirects, &external);
-        externals.push(external);
+        crate::frame_instances::merge_indexed(externals, index, vec![external])?;
     }
     // 3. Appended compiled callees remain eligible for the next turn. The checked prefix keeps its order and owner.
     redirects.externals_checked = externals.len();
