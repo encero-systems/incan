@@ -87,6 +87,9 @@ pub(in crate::typechecker) struct Permission {
     pub exclusive: bool,
     pub writable: bool,
     pub transferable: bool,
+    /// The caller still reads this storage after the body returns: a writable parameter the body borrows, or a
+    /// writable receiver. An explicit `Owned` parameter is the body's own and ends with it unless it moves out.
+    pub caller_visible: bool,
 }
 
 /// Per-callable loan identity, allocated once for a resolved borrow expression.
@@ -410,6 +413,8 @@ pub(in crate::typechecker) enum ConflictKind {
     ActiveLoan(LoanId),
     Moved(usize),
     UnavailableLoan(LoanId),
+    /// A holder that outlives the body still holds this loan of storage that does not outlive it.
+    Outlives(LoanId),
 }
 
 /// One conflicting operation with its source anchor and dependency origin.
@@ -484,7 +489,9 @@ impl Graph {
         };
         through_alias(conflict.node)
             || match conflict.kind {
-                ConflictKind::ActiveLoan(loan) | ConflictKind::UnavailableLoan(loan) => derived(loan),
+                ConflictKind::ActiveLoan(loan) | ConflictKind::UnavailableLoan(loan) | ConflictKind::Outlives(loan) => {
+                    derived(loan)
+                }
                 ConflictKind::Moved(origin) => through_alias(origin),
                 ConflictKind::Permission => false,
             }
@@ -557,10 +564,10 @@ fn analyze_validated(
     moves: &BTreeSet<usize>,
 ) -> Result<Analysis, InvalidGraph> {
     let (mut live_before, mut live_after) = liveness(graph, validated);
-    let held_before = held_values::retain(graph, validated, &mut live_before, &mut live_after);
+    let (held_before, escaping) = held_values::retain(graph, validated, &mut live_before, &mut live_after);
     let states = incoming_states(graph, &live_before, &live_after, moves);
     let dominance = Dominance::build(graph);
-    let mut conflicts = BTreeSet::new();
+    let mut conflicts = escaping.into_iter().collect::<BTreeSet<_>>();
     let mut handed_over = BTreeSet::new();
     for (node, incoming) in states.iter().enumerate() {
         let Some(incoming) = incoming else { continue };
@@ -779,6 +786,7 @@ fn permission(graph: &Graph, place: &Place, through: Option<LoanId>) -> Result<P
             exclusive: loan.kind == LoanKind::Exclusive,
             writable: loan.writable,
             transferable: false,
+            caller_visible: false,
         });
     }
     graph

@@ -1,0 +1,191 @@
+"""A static keeps one cell when an edit elsewhere moves its slot and a reader of it is reused from an earlier build."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from files import make_directory, write
+from lowering_record_fixtures import stop_example_engine
+from pub::incan_platform.error_text import io_result
+from scratch import scratch_directory
+
+const PROGRAM_PROJECT: str = """[project]
+name = "static_cells"
+version = "1.0.0"
+
+[project.scripts]
+main = "src/main.incn"
+"""
+const LOAF_PROJECT: str = """[project]
+name = "static_cells"
+version = "1.0.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+cells = { path = "./cells" }
+
+[workspace]
+members = ["cells"]
+"""
+const LOAF_MANIFEST: str = """[project]
+name = "cells"
+version = "1.0.0"
+"""
+# `alpha` comes before `beta` in the unit's static order. Each edit changes `step` and `bump` but not `read_count`, so
+# `bump` is lowered again while `read_count` is reused from the previous build.
+const ALPHA_WITHOUT: str = """pub def step() -> int:
+    return 1
+"""
+const ALPHA_WITH: str = """static seen: int = 0
+
+
+pub def step() -> int:
+    seen += 10
+    return 1
+"""
+const BETA: str = """from alpha import step
+
+static count: int = 0
+
+
+pub def read_count() -> int:
+    return count
+
+
+pub def bump() -> int:
+    count += INCREMENT
+    return count
+
+
+pub def bump_with[T](value: T) -> int:
+    count += INCREMENT
+    return count
+"""
+const PROGRAM_MAIN: str = """from beta import bump, bump_with, read_count
+
+
+def main() -> None:
+    bump()
+    bump_with("text")
+    println(f"bumped {bump_with(3)}, read {read_count()}")
+"""
+const LOAF_MAIN: str = """from pub::cells.beta import bump, bump_with, read_count
+
+
+def main() -> None:
+    bump()
+    bump_with("text")
+    println(f"bumped {bump_with(3)}, read {read_count()}")
+"""
+const LOAF_TEST: str = """from loaf.beta import bump, bump_with, read_count
+
+
+pub def test_one_count() -> Result[None, str]:
+    bump()
+    bump_with("text")
+    bumped = bump_with(3)
+    if read_count() != bumped:
+        return Err(f"bumped {bumped}, read {read_count()}")
+    return Ok(None)
+"""
+const EXPECTED: str = "bumped 3, read 3\n"
+
+
+model StaticCells:
+    """One project built in its own Bakery, then built again after an edit of the module before `count`."""
+
+    root: Path
+    sources: Path
+    binary: str
+
+    def bakery(self) -> Path:
+        """The project's own store, whose engine this test starts and stops."""
+        return self.root.joinpath("bakery")
+
+    def edit(self, alpha: str, increment: str) -> Result[None, str]:
+        """Write `alpha`, and `beta` with `increment` as what `bump` adds."""
+        write(self.sources.joinpath("alpha.incn"), alpha)?
+        return write(self.sources.joinpath("beta.incn"), BETA.replace("INCREMENT", increment))
+
+    def output(self, arguments: list[str], directory: Path) -> Result[str, str]:
+        """Run the toolchain with `arguments` in `directory` against the project's Bakery and return what it printed."""
+        mut command = Command.new(self.binary)
+        command.args(arguments).current_dir(directory.0).env("INCAN_BAKERY", self.bakery().0)
+        result = command.output().map_err((error) => str(error))?
+        printed = str(from_utf8(result.stdout).map_err((error) => str(error))?)
+        if not result.status.success():
+            return Err(printed + str(from_utf8(result.stderr).map_err((error) => str(error))?))
+        return Ok(printed)
+
+    def run(self) -> Result[None, str]:
+        """Build and run the program, and require that every side counted on one cell."""
+        source = self.root.joinpath("src/main.incn")
+        output = self.output(["run", source.0, "--profile", "debug"], self.root)?
+        assert output == EXPECTED, f"expected {EXPECTED}, printed {output}"
+        return Ok(None)
+
+    def test_loaf(self) -> Result[None, str]:
+        """Run the Loaf's own test, which counts through the Loaf's functions and reads the count back."""
+        _ = self.output(["test"], self.root.joinpath("cells"))?
+        return Ok(None)
+
+    def stop(self) -> Result[None, str]:
+        """End the engine this test started."""
+        if self.bakery().joinpath("CURRENT").is_file():
+            return stop_example_engine(self.binary, self.bakery())
+        return Ok(None)
+
+
+def project(root: Path, in_loaf: bool) -> Result[StaticCells, str]:
+    """Write the program, with `alpha` and `beta` in the program itself or in a Loaf of the workspace."""
+    make_directory(root.joinpath("src"))?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    if not in_loaf:
+        write(root.joinpath("loaf.toml"), PROGRAM_PROJECT)?
+        write(root.joinpath("src/main.incn"), PROGRAM_MAIN)?
+        return Ok(StaticCells(root=root, sources=root.joinpath("src"), binary=binary))
+    sources = root.joinpath("cells/src")
+    make_directory(sources)?
+    make_directory(root.joinpath("cells/tests"))?
+    write(root.joinpath("loaf.toml"), LOAF_PROJECT)?
+    write(root.joinpath("src/main.incn"), LOAF_MAIN)?
+    write(root.joinpath("cells/loaf.toml"), LOAF_MANIFEST)?
+    write(root.joinpath("cells/tests/test_count.incn"), LOAF_TEST)?
+    write(sources.joinpath("lib.incn"), "\"\"\"Two modules, of which the first can hold a static.\"\"\"\n")?
+    return Ok(StaticCells(root=root, sources=sources, binary=binary))
+
+
+def program_edit(first: str, second: str) -> Result[None, str]:
+    """Run the program with `first` as `alpha`, then with `second` and a changed `bump`, in one Bakery."""
+    scratch = scratch_directory()?
+    cells = project(io_result(scratch.path().resolve())?, false)?
+    outcome = cells.edit(first, "step()").and_then((_) => cells.run()).and_then(
+        (_) => cells.edit(second, "step() + 0"),
+    ).and_then((_) => cells.run())
+    cells.stop()?
+    return outcome
+
+
+pub def test_a_static_added_before_a_counter_keeps_one_cell_for_its_reused_reader() -> Result[None, str]:
+    """`bump` is lowered again; `read_count` is reused and must read `count` at its new slot."""
+    return program_edit(ALPHA_WITHOUT, ALPHA_WITH)
+
+
+pub def test_a_static_removed_before_a_counter_keeps_one_cell_for_its_reused_reader() -> Result[None, str]:
+    """The same edit backwards: `count` moves to an earlier slot."""
+    return program_edit(ALPHA_WITH, ALPHA_WITHOUT)
+
+
+pub def test_a_loaf_static_keeps_one_cell_for_its_test_and_its_consumer_after_an_edit() -> Result[None, str]:
+    """The counter lives in a Loaf: its own test and a consumer count through its plain and generic functions."""
+    scratch = scratch_directory()?
+    cells = project(io_result(scratch.path().resolve())?, true)?
+    outcome = cells.edit(ALPHA_WITHOUT, "step()").and_then((_) => cells.test_loaf()).and_then(
+        (_) => cells.run(),
+    ).and_then((_) => cells.edit(ALPHA_WITH, "step() + 0")).and_then((_) => cells.test_loaf()).and_then(
+        (_) => cells.run(),
+    )
+    cells.stop()?
+    return outcome

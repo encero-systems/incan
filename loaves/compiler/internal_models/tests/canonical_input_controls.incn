@@ -340,7 +340,7 @@ def operation_dependency_grammar(record: CheckedRecord) -> Result[None, str]:
     """Retain operation completion and exact operand dependencies, bounding their graph-local references."""
     # One shared loan; its borrower remains live through the operation's completion and final read.
     place = ["binding", "source", "0"]
-    mut prefix = ["5", "checked", "owner", "0", "1", "binding", "source", "false", "false", "false"]
+    mut prefix = ["5", "checked", "owner", "0", "1", "binding", "source", "false", "false", "false", "false"]
     prefix += ["1"] + place + ["shared", "false", "none", "loan-anchor", "1", "alias", "0", "0", "0", "0"]
     operand = ["operand-anchor"] + place + ["0", "2"]
     operation = ["operation-anchor", "1", "1"] + operand
@@ -408,8 +408,8 @@ def input_graph_refusals(record: CheckedRecord) -> Result[None, str]:
         match encoded_record(broken):
             Err(CodecFault.Malformed) => pass
             _ => return Err("invalid checked graph reference accepted")
-    first = ["binding", "a", "false", "false", "false"]
-    second = ["binding", "b", "false", "false", "false"]
+    first = ["binding", "a", "false", "false", "false", "false"]
+    second = ["binding", "b", "false", "false", "false", "false"]
     for permissions in [second + first, first + first]:
         values = ["5", "checked", "owner", "0", "2"] + permissions + graph[3:]
         field = CanonicalField(family="input-flow", node="owner-node", selector="graph", values=values)
@@ -494,7 +494,7 @@ def invocation_evaluation_grammar(record: CheckedRecord) -> Result[None, str]:
     place = ["binding", "source", "0"]
     prefix = [
         "5", "checked", "owner", "0", "1",
-        "binding", "source", "true", "true", "true", "0", "0", "0", "0", "0", "0", "1",
+        "binding", "source", "true", "true", "true", "true", "0", "0", "0", "0", "0", "0", "1",
     ]
     argument = ["argument", "0", "0", "inferred_shared", "none", "some"] + place + ["true"]
     call = ["call", "callee", "none", "none", "false", "none", "0", "1"] + argument
@@ -556,7 +556,8 @@ def invocation_receiver_grammar(record: CheckedRecord) -> Result[None, str]:
     receiver = ["binding", "receiver", "0"]
     mut values = ["5", "checked", "owner", "0", "2"]
     # Canonical map framing sorts the six-byte source key before the eight-byte receiver key.
-    values += ["binding", "source", "false", "false", "false", "binding", "receiver", "false", "false", "false"]
+    values += ["binding", "source", "false", "false", "false", "false"]
+    values += ["binding", "receiver", "false", "false", "false", "false"]
     values += ["2"] + receiver + ["shared", "false", "none", "receiver"]
     values += source + ["shared", "false", "none", "argument", "0", "0", "0", "0", "0", "1"]
     values += [
@@ -586,7 +587,7 @@ def invocation_receiver_grammar(record: CheckedRecord) -> Result[None, str]:
 def closure_capture_grammar(record: CheckedRecord) -> Result[None, str]:
     """A closure keeps its captures, each borrowed capture's loan and the bounded node reading each Copy capture."""
     # One permission, no loans or other inventories, and one closure whose one Copy capture node 1 reads.
-    mut prefix = ["5", "checked", "owner", "0", "1", "binding", "source", "false", "false", "false"]
+    mut prefix = ["5", "checked", "owner", "0", "1", "binding", "source", "false", "false", "false", "false"]
     prefix += ["0", "0", "0", "0", "0", "0", "0"]
     closure = ["closure-anchor", "add", "1", "source", "0", "1", "source", "1"]
     mut nodes = ["2", "nothing", "1", "1", "owner", "access", "binding", "source", "0", "read", "none"]

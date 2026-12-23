@@ -13,6 +13,7 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::{CanonicalSymbolId, IncanType};
 
 use crate::frame_storage_inputs::visit_frame_statements;
+use crate::namespace_executable::held_statements;
 
 /// How the reached code uses one static, and the first call path that reaches it.
 pub(crate) struct Reached {
@@ -229,11 +230,15 @@ impl<'a> Walk<'a> {
         let Some(identity) = body.canonical.as_ref() else {
             return;
         };
+        // A body whose statements this unit no longer holds is not seen; the runtime catches what it does.
+        let Some(statements) = held_statements(body) else {
+            return;
+        };
         if !self.visited.insert(identity.clone()) {
             return;
         }
         self.path.push(body.name.clone());
-        self.statements(body, &body.block.stmts);
+        self.statements(body, statements);
         self.path.pop();
     }
 }

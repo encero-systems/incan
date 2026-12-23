@@ -68,6 +68,11 @@ pub fn format_source(source: &str) -> Result<String, FormatError> {
     format_source_with_config(source, FormatConfig::default())
 }
 
+/// Render one parsed expression as canonical source text, as an assertion failure names the condition it checked.
+pub fn expression_text(expr: &incan_syntax::ast::Spanned<incan_syntax::ast::Expr>) -> String {
+    Formatter::new(FormatConfig::default()).format_expression(expr)
+}
+
 /// Format Incan source code with custom configuration.
 ///
 /// Vertical spacing follows the documented formatter contract and is not configurable through [`FormatConfig`].

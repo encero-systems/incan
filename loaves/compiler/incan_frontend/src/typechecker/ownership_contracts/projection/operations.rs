@@ -298,9 +298,18 @@ impl CheckedInputBody<'_> {
                     self.visit_operation_expression(value, parameters, execution, seen)?;
                 }
             }
-            Expr::Tuple(elements) => {
+            Expr::Tuple(elements) | Expr::Set(elements) => {
                 for element in elements {
                     self.visit_operation_expression(element, parameters, execution, seen)?;
+                }
+            }
+            Expr::Dict(entries) => {
+                for entry in entries {
+                    let crate::ast::DictEntry::Pair(key, value) = entry else {
+                        return Err("operation coverage cannot infer dictionary-spread access");
+                    };
+                    self.visit_operation_expression(key, parameters, execution, seen)?;
+                    self.visit_operation_expression(value, parameters, execution, seen)?;
                 }
             }
             Expr::ListComp(comprehension) => {

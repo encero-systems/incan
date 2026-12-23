@@ -377,6 +377,7 @@ fn checked_local_permissions(checker: &TypeChecker) -> BTreeMap<CanonicalSymbolI
                         exclusive: variable.is_mutable,
                         writable: variable.is_mutable,
                         transferable: true,
+                        caller_visible: false,
                     },
                 )
             })
@@ -478,6 +479,7 @@ impl<'a> Builder<'a> {
                 exclusive: writable,
                 writable,
                 transferable: false,
+                caller_visible: writable,
             },
         );
         Ok(Some(root))

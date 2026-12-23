@@ -62,6 +62,9 @@ pub(super) struct CapturingCallables {
     frames: Vec<Span>,
     /// Originating closure spans for locally retained callable values.
     pub(super) origins: HashMap<crate::ast::Span, crate::ast::Span>,
+    /// The Send and Sync a Rust callee requires of each closure's captures, by closure span, whether the closure is
+    /// Rust's box from its creation or boxed where it is passed. A recorded body keeps the answers they asked for.
+    pub(super) thread_obligations: HashMap<crate::ast::Span, (bool, bool)>,
 }
 
 /// One local of an enclosing callable that a closure reads, resolved in the scope the closure is built in.

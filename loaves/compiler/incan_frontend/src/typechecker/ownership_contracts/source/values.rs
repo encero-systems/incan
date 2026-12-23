@@ -360,6 +360,99 @@ impl Builder<'_> {
         )
     }
 
+    /// Evaluate a list that stores returned views or lazy results, retaining each substituted source loan under the
+    /// list value. Non-view elements keep the same Copy-scalar boundary as an ordinary admitted list literal. A list of
+    /// stored values that hold loans is an ordinary held store instead.
+    pub(super) fn dependent_list(
+        &mut self,
+        entries: &[ListEntry],
+        incoming: &[usize],
+    ) -> Result<Option<(Vec<usize>, Vec<super::LoanId>)>, Unavailable> {
+        let mut has_dependency = false;
+        for entry in entries {
+            let ListEntry::Element(value) = entry else { continue };
+            if self.retains_lazy_value(value) {
+                has_dependency = true;
+                break;
+            }
+            let call = super::super::builtins::view_call(value);
+            let native = self
+                .checker
+                .type_info
+                .protocols
+                .explicit_input_calls
+                .get(&call.span)
+                .is_some_and(|call| call.kind == super::super::InputCallKind::Native);
+            has_dependency |= !native && self.view_source(value)?.is_some();
+            if has_dependency {
+                break;
+            }
+        }
+        if !has_dependency {
+            return Ok(None);
+        }
+        let mut incoming = incoming.to_vec();
+        let mut loans = Vec::new();
+        for entry in entries {
+            let value = match entry {
+                ListEntry::Element(value) => value,
+                ListEntry::Spread(value) => {
+                    return Err(Unavailable {
+                        span: value.span,
+                        reason: "a reference-carrying list cannot infer spread dependencies".into(),
+                    });
+                }
+            };
+            let call = super::super::builtins::view_call(value);
+            let native = self
+                .checker
+                .type_info
+                .protocols
+                .explicit_input_calls
+                .get(&call.span)
+                .is_some_and(|call| call.kind == super::super::InputCallKind::Native);
+            let retained = match self.retained_result(value, incoming.clone(), false)? {
+                Some(result) => Some(result),
+                None => self.stored_result(value, incoming.clone())?,
+            };
+            if let Some(stored) = retained {
+                incoming = stored.incoming;
+                for dependency in stored.loans {
+                    let (next, _, loan) = self.carry_dependency(dependency, value.span, incoming)?;
+                    incoming = next;
+                    loans.push(loan);
+                }
+                continue;
+            }
+            if !native && let Some(source) = self.view_source(value)? {
+                let (outgoing, path) = self.evaluate_view_source(value, source, incoming)?;
+                incoming = outgoing;
+                loans.push(path.through.ok_or(Unavailable {
+                    span: value.span,
+                    reason: "stored returned view has no result loan".into(),
+                })?);
+                continue;
+            }
+            if !matches!(
+                self.checker.type_info.expr_type(value.span),
+                Some(
+                    ResolvedType::Int
+                        | ResolvedType::Float
+                        | ResolvedType::Numeric(_)
+                        | ResolvedType::Bool
+                        | ResolvedType::Unit
+                )
+            ) {
+                return Err(Unavailable {
+                    span: value.span,
+                    reason: "a reference-carrying list needs returned views or Copy scalar elements".into(),
+                });
+            }
+            incoming = self.expression(value, incoming, false)?;
+        }
+        Ok(Some((incoming, loans)))
+    }
+
     /// A fresh list evaluates each Copy or independently fresh element in written order and retains no borrowed
     /// dependency. Spreads and non-Copy stored places need separate retained-owner projection.
     pub(super) fn scalar_list(

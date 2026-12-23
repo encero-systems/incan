@@ -156,7 +156,7 @@ impl TypeCheckInfo {
 /// An indexed local must have the permission to take its loan even in a body checked with ordinary native ownership.
 fn native_borrow_conflict(graph: &flow::Graph, conflict: &flow::Conflict) -> bool {
     match conflict.kind {
-        flow::ConflictKind::ActiveLoan(_) => true,
+        flow::ConflictKind::ActiveLoan(_) | flow::ConflictKind::Outlives(_) => true,
         flow::ConflictKind::Permission => {
             let flow::Event::Borrow(id) = graph.nodes[conflict.node].event else {
                 return false;
