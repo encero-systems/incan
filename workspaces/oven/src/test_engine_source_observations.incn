@@ -22,7 +22,8 @@ pub def test_an_edit_reads_and_hashes_its_source_once() -> Result[None, str]:
     Count a normal one-file edit and the unchanged launch that follows it.
 
     1. Warm the records engine with a single source.
-    2. Edit its only string and require one private read in each compiler activation.
+    2. Edit its only string and require one private read: import discovery reads the staged source and hands its
+       text to the unit in the same resident.
     3. Launch unchanged and require no new executable or loader-payload hashes.
     """
     scratch = scratch_directory()?
@@ -53,7 +54,7 @@ pub def test_an_edit_reads_and_hashes_its_source_once() -> Result[None, str]:
     hashes = edited.hashes - before.hashes
     assert reads == 1 and hashes == 1, f"one edited source was read {reads} times and hashed {hashes} times"
     captured = edited.captured_reads - before.captured_reads
-    assert captured == 2, f"the import request and unit opened one staged source {captured} times"
+    assert captured == 1, f"import discovery's single read of the staged source happened {captured} times"
     assert unchanged.captured_reads == edited.captured_reads, "an unchanged run opened a captured source"
     assert unchanged.other_hashes == edited.other_hashes, "an unchanged run hashed content outside compiler outcomes"
     assert unchanged.outcome_hashes - edited.outcome_hashes <= 1, "an unchanged run rehashed a compiler outcome"
