@@ -239,10 +239,7 @@ fn compile_fixture_process(
         .into_iter()
         .collect();
     let writes = vec![fixture.to_string_lossy().into_owned()];
-    let execute = [executable, rustc]
-        .into_iter()
-        .map(|path| path.to_string_lossy().into_owned())
-        .collect();
+    let execute = compiler_executables(&read, [executable, rustc])?;
     let (_, child, _) = incan_platform_clock::contained_compiler(&mut command, read, directories, writes, execute)?;
     if !child.status.success() {
         return Err(format!(
@@ -253,6 +250,75 @@ fn compile_fixture_process(
         .into());
     }
     Ok(())
+}
+
+/// Each program with the physical ELF interpreter a Linux exec also opens, which the read grant must already cover.
+fn compiler_executables(read: &[String], programs: [PathBuf; 2]) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let granted = read
+        .iter()
+        .map(Path::new)
+        .filter(|path| path.exists())
+        .map(Path::canonicalize)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut execute = BTreeSet::new();
+    for program in programs {
+        if let Some(loader) = program_loader(&program)? {
+            if !granted
+                .iter()
+                .any(|path| *path == loader || (path.is_dir() && loader.starts_with(path)))
+            {
+                return Err(format!(
+                    "ELF interpreter for {} is outside the compiler runtime grant: {}",
+                    program.display(),
+                    loader.display(),
+                )
+                .into());
+            }
+            execute.insert(loader);
+        }
+        execute.insert(program);
+    }
+    Ok(execute
+        .into_iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect())
+}
+
+/// The physical interpreter named by a native 64-bit ELF's PT_INTERP header, which a Linux exec opens with the program.
+#[cfg(target_os = "linux")]
+fn program_loader(program: &Path) -> std::io::Result<Option<PathBuf>> {
+    use std::io::Error;
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::File::open(program)?;
+    let mut header = [0u8; 64];
+    file.read_exact_at(&mut header, 0)?;
+    if header[..6] != *b"\x7fELF\x02\x01" {
+        return Err(Error::other(format!(
+            "{} is not a native 64-bit ELF",
+            program.display()
+        )));
+    }
+    let table = u64::from_le_bytes(header[32..40].try_into().map_err(Error::other)?);
+    let entry = u64::from(u16::from_le_bytes([header[54], header[55]]));
+    for index in 0..u64::from(u16::from_le_bytes([header[56], header[57]])) {
+        let mut segment = [0u8; 56];
+        file.read_exact_at(&mut segment, table + index * entry)?;
+        if segment[..4] == 3u32.to_le_bytes() {
+            let start = u64::from_le_bytes(segment[8..16].try_into().map_err(Error::other)?);
+            let size = u64::from_le_bytes(segment[32..40].try_into().map_err(Error::other)?);
+            let mut name = vec![0u8; usize::try_from(size).map_err(Error::other)?];
+            file.read_exact_at(&mut name, start)?;
+            let name = std::ffi::CStr::from_bytes_with_nul(&name).map_err(Error::other)?;
+            return Ok(Some(Path::new(name.to_str().map_err(Error::other)?).canonicalize()?));
+        }
+    }
+    Ok(None)
+}
+
+/// Other hosts start a program without an interpreter in its execute grant.
+#[cfg(not(target_os = "linux"))]
+fn program_loader(_: &Path) -> std::io::Result<Option<PathBuf>> {
+    Ok(None)
 }
 
 /// Use one native session boundary and one checked archive in both process placements, with matching rlib bytes.
