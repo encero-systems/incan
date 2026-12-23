@@ -616,6 +616,17 @@ def test_a_passed_oven_source_gives_its_test_files_back_while_the_gate_runs() ->
     assert run_all("/bin/sh", [shared], 1, 0)?
     assert gate.joinpath(".selected/k/t").is_file()
     assert gate.joinpath("1/.selected/k/t").is_file()
+    # A source finds its directory made when it starts: like Oven's temporary test files, `mktemp -d` makes no parent.
+    made = Invocation(
+        arguments=["-ec", "d=$(mktemp -d \"$OVEN_TEST_EXECUTION_ROOT/xXXXXXX\") && echo x > \"$d/t\" && exit 1"],
+        directory=root.0,
+        reservation=0,
+        log=root.joinpath("2.log"),
+        environment=invocation_environment({}, gate.0, 2),
+        owned_execution=gate.joinpath("2").0,
+    )
+    assert run_all_failures("/bin/sh", [made], 1, 0, 1)? == [0], read(root.joinpath("2.log"))?
+    assert len(io_result(gate.joinpath("2").iterdir())?) == 1, read(root.joinpath("2.log"))?
     return Ok(None)
 
 

@@ -33,7 +33,7 @@ directory of its own below that root, named by its position. Its test executable
 (`OVEN_TEST_EXECUTABLES`), from which Oven retires each when its last test ends. When the source passes, its directory
 is removed as soon as its process tree has gone; a failed source's directory stays. A Loaf's own tests keep theirs in
 the shared root, because the Rust facet gate runs the same tests of a Loaf with a Rust facet and finds their files
-there.
+there. The step makes each source's directory when it starts the source, before Oven makes files below it.
 
 When an invocation exits, its process-tree cleanup leaves residents to their owners. The step owns the residents of
 its private scratch. The home's `oven owner stop` or installed-verifier teardown owns the shared builder and installed
@@ -1189,6 +1189,8 @@ def start(oven: str, planned: Invocation, worker: str, observe_timing: bool) -> 
     """Start one invocation in `worker`, else its directory, with stdout and stderr in its own log, in written order."""
     log = File.create(planned.log.0).map_err((error) => f"{planned.log.0}: {error}")?
     errors = log.try_clone().map_err((error) => str(error))?
+    if planned.owned_execution != "":
+        make_directory(Path(planned.owned_execution))?
     mut command = Command.new(oven)
     for argument in planned.arguments:
         command.arg(argument)
