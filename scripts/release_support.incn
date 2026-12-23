@@ -125,6 +125,10 @@ pub model BaselineReport:
     pub lost_passes: list[str]
     pub result_keys: list[str]
     pub result_statuses: Dict[str, str]
+    # Every case this host did not run, because its `# hosts:` header names other hosts only.
+    pub skipped_keys: list[str]
+    # How many committed baseline keys are among them.
+    pub baseline_skipped: int
 
 
 pub model Step:
@@ -332,12 +336,20 @@ def require_release_mode(options: Borrowed[ReleaseOptions], source_sha: str) -> 
 
 
 pub def check_baseline(baseline: str, log: str) -> Result[BaselineReport, str]:
-    """Require a complete eight-family census and every committed baseline key to remain `PASS`."""
+    """
+    Require a complete eight-family census and every committed baseline key to remain `PASS`.
+
+    One baseline serves every host. A key whose case this host skipped, because it runs only on other hosts, is not a
+    lost PASS here: the hosts that run it hold it to the same baseline. A key with no line at all is still lost.
+    """
     valid = census_key_pattern()?
     baseline_keys = parse_baseline_keys(baseline, valid)?
     mut report = checked_census(log, valid)?
     mut lost: list[str] = []
     for key in baseline_keys:
+        if key in report.skipped_keys:
+            report.baseline_skipped += 1
+            continue
         status = report.result_statuses.get(key, "MISSING")
         if status != "PASS":
             lost.append(f"{key} -> {status}")
@@ -361,7 +373,7 @@ def census_key_pattern() -> Result[Regex, str]:
 
 def checked_census(log: str, valid: Regex) -> Result[BaselineReport, str]:
     """Parse verdicts once, admitting only exact totals and coverage of every family."""
-    results, families, counts, totals = parse_results(log, valid)?
+    results, families, counts, totals, skipped = parse_results(log, valid)?
     if totals is None:
         return Err("expected one final total; runner log is incomplete")
     if totals != Some(counts):
@@ -372,16 +384,23 @@ def checked_census(log: str, valid: Regex) -> Result[BaselineReport, str]:
     return Ok(BaselineReport(
         counts=counts, baseline_keys=counts.passed, lost_passes=[],
         result_keys=sorted([key for key in results.keys()]), result_statuses=results,
+        skipped_keys=skipped, baseline_skipped=0,
     ))
 
 
 pub def baseline_summary(report: BaselineReport) -> str:
-    """Render the stable one-line installed-verification baseline summary."""
-    return (
+    """
+    Render the stable one-line installed-verification baseline summary. It names the baseline keys this host did not
+    run, when there are any, so the line never reads as if they had passed here.
+    """
+    summary = (
         f"release: {report.counts.passed} PASS, {report.counts.failed} FAIL, {report.counts.pending} PEND; " + f"{report.baseline_keys} baseline keys, {len(
             report.lost_passes,
         )} lost PASS"
     )
+    if report.baseline_skipped > 0:
+        return summary + f", {report.baseline_skipped} run only on other hosts"
+    return summary
 
 
 pub def require_candidate_census(reference: Borrowed[BaselineReport], candidate: Borrowed[BaselineReport]) -> Result[None, str]:
@@ -843,9 +862,16 @@ pub def positive(value: str, option: str) -> Result[int, str]:
     return Ok(parsed)
 
 
-def parse_results(text: str, valid: Regex) -> Result[tuple[Dict[str, str], set[str], Counts, Option[Counts]], str]:
-    """Parse unique case verdicts, represented families, counted verdicts, and the single final total."""
+def parse_results(
+    text: str,
+    valid: Regex,
+) -> Result[tuple[Dict[str, str], set[str], Counts, Option[Counts], list[str]], str]:
+    """
+    Parse unique case verdicts, represented families, counted verdicts, the single final total, and the cases this
+    host skipped.
+    """
     mut results: Dict[str, str] = {}
+    mut skipped: list[str] = []
     mut families: set[str] = set()
     mut passed = 0
     mut failed = 0
@@ -869,11 +895,15 @@ def parse_results(text: str, valid: Regex) -> Result[tuple[Dict[str, str], set[s
                 failed += 1
             else:
                 pending += 1
+        elif len(fields) >= 2 and fields[0] == "SKIP":
+            if not valid.is_match(fields[1]):
+                return Err(f"invalid result key: {fields[1]}")
+            skipped.append(fields[1])
         elif raw.startswith("total: "):
             if total is not None:
                 return Err("expected one final total; runner log has several")
             total = parse_total(raw)?
-    return Ok((results, families, Counts(passed=passed, failed=failed, pending=pending), total))
+    return Ok((results, families, Counts(passed=passed, failed=failed, pending=pending), total, skipped))
 
 
 def parse_total(line: str) -> Result[Counts, str]:

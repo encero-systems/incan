@@ -1,4 +1,5 @@
 # behavior: Typed transactions survive spill, retained readers keep their rows, and bounded memory refuses excess writes
+# hosts: macos
 # fresh-project:
 # cli-commands:
 #   run src/main.incn

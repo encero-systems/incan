@@ -1,0 +1,51 @@
+"""Verify the release's baseline check on a host that skips cases other hosts run."""
+
+from release_support import Counts, baseline_summary, check_baseline
+
+const TOTAL: str = "total: 8 passed, 0 failed, 0 pending"
+const CENSUS: str = """PASS behavior/a/a
+PASS check/a/a
+PASS library/a/a
+PASS interop/a/a
+PASS testing/a/a
+PASS project/a/a
+PASS format/a/a
+PASS graph/a/a
+total: 8 passed, 0 failed, 0 pending
+"""
+
+
+def test_a_baseline_key_this_host_skips_is_not_a_lost_pass() -> Result[None, str]:
+    """One baseline serves every host: a case that runs only elsewhere is held to it there, and named here."""
+    skip = "SKIP project/b/b (runs on macos; this host is linux)\n"
+    skipped = CENSUS.replace(TOTAL, f"{skip}{TOTAL}, 1 skipped")
+    report = check_baseline("behavior/a/a\nproject/b/b\n", skipped)?
+    assert report.counts == Counts(passed=8, failed=0, pending=0), "a skipped case has no verdict"
+    assert report.baseline_keys == 2 and report.lost_passes == [], "baseline keys"
+    assert report.skipped_keys == ["project/b/b"] and report.baseline_skipped == 1, "skipped keys"
+    summary = baseline_summary(report)
+    assert summary.endswith("2 baseline keys, 0 lost PASS, 1 run only on other hosts"), summary
+
+    # A host that runs every baseline key says nothing about other hosts.
+    whole = check_baseline("behavior/a/a\n", skipped)?
+    assert whole.baseline_skipped == 0 and baseline_summary(whole).endswith("1 baseline keys, 0 lost PASS"), "whole"
+    return Ok(None)
+
+
+def test_a_baseline_key_with_no_line_is_still_lost() -> Result[None, str]:
+    """Only a `SKIP` line excuses a key: a case the census never reported, or one that failed, is lost."""
+    assert refusal("project/b/b\n", CENSUS) == "lost PASS project/b/b -> MISSING", "absent"
+    skip = "SKIP project/b/b (runs on macos; this host is linux)\n"
+    failed = CENSUS.replace("PASS graph/a/a", "FAIL graph/a/a").replace("8 passed, 0 failed", "7 passed, 1 failed")
+    skipped = failed.replace("total: 7 passed", f"{skip}total: 7 passed").replace("0 pending", "0 pending, 1 skipped")
+    assert refusal("graph/a/a\nproject/b/b\n", skipped) == "lost PASS graph/a/a -> FAIL", "failed beside a skip"
+    unreadable = CENSUS.replace(TOTAL, f"SKIP Project/B (runs on macos)\n{TOTAL}, 1 skipped")
+    assert refusal("behavior/a/a\n", unreadable) == "invalid result key: Project/B", "skipped key grammar"
+    return Ok(None)
+
+
+def refusal(baseline: str, log: str) -> str:
+    """Return the baseline check's refusal, or `accepted`."""
+    match check_baseline(baseline, log):
+        Ok(_) => return "accepted"
+        Err(message) => return message
