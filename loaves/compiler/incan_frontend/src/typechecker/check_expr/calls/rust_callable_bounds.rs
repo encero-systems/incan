@@ -327,9 +327,15 @@ impl TypeChecker {
                 }
             }
         }
-        // Only an environment no stored view can hold is created as Rust's owned box. A reusable Callable keeps its
-        // own storage and is boxed where it is passed, so a named Callable stays copyable.
-        if !self.native_environment_at_creation(origin) {
+        if storage.send || storage.sync {
+            let required = self.capturing_callables.thread_obligations.entry(origin).or_default();
+            required.0 |= storage.send;
+            required.1 |= storage.sync;
+        }
+        // Only an environment that is Rust's box from the start is recorded here. A named Callable keeps its own
+        // storage and is boxed where it is passed, so it stays copyable.
+        let obligations = native_binder_obligations(signature, parameter);
+        if !self.native_environment_at_creation(origin, expression, obligations) {
             return;
         }
         let retained = self.type_info.rust.closure_storage.entry(origin).or_default();
@@ -339,10 +345,11 @@ impl TypeChecker {
     }
 
     /// Select the owned native box, with its Send and Sync obligations, that one native binder receives for a
-    /// callable argument. A closure that captures a value which cannot cross threads is that box from its creation.
-    /// Any other callable is boxed where it is passed when the binder requires an auto trait or the declaration keeps
-    /// the binder beyond the call. A closure holding loans, a capture-free closure and a named function keep their
-    /// own storage, and so does every callable at a call-scoped binder.
+    /// callable argument. A closure that captures a value which cannot cross threads is that box from its creation,
+    /// and so is a Callable literal written at a binder that needs the box. Any other callable is boxed where it is
+    /// passed when the binder requires an auto trait or the declaration keeps the binder beyond the call. A closure
+    /// holding loans, a capture-free closure and a named function keep their own storage, and so does every
+    /// callable at a call-scoped binder.
     pub(in crate::typechecker) fn native_callback_box(
         &self,
         signature: &RustFunctionSig,
@@ -356,16 +363,24 @@ impl TypeChecker {
             ));
             return obligations.filter(|_| !named_function);
         };
-        if self.native_environment_at_creation(origin) {
+        if self.native_environment_at_creation(origin, expression, obligations) {
             return Some(obligations.unwrap_or_default());
         }
         obligations.filter(|_| self.owns_its_captures(origin))
     }
 
-    /// Whether this closure's environment must be Rust's owned box when it is created: it owns a value that cannot
-    /// cross threads, so no stored view can hold it, and it borrows nothing.
-    fn native_environment_at_creation(&self, origin: crate::ast::Span) -> bool {
-        self.owns_its_captures(origin) && self.closure_stays_in_its_thread(origin)
+    /// Whether this closure's environment is Rust's owned box from its creation. It borrows nothing, and either it
+    /// owns a value that cannot cross threads, so no stored view can hold it, or it is a Callable literal written at a
+    /// binder that needs the box: nothing else reads it, so it never needs the view's Send, Sync and Clone, and its
+    /// captures need only the auto traits the binder asks for.
+    fn native_environment_at_creation(
+        &self,
+        origin: crate::ast::Span,
+        expression: &Spanned<Expr>,
+        obligations: Option<(bool, bool)>,
+    ) -> bool {
+        let written_here = obligations.is_some() && closure_literal(expression);
+        self.owns_its_captures(origin) && (written_here || self.closure_stays_in_its_thread(origin))
     }
 
     /// Whether the closure at `origin` carries an environment that holds no loan.
@@ -428,6 +443,15 @@ impl TypeChecker {
     }
 }
 
+/// Whether the argument is a Callable literal itself, rather than a name for one.
+fn closure_literal(expression: &Spanned<Expr>) -> bool {
+    match &expression.node {
+        Expr::Paren(inner) => closure_literal(inner),
+        Expr::Closure(..) => true,
+        _ => false,
+    }
+}
+
 /// The Send and Sync obligations of a binder that needs Rust's owned box, read from the declaration: it requires an
 /// auto trait, its result or another input names the binder, or its result is opaque (`impl` or `dyn`), which can keep
 /// the binder without naming it. A further input of exactly the binder is one more call-scoped callback.
@@ -461,7 +485,7 @@ fn native_binder_obligations(signature: &RustFunctionSig, parameter: &str) -> Op
 mod tests {
     use super::{Expr, TypeChecker};
     use crate::ast::{Declaration, Statement};
-    use incan_lang::interop::{RustAssociatedTypeBinding, RustFunctionSig, RustTraitBound};
+    use incan_lang::interop::{RustAssociatedTypeBinding, RustFunctionSig, RustParam, RustTraitBound};
 
     /// Equal call signatures use different ownership evidence when one callback carries an environment.
     #[test]
@@ -521,6 +545,68 @@ mod tests {
                 checker.check_rust_callback_storage(&signature, "demo::callback", "F", expression, &checked);
                 assert_eq!(checker.errors.len() - checkpoint, expected, "{ownership}");
             }
+        }
+        Ok(())
+    }
+
+    /// A Callable literal written at a binder its declaration keeps is Rust's box from creation, holding its captures
+    /// with only the auto traits that binder asks for; at a call-scoped binder it keeps the cheaper Incan storage.
+    #[test]
+    fn a_callable_literal_at_a_kept_binder_is_boxed_where_written() -> Result<(), Box<dyn std::error::Error>> {
+        let source = "def read(value: int) -> int:\n    captured = () => value\n    return captured()\n";
+        let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let mut checker = TypeChecker::new();
+        checker
+            .check_test_program(&program)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let Declaration::Function(function) = &program.declarations.first().ok_or("missing read")?.node else {
+            return Err("expected function".into());
+        };
+        let Statement::Assignment(assignment) = &function.body[0].node else {
+            return Err("missing Callable literal".into());
+        };
+        let literal = &assignment.value;
+        let checked = checker
+            .type_info
+            .expr_type(literal.span)
+            .cloned()
+            .ok_or("missing callback type")?;
+        for (return_type, boxed) in [("i64", false), ("demo::Kept<F>", true)] {
+            let signature = RustFunctionSig {
+                receiver_contract: None,
+                type_params: vec!["F".into()],
+                bounds: vec![RustTraitBound {
+                    self_type: "F".into(),
+                    path: "core::ops::Fn".into(),
+                    type_arguments: vec!["()".into()],
+                    associated_type_bindings: vec![RustAssociatedTypeBinding {
+                        name: "Output".into(),
+                        value_path: "i64".into(),
+                    }],
+                }],
+                params: vec![RustParam {
+                    name: Some("make".into()),
+                    type_display: "F".into(),
+                }],
+                return_type: return_type.into(),
+                is_async: false,
+                is_unsafe: false,
+            };
+            checker.type_info.rust.closure_storage.remove(&literal.span);
+            checker.check_rust_callback_storage(&signature, "demo::keep", "F", literal, &checked);
+            assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+            let storage = checker.type_info.rust.closure_storage.get(&literal.span);
+            assert_eq!(
+                storage.map(|storage| (storage.move_capture, storage.send, storage.sync)),
+                boxed.then_some((true, false, false)),
+                "{return_type}"
+            );
+            assert_eq!(
+                checker.native_callback_box(&signature, "F", literal),
+                boxed.then_some((false, false)),
+                "{return_type}"
+            );
         }
         Ok(())
     }
