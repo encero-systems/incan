@@ -52,7 +52,11 @@ Release production runs its entry through the same seed source selection. From t
 ```sh
 incan run scripts/relink_driver.incn --profile release -- --seed-scripts check scripts/release.incn
 incan run scripts/relink_driver.incn --profile release -- --seed-scripts check scripts/oven_tests.incn
+incan run scripts/relink_driver.incn --profile release -- --seed-scripts check workspaces/contracts/src/main.incn
+incan run scripts/relink_driver.incn --profile release -- --seed-scripts check scripts/archive_unpack/src/main.incn
 ```
+
+The last two check what the release has the seed build from the checkout with the seed's own standard Loaves: the reference census's contract runner and the pinned C toolchain's archive unpacker.
 
 Set `INCAN_DRIVER_INSTALL=0` for a build-only measurement, which may leave `--standard` out. Every relink, build-only too, ends by printing its phase durations as `relink timing PHASE: SECONDS` lines; `INCAN_RELINK_LOG` selects the retained build log.
 

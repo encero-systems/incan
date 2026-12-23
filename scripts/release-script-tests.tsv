@@ -20,7 +20,7 @@ test_release_fixed_point.incn	tool:git	-	-
 test_release_memory.incn	-	-	-
 test_release_pin.incn	tool:git	-	-
 test_release_pin_graph.incn	-	-	-
-test_release_seed.incn	-	-	-
+test_release_seed.incn	tool:git	-	-
 test_release_script_tests.incn	tool:/bin/sleep	-	-
 test_release_signer.incn	file:scripts/release-signer.json,file:.github/workflows/release.yml,file:workspaces/oven/src/release_stamp.incn	-	-
 test_release_source.incn	tool:git,file:scripts/registry-checksums.json	-	-

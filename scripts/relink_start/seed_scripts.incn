@@ -29,9 +29,21 @@ pub def run_seed_script(entry: str) -> None:
             exit(1)
 
 
+# Programs a release has the seed build from this checkout with the seed's own shipped standard Loaves: the contract
+# runner of the reference census, and the archive unpacker of the pinned C toolchain.
+const SEED_BUILT_PROGRAMS: FrozenList[str] = [
+    "workspaces/contracts/src/main.incn",
+    "scripts/archive_unpack/src/main.incn",
+]
+
+
 pub def seed_script(location: RelinkLocation, action: str, entry: str, arguments: list[str]) -> Result[i32, str]:
     """Run or check a release entry with the seed's Platform and shipped standard Loaves."""
     started = Instant.now()
+    if entry in SEED_BUILT_PROGRAMS:
+        if action != "check":
+            return Err(f"--seed-scripts only checks {entry}; the release builds it")
+        return check_seed_built(location, entry)
     program = match entry:
         "scripts/release.incn" => "scripts/release_program.incn"
         "scripts/oven_tests.incn" => "scripts/oven_test_program.incn"
@@ -58,6 +70,17 @@ pub def seed_script(location: RelinkLocation, action: str, entry: str, arguments
         command.env("INCAN_RELEASE_SEED_PROJECTION_NS", str(int(started.elapsed().as_nanos())))
     status = command.status().map_err((error) => f"cannot start {entry} with the seed toolchain: {error}")?
     _ = held
+    return Ok(status.code().unwrap_or(1))
+
+
+def check_seed_built(location: RelinkLocation, entry: str) -> Result[i32, str]:
+    """Check a program the release has the seed build from this checkout, with the seed's shipped standard Loaves."""
+    home = location.helper_home.clone()
+    stdlib = installed(home)?.joinpath("stdlib")
+    mut command = Command.new(home.joinpath("bin/incan").0)
+    command.current_dir(location.repo.0).env("INCAN_HOME", home.0).env("INCAN_STDLIB", stdlib.0)
+    command.args(["check", location.repo.joinpath(entry).0])
+    status = command.status().map_err((error) => f"cannot check {entry} with the seed toolchain: {error}")?
     return Ok(status.code().unwrap_or(1))
 
 
