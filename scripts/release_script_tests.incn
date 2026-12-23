@@ -17,6 +17,8 @@ from shared_residents import shared_places
 
 pub const INVENTORY: str = "release-script-tests.tsv"
 pub const GATE: str = "release-script-tests"
+# The Oven gate's test-state root, which the installed verifier selects for itself.
+pub const OVEN_TEST_STATE_ROOT: str = "OVEN_TEST_STATE_ROOT"
 
 pub model ScriptInventory:
     """The source files to run and their declared requirements on the current host."""
@@ -83,7 +85,7 @@ pub model ScriptTests:
             return Err(f"{GATE}: {"; ".join(errors)}; logs: {logs.0}")
         return Ok(None)
 
-    def plan(self, sources: list[Path], logs: Path, scratch: Path, search: str) -> Result[list[Invocation], str]:
+    pub def plan(self, sources: list[Path], logs: Path, scratch: Path, search: str) -> Result[list[Invocation], str]:
         """One installed compiler command, one test worker, one deadline and one scratch directory per test file."""
         bakery = release_builder_bakery()
         mut environment = {
@@ -111,9 +113,12 @@ pub model ScriptTests:
                     environment=selected,
                     # The files own their traces and any nested Oven worker projects.
                     # This outer pool applies the release memory guard.
+                    # The verifier's test-state root is the Oven gate's; a script test that plans Oven tests reads
+                    # its own default from the checkout, and none may plan into or remove the verifier's root.
                     remove_environment=[
                         "INCAN_RELEASE_TRACE_DIR", "INCAN_RELEASE_TRACE_PARENT",
                         "INCAN_ENGINE_TRACE", "INCAN_NATIVE_TIMING", "INCAN_RELEASE_ARCHIVE", "RUSTC_BOOTSTRAP",
+                        str(OVEN_TEST_STATE_ROOT),
                     ],
                     timeout_seconds=self.timeout_seconds,
                     name=source.name(),
