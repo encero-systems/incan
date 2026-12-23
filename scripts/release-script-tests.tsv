@@ -4,6 +4,7 @@
 test_archive_registry_generation.incn	-	-	-
 test_bundle_sizes.incn	tool:tar	-	-
 test_build_toolchain_pin.incn	file:build-toolchain.comic,file:.github/actions/install-build-toolchain/action.yml,tool:bash	-	-
+test_census_baseline.incn	-	-	-
 test_check_changed_rustdocs.incn	-	-	-
 test_check_doc_paths.incn	tool:git,tool:make,tool:/bin/sh,tool:xargs,file:Makefile,file:README.md,file:CONTRIBUTING.md,file:scripts/check_doc_paths.incn,file:scripts/check_support.incn,file:workspaces/oven/loaf.toml,file:workspaces/docs-site/mkdocs.yml,directory:workspaces/docs-site/docs,file:workspaces/docs-site/scripts/check_learning_journey.incn,file:workspaces/docs-site/scripts/check_incapunk_components.incn,file:workspaces/docs-site/scripts/docs_check_support.incn	-	-
 test_check_launcher_copies.incn	file:build-toolchain.comic,file:scripts/relink_start/native_source_evidence.incn,file:loaves/platform/src/native_source_evidence.incn,file:scripts/relink_start/toolchain_location.incn,file:loaves/platform/src/toolchain_location.incn,file:scripts/relink_start/relink_seed_selection.incn,file:scripts/relink_seed_selection.incn,file:scripts/relink_start/release_git.incn,file:scripts/release_helpers.incn	-	-

@@ -1,4 +1,5 @@
 # behavior: Reopened records share payloads, maintain typed indexes and migrate legacy reference frames atomically
+# hosts: macos
 # fresh-project:
 # cli-commands:
 #   run src/main.incn -- write

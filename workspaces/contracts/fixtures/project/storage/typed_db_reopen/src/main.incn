@@ -1,4 +1,5 @@
 # behavior: typed rows survive a compatible model edit and reopen, abort, and acquiring an absent read view
+# hosts: macos
 # fresh-project:
 # cli-commands:
 #   run src/main.incn

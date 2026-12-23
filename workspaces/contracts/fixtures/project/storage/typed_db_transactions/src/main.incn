@@ -1,4 +1,5 @@
 # behavior: Interrupted commits recover and bounded writes reclaim layouts once their last reader releases them
+# hosts: macos
 # fresh-project:
 # cli-commands:
 #   run src/main.incn
