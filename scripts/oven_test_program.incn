@@ -70,7 +70,7 @@ from check_support import (
 )
 from repository_workspace import oven_copy_workspace
 from oven_test_permissions import permission_test_options, tests_run_as_root
-from verification_options import TEST_DEPENDENCY_VIEW_PROJECT, disposable_verification_views
+from verification_options import TEST_DEPENDENCY_VIEW_PROJECT, disposable_verification_views, loaf_test_environment
 from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseSpan, ReleaseTrace, begin_invocation_trace
 from release_processes import (
     ReleaseMember,
@@ -437,7 +437,7 @@ pub def invocations(
         arguments = ["test", source.0, "--profile", "release"]
         mut planned_loaf = invocation(arguments, loaf.0, reservation_of(source, compiler), logs, len(planned), source)
         planned_loaf.timeout_seconds = timeout_seconds
-        planned_loaf.environment = shared
+        planned_loaf.environment = loaf_test_environment(shared, root, loaf)
         planned_loaf.private_dependency_views = private_dependencies
         planned_loaf.shared = residents
         planned_loaf.loaf = loaf.0
