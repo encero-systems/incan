@@ -156,10 +156,14 @@ impl StaticSdkForwarder {
         })
     }
 
+    /// The synthesized function's symbol, unique per calling frame, static and method, which the guarded static call
+    /// at the call site invokes.
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
 
+    /// The native result carrier, closed against the static's type arguments, that the call site receives into its
+    /// destination.
     pub(crate) fn result(&self) -> &PlanType {
         &self.result
     }
