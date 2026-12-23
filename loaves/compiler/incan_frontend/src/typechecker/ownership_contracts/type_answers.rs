@@ -145,17 +145,15 @@ impl TypeChecker {
     }
 
     /// Keep the proofs that the captures of each closure in `body` may cross threads, for a closure whose Rust callee
-    /// requires it. The call was checked before the graph is built, so the answers are those of the call.
+    /// requires it, however its environment is stored. The call was checked before the graph is built, so the answers
+    /// are those of the call.
     pub(super) fn keep_closure_thread_answers(&self, body: Span) {
-        for (origin, storage) in &self.type_info.rust.closure_storage {
+        for (origin, &(send, sync)) in &self.capturing_callables.thread_obligations {
             if origin.start < body.start || origin.end > body.end {
                 continue;
             }
             for capture in self.closure_captures(*origin).unwrap_or_default() {
-                for (required, question) in [
-                    (storage.send, TypeQuestion::Sends),
-                    (storage.sync, TypeQuestion::Shares),
-                ] {
+                for (required, question) in [(send, TypeQuestion::Sends), (sync, TypeQuestion::Shares)] {
                     if required {
                         self.answer_type(question, &capture.ty, || self.ask_type(question, &capture.ty));
                     }

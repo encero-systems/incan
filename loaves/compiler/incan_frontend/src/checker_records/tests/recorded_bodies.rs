@@ -218,6 +218,12 @@ const CHANGES: &[Change] = &[
         source: "from rust::demo import start\nfrom shapes import Note\n\ndef use(note: Note) -> None:\n    start(() => len([note]))\n",
     },
     Change {
+        name: "a type captured by a named Callable sent to a Rust thread stops being sendable",
+        before: "pub model Note:\n    pub text: str\n",
+        after: "from rust::std::rc import Rc\n\npub model Note:\n    pub text: Rc[str]\n",
+        source: "from rust::demo import start\nfrom shapes import Note\n\ndef use(note: Note) -> None:\n    held = () => len([note])\n    start(held)\n",
+    },
+    Change {
         name: "a type stops being copyable",
         before: "@derive(Copy)\npub model Point:",
         after: "pub model Point:",
