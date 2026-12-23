@@ -25,12 +25,13 @@ from installation_page import (
     readmit as readmit_page,
     begin_command,
     end_command,
+    holds_lease,
 )
 from json_fields import required_items
 from observation import matches_recorded_digest, observe
 from page_codec import Reader, put_text, put_texts
 from scratch import scratch_directory
-from store_path_conversion import payload_path, store_path
+from store_path_conversion import payload_path
 from toolchain import (
     Toolchain,
     InstallationAdmission,
@@ -45,8 +46,7 @@ from toolchain import (
 from trace_adapter import count_work, finish_counting
 from unit_publication import published_identity, record_path, record_payload
 from error_text import json_result
-from pub::incan_platform.error_text import io_result, store_result
-from pub::incan_platform.store.collection import registered_readers
+from pub::incan_platform.error_text import io_result
 
 
 const DRIVER_CAPABILITY_SCHEMA: str = "incan.driver-capabilities/1"
@@ -792,18 +792,17 @@ pub def test_reading_installed_libraries_leaves_no_lease_on_the_catalog() -> Res
     target = scratch.path().joinpath("installation-published")
     rename(stage.0, target.0).map_err((error) => str(error))?
     finish_installation(target, admission)?
-    return qualify_generation(target, target, check_catalog_readers)
+    return qualify_generation(target, target, check_catalog_lease)
 
 
-def check_catalog_readers(target: Path, _context: Path) -> Result[None, str]:
-    """The installed libraries come from the admitted page, and the read adds no reader of the catalog."""
-    before = catalog_readers()?
+def check_catalog_lease(target: Path, _context: Path) -> Result[None, str]:
+    """
+    A page read leases the catalog revision it selected, and reading the installed libraries ends that lease. The
+    check asks this process's read scope, not the catalog's lease count: other processes on the same home take and
+    end their own leases while this test runs.
+    """
+    assert recall_installation(target)? is not None, "the installation has no admitted page"
+    assert holds_lease(), "a page read held no lease on the catalog revision it selected"
     assert installed_libraries()? == [target.joinpath("library.rlib")]
-    after = catalog_readers()?
-    assert after == before, f"reading the installed libraries left {after - before} more live catalog leases"
+    assert not holds_lease(), "reading the installed libraries kept its lease on the catalog"
     return Ok(None)
-
-
-def catalog_readers() -> Result[int, str]:
-    """How many live leases name a revision of the installation catalog."""
-    return Ok(len(store_result(registered_readers(store_path(installation_catalog()?)))?))

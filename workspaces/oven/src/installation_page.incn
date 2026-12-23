@@ -135,6 +135,11 @@ pub def release_scope() -> None:
     SCOPE.forget()
 
 
+pub def holds_lease() -> bool:
+    """Whether this process still holds the lease of a catalog revision one of its reads selected."""
+    return SCOPE.held.is_some()
+
+
 pub def admitted_identity(directory: Path) -> Result[Option[str], str]:
     """Name the immutable page admitted for an installation without opening that page or any installed input."""
     view = store_result(snapshot(installation_catalog()?))?
