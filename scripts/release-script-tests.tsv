@@ -11,6 +11,7 @@ test_check_oven_test_list.incn	-	-	-
 test_check_reference_contract.incn	tool:git,tool:make,tool:/bin/sh,file:Makefile,file:scripts/check_reference_contract.incn,file:scripts/check_reference_contract.allow,file:scripts/check_support.incn,file:scripts/check_changed_rustdocs.incn,file:scripts/check_doc_paths.incn,file:scripts/check_us_english.incn,file:workspaces/docs-site/docs/tooling/reference/checked_api_metadata.md,directory:workspaces/docs-site/docs	-	-
 test_check_rust_error_paths.incn	file:loaves/compiler/incan_frontend/src/rust_abi_cache/strings.rs	-	-
 test_check_script_inventory.incn	file:scripts/release-script-tests.tsv	-	-
+test_check_seed_facets.incn	-	-	-
 test_check_std_reexports.incn	tool:git,tool:/usr/bin/awk,file:.agents/anti-patterns.md,file:loaves/stdlib/primitives/src/primitives/async.incn,file:loaves/stdlib/primitives/src/primitives/io.incn	-	-
 test_check_support.incn	-	-	-
 test_check_us_english.incn	tool:git	-	-

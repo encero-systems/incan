@@ -62,5 +62,7 @@ jobs:
         run: incan run scripts/check_oven_test_list.incn
       - name: Check the launcher copies
         run: incan run scripts/check_launcher_copies.incn
+      - name: Check the standard facets the seed's modules call
+        run: incan run scripts/check_seed_facets.incn
       - name: Lint the Rust facets with clippy
         run: make lint
