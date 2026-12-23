@@ -1,0 +1,59 @@
+"""
+Whether a release's seed-built tools can drive its candidate driver.
+
+The seed builds the release's first conductor and support reader from its own commit. Once the candidate driver is
+built, those tools admit it and conduct its checks, so they must speak its protocols: the checker profile a conductor
+sends with each ranked compile and decodes its records by, the body-count companion, and the capability schemas the
+support reader probes the driver with. Each protocol is named by a versioned identifier such as
+`incan.checker-free-functions/32` in the sources below. When the seed's and the qualified tree's identifiers differ,
+the release builds its tools of the candidate's generation before installing the driver.
+"""
+
+from std.fs import Path
+from check_support import git, read
+
+# The sources that name the protocols between a conductor or support reader and the driver it admits.
+pub const PROTOCOL_SOURCES: FrozenList[str] = [
+    "loaves/compiler/internal_models_native/src/checker_records.rs",
+    "loaves/compiler/internal_models/src/checked_body_counts.incn",
+    "workspaces/oven/src/installation_capability.incn",
+]
+const PREFIX: str = "\"incan."
+
+
+pub def protocol_names(text: str) -> list[str]:
+    """Every quoted versioned identifier `incan.NAME/N` in one source, sorted and once each."""
+    mut found: set[str] = set()
+    for part in text.split(PREFIX)[1:]:
+        quoted = part.split("\"")[0]
+        pieces = quoted.split("/")
+        if len(pieces) == 2 and digits(pieces[1]) and " " not in pieces[0]:
+            found.add("incan." + quoted)
+    return sorted([name for name in found])
+
+
+def digits(text: str) -> bool:
+    """Whether `text` is one or more decimal digits."""
+    if text == "":
+        return false
+    for character in text:
+        if character not in "0123456789":
+            return false
+    return true
+
+
+pub def changed_protocols(seed: list[str], qualified: list[str]) -> list[str]:
+    """The identifiers either side names and the other does not, in order."""
+    mut changed = [name for name in seed if name not in qualified]
+    changed += [name for name in qualified if name not in seed]
+    return sorted(changed)
+
+
+pub def tool_protocol_changes(source: Path, seed: str) -> Result[list[str], str]:
+    """The protocol identifiers the qualified checkout at `source` and the seed's commit name differently."""
+    mut seed_names: list[str] = []
+    mut qualified_names: list[str] = []
+    for path in PROTOCOL_SOURCES:
+        seed_names += protocol_names(git(source, ["show", f"{seed}:{path}"])?)
+        qualified_names += protocol_names(read(source.joinpath(path))?)
+    return Ok(changed_protocols(seed_names, qualified_names))
