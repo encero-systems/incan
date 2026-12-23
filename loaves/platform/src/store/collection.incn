@@ -173,6 +173,10 @@ model PayloadPlacement:
     temporary: bool
 
 
+# The name tables one marking keeps open together: files, pages, payloads, payload frames and live bytes.
+const MARKED_TABLES: int = 5
+
+
 model Marked:
     """The exact immutable roots and layout files reached by current views and live scoped leases."""
 
@@ -194,11 +198,11 @@ model Marked:
         directory = manifests.namespace(scope)?
         return Ok(Marked(
             work=work, leased=manifests,
-            files=CollectionNames.open(directory.joinpath("files"), work),
-            pages=CollectionNames.open(directory.joinpath("pages"), work),
-            payloads=CollectionNames.open(directory.joinpath("payloads"), work),
-            payload_frames=CollectionNames.open(directory.joinpath("frames"), work),
-            live_bytes=CollectionNames.open(directory.joinpath("live-bytes"), work),
+            files=CollectionNames.open(directory.joinpath("files"), work, MARKED_TABLES),
+            pages=CollectionNames.open(directory.joinpath("pages"), work, MARKED_TABLES),
+            payloads=CollectionNames.open(directory.joinpath("payloads"), work, MARKED_TABLES),
+            payload_frames=CollectionNames.open(directory.joinpath("frames"), work, MARKED_TABLES),
+            live_bytes=CollectionNames.open(directory.joinpath("live-bytes"), work, MARKED_TABLES),
         ))
 
 
@@ -909,7 +913,7 @@ pub def inspect_payloads(
     if not root.joinpath("CURRENT").exists():
         # No record names a payload yet, and a first publication need not wait on this observation.
         work = WorkBudget.open(working_bytes)?
-        held = CollectionNames.open(memory_root().joinpath("preparation"), work)
+        held = CollectionNames.open(memory_root().joinpath("preparation"), work, 1)
         return physical_payloads(root, {}, held, work)
     writer = pause_publication(root)?
     manifests = CollectionManifests.open(root)

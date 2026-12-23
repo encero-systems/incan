@@ -10,12 +10,15 @@ from loaf.store.index_packs import PageWriter, install_pack
 from loaf.store.path import StorePath as Path
 from loaf.store.work_budget import WorkBudget
 
+# The name tables a repacking keeps open together: seen, usage, moving, moved and batches.
+const TABLES: int = 5
+
 
 pub class Repacking:
     """
     One collection's page census and replacements, with a pack buffer shared across view roots. The census keeps
-    each page's level and each pack's live bytes in collection names, in memory while they fit the walk's
-    allowance and on scratch storage beyond it. The rewrite binds each visited page to its replacement and each
+    each page's level and each pack's live bytes in collection names, in memory while they fit the names'
+    own allowance and on scratch storage beyond it. The rewrite binds each visited page to its replacement and each
     closed batch to its installed pack the same way; only the pack being installed is written as a file.
     """
 
@@ -33,16 +36,20 @@ pub class Repacking:
 
     @staticmethod
     pub def open(root: Path, scratch: Path, working_bytes: int) -> Result[Self, StoreError]:
-        """Reserve separate capacity for the active page path and the pack being installed."""
+        """
+        Give the open page path half the allowance, the pack being installed an eighth, and the name tables the rest.
+        The path never shares its half, so tables filled to their allowance never stop an index page from opening.
+        """
         limit = working_bytes // 8
         walk = WorkBudget.open(working_bytes // 2)?
+        names = WorkBudget.open(working_bytes - working_bytes // 2 - limit)?
         return Ok(Repacking(
             root=root, scratch=scratch, walk=walk, limit=limit, writer=PageWriter(byte_limit=Some(limit)),
-            seen=CollectionNames.open(scratch.joinpath("seen"), walk),
-            usage=CollectionNames.open(scratch.joinpath("usage"), walk),
-            moving=CollectionNames.open(scratch.joinpath("moving"), walk),
-            moved=CollectionNames.open(scratch.joinpath("moved"), walk),
-            batches=CollectionNames.open(scratch.joinpath("batches"), walk),
+            seen=CollectionNames.open(scratch.joinpath("seen"), names, TABLES),
+            usage=CollectionNames.open(scratch.joinpath("usage"), names, TABLES),
+            moving=CollectionNames.open(scratch.joinpath("moving"), names, TABLES),
+            moved=CollectionNames.open(scratch.joinpath("moved"), names, TABLES),
+            batches=CollectionNames.open(scratch.joinpath("batches"), names, TABLES),
         ))
 
     pub def count(mut self, reference: str, parent_level: int = 64) -> Result[None, StoreError]:
