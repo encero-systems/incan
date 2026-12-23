@@ -59,7 +59,8 @@ from release_support import (
 from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseTrace, finish_traced_result, traced_result
 from shared_residents import shared_places
 from verification_bakery_storage import (
-    collect_retained_verification_bakery, owned_verification_builder, retire_used_builder_bakery,
+    builder_bakery_retires, collect_retained_verification_bakery, owned_verification_builder,
+    retire_used_builder_bakery,
 )
 from verification_options import (
     RETAIN_VERIFICATION_BAKERY,
@@ -245,7 +246,7 @@ def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineRep
     )
     failed = run_all_failures(verifier.0, invocations, width, memory, len(ordinary), Some(between), installation.trace)?
     mut names = [verification_phase_name(ordinary[index].phase) for index in failed]
-    if len(failed) == 0:
+    if builder_bakery_retires(len(failed), split_census):
         if let Some(bakery) = owned_bakery:
             retire_used_builder_bakery(bakery, installation.oven, installation.trace)?
     if split_census:

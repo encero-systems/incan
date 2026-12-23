@@ -44,6 +44,15 @@ pub def owned_verification_builder(home: Path, selected: str, disposable: bool) 
     return None
 
 
+pub def builder_bakery_retires(failed_readers: int, census_follows: bool) -> bool:
+    """
+    Whether the build Bakery goes once its readers have joined. A run whose readers all passed retires it. So does a
+    run whose census still follows, whatever its readers reported: the census and the memory measurement then have
+    the Bakery's room, and report their own result rather than a refusal for lack of disk.
+    """
+    return failed_readers == 0 or census_follows
+
+
 pub def retire_used_builder_bakery(bakery: Path, oven: Path, trace: Option[ReleaseTrace]) -> Result[None, str]:
     """Retire the assigned build Bakery and its residents after all its scheduled consumers have joined."""
     if not bakery.exists():
