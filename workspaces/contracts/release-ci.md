@@ -48,4 +48,4 @@ The program validates both complete bundles before publishing either, pushes eac
 
 ## Baseline maintenance
 
-`pass-baseline.txt` is measured evidence, not a desired-result list. Preserve its keys when updating it and investigate any lost key before removal. `oven-tests.txt` is likewise the exact expected passing test-id set for the installed release gate. Linux and macOS share the same minimum semantic baseline; each host still requires native release evidence.
+`pass-baseline.txt` is measured evidence, not a desired-result list. Preserve its keys when updating it and investigate any lost key before removal. `oven-tests.txt` is likewise the exact expected passing test-id set for the installed release gate. `oven-tests-only-on.txt` declares each id that runs only on some hosts, as the id, a tab and its comma-separated hosts; the gate does not expect that id on any other host, and an id it names must be in `oven-tests.txt`. Linux and macOS share the same minimum semantic baseline; each host still requires native release evidence.
