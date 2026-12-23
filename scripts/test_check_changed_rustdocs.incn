@@ -1,6 +1,6 @@
 """Verify rustdoc recognition across the attribute forms used in Rust source."""
 
-from check_changed_rustdocs import has_doc_comment, missing_docs
+from check_changed_rustdocs import has_doc_comment, missing_docs, production_source
 from check_support import repository_above
 from std.fs import Path
 
@@ -76,6 +76,23 @@ def test_rust_text_inside_a_string_literal_is_not_an_item() -> None:
         + "fn after() -> char {\n    '\"'\n}\nfn last() {}"
     )
     assert undocumented(source) == ["22: fn `after`", "25: fn `last`"], str(undocumented(source))
+
+
+def test_a_test_function_needs_no_rustdoc_but_its_neighbors_do() -> None:
+    """`#[test]` and a runtime's `#[…::test]` mark test code, even behind `#[cfg(unix)]`; others are reported."""
+    source = (
+        "#[cfg(unix)]\n#[test]\nfn checks() {}\n\n#[tokio :: test]\nasync fn waits() {}\n\n"
+        + "#[cfg(unix)]\nfn helper() {}\n\n// #[test] is mentioned here.\nfn mentioned() {}"
+    )
+    assert undocumented(source) == ["9: fn `helper`", "12: fn `mentioned`"], str(undocumented(source))
+
+
+def test_contract_fixtures_are_test_inputs_and_a_tests_name_alone_is_not() -> None:
+    """A contract fixture's Rust is not production; a production module named `*_tests.rs` still is."""
+    assert not production_source("workspaces/contracts/fixtures/project/units/caller/app/src/main.rs")
+    assert not production_source("loaves/compiler/incan_driver/tests/surface.rs")
+    assert production_source("loaves/compiler/incan_lowering/src/option_tests.rs")
+    assert production_source("workspaces/contracts/src/main.rs")
 
 
 def undocumented(source: str) -> list[str]:
