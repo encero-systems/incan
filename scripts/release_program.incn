@@ -19,6 +19,7 @@ from native_build import (
     StandardProfile,
     build_shipped_tools,
     build_standard_packages,
+    publish_support,
     readmit_build_home,
     require_unique_runtime_root,
 )
@@ -126,7 +127,8 @@ from release_verification import (
 )
 from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseTrace, finish_traced_result, traced_result
 from release_verifier_teardown import finish_installed_verifier
-from relink import DriverBuild, Relink, release_relink
+from relink import DriverBuild, Relink, release_relink, withdraw_support_providers
+from release_tool_protocols import tool_protocol_changes
 from verify_fixed_point import prove_fixed_point
 from verification_options import RECLAIM_VERIFICATION_WORK, RETAIN_VERIFICATION_BAKERY, RETIRE_BUILDER_BAKERY
 
@@ -582,20 +584,70 @@ def build_candidate_compiler(run: ReleaseRun, candidate: Candidate) -> Result[Ca
         profile="release",
         log=run.paths.output.joinpath("driver-build.log"),
         trace_directory=run.paths.output.joinpath("trace").0,
+        candidate_tools=needs_candidate_tools(run)?,
     )
     driver_result = release_relink(relink)
     first = run.trace.finish_result(driver_span, driver_result)?
     append_timing(run.paths.output.joinpath("timings.tsv"), "driver-build", driver_started.elapsed().as_secs_f64())?
-    context = native_context(run, candidate.oven, run.paths.home)
     helper = run.paths.lane.joinpath("out/native-builds/toolchain-native")
+    conductor = select_candidate_tools(candidate.oven, helper, first)?
+    context = native_context(run, conductor, run.paths.home)
     built, retained = retain_candidate_compiler(context, helper, relink, first)?
     evidence = retain_driver_build_evidence(run.paths.toolchain, run.paths.source, run.paths.output, built.executable, built.companion)?
+    if conductor.0 != candidate.oven.0:
+        candidate_support_closure(context, helper)?
     # The language server's and Oven's Rust closures import the release providers, so they are published first.
     build_standard_packages(context, helper, "candidate-", [StandardProfile.Release])?
     return Ok(Candidate(
-        context=context, oven=candidate.oven, lsp=Path(""), driver=Some(built.executable),
+        context=context, oven=conductor, lsp=Path(""), driver=Some(built.executable),
         driver_evidence=Some(evidence), driver_pair=Some(retained),
     ))
+
+
+def needs_candidate_tools(run: ReleaseRun) -> Result[bool, str]:
+    """
+    Whether the seed's conductor and support reader speak other driver protocols than the qualified tree, so the
+    candidate driver needs tools of its own generation (see `release_tool_protocols`).
+    """
+    changed = tool_protocol_changes(run.paths.source, run.options.seed_source)?
+    if len(changed) > 0:
+        println("building the candidate's Oven and support reader: driver protocols changed: " + ", ".join(changed))
+    return Ok(len(changed) > 0)
+
+
+def select_candidate_tools(seed_oven: Path, helper: Path, built: DriverBuild) -> Result[Path, str]:
+    """
+    The conductor of every candidate step: the candidate's Oven when the relink built one, else the seed's. The
+    candidate's support reader replaces the seed's at the lane's helper path, which the source closure no longer reads.
+    """
+    match built.tools.conductor:
+        None => return Ok(seed_oven)
+        Some(conductor) =>
+            if let Some(support) = built.tools.support:
+                _ = io_result(support.copy(helper, true, true))?
+            return Ok(conductor)
+
+
+def candidate_support_closure(context: NativeContext, helper: Path) -> Result[None, str]:
+    """
+    Replace the source closure's support providers with the candidate's own, as a home relink rebuilds its support
+    crates after its driver changes (`rebuild_standard`). The seed's support reader published them in its generation's
+    forms, such as its Rust ABI cache version and registry units; the candidate's tools read only their own.
+
+    Support production refuses a home that still names a runtime or holds a standard Loaf, so the source closure's
+    standard Loaves move to the evidence first and the home is readmitted without its providers. The candidate standard
+    packages publish every standard Loaf again.
+    """
+    mut support = context.clone()
+    support.evidence = context.evidence.joinpath("candidate-support")
+    make_directory(support.evidence)?
+    withdraw_support_providers(context.home)?
+    loaves = context.home.joinpath(TOOLCHAIN_DIRECTORY).joinpath("loaves")
+    if loaves.is_dir():
+        _ = io_result(loaves.rename(support.evidence.joinpath("source-closure-loaves")))?
+    readmit_build_home(support, helper, "candidate-support-home-readmit")?
+    publish_support(support, helper)?
+    return require_unique_runtime_root(context)
 
 
 def build_bridge_compiler(run: ReleaseRun, candidate: Candidate) -> Result[None, str]:
