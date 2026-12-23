@@ -24,6 +24,8 @@ pub model Registration:
     label: str
     sequence: int
     leases: list[ProcessLease] = []
+    # The slot's committed result already named this operation's units at its start, so it allocated nothing.
+    repeat: bool = false
 
     @staticmethod
     pub def start(
@@ -31,26 +33,38 @@ pub model Registration:
     ) -> Result[Registration, str]:
         """
         Allocate this slot's next operation sequence and hold the units its producer may use. A pending
-        operation's sequence does not change the current result or retain units after the operation exits.
+        operation's sequence does not change the current result or retain units after the operation exits. An
+        operation whose units the slot's committed result already names, with none pending, writes no allocation.
         """
         guard = registration_lock(store)?
         mut index = registration_index(store)?
-        sequence = store_result(index.allocate(project, label))?
+        names = [identity for identity in identities if unit_identity_line(identity)]
+        sequence, repeat = store_result(index.start(project, label, names))?
         mut leases: list[ProcessLease] = []
         for identity in identities:
             leases.append(open_lease(store, identity, false)?)
-        return Ok(Registration(store=store, project=project, label=label, sequence=sequence, leases=leases))
+        return Ok(Registration(
+            store=store, project=project, label=label, sequence=sequence, leases=leases, repeat=repeat,
+        ))
 
     pub def commit(self, identities: list[str]) -> Result[None, str]:
-        """Replace the current result atomically, unless a newer operation for this same slot already committed."""
+        """
+        Replace the current result atomically, unless a newer operation for this same slot already committed. A
+        repeat that ends with the result the slot still holds writes nothing.
+        """
         guard = registration_lock(self.store)?
         mut index = registration_index(self.store)?
         names = [identity for identity in identities if unit_identity_line(identity)]
         legacy = legacy_directory(self.store, self.project)?
+        if self.repeat:
+            return store_result(index.confirm(self.project, self.label, self.sequence, names, legacy))
         return store_result(index.replace(self.project, self.label, self.sequence, names, legacy))
 
 pub def register_root(store: Path, project: str, registration: str, identities: list[str]) -> Result[None, str]:
-    """Record an already committed result whose producer serializes publication for its slot, in one commit."""
+    """
+    Record an already committed result whose producer serializes publication for its slot, in one commit, or in
+    none when the slot already holds it.
+    """
     guard = registration_lock(store)?
     mut index = registration_index(store)?
     names = [identity for identity in identities if unit_identity_line(identity)]
