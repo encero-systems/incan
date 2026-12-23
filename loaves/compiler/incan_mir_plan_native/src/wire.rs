@@ -20,6 +20,8 @@ use crate::SpanFile;
 
 /// The largest encoded plan or graph record, in bytes.
 pub(crate) const MAX_RECORD_BYTES: i64 = 67_108_864;
+/// The byte allowance of one graph record write: four times the record byte limit.
+pub(crate) const GRAPH_RECORD_BYTES: i64 = MAX_RECORD_BYTES * 4;
 /// Logical element allowance of one record operation.
 const ELEMENTS: i64 = 4_194_304;
 /// Nesting allowance of one record operation.
@@ -586,7 +588,7 @@ impl Budget {
     /// The graph record bound: four times the record byte limit, the shared element bound and nesting depth.
     fn graph() -> Self {
         Self {
-            bytes: MAX_RECORD_BYTES * 4,
+            bytes: GRAPH_RECORD_BYTES,
             elements: ELEMENTS,
             depth: DEPTH,
         }
@@ -714,7 +716,11 @@ fn settle(budget: &mut Budget, used: (i64, i64), category: &str, offset: i64) ->
 
 /// Write one row through the native writer under the graph record allowance, as `write_rows` does.
 pub(crate) fn write_row(schema: &Schema, key: &[u8], value: Wire) -> Result<Vec<u8>, String> {
-    let mut budget = Budget::graph();
+    write_row_within(schema, key, value, Budget::graph())
+}
+
+/// Write one row under `budget`. A refusal at the allowance names what the writer charged and the allowance.
+fn write_row_within(schema: &Schema, key: &[u8], value: Wire, mut budget: Budget) -> Result<Vec<u8>, String> {
     let mut request = RowWriteRequest::new(false);
     request.record(key.to_vec());
     let mut revisions = 0;
@@ -722,12 +728,22 @@ pub(crate) fn write_row(schema: &Schema, key: &[u8], value: Wire) -> Result<Vec<
     schema.write_descriptions(&mut request, revisions);
     request.allow(budget.bytes, budget.elements, budget.depth);
     let result = request.write();
-    budget
-        .charge_bytes(result.bytes_charged)
-        .map_err(|error| error.message())?;
-    budget
-        .charge_elements(result.elements_charged)
-        .map_err(|error| error.message())?;
+    let (charged, allowance) = (
+        (result.bytes_charged, result.elements_charged),
+        (budget.bytes, budget.elements),
+    );
+    let limited = move |error: CrumbError| {
+        format!(
+            "{} (charged {} bytes and {} elements of an allowance of {} bytes and {} elements)",
+            error.message(),
+            charged.0,
+            charged.1,
+            allowance.0,
+            allowance.1
+        )
+    };
+    budget.charge_bytes(result.bytes_charged).map_err(limited)?;
+    budget.charge_elements(result.elements_charged).map_err(limited)?;
     if result.category.is_empty() {
         return Ok(result.data);
     }
@@ -737,7 +753,7 @@ pub(crate) fn write_row(schema: &Schema, key: &[u8], value: Wire) -> Result<Vec<
         } else {
             result.cause
         };
-        return Err(CrumbError::Limit(cause).message());
+        return Err(limited(CrumbError::Limit(cause)));
     }
     Err(format!("invalid Crumb input for {}", result.category))
 }
@@ -1172,9 +1188,25 @@ fn build_fields(read: &mut RowRead, count: usize) -> Result<Vec<WireField>, Stri
 
 /// Write one plan-profile row under its root selector, refusing a row past the record byte limit.
 pub(crate) fn write_wire(key: &[u8], schema: &Schema, value: Wire) -> Result<Vec<u8>, String> {
-    let encoded = write_row(schema, key, value)?;
+    write_wire_within(key, schema, value, GRAPH_RECORD_BYTES)
+}
+
+/// Write one plan-profile row with `bytes` as the writer's byte allowance; a refusal names the sizes it met.
+pub(crate) fn write_wire_within(key: &[u8], schema: &Schema, value: Wire, bytes: i64) -> Result<Vec<u8>, String> {
+    let encoded = write_row_within(
+        schema,
+        key,
+        value,
+        Budget {
+            bytes,
+            ..Budget::graph()
+        },
+    )?;
     if record_length(encoded.len()) > MAX_RECORD_BYTES {
-        return Err("native plan wire exceeds its byte limit".to_owned());
+        return Err(format!(
+            "native plan wire exceeds its byte limit ({} bytes written, limit {MAX_RECORD_BYTES})",
+            encoded.len()
+        ));
     }
     Ok(encoded)
 }

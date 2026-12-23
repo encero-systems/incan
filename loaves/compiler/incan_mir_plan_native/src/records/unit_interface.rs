@@ -12,7 +12,8 @@ use super::layout::{
 use super::wire_schema::UNIT_TABLE_SCHEMA;
 use crate::plan::{Plan, PlanExport};
 use crate::wire::{
-    Shape, ShapeBody, Wire, WireField, alternative, field, list, read_list, read_wire, variant, write_wire,
+    GRAPH_RECORD_BYTES, Shape, ShapeBody, Wire, WireField, alternative, field, list, read_list, read_wire, variant,
+    write_wire_within,
 };
 
 const TABLE: &[u8] = b"mirtbl\0";
@@ -47,9 +48,23 @@ macro_rules! unit_tables {
 
             /// Encode the changed table and restore it into the retained snapshot to check losslessness.
             pub fn encode(self, plan: &Plan, retained: &mut Plan) -> Result<Vec<u8>, String> {
-                let wire = match self { $(Self::$table => alternative($tag, vec![$encode(&plan.$member)?])),+ };
-                let bytes = write_wire(TABLE, &UNIT_TABLE_SCHEMA, wire)
-                    .map_err(|error| format!("{}: {error}", self.name()))?;
+                self.encode_within(plan, retained, GRAPH_RECORD_BYTES)
+            }
+
+            /// Encode under a byte allowance; a refusal names the table, its row count and the sizes the writer met.
+            pub(crate) fn encode_within(
+                self,
+                plan: &Plan,
+                retained: &mut Plan,
+                allowance: i64,
+            ) -> Result<Vec<u8>, String> {
+                let (tag, value) = match self { $(Self::$table => ($tag, $encode(&plan.$member)?)),+ };
+                let rows = match &value {
+                    Wire::List(rows) => rows.len(),
+                    _ => 1,
+                };
+                let bytes = write_wire_within(TABLE, &UNIT_TABLE_SCHEMA, alternative(tag, vec![value]), allowance)
+                    .map_err(|error| format!("{} of {rows} rows: {error}", self.name()))?;
                 self.restore(&bytes, retained)?;
                 if !self.agrees(plan, retained) {
                     return Err(format!("native interface codec changed {}", self.name()));
