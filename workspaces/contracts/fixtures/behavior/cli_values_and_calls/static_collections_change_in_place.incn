@@ -1,8 +1,10 @@
-# behavior: a static collection changes in its storage after the values of the call are evaluated, so a call or a loop that reads the same static while it is changed sees it as it was, and a value read out earlier keeps its contents (RFC 164)
+# behavior: a static collection changes in its storage after the values of the call are evaluated, so a call or a loop that reads the same static while it is changed sees it as it was, a loop whose callee changes the static it walks keeps its snapshot in a unit build, and a value read out earlier keeps its contents (RFC 164)
 # expect-stdout:
 #   [0, 1, 10, 5, 10]
 #   ["a", "b", "a!", "a", "a", "b", "a!", "a"]
 #   16
+#   26
+#   10
 #   6
 #   3
 #   a
@@ -20,6 +22,10 @@ def total() -> int:
 def grow() -> int:
     COUNTS.append(10)
     return len(COUNTS)
+
+
+def tally(count: int) -> None:
+    COUNTS.append(count)
 
 
 def longest() -> str:
@@ -45,6 +51,12 @@ def main() -> None:
     for row in ROWS:
         ROWS.append(row + "?")
     println(len(ROWS))
+    mut counted = 0
+    for count in COUNTS:
+        counted += count
+        tally(count)
+    println(counted)
+    println(len(COUNTS))
     TABLE["a"] = len(TABLE)
     TABLE["b"] = len(TABLE)
     TABLE.insert("c", len(TABLE) + TABLE["b"])

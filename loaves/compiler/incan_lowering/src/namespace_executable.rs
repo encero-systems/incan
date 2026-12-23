@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use incan_semantics_core::body_ir::{
     Block, Body, BodyIrModule, CallableParamDefault, DefaultComputation, PanicFact, ScopeInfo, SharedIdentities,
+    Statement,
 };
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use serde::Serialize;
@@ -148,6 +149,15 @@ pub struct BodyExecution {
     scopes: Vec<ScopeInfo>,
     defaults: Vec<CallableParamDefault>,
     named_type_identities: SharedIdentities,
+}
+
+/// A checked body's statements, while this unit still holds them. A unit build detaches every body's executable fields
+/// before lowering and hands them only to the frame that lowers it, leaving the declaration with no statements, scopes
+/// or panic sites. A reader that proves something from what a callee does gets `None` for such a body: its effects are
+/// unknown, never empty.
+pub(crate) fn held_statements(body: &Body) -> Option<&[Statement]> {
+    let held = !body.block.stmts.is_empty() || !body.scopes.is_empty() || !body.panic_facts.is_empty();
+    held.then_some(body.block.stmts.as_slice())
 }
 
 impl From<Body> for BodyExecution {
@@ -325,7 +335,7 @@ impl RecordedLayouts {
     pub(crate) fn executable<'a>(&self, body: &'a Body, demand: NamespaceBodyDemand) -> Result<Cow<'a, Body>, String> {
         // A receiver template that the unit retained from a dependency carries its executable, and so did the computed
         // initializers of old planning records.
-        let live = !body.block.stmts.is_empty() || !body.scopes.is_empty() || !body.panic_facts.is_empty();
+        let live = held_statements(body).is_some();
         let live_initializer = live && matches!(demand, NamespaceBodyDemand::StaticInitializer);
         let Some(sources) = self.executable_sources(body)? else {
             return Ok(Cow::Borrowed(body));
