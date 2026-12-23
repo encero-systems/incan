@@ -12,10 +12,17 @@ const MAX_LOCAL_RECEIPTS: int = 64
 const MAX_LOCAL_RECEIPT_BYTES: int = 1048576
 
 
+pub model LocalReceipt:
+    """One decoded local receipt and the content root that names it in the selected graph."""
+
+    pub receipt: Rc[ReadReceipt]
+    pub root: str
+
+
 model RetainedLocalReceipt:
     """One decoded local receipt and whether the selected cutoff checked its witnesses."""
 
-    receipt: Rc[ReadReceipt]
+    receipt: LocalReceipt
     revalidated: bool
 
 
@@ -42,16 +49,22 @@ pub class PublicationLocalReceipts:
             None => return Ok(None)
         receipt_bytes = selected.receipt_bytes
         receipt = Rc.new(selected.receipt)
+        local = LocalReceipt(receipt=receipt.clone(), root=selected.receipt_root)
         if self.matches(prior) and len(self.receipts) < MAX_LOCAL_RECEIPTS and self.retained_bytes + receipt_bytes <= MAX_LOCAL_RECEIPT_BYTES:
             encoded = encode_record_key(key)?
             if encoded not in self.receipts:
                 # The handoff and the span walk share one decoded receipt. The local value is released here.
-                self.receipts[encoded] = RetainedLocalReceipt(receipt=receipt.clone(), revalidated=cutoff.revalidates(encoded))
+                self.receipts[encoded] = RetainedLocalReceipt(receipt=local, revalidated=cutoff.revalidates(encoded))
                 self.retained_bytes += receipt_bytes
         return Ok(Some(receipt))
 
-    pub def for_lowering(self, prior: Snapshot, key: RecordKey, cutoff: EditCutoff) -> Result[Option[Rc[ReadReceipt]], str]:
-        """Use the same local authority when it suffices for this cutoff, preserving semantic demand order."""
+    pub def for_lowering(
+        self, prior: Snapshot, key: RecordKey, cutoff: EditCutoff,
+    ) -> Result[Option[LocalReceipt], str]:
+        """
+        Use the same local authority when it suffices for this cutoff, preserving semantic demand order. The receipt's
+        root lets the caller name each witness it reads back.
+        """
         if self.matches(prior):
             encoded = encode_record_key(key)?
             if let Some(kept) = self.receipts.get(encoded):
@@ -70,8 +83,8 @@ def selection_identity(prior: Borrowed[Snapshot]) -> tuple[str, str, str, int, s
     return (prior.root.value, prior.root.placement, prior.view, prior.generation, prior.digest, prior.index)
 
 
-def select_receipt(prior: Snapshot, key: RecordKey, cutoff: EditCutoff) -> Result[Option[Rc[ReadReceipt]], str]:
-    """Read the graph's complete local evaluation and retain only its receipt."""
+def select_receipt(prior: Snapshot, key: RecordKey, cutoff: EditCutoff) -> Result[Option[LocalReceipt], str]:
+    """Read the graph's complete local evaluation and retain only its receipt and the root that names it."""
     match reusable_evaluation(prior, key, CHECKER_PROFILE, cutoff)?:
-        Some(selected) => return Ok(Some(Rc.new(selected.receipt)))
+        Some(selected) => return Ok(Some(LocalReceipt(receipt=Rc.new(selected.receipt), root=selected.receipt_root)))
         None => return Ok(None)

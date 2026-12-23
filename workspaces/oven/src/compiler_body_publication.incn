@@ -32,6 +32,7 @@ from compiler_owner_records import read_body_frame
 from store_selection_records import encode_binding
 from compiler_graph_records import EditCutoff, prepare_evaluation, reusable_evaluation
 from compiler_publication_local_receipts import PublicationLocalReceipts
+from graph_read_demands import note_graph_witness_demand
 from compiler_body_row_headers import CompiledRowHeader
 from compiler_body_authentication import AuthenticatedCompiledBodies, authenticate_compiled_bodies
 from compiler_body_value_staging import stage_compiled_body_values
@@ -935,7 +936,7 @@ def lowering_witnesses(
             Some(value) => value
 
         mut signatures: list[RecordKey] = []
-        for witness in local.as_ref().witnesses:
+        for ordinal, witness in enumerate(local.receipt.as_ref().witnesses):
             match witness:
                 ReadWitness.Found(found, _) =>
                     input = found.request.key
@@ -957,6 +958,8 @@ def lowering_witnesses(
                         SourceFamily.PublishedDocumentation.value(),
                     ]:
                         encoded = encode_record_key(input)?
+                        # The selected receipt names this read. Under the cutoff it is the first read of the frame.
+                        note_graph_witness_demand(prior, local.root, ordinal, encoded)
                         value = match store_result(get(prior, encoded))?:
                             None =>
                                 return Ok(Err(
