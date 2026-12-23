@@ -10,7 +10,8 @@ from check_support import io_result, make_directory, read, write
 from release_residents import ReleaseResidents
 from release_support import Step, require_step, tree_bytes
 from verification_bakery_storage import (
-    collect_retained_verification_bakery, owned_verification_builder, retire_used_builder_bakery,
+    builder_bakery_retires, collect_retained_verification_bakery, owned_verification_builder,
+    retire_used_builder_bakery,
 )
 
 
@@ -28,6 +29,14 @@ def test_gate_reclaims_completed_worker_payloads_and_keeps_shared_units() -> Res
     residents = ReleaseResidents(oven=oven, home=home, bakery=bakery.0)
     residents.finish(check_collected_payloads(residents, root))?
     return check_owned_retirement(home, oven, root)
+
+
+def test_a_census_that_follows_has_the_build_bakerys_room_after_a_failed_reader() -> None:
+    """A failed reader keeps the build Bakery only when no census follows that its bytes would starve."""
+    assert builder_bakery_retires(0, false)
+    assert builder_bakery_retires(0, true)
+    assert builder_bakery_retires(2, true)
+    assert not builder_bakery_retires(2, false)
 
 
 def check_owned_retirement(home: Path, oven: Path, root: Path) -> Result[None, str]:
