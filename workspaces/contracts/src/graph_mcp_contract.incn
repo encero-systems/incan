@@ -6,7 +6,7 @@ from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from run import invoke
+from run import invoke, stop_bakery
 from files import (
     items,
     make_directory,
@@ -238,6 +238,15 @@ def check_authored_relationships(incan: str, project: Path, module_id: str) -> R
     bakery = root.joinpath("bakery")
     traces = root.joinpath("traces")
     make_directory(traces)?
+    answered = check_authored_answers(incan, project, module_id, root, bakery, traces)
+    stop_bakery(incan, project, bakery, bakery.joinpath("stop-home"))?
+    return answered
+
+
+def check_authored_answers(
+    incan: str, project: Path, module_id: str, root: Path, bakery: Path, traces: Path,
+) -> Result[None, str]:
+    """The four authored relationships, answered cold and then replayed warm from `bakery`."""
     protocol = root.joinpath("queries")
     queries = [
         ("refs", "helper", "reference \"provider::helper\" [author=workspace] \"src/main.incn:29\""),
@@ -291,6 +300,17 @@ pub def check_mcp_definition_boundary(incan: str, project: Path, boundary: Path,
     make_directory(traces)?
     make_directory(bakery)?
     make_directory(fresh_bakery)?
+    answered = check_boundary_answers(incan, project, boundary, provider, scratch, traces, bakery, fresh_bakery)
+    stop_bakery(incan, project, bakery, bakery.joinpath("stop-home"))?
+    stop_bakery(incan, project, fresh_bakery, fresh_bakery.joinpath("stop-home"))?
+    return answered
+
+
+def check_boundary_answers(
+    incan: str, project: Path, boundary: Path, provider: Path, scratch: Path, traces: Path, bakery: Path,
+    fresh_bakery: Path,
+) -> Result[None, str]:
+    """Seed, replay and invalidate checked author pages across the requester's new repository boundary."""
     protocol = scratch.joinpath("requests")
     calls = [
         request(1, "server/discover", JsonValue.object({})),

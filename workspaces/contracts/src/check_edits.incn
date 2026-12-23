@@ -10,7 +10,7 @@ from std.tempfile import TemporaryDirectory
 from compare import compare
 from fixture import Fixture, materialize_copy
 from header import Header
-from run import Outcome, clear_trace, invoke, trace_file, traced_setting, unit_notes
+from run import Outcome, clear_trace, invoke, stop_bakery, trace_file, traced_setting, unit_notes
 from files import io_result
 
 const REPLAYED: str = " check: replayed"
@@ -83,10 +83,7 @@ def relocated_check(incan: str, command: list[str], project: Path, fixture: Fixt
     selected = f"INCAN_BAKERY={bakery.0}"
     fresh = traced(incan, command, copy, [selected])
     # Keep the Bakery's engine identity records until the engine exits. The caller still owns the compiler home.
-    stop_home = bakery.joinpath("stop-home")
-    stop = invoke(incan, ["owner", "stop"], copy, [selected, f"INCAN_HOME={stop_home.0}"], Some("oven"))?
-    if stop.code != Some(0):
-        return Err(f"cannot retire check Bakery {bakery.0}: {stop.exit_text()}")
+    stop_bakery(incan, copy, bakery, bakery.joinpath("stop-home"))?
     io_result(bakery.remove_tree())?
     checked = fresh?
     label = "the check of a copy at another path"
