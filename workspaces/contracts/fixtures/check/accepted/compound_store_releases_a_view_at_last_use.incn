@@ -1,0 +1,26 @@
+# behavior: a list extended in place with a view holds its loan only until the list's last use, so the source can move afterwards (#2500).
+# expect-accepted:
+
+class Reader:
+    pub text: str
+
+
+class View:
+    pub reader: Borrowed[Reader]
+
+
+def select(reader: Borrowed[Reader]) -> View from reader:
+    return View(reader=reader)
+
+
+def consume(reader: Owned[Reader]) -> int:
+    return len(reader.text)
+
+
+def main() -> int:
+    reader = Reader(text="a")
+    selection = select(reader)
+    mut kept: list[View] = []
+    kept += [selection]
+    seen = len(kept)
+    return seen + consume(reader)

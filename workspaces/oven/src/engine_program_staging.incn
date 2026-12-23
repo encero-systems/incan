@@ -119,10 +119,10 @@ pub def select_program_records(
     # selected evaluation is valid by the graph it is selected from. Listing refusals validates every owner.
     if reached.cutoff.active:
         reached.cutoff.carried = carried
-    let cutoff: Borrowed[EditCutoff] = reached.cutoff
     namespaces = select_namespace_inventory_except(
         graph, CHECKER_PROFILE, origin, invalid_namespaces.executable, receipts,
-        request.toolchain.namespace_references and request.toolchain.closure_anchors, cutoff, use_layouts=true, reachable_modules=modules,
+        request.toolchain.namespace_references and request.toolchain.closure_anchors, reached.cutoff, use_layouts=true,
+        reachable_modules=modules,
     )?
     record_work(Operation.EngineSelect, "namespace-inventory", selecting)
     selecting = begin_work()
@@ -137,7 +137,7 @@ pub def select_program_records(
         invalid.checking + invalid_plans,
         namespaces.complete,
         positioned,
-        cutoff,
+        reached.cutoff,
         reachable_modules=modules,
         compact_authority=request.toolchain.supports_plan_module_selection_digest,
         paged_authority=request.toolchain.supports_paged_plan_module_selection,
@@ -148,7 +148,7 @@ pub def select_program_records(
     selecting = begin_work()
     retained_bodies = select_body_inventory_except(
         graph, CHECKER_PROFILE, origin, invalid.checking + [owner for owner in covered.owners.keys()],
-        mint_body_ir=true, cutoff=cutoff, plan_reach=plan_reach, invalid_frames=invalid.frames,
+        mint_body_ir=true, cutoff=reached.cutoff, plan_reach=plan_reach, invalid_frames=invalid.frames,
     )?
     mut selected_bodies = encode_body_inventory(retained_bodies)?
     selected_bodies.append(SelectedBodyPage(key=EXECUTABLE_GRAPH_INPUT, value=copy_frozen_bytes(EXECUTABLE_GRAPH_FORMAT)))
@@ -170,8 +170,10 @@ pub def select_program_records(
         selected_bodies.append(SelectedBodyPage(key=SIGNATURE_DOCUMENTATION_FILE, value=documentation))
     checker_page_count = len(selected_bodies)
     selecting = begin_work()
-    scalar_plans = select_plan_inventory_except(graph, origin, invalid_plans, plan_modules.outputs, cutoff=cutoff,
-        plan_reach=plan_reach, plan_reads=plan_frames)?
+    scalar_plans = select_plan_inventory_except(
+        graph, origin, invalid_plans, plan_modules.outputs, cutoff=reached.cutoff, plan_reach=plan_reach,
+        plan_reads=plan_frames,
+    )?
     record_work(Operation.EngineSelect, "plan-inventory", selecting)
     selected_bodies.extend(scalar_plans)
     selected_bodies.extend(plan_modules.pages)

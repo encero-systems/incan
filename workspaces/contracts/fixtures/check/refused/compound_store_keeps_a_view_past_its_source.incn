@@ -1,0 +1,26 @@
+# behavior: a list extended in place keeps the loan of every view it stores, so the view's source cannot move while the list is still used (#2500).
+# expect-diagnostic: INCAN-T0126
+
+class Reader:
+    pub text: str
+
+
+class View:
+    pub reader: Borrowed[Reader]
+
+
+def select(reader: Borrowed[Reader]) -> View from reader:
+    return View(reader=reader)
+
+
+def consume(reader: Owned[Reader]) -> int:
+    return len(reader.text)
+
+
+def main() -> int:
+    reader = Reader(text="a")
+    selection = select(reader)
+    mut kept: list[View] = []
+    kept += [selection]
+    gone = consume(reader)
+    return gone + len(kept)

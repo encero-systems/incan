@@ -212,6 +212,7 @@ pub(super) fn project(
             permission.exclusive.to_string(),
             permission.writable.to_string(),
             permission.transferable.to_string(),
+            permission.caller_visible.to_string(),
         ]);
         permissions.push((key, row));
     }
@@ -657,12 +658,13 @@ impl<'a> Reader<'a> {
             _ => Err(NodeBindingError::MissingNode),
         }
     }
-    /// A storage root's permission: whether it is exclusive, writable and transferable.
+    /// A storage root's permission: whether it is exclusive, writable, transferable and visible to the caller.
     fn permission(&mut self) -> Result<Permission, NodeBindingError> {
         Ok(Permission {
             exclusive: self.boolean()?,
             writable: self.boolean()?,
             transferable: self.boolean()?,
+            caller_visible: self.boolean()?,
         })
     }
     /// A loan of a source place: its kind, whether it is writable, its parent loan and its span.

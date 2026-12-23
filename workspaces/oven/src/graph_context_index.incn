@@ -160,14 +160,14 @@ pub class ContextIndex:
             if row.kind == "declaration":
                 continue
             mut key = ""
-            for target in [row.target, row.declaration]:
-                if target in by_id:
-                    key = by_id[target]
+            if row.target in by_id:
+                key = by_id[row.target]
+            if row.declaration in by_id:
+                key = by_id[row.declaration]
             if key == "":
                 key = by_identity.get(row.logical).unwrap_or("")
             if key != "":
                 row.key = key
-                self.nodes[identifier] = row
         return Ok(None)
 
     pub def stable(self, identifier: str) -> str:
