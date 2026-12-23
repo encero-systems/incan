@@ -136,13 +136,14 @@ impl Transaction<'_> {
         if process.closed {
             return Err("the editor overlay session is closed".into());
         }
-        let child = Command::new(oven()?)
+        let oven = oven()?;
+        let child = Command::new(&oven)
             .args(["check", "--overlay-serve", "--profile", profile])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|error| format!("cannot start the overlay server: {error}"))?;
+            .map_err(|error| format!("cannot start the overlay server `{}`: {error}", oven.display()))?;
         let child = process.child.insert(child);
         let worker = PipeWorker::start(child);
         match worker {
