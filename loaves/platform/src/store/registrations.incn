@@ -240,6 +240,7 @@ pub class RegistrationIndex:
         mut writing = begin(self.selected)
         # Collect affected membership rows once, even when several removed slots used the same unit.
         mut affected: dict[str, list[tuple[str, int]]] = {}
+        mut prior_members: dict[str, list[tuple[str, int]]] = {}
         for slot in slots:
             key = slot_key(slot.project, slot.label)
             stage_delete(writing, key)
@@ -249,8 +250,11 @@ pub class RegistrationIndex:
                 members = match affected.get(identity):
                     Some(prior) => prior
                     None => self.members(identity)?
+                if identity not in prior_members:
+                    prior_members[identity] = members
                 affected[identity] = [(member, used) for member, used in members if member != key]
         for identity in affected.keys():
+            self.note_replaced_use(identity, prior_members[identity], affected[identity])
             stage_members(writing, identity, affected[identity])?
         self.selected = commit(writing)?
         return Ok(None)
@@ -274,6 +278,18 @@ pub class RegistrationIndex:
             WORK.slots += 1
             return decode_slot(key, data)
         return Ok(RegistrationSlot(project=project, label=label))
+
+    def note_replaced_use(
+        self, identity: str, prior: list[tuple[str, int]], members: list[tuple[str, int]],
+    ) -> None:
+        """
+        Name the unit's use row when this commit replaces it with other bytes, which the store authenticates before
+        replacing. The row exists exactly while the unit has members and holds their latest stamp.
+        """
+        if len(prior) == 0:
+            return
+        if len(members) == 0 or max([used for _, used in members]) != max([used for _, used in prior]):
+            READS.note(self.selected, UNIT + identity)
 
     def members(self, identity: str) -> Result[list[tuple[str, int]], StoreError]:
         """Open one typed membership row; unrelated units contribute no work."""
@@ -338,9 +354,11 @@ pub class RegistrationIndex:
                 affected.extend(decode_slot(name, data)?.identities)
         leaving = set([key] + retired)
         for identity in set(affected):
-            mut members = [(name, used) for name, used in self.members(identity)? if name not in leaving]
+            prior = self.members(identity)?
+            mut members = [(name, used) for name, used in prior if name not in leaving]
             if identity in next.identities:
                 members.append((key, next.used))
+            self.note_replaced_use(identity, prior, members)
             stage_members(writing, identity, members)?
         return Ok(None)
 
