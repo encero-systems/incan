@@ -1,0 +1,279 @@
+"""
+Refuse a standard Rust facet change that the seed's standard modules cannot call.
+
+A release builds its first standard Loaves from the seed's Incan modules and this commit's Rust facets, because the
+facets are part of the candidate's one support closure. So every facet item a seed module imports through
+`rust::incan_std_*` keeps, one release hop, the interface the seed's modules were written against: each public function
+signature, and each public method signature of an imported type. New behavior arrives under new facet items that this
+commit's modules call; an item the seed calls can go once a seed ships modules that no longer call it.
+
+The seed is the pin's stage source when `build-toolchain.comic` names a stage, else the pinned release's commit; pass
+`--seed SHA` to choose another. A moved module stays reachable when the crate that the seed imports it from re-exports
+it. Run `incan run scripts/check_seed_facets.incn [-- --root ROOT] [--seed SHA]`; it exits 1 and names each item.
+"""
+
+from rust::std::env import args
+from rust::std::process import exit
+from std.fs import Path
+from build_toolchain_pin import BuildToolchainPin, PIN_FILE, read_pin
+from check_support import git, read, repository_root, write_stderr
+
+const STANDARD_CRATE: str = "incan_std_"
+const IMPORT_START: str = "from rust::incan_std_"
+
+
+pub model FacetImport:
+    """One item a standard module imports from a standard Rust facet."""
+
+    pub library: str
+    # The module path inside the crate, empty for the crate root.
+    pub module: list[str]
+    pub item: str
+
+    pub def name(self) -> str:
+        """The import as the seed's module spells it."""
+        return "::".join([self.library] + self.module + [self.item])
+
+
+def main() -> None:
+    """Report each facet item the seed calls that this commit changed, exiting 1 when there is one."""
+    match options().and_then((selected) => check(selected[0], selected[1])):
+        Ok(findings) =>
+            for finding in findings:
+                println(finding)
+            if len(findings) > 0:
+                exit(1)
+            exit(0)
+        Err(message) =>
+            write_stderr(f"seed facet check: {message}\n")
+            exit(2)
+
+
+def options() -> Result[tuple[Path, str], str]:
+    """`--root ROOT` and `--seed SHA`, each optional."""
+    arguments = [argument for argument in args()]
+    mut root: Option[Path] = None
+    mut seed = ""
+    mut index = 1
+    while index < len(arguments):
+        if index + 1 >= len(arguments):
+            return Err("usage: check_seed_facets.incn [--root ROOT] [--seed SHA]")
+        match arguments[index]:
+            "--root" => root = Some(Path(arguments[index + 1]))
+            "--seed" => seed = arguments[index + 1]
+            _ => return Err("usage: check_seed_facets.incn [--root ROOT] [--seed SHA]")
+        index += 2
+    selected = match root:
+        Some(path) => path
+        None => repository_root()?
+    return Ok((selected, seed))
+
+
+pub def check(root: Path, requested: str) -> Result[list[str], str]:
+    """Every facet item the seed's standard modules import whose interface this checkout no longer offers."""
+    mut seed = requested.clone()
+    if seed == "":
+        seed = pinned_seed(read_pin(read(root.joinpath(PIN_FILE))?)?)?
+    mut findings: list[str] = []
+    for imported in seed_imports(root, seed)?:
+        before = interface_at(root, seed, imported)?
+        after = interface_at(root, "", imported)?
+        for signature in missing(before, after):
+            findings.append(f"{imported.name()}: the seed's modules call `{signature}`, which this checkout lacks")
+    return Ok(findings)
+
+
+pub def pinned_seed(pin: BuildToolchainPin) -> Result[str, str]:
+    """The commit whose standard modules the next release compiles: the stage's, else the pinned release's."""
+    if let Some(stage) = pin.stage:
+        return Ok(stage.source)
+    for reference in pin.references.values():
+        repository = reference.split("@")[0]
+        tag = repository.split(":")
+        return Ok(tag[len(tag) - 1].split("-")[0])
+    return Err(f"{PIN_FILE} pins no release")
+
+
+def seed_imports(root: Path, seed: str) -> Result[list[FacetImport], str]:
+    """Every standard facet item the seed's standard Incan modules import, once each."""
+    listing = git(root, ["ls-tree", "-r", "--name-only", seed, "--", "loaves/stdlib"])?
+    mut seen: set[str] = set()
+    mut found: list[FacetImport] = []
+    for path in listing.split("\n"):
+        if not path.endswith(".incn") or "/src/" not in path:
+            continue
+        for imported in facet_imports(git(root, ["show", f"{seed}:{path}"])?):
+            if imported.name() not in seen:
+                seen.add(imported.name())
+                found.append(imported)
+    return Ok(found)
+
+
+pub def facet_imports(source: str) -> list[FacetImport]:
+    """The `rust::incan_std_*` items one module imports, parenthesized lists included; private re-exports are not."""
+    mut found: list[FacetImport] = []
+    lines = source.split("\n")
+    mut index = 0
+    while index < len(lines):
+        line = lines[index].strip()
+        index += 1
+        if not line.startswith(IMPORT_START) or " import " not in line:
+            continue
+        parts = line[len("from rust::"):].split(" import ")
+        mut names = parts[1].strip()
+        if names.startswith("("):
+            names = names[1:]
+            while not names.strip().endswith(")") and index < len(lines):
+                names += " " + lines[index].strip()
+                index += 1
+            names = without_suffix(names.strip(), ")")
+        path = parts[0].strip().split("::")
+        if "__private" in path:
+            continue
+        for name in names.split(","):
+            item = name.strip().split(" ")[0]
+            if item != "":
+                found.append(FacetImport(library=path[0], module=path[1:], item=item))
+    return found
+
+
+def interface_at(root: Path, revision: str, imported: FacetImport) -> Result[list[str], str]:
+    """The item's interface at `revision`, or in the working tree when it is empty, following a crate re-export."""
+    mut library = imported.library.clone()
+    for _hop in range(2):
+        text = module_text(root, revision, library, imported.module)?
+        if let Some(found) = text:
+            signatures = item_interface(found, imported.item)
+            if len(signatures) > 0:
+                return Ok(signatures)
+        # A module the crate re-exports from another standard crate is reached through that crate.
+        match reexporting_crate(module_text(root, revision, library, [])?, imported.module):
+            Some(target) => library = target
+            None => return Ok([])
+    return Ok([])
+
+
+def module_text(root: Path, revision: str, library: str, module: list[str]) -> Result[Option[str], str]:
+    """The source of a standard crate's module at `revision`, or None when the crate or module is absent."""
+    if not library.startswith(STANDARD_CRATE):
+        return Ok(None)
+    base = f"loaves/stdlib/{library[len(STANDARD_CRATE):]}/rust/src"
+    mut candidates = [f"{base}/lib.rs"]
+    if len(module) > 0:
+        joined = "/".join(module)
+        candidates = [f"{base}/{joined}.rs", f"{base}/{joined}/mod.rs"]
+    for candidate in candidates:
+        if revision == "":
+            path = root.joinpath(candidate)
+            if path.is_file():
+                return Ok(Some(read(path)?))
+        else:
+            shown = git(root, ["show", f"{revision}:{candidate}"])
+            if shown.is_ok():
+                return Ok(Some(shown?))
+    return Ok(None)
+
+
+pub def reexporting_crate(root_text: Option[str], module: list[str]) -> Option[str]:
+    """The standard crate a crate root re-exports `module`'s first segment from, when it does."""
+    if len(module) == 0:
+        return None
+    match root_text:
+        None => return None
+        Some(text) =>
+            for line in text.split("\n"):
+                stripped = line.strip()
+                if not stripped.startswith(f"pub use {STANDARD_CRATE}"):
+                    continue
+                target = stripped[len("pub use "):].split("::")
+                names = stripped.replace("{", ",").replace("}", ",").replace(";", ",").replace("::", ",").split(",")
+                if module[0] in [name.strip() for name in names[1:]]:
+                    return Some(target[0])
+            return None
+
+
+pub def item_interface(text: str, item: str) -> list[str]:
+    """
+    The public signatures of one item in a module's source, whitespace collapsed: a function's signature, or a type's
+    declaration line and the signature of each public method in an `impl` of that type.
+    """
+    lines = text.split("\n")
+    mut signatures: list[str] = []
+    # Inside an `impl` block (`block`), and whether that block implements the item (`in_impl`).
+    mut block = false
+    mut in_impl = false
+    mut indent = ""
+    for index in range(len(lines)):
+        line = lines[index]
+        stripped = line.strip()
+        margin = line[:len(line) - len(stripped_start(line))]
+        if stripped.startswith("impl") and not block:
+            block = true
+            in_impl = implements(stripped, item)
+            indent = margin
+        elif block and line == indent + "}":
+            block = false
+            in_impl = false
+        for kind in ["struct", "enum", "type", "trait"]:
+            if declares(stripped, kind, item):
+                signatures.append(collapse(stripped.split("{")[0]))
+        if stripped.startswith("pub fn "):
+            name = stripped[len("pub fn "):].split("(")[0].split("<")[0]
+            if (in_impl and margin == indent + "    ") or (not block and name == item):
+                signatures.append(signature(lines, index))
+    return signatures
+
+
+def implements(stripped: str, item: str) -> bool:
+    """Whether an `impl` line implements `item` itself, not a trait for another type."""
+    header = stripped.split("{")[0]
+    words = header.replace("<", " ").replace(">", " ").replace(",", " ").split(" ")
+    if " for " in header:
+        return false
+    return item in words
+
+
+def declares(stripped: str, kind: str, item: str) -> bool:
+    """Whether a line declares `item` as a public `kind`."""
+    prefix = f"pub {kind} {item}"
+    if not stripped.startswith(prefix):
+        return false
+    rest = stripped[len(prefix):]
+    return rest == "" or rest[0] in " <{(;="
+
+
+def signature(lines: list[str], start: int) -> str:
+    """A function signature from its `pub fn` line to the body or the terminating semicolon, whitespace collapsed."""
+    mut text = ""
+    for index in range(start, len(lines)):
+        text += " " + lines[index].strip()
+        if "{" in lines[index] or lines[index].strip().endswith(";"):
+            break
+    return collapse(without_suffix(text.split("{")[0].strip(), ";"))
+
+
+def collapse(text: str) -> str:
+    """Text with each run of whitespace made one space, and none beside brackets and commas."""
+    mut words = [word for word in text.replace("\t", " ").split(" ") if word != ""]
+    joined = " ".join(words)
+    return joined.replace("( ", "(").replace(" )", ")").replace(", )", ")").replace(",)", ")")
+
+
+pub def missing(before: list[str], after: list[str]) -> list[str]:
+    """The seed's signatures this checkout no longer has, in the seed's order."""
+    return [signature for signature in before if signature not in after]
+
+
+def without_suffix(text: str, suffix: str) -> str:
+    """`text` without one trailing `suffix`."""
+    if text.endswith(suffix):
+        return text[:len(text) - len(suffix)]
+    return text
+
+
+def stripped_start(line: str) -> str:
+    """`line` without its leading spaces."""
+    mut index = 0
+    while index < len(line) and line[index] == " ":
+        index += 1
+    return line[index:]
