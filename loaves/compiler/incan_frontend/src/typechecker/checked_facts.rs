@@ -326,6 +326,24 @@ impl TypeChecker {
         true
     }
 
+    /// The element a built collection holds for one item its source yields.
+    ///
+    /// A list, set or dictionary owns its elements, so a `Borrowed[T]` item, such as a key a native map's `keys()`
+    /// lends, is held as its own `T`: Body IR copies or clones each item into the collection, as it does for an owned
+    /// argument. Without that the collection's checked type would keep a borrowed leaf that no collection storage
+    /// can hold. A `T` with no clone is refused at `span`.
+    pub(in crate::typechecker) fn owned_collection_item(&mut self, item: ResolvedType, span: Span) -> ResolvedType {
+        if !self.borrowed_source_value_materializes(&item) {
+            return item;
+        }
+        let (ResolvedType::Ref(inner) | ResolvedType::RefMut(inner)) = item else {
+            return item;
+        };
+        let owned = *inner;
+        self.refuse_borrowed_value_without_clone(&ResolvedType::Ref(Box::new(owned.clone())), &owned, span);
+        owned
+    }
+
     /// Record the final checked type selected for one assignment binding.
     pub fn record_assignment_binding_type(&mut self, span: Span, ty: ResolvedType) {
         self.type_info.expressions.assignment_binding_types.insert(span, ty);

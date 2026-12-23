@@ -1,0 +1,20 @@
+# behavior: a list or set built from a native value that yields no items is refused with the value's type, rather than built with an unknown element
+# expect-stderr-contains:
+#   set() expects an iterable collection, str, bytes, or Iterator, got
+#   list() expects an iterable collection, str, bytes, or Iterator, got
+# expect-exit: 1
+
+from rust::std::time import Duration
+
+
+def as_set(span: Duration) -> set[int]:
+    return set(span)
+
+
+def as_list(span: Duration) -> list[int]:
+    return list(span)
+
+
+def main() -> None:
+    println(len(as_set(Duration.from_secs(1))))
+    println(len(as_list(Duration.from_secs(1))))

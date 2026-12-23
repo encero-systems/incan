@@ -128,6 +128,7 @@ impl TypeChecker {
         let result_elem_ty = self.check_expr_with_expected(&comp.expr, expected_elem_ty.as_ref());
         // A side an `Ok(...)` or `Err(...)` element leaves open is built with a type all the same (#1561).
         let result_elem_ty = self.settle_open_constructor_side(&comp.expr, result_elem_ty);
+        let result_elem_ty = self.owned_collection_item(result_elem_ty, comp.expr.span);
         self.exit_pattern_views(previous_views);
         self.symbols.exit_scope();
 
@@ -154,7 +155,9 @@ impl TypeChecker {
         }
 
         let key_ty = self.check_expr(&comp.key);
+        let key_ty = self.owned_collection_item(key_ty, comp.key.span);
         let val_ty = self.check_expr(&comp.value);
+        let val_ty = self.owned_collection_item(val_ty, comp.value.span);
         self.exit_pattern_views(previous_views);
         self.symbols.exit_scope();
         self.refuse_unhashable_collection_member(HashedCollectionRole::DictKey, &key_ty, comp.key.span);
