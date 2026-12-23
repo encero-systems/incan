@@ -133,7 +133,7 @@ def physical_marks_stay_bounded(store: StorePath) -> Result[None, str]:
 
 def physical_mark_probe(directory: StorePath, work: WorkBudget) -> Result[None, StoreError]:
     """Exercise membership iteration and counter eviction beyond the equivalent in-memory name allowance."""
-    mut names = CollectionNames.open(directory.joinpath("names"), work)
+    mut names = CollectionNames.open(directory.joinpath("names"), work, 2)
     suffix = "".join(list.repeat("n", 128))
     assert inventory_bytes(suffix) * 512 > 65536
     for number in range(512):
@@ -146,7 +146,7 @@ def physical_mark_probe(directory: StorePath, work: WorkBudget) -> Result[None, 
     while let Some(_name) = cursor.next()?:
         count += 1
     assert count == 512
-    mut amounts = CollectionNames.open(directory.joinpath("amounts"), work)
+    mut amounts = CollectionNames.open(directory.joinpath("amounts"), work, 2)
     amounts.increment("first", 10)?
     amounts.increment("second", 20)?
     amounts.increment("first", 30)?
@@ -337,3 +337,41 @@ def scratch_files(directory: Path) -> Result[int, str]:
         else:
             total += 1
     return Ok(total)
+
+
+pub def test_full_repacking_tables_never_stop_an_index_page_from_opening() -> Result[None, str]:
+    """
+    A repacking at a half-mebibyte allowance opens its five name tables together over an aged store with more live
+    pages than the tables keep in memory, so they fill and move to scratch. Every index page still opens, and the
+    rewrite completes.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store = disk_root(temporary.path().0).managed()
+    aged_index(store)?
+    scratch = store.joinpath("repack")
+    written = collection_marks_written()
+    mut repack = store_result(Repacking.open(store, scratch, 524288))?
+    views = store_result(snapshot(store))?.views.as_ref().clone()
+    for entry in views:
+        store_result(repack.count(entry.root))?
+    assert store_result(repack.choose())?, "the aged store has no mostly dead pack"
+    for entry in views:
+        _ = store_result(repack.replace(entry.root))?
+    store_result(repack.finish())?
+    assert collection_marks_written() > written, "the name tables never reached their allowance"
+    return Ok(None)
+
+
+def aged_index(store: StorePath) -> Result[None, str]:
+    """Write 2,048 keys, then 24 commits that each change one key in each of the last 32 leaves and one other key."""
+    mut writes = begin(store_result(snapshot(store))?)
+    for item in range(2048):
+        writes = put(writes, f"key-{100000 + item}", b"initial")
+    _ = store_result(commit(writes))?
+    for edit in range(24):
+        mut changed = begin(store_result(snapshot(store))?)
+        changed = put(changed, f"key-{100000 + 32 * edit}", f"edit {edit}".encode("utf-8"))
+        for leaf in range(32, 64):
+            changed = put(changed, f"key-{100000 + 32 * leaf + edit % 32}", f"edit {edit}".encode("utf-8"))
+        _ = store_result(commit(changed))?
+    return Ok(None)
