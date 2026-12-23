@@ -51,12 +51,14 @@ pub def test_a_library_body_edit_checks_and_lowers_only_that_body() -> Result[No
     1. The first run checks and lowers the library's four functions and the program's own.
     2. An edit to one library body checks and lowers that body alone, and restores the others.
     3. The project's other program then links the library as it is.
+
+    The other program's entry lives outside the source root, so the library holds only `values` and `tool.lib`.
     """
     scratch = scratch_directory()?
     project = scratch.path().joinpath("project")
     bakery = scratch.path().joinpath("bakery")
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
-    make_project(project, 7)?
+    make_project(project, 7, second="tools/second.incn")?
     write_three_functions(project, 7)?
     outcome = count_library_edit(binary, project, bakery)
     if bakery.joinpath("CURRENT").is_file():
@@ -66,13 +68,16 @@ pub def test_a_library_body_edit_checks_and_lowers_only_that_body() -> Result[No
 
 def count_library_edit(binary: str, project: Path, bakery: Path) -> Result[None, str]:
     """Compare the work of a first run, a run after one library edit and a run of the second program."""
-    # 1. Three functions of the edited module, one of the nested module and one entry.
-    assert run_counts(binary, project, bakery, "main", "7\n")? == [5, 0, 5, 0]
-    # 2. The entry's own checked body is not read again, because the library's interface is the same.
+    # 1. Three functions of the edited module, one of the nested module and one entry; the program's native entry is
+    #    one more lowered function.
+    assert run_counts(binary, project, bakery, "src/main.incn", "7\n")? == [5, 0, 6, 0]
+    # 2. The entry's own checked body is not read again, because the library's interface is the same. The edited
+    #    body is lowered; `steady`, `doubled` and the native entry are reused, and `main` and `nested_marker` come back
+    #    with their unchanged modules.
     write_three_functions(project, 9)?
-    assert run_counts(binary, project, bakery, "main", "9\n")? == [1, 3, 1, 4]
-    # 3. Only the second entry is new.
-    assert run_counts(binary, project, bakery, "second", "9\n")? == [1, 0, 1, 0]
+    assert run_counts(binary, project, bakery, "src/main.incn", "9\n")? == [1, 3, 1, 3]
+    # 3. Only the second entry and its native entry are new.
+    assert run_counts(binary, project, bakery, "tools/second.incn", "9\n")? == [1, 0, 2, 0]
     return Ok(None)
 
 
@@ -85,7 +90,7 @@ def run_counts(binary: str, project: Path, bakery: Path, program: str, expected:
     """Run one program and return the bodies it checked and restored, then the functions it lowered and restored."""
     completed = Command
         .new(binary)
-        .args(["run", project.joinpath(f"src/{program}.incn").0, "--engine-report"])
+        .args(["run", project.joinpath(program).0, "--engine-report"])
         .current_dir(project.0)
         .env("INCAN_BAKERY", bakery.0)
         .env("OVEN_ENGINE_BINARY", binary)
@@ -185,16 +190,17 @@ def check_nested_membership(binary: str, project: Path, bakery: Path, witness: P
     return Ok(None)
 
 
-def make_project(project: Path, value: int) -> Result[None, str]:
-    """Create a program whose only imported source belongs to the shared project library."""
+def make_project(project: Path, value: int, second: str = "src/second.incn") -> Result[None, str]:
+    """Create a program whose only imported source belongs to the shared project library, and a second program."""
     nested = project.joinpath("src/tool")
     make_directory(nested)?
+    make_directory(project.joinpath(second).parent())?
     write(
         project.joinpath("loaf.toml"),
-        "[project]\nname = \"route_edit\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\nsecond = \"src/second.incn\"\n",
+        f"[project]\nname = \"route_edit\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\nsecond = \"{second}\"\n",
     )?
     write(project.joinpath("src/main.incn"), "from values import answer\n\ndef main() -> None:\n    println(answer())\n")?
-    write(project.joinpath("src/second.incn"), "from values import answer\n\ndef main() -> None:\n    println(answer())\n")?
+    write(project.joinpath(second), "from values import answer\n\ndef main() -> None:\n    println(answer())\n")?
     write_provider(project, value)?
     return write(nested.joinpath("lib.incn"), "pub def nested_marker() -> int:\n    return 11\n")
 
