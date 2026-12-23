@@ -111,9 +111,8 @@ pub def verify_alpha_request_routes(before: Dict[str, int], after: Dict[str, int
     module = "direct module lone_gamma"
     whole = after.get(module, 0) - before.get(module, 0)
     assert whole in [0, 1], f"whole gamma contributed {whole} times"
-    # Since cac3655d92 (#3532) requests lower through the prepared frames, where the stable sibling returns with its
-    # module's page as the carried helper does, instead of being lent from the retained roster. The page is opened once
-    # per module per request either way, with the same read and the same per-member decode; neither is lowered again.
+    # A request lowers through the prepared frames: the stable sibling returns with its module's page, as the carried
+    # helper does. The page is opened once per module per request, and neither member is lowered again.
     for route_expectation in [
         ("admitted", carried, 1), ("direct", carried, 0), ("admitted", stable, 1), ("direct", stable, 0),
     ]:
