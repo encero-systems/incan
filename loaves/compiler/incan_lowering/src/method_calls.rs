@@ -676,8 +676,7 @@ pub(crate) fn prefer_method_body(previous: &Body, current: &Body) -> Result<bool
     if previous == current {
         return Ok(false);
     }
-    let declaration =
-        |body: &Body| body.block.stmts.is_empty() && body.scopes.is_empty() && body.panic_facts.is_empty();
+    let declaration = |body: &Body| crate::namespace_executable::held_statements(body).is_none();
     if declaration(previous) && *previous == current.declaration_view() {
         return Ok(true);
     }

@@ -19,6 +19,7 @@ use crate::decls::static_slot;
 use crate::frame::{Builder, drop_owned, read_place, temporary};
 use crate::frame_storage_inputs::visit_frame_statements;
 use crate::layout_types::shared_receiver_type;
+use crate::namespace_executable::held_statements;
 use crate::static_storage::static_carrier;
 
 /// A checked source whose single eager loop consumer can hold its native static loan.
@@ -669,12 +670,16 @@ impl LoopProof<'_> {
         {
             return false;
         }
+        // A callee whose statements this unit no longer holds may change anything the loop reads.
+        let Some(statements) = held_statements(body) else {
+            return false;
+        };
         if !self.visited.insert(identity.clone()) {
             return true;
         }
         let enclosing = std::mem::replace(&mut self.frame, body);
         let enclosing_scope = self.loop_scope.take();
-        let proven = self.statements(&body.block.stmts);
+        let proven = self.statements(statements);
         self.frame = enclosing;
         self.loop_scope = enclosing_scope;
         proven
