@@ -5,7 +5,7 @@ from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from files import io_result, json_text, make_directory, parse_json, read_bytes, write, write_bytes
 from graph_mcp_contract import check_mcp, check_mcp_definition_boundary
-from run import invoke
+from run import invoke, stop_bakery
 
 
 pub def check_context(incan: str, project: Path) -> Result[None, str]:
@@ -122,6 +122,15 @@ checked = { path = "../provider" }
     )?
     anchor = provider.joinpath("src/lib.incn")
     bakery = root.joinpath("bakery")
+    checked = check_external_author(incan, consumer, root, anchor, bakery, manifest)
+    stop_bakery(incan, consumer, bakery, bakery.joinpath("stop-home"))?
+    return checked
+
+
+def check_external_author(
+    incan: str, consumer: Path, root: Path, anchor: Path, bakery: Path, manifest: str,
+) -> Result[None, str]:
+    """The sibling provider's context and MCP answers on `bakery`, then the repository-boundary control."""
     check_context_formats(incan, consumer, f"{anchor.0}:6", [f"INCAN_BAKERY={bakery.0}"])?
     check_mcp(incan, consumer, f"{anchor.0}:6", bakery.0)?
     # Keep every selected unit checked so the repository-boundary control can publish a page.

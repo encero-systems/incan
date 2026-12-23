@@ -25,7 +25,7 @@ from files import (
     write_bytes,
 )
 from header import Header
-from run import Outcome, invoke, invoke_side_by_side
+from run import Outcome, invoke, invoke_side_by_side, stop_bakery
 from graph_context_contract import check_context
 from graph_relocation_contract import check_relocation
 from graph_mcp_contract import check_mcp
@@ -619,13 +619,8 @@ def check_published_graph(incan: str, project: Path) -> Result[None, str]:
         return Ok(None)
     bakery = project.joinpath("target").joinpath("graph-contract-bakery")
     published = check_graph_publication(incan, project, provider, bakery)
-    # The contract's commands start this Bakery's engine. `oven owner stop` ends it by the identity it recorded there,
-    # whatever the contract found; a private home keeps the stop off the caller's compiler workers.
-    if bakery.is_dir():
-        stopping = [f"INCAN_BAKERY={bakery.0}", f"INCAN_HOME={bakery.joinpath("stop-home").0}"]
-        stop = invoke(incan, ["owner", "stop"], project, stopping, Some("oven"))?
-        if stop.code != Some(0):
-            return Err(f"cannot retire graph contract Bakery {bakery.0}: {stop.stderr}")
+    # Whatever the contract found, its Bakery's engine stops before the case ends.
+    stop_bakery(incan, project, bakery, bakery.joinpath("stop-home"))?
     return published
 
 

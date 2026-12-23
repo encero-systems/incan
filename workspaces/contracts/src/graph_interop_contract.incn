@@ -10,7 +10,7 @@ from files import io_result, items, json_text, optional_text, parse_json, read, 
 from compare import compare
 from graph_mixed_contract import unit_receipt
 from header import Header
-from run import Outcome, invoke
+from run import Outcome, invoke, stop_bakery
 
 
 pub def check_interop_receipts(incan: str, fixture: Path, header: Header) -> Result[list[str], str]:
@@ -24,10 +24,7 @@ pub def check_interop_receipts(incan: str, fixture: Path, header: Header) -> Res
         store = root.joinpath(attempt).joinpath("bakery")
         environment = [f"INCAN_BAKERY={store.0}"]
         result = check_build(incan, project, environment, header)
-        stop_home = store.joinpath("stop-home")
-        stop_environment = environment + [f"INCAN_HOME={stop_home.0}"]
-        stopped = invoke(incan, ["owner", "stop"], project, stop_environment, Some("oven"))?
-        require_success(stopped, "retire the selected build's processes")?
+        stop_bakery(incan, project, store, store.joinpath("stop-home"))?
         snapshots.append(result?)
     if snapshots[0] != snapshots[1]:
         return Err("mixed declaration, boundary and artifact identities changed between cold builds")

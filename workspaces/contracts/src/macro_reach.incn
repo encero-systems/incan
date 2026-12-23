@@ -7,7 +7,7 @@ from std.json import JsonValue
 from compare import compare
 from files import io_result, items, json_text, make_directory, optional_text, parse_json, read, required, string_of, write
 from header import Header
-from run import Outcome, invoke, trace_lines
+from run import Outcome, invoke, stop_bakery, trace_lines
 
 const CONSUMER: str = "macro_declared_read_consumer"
 
@@ -63,6 +63,9 @@ pub def compare_external_macro_reach(
         selected.joinpath("cache/native-shared"), bakery.joinpath("native-shared/link-inputs/sha256"),
     ])
     write(marker, original)?
+    # The private home's commands started this Bakery's engine; it stops, with that home's workers, whatever the
+    # refusals found and before the temporary directory goes.
+    stop_bakery(incan, project, bakery, selected)?
     refused?
     return Ok([])
 
