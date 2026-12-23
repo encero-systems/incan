@@ -11,7 +11,8 @@ invocation so a source can be excluded on its own:
 2. `OVEN test --profile release` for every `loaves/*/*/tests/test_*.incn`, from its Loaf.
 
 Each invocation writes its own log under `EVIDENCE/oven-tests/`. `oven-tests.log` joins them in the order above, so
-it does not depend on scheduling. The passing ids must equal `workspaces/contracts/oven-tests.txt`.
+it does not depend on scheduling. The passing ids must equal those `oven_test_ids.incn` expects on this host: the ids
+of `workspaces/contracts/oven-tests.txt` less those `workspaces/contracts/oven-tests-only-on.txt` keeps to other hosts.
 Each invocation has its own `--timeout` in seconds from when it starts. Installed verification supplies its command
 timeout and continues across timed-out invocations, retaining their names and logs.
 
@@ -66,9 +67,10 @@ from release_memory import await_release_headroom, guarded_release_memory
 from release_residents import ReleaseResidents
 from shared_residents import shared_places, spared_members
 from check_support import (
-    compile_pattern, io_result, make_directory, read, repository_from_working_directory, write, write_stderr,
+    compile_pattern, io_result, make_directory, repository_from_working_directory, write, write_stderr,
 )
 from repository_workspace import oven_copy_workspace
+from oven_test_ids import expected_on_this_host
 from oven_test_permissions import permission_test_options, tests_run_as_root
 from verification_options import TEST_DEPENDENCY_VIEW_PROJECT, disposable_verification_views, loaf_test_environment
 from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseSpan, ReleaseTrace, begin_invocation_trace
@@ -348,8 +350,7 @@ def run(options: Options) -> Result[str, str]:
     remove_worker_projects(planned)?
     log = options.evidence.joinpath("oven-tests.log")
     joined = join_logs(outcome.started, log)?
-    expected = read(root.joinpath("workspaces/contracts/oven-tests.txt"))?
-    summary = summarize(joined, expected)?
+    summary = summarize(joined, expected_on_this_host(root)?)?
     return report(options.evidence, summary, outcome.succeeded)
 
 
@@ -1228,8 +1229,8 @@ pub def join_logs(planned: list[Invocation], log: Path) -> Result[str, str]:
     return Ok(str(RustString.from_utf8_lossy(data)))
 
 
-pub def summarize(log: str, expected: str) -> Result[Summary, str]:
-    """Count passing and failing test lines, and sort the passing ids and the expected list in byte order."""
+pub def summarize(log: str, expected: list[str]) -> Result[Summary, str]:
+    """Count passing and failing test lines, and sort the passing ids and the expected ids in byte order."""
     passing = compile_pattern(PASSED)?
     failing = compile_pattern(FAILED)?
     mut passed_ids: list[str] = []
@@ -1240,16 +1241,8 @@ pub def summarize(log: str, expected: str) -> Result[Summary, str]:
         if failing.is_match(line) or line.startswith(TIMEOUT_LOG_PREFIX):
             failed += 1
     ordered = sorted(passed_ids)
-    expected_ids = sorted(file_lines(expected))
+    expected_ids = sorted(expected)
     return Ok(Summary(passed=len(ordered), failed=failed, passed_ids=ordered, expected_ids=expected_ids))
-
-
-pub def file_lines(text: str) -> list[str]:
-    """The lines of a text file, as `sort` and `wc -l` count them: a final newline ends a line, not starts one."""
-    mut lines = text.split("\n")
-    if len(lines) > 0 and lines[len(lines) - 1] == "":
-        _ = lines.pop()
-    return lines
 
 
 def report(evidence: Path, summary: Summary, succeeded: bool) -> Result[str, str]:
