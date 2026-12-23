@@ -1,0 +1,1 @@
+test_offline_macro_provider.incn::test_a_local_macro_provider_bakes_and_reuses_without_network	macos

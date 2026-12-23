@@ -3,6 +3,7 @@
 from rust::incan_authority::authority import LaunchAuthority
 from rust::std::process import Command, Stdio
 from std.fs import Path
+from compiler_runtime import compiler_executables
 from files import make_directory
 from program_authority import start_governed
 from scratch import scratch_directory
@@ -28,9 +29,11 @@ pub def test_a_contained_test_writes_only_in_its_private_temporary_directory() -
 def governed_shell(script: str, private: Path) -> Result[bool, str]:
     """Run one shell command as a contained test launch with `private` as its temporary directory."""
     candidates = ["/usr/lib", "/System/Library", "/lib", "/lib64", "/usr/lib64", "/etc/ld.so.cache"]
+    reads = [path for path in candidates if Path(path).exists()]
+    # A dynamically linked `bash` may start `touch` only when its ELF loader may be executed, so the scope names it.
+    execute = compiler_executables(reads, ["/bin/bash", "/usr/bin/touch"])?
     authority = LaunchAuthority(
-        policy="", decision="", contained=true, read=[path for path in candidates if Path(path).exists()],
-        write=[], execute=["/bin/bash", "/usr/bin/touch"], environment=Some(["PATH"]),
+        policy="", decision="", contained=true, read=reads, write=[], execute=execute, environment=Some(["PATH"]),
     )
     mut command = Command.new("/bin/bash")
     command.arg("-c").arg(script)

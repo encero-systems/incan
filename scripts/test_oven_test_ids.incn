@@ -1,0 +1,65 @@
+"""Verify the Oven test gate's expected ids on a host: restricted ids follow their rows, and each mismatch shows."""
+
+from oven_test_ids import expected_on_host, file_lines
+from oven_test_program import summarize
+
+const LISTED: str = "a.incn::test_everywhere\nb.incn::test_on_macos\nc.incn::test_on_both\n"
+const ONLY_ON: str = "b.incn::test_on_macos\tmacos\nc.incn::test_on_both\tlinux,macos\n"
+
+
+def test_a_restricted_id_is_expected_on_a_host_its_row_names() -> Result[None, str]:
+    """On macOS every listed id is expected, in the list's order."""
+    expected = expected_on_host(LISTED, ONLY_ON, "macos")?
+    assert expected == ["a.incn::test_everywhere", "b.incn::test_on_macos", "c.incn::test_on_both"], f"{expected}"
+    return Ok(None)
+
+
+def test_a_restricted_id_is_not_expected_on_a_host_its_row_omits() -> Result[None, str]:
+    """On Linux the macOS-only id leaves the expected ids, and an id whose row names both hosts stays."""
+    expected = expected_on_host(LISTED, ONLY_ON, "linux")?
+    assert expected == ["a.incn::test_everywhere", "c.incn::test_on_both"], f"{expected}"
+    return Ok(None)
+
+
+def test_a_restricted_id_that_passes_where_its_row_excludes_it_fails_the_gate() -> Result[None, str]:
+    """On Linux the two expected passes match exactly; a third pass of the macOS-only id makes the ids differ."""
+    expected = expected_on_host(LISTED, ONLY_ON, "linux")?
+    exact = summarize("a.incn::test_everywhere PASSED\nc.incn::test_on_both PASSED\n", expected)?
+    assert exact.passed_ids == exact.expected_ids
+    log = "a.incn::test_everywhere PASSED\nb.incn::test_on_macos PASSED\nc.incn::test_on_both PASSED\n"
+    extra = summarize(log, expected)?
+    assert extra.failed == 0
+    assert extra.passed_ids != extra.expected_ids
+    return Ok(None)
+
+
+def test_an_unlisted_id_that_does_not_run_fails_the_gate() -> Result[None, str]:
+    """A skip that no row declares leaves an expected id without a pass, though nothing failed."""
+    log = "a.incn::test_everywhere SKIPPED (not on this host)\nc.incn::test_on_both PASSED\n"
+    summary = summarize(log, expected_on_host(LISTED, ONLY_ON, "linux")?)?
+    assert summary.failed == 0
+    assert summary.passed_ids != summary.expected_ids
+    return Ok(None)
+
+
+def test_a_row_the_full_list_cannot_carry_is_refused() -> Result[None, str]:
+    """An id the full list lacks, a repeated id, an unknown host and a row without hosts each stop the gate."""
+    for only_on, message in [
+        ("d.incn::test_gone\tmacos\n", "names d.incn::test_gone, which workspaces/contracts/oven-tests.txt does not"),
+        (ONLY_ON + "b.incn::test_on_macos\tlinux\n", "names b.incn::test_on_macos twice"),
+        ("b.incn::test_on_macos\tmacOS\n", "names `macOS`, which is not a release host"),
+        ("b.incn::test_on_macos\n", "a row is `ID<TAB>HOST[,HOST]`"),
+    ]:
+        match expected_on_host(LISTED, only_on, "linux"):
+            Ok(ids) => return Err(f"the row `{only_on}` was admitted as {ids}")
+            Err(error) => assert message in error, error
+    return Ok(None)
+
+
+def test_expected_lines_count_as_wc_does() -> Result[None, str]:
+    """A final newline ends the last line; blank lines inside the list still count."""
+    assert file_lines("a\nb\n") == ["a", "b"]
+    assert file_lines("a\n\nb\n") == ["a", "", "b"]
+    assert file_lines("a") == ["a"]
+    assert file_lines("") == []
+    return Ok(None)

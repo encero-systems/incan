@@ -8,9 +8,10 @@ from std.tempfile import TemporaryDirectory
 from release_trace import ReleaseSpan, ReleaseTrace, finish_traced_result
 from release_support import begin_step_trace
 from check_support import io_result, make_directory, read, write
+from oven_test_ids import file_lines
 from oven_test_program import (
-    Invocation, PROJECT_RESERVATION_BYTES, PoolOutcome, file_lines, host_memory, listed_tests,
-    release_builder_bakery, run_script_pool, shared_memory,
+    Invocation, PROJECT_RESERVATION_BYTES, PoolOutcome, host_memory, listed_tests, release_builder_bakery,
+    run_script_pool, shared_memory,
 )
 from release_script_prerequisites import PrerequisiteCheck
 from shared_residents import shared_places
