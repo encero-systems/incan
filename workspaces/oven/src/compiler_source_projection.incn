@@ -50,7 +50,9 @@ pub enum SourceFamily(str):
     pinned dependency's capture root. That root names the pin the modules were projected from. A pin that moves
     projects each module again, and a module whose
     records change reaches the plans through those records. Provider call shapes are read, but a hit whose shapes
-    reach checked callers rechecks them and republishes what those callers need, so it keeps its hit.
+    reach checked callers rechecks them and republishes what those callers need, so it keeps its hit. A dependency's
+    selected interface is read the same way: the executable's key authenticates it, so a sealed identity found again
+    is the same program, and its checked readers are retired and rechecked on the hit.
 
     `source-positioned` digests a module's whole text and `owner-placement` an owner's byte offset and raw bytes,
     comments included, so a comment that moves no code changes both. A plan places each span by line and character
@@ -70,6 +72,7 @@ pub enum SourceFamily(str):
     OwnerSpan = "owner-span"
     ProviderBinding = "provider-binding"
     ProviderCallShape = "provider-call-shape"
+    ProviderInterface = "provider-interface"
     DeclarationLookup = "declaration-lookup"
     LibraryDeclaration = "library-declaration"
     Positioned = "source-positioned"
@@ -98,6 +101,7 @@ pub enum SourceFamily(str):
                 return PlanReading.Read
             SourceFamily.ProviderBinding => return PlanReading.Read
             SourceFamily.ProviderCallShape => return PlanReading.RecheckedOnHit
+            SourceFamily.ProviderInterface => return PlanReading.RecheckedOnHit
             SourceFamily.DeclarationLookup => return PlanReading.Read
             SourceFamily.LibraryDeclaration => return PlanReading.Read
             SourceFamily.Positioned => return PlanReading.Positions
@@ -510,7 +514,7 @@ pub def compiler_generation_record(
 pub def dependency_interface_record(package: str, identity: str) -> SourceProjectionRecord:
     """Witness one package's selected interface in the shared graph, independently of its consumer's name."""
     return SourceProjectionRecord(
-        key=source_key(SourceFamily.CompilerGeneration, package, "library", "interface"),
+        key=source_key(SourceFamily.ProviderInterface, package, "library", "interface"),
         text=identity, start=0, end=0,
     )
 
