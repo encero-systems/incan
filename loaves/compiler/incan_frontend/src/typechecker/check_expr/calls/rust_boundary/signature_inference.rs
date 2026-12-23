@@ -491,8 +491,9 @@ impl TypeChecker {
         bound
     }
 
-    /// Keep a capturing callback's environment at its declared native binder, so returned owners and later calls
-    /// close the same storage. Capture-free items retain pointers; no equal-signature binder is rewritten by analogy.
+    /// Keep the owned native box a binder receives at its declared native binder, so returned owners and later calls
+    /// close the same storage. A callback whose own storage serves the call, capture-free items included, keeps its
+    /// checked type, and lowering closes the binder at that storage. No equal-signature binder is rewritten by analogy.
     fn rust_callback_binding_storage<'a>(
         &self,
         signature: &RustFunctionSig,
@@ -505,21 +506,9 @@ impl TypeChecker {
         {
             return Cow::Borrowed(actual);
         }
-        let Some(origin) = self.native_closure_origin(Self::call_arg_expr(argument)) else {
+        let Some((send, sync)) = self.native_callback_box(signature, parameter, Self::call_arg_expr(argument)) else {
             return Cow::Borrowed(actual);
         };
-        if self.closure_has_capture_environment(origin) != Some(true) {
-            return Cow::Borrowed(actual);
-        }
-        let mut send = false;
-        let mut sync = false;
-        for bound in signature.bounds.iter().filter(|bound| bound.self_type == parameter) {
-            match incan_lang::interop::rust_auto_trait(&bound.path) {
-                Some("Send") => send = true,
-                Some("Sync") => sync = true,
-                _ => {}
-            }
-        }
         let storage = incan_semantics_core::native_callable_storage(send, sync);
         Cow::Owned(ResolvedType::Generic(storage.into(), vec![actual.clone()]))
     }

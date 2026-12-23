@@ -25,11 +25,11 @@ use internal_models_bindings::{
 use sha2::{Digest, Sha256};
 
 /// Checker fields with record-local text atoms and typed field tuples.
-pub const CHECKER_SCHEMA: &str = "incan.checker-fields/19";
+pub const CHECKER_SCHEMA: &str = "incan.checker-fields/21";
 /// A checked row containing independently selected typed reflection facts.
-pub const CHECKER_REFLECTION_SCHEMA: &str = "incan.checker-fields/20";
-/// Current ownership-record profile; earlier graphs cannot represent typed holder stores.
-pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/31";
+pub const CHECKER_REFLECTION_SCHEMA: &str = "incan.checker-fields/22";
+/// Current ownership-record profile; earlier graphs cannot represent typed holder stores or caller-visible roots.
+pub const CHECKER_PROFILE: &str = "incan.checker-free-functions/32";
 pub(crate) const MAX_FIELDS: usize = 4096;
 #[path = "checker_record_atoms.rs"]
 mod atoms;

@@ -56,6 +56,7 @@ impl Builder<'_> {
                     exclusive,
                     writable,
                     transferable: mode.is_none_or(|mode| mode == OwnershipMode::Owned),
+                    caller_visible: writable && mode != Some(OwnershipMode::Owned),
                 },
             );
             if mode.is_some() {
@@ -81,6 +82,7 @@ impl Builder<'_> {
                         exclusive: false,
                         writable: false,
                         transferable: true,
+                        caller_visible: false,
                     },
                 );
                 self.constrained.insert(root);
@@ -124,6 +126,7 @@ impl Builder<'_> {
                         exclusive: false,
                         writable: false,
                         transferable: false,
+                        caller_visible: false,
                     }
                 }
                 SemanticSourceTargetKind::Local => self.locals.get(identity).copied().ok_or(Unavailable {

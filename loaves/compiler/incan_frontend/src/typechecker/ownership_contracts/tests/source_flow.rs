@@ -1036,6 +1036,7 @@ fn local_loan_destinations_keep_checked_sources() -> Result<(), Box<dyn std::err
             exclusive: false,
             writable: false,
             transferable: true,
+            caller_visible: false,
         },
     );
     assert!(flow::analyze(&dual).is_err());

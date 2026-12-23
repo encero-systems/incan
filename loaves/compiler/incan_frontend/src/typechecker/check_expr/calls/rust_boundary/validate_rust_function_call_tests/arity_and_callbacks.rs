@@ -194,6 +194,67 @@ const ARITY_AND_CALLBACKS_FRESH_CHECKER_CASES: &[MutRow<TypeChecker, String>] = 
             Ok(())
         },
     },
+    // A Callable literal with unwritten parameter types takes them from the Rust binder's callable bound.
+    MutRow {
+        name: "untyped_callable_literal_takes_its_binder_inputs",
+        check: |mut checker| {
+            let source = "def read() -> None:\n    callback = (value) => offset + value\n";
+            let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+            let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+            let crate::ast::Declaration::Function(function) = &program.declarations[0].node else {
+                return Err("missing function".into());
+            };
+            let crate::ast::Statement::Assignment(assignment) = &function.body[0].node else {
+                return Err("missing Callable literal".into());
+            };
+            checker.symbols.define(Symbol {
+                name: "offset".into(),
+                kind: SymbolKind::Variable(VariableInfo {
+                    ty: ResolvedType::Int,
+                    is_mutable: false,
+                    is_used: false,
+                }),
+                span: Span::new(0, 1),
+                scope: 0,
+            });
+            let sig = RustFunctionSig {
+                receiver_contract: None,
+                type_params: vec!["F".into()],
+                bounds: vec![RustTraitBound {
+                    self_type: "F".into(),
+                    path: "core::ops::Fn".into(),
+                    type_arguments: vec!["(i64,)".into()],
+                    associated_type_bindings: vec![RustAssociatedTypeBinding {
+                        name: "Output".into(),
+                        value_path: "i64".into(),
+                    }],
+                }],
+                params: vec![RustParam {
+                    name: Some("callback".into()),
+                    type_display: "F".into(),
+                }],
+                return_type: "i64".into(),
+                is_async: false,
+                is_unsafe: false,
+            };
+            let literal = assignment.value.clone();
+            let args = [CallArg::Positional(literal.clone())];
+            let result = checker.validate_rust_function_call("rust::demo::twice", &sig, &args, literal.span);
+            assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+            assert_eq!(result, ResolvedType::Int);
+            let Some(ResolvedType::Function(inputs, output)) = checker.type_info.expr_type(literal.span) else {
+                return Err("the Callable literal has no Callable type".into());
+            };
+            assert_eq!(
+                (
+                    inputs.iter().map(|input| &input.ty).collect::<Vec<_>>(),
+                    output.as_ref()
+                ),
+                (vec![&ResolvedType::Int], &ResolvedType::Int)
+            );
+            Ok(())
+        },
+    },
     // A callback taking owned values cannot satisfy a Rust FnMut bound requiring borrowed parameters.
     MutRow {
         name: "rust_callable_bound_rejects_by_value_function_for_borrowed_fnmut",

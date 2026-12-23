@@ -1,12 +1,15 @@
 //! Preserve checked callback environments in their exact native generic argument positions.
 
-use incan_mir_plan_native::PlanType;
+use incan_mir_plan_native::{Operand, PlanType, SourceSpan};
 use incan_semantics_core::body_ir::{
-    ArgumentBinding, ArgumentElement, BoundArgument, LoafCallable, NativeCallableParameter,
+    ArgumentBinding, ArgumentElement, BoundArgument, LoafCallable, NativeCallableParameter, Operand as SourceOperand,
+    OwnershipFact,
 };
 
-use crate::frame::Builder;
+use crate::callable_values::{owned_callable_value, unsize_callable};
+use crate::frame::{Builder, value_type};
 use crate::generic_callables::argument_storage;
+use crate::list_values::value_operand;
 
 /// Keep the environment representation chosen by checking at each native callback boundary.
 ///
@@ -48,6 +51,14 @@ fn refine_callback(
     let Some(signature) = callback_signature(held) else {
         return Ok(());
     };
+    // A reusable view stays the caller's value; the call boxes it for a binder checking selected as Rust's own box.
+    let boxed_at_call = |carrier: &PlanType| match (carrier, held) {
+        (PlanType::NativeClosure(boxed, ..), PlanType::Closure(_)) => boxed == signature,
+        _ => false,
+    };
+    if boxed_at_call(input) && boxed_at_call(generic) && input == generic {
+        return Ok(());
+    }
     let selectable = |carrier: &PlanType| {
         carrier == held || matches!(carrier, PlanType::FunctionPointer(checked) if checked == signature)
     };
@@ -61,6 +72,50 @@ fn refine_callback(
     input.clone_from(held);
     generic.clone_from(held);
     Ok(())
+}
+
+/// Box a reusable Callable where it is passed to a native binder that checking selected as Rust's own box. The
+/// caller's value keeps its storage, so a named Callable stays copyable: the call takes the value as checking read it,
+/// moved or cloned, and converts that view or function into the boxed object. A value already in that box passes on.
+pub(crate) fn boxed_callback_argument(
+    builder: &mut Builder,
+    value: &SourceOperand,
+    target: &PlanType,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    let PlanType::NativeClosure(signature, ..) = target else {
+        return Err("invalid Body IR native callback box".into());
+    };
+    // A box owns its environment, so a value checking only lends to the call is boxed from its own clone.
+    let mut value = value.clone();
+    if let SourceOperand::Place(read) = &mut value
+        && read.fact == OwnershipFact::Borrow
+    {
+        read.fact = OwnershipFact::Clone;
+    }
+    let operand = value_operand(builder, &value, span)?;
+    let source = value_type(builder, &operand)?;
+    if source == *target {
+        return Ok(operand);
+    }
+    let view = match source {
+        PlanType::Closure(held) if held == *signature => operand,
+        PlanType::FunctionItem(..) | PlanType::FunctionPointer(_) => {
+            owned_callable_value(builder, operand, signature, span)?
+        }
+        _ => {
+            return Err(format!(
+                "unsupported Body IR native callback box from {source:?} to {target:?}"
+            ));
+        }
+    };
+    unsize_callable(
+        builder,
+        view,
+        PlanType::Closure(signature.clone()),
+        target.clone(),
+        span,
+    )
 }
 
 /// Lend the unchanged call signature of an owned environment.

@@ -65,8 +65,8 @@ impl Builder<'_> {
                 self.builtin_read_call(None, Some(builtin), arguments, span, incoming)
             };
         }
-        if self.carrier_constructor(callee) {
-            return self.carrier_construction(arguments, span, incoming);
+        if let Some(variant) = super::super::builtins::carrier_constructor(&self.checker.type_info, callee) {
+            return self.carrier_construction(variant, arguments, span, incoming);
         }
         if self.selected_constructor_fields(span).is_some() {
             return self.model_construction(callee, arguments, span, incoming);

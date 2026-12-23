@@ -155,24 +155,60 @@ impl Builder<'_> {
         self.record_held_store(root, held, true, span, span, incoming)
     }
 
-    /// Each loop poll replaces its pattern values with the dependencies held by the evaluated iterable's elements.
+    /// Borrow an evaluated iterable's held dependencies once, when its loop starts, and return them with the holders
+    /// its elements read from. Every poll then stores these facts; a poll borrows nothing new.
+    pub(super) fn iterable_holdings(
+        &mut self,
+        iter: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<(BTreeSet<LoanId>, BTreeSet<CanonicalSymbolId>, Vec<usize>), Unavailable> {
+        let held = self.held_value(iter)?;
+        let (held, incoming) = self.borrow_held_value(held, iter.span, incoming)?;
+        Ok((held.loans, held.from, incoming))
+    }
+
+    /// Each loop poll replaces its pattern values with the dependencies of the iterable's elements: the loans the
+    /// loop holds for its iteration and the holdings of the values it iterates.
     pub(super) fn store_held_pattern(
         &mut self,
         pattern: &Spanned<crate::ast::Pattern>,
-        value: &Spanned<Expr>,
+        loans: &BTreeSet<LoanId>,
+        from: &BTreeSet<CanonicalSymbolId>,
         mut incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
         match &pattern.node {
             crate::ast::Pattern::Binding(name) | crate::ast::Pattern::MutBinding(name) => {
-                self.store_held_name(name, pattern.span, value, incoming)
+                if !self
+                    .checker
+                    .type_info
+                    .resolved_write_type(pattern.span, name)
+                    .is_some_and(|ty| self.value_holds_loan(ty))
+                {
+                    return Ok(incoming);
+                }
+                let root = self
+                    .checker
+                    .type_info
+                    .resolved_write_identity(pattern.span, name)
+                    .cloned()
+                    .ok_or(Unavailable {
+                        span: pattern.span,
+                        reason: "loop item lacks its checked identity".into(),
+                    })?;
+                let held = HeldValue {
+                    loans: loans.clone(),
+                    from: from.clone(),
+                    borrowed: BTreeMap::new(),
+                };
+                self.record_held_store(root, held, true, pattern.span, pattern.span, incoming)
             }
             crate::ast::Pattern::Tuple(items) => {
                 for item in items {
-                    incoming = self.store_held_pattern(item, value, incoming)?;
+                    incoming = self.store_held_pattern(item, loans, from, incoming)?;
                 }
                 Ok(incoming)
             }
-            crate::ast::Pattern::Group(inner) => self.store_held_pattern(inner, value, incoming),
+            crate::ast::Pattern::Group(inner) => self.store_held_pattern(inner, loans, from, incoming),
             _ => Ok(incoming),
         }
     }
@@ -426,6 +462,11 @@ impl Builder<'_> {
         {
             return Ok(HeldValue::default());
         }
+        self.held_sources(value)
+    }
+
+    /// The sources of a value already known to hold a loan, or of an awaited call whose checked type is its future.
+    fn held_sources(&mut self, value: &Spanned<Expr>) -> Result<HeldValue, Unavailable> {
         if let Expr::Paren(inner) = &value.node {
             return self.held_value(inner);
         }
@@ -572,7 +613,19 @@ impl Builder<'_> {
                     held.extend(self.held_constructor_argument(argument, field)?);
                 }
             }
-            Expr::Try(inner) | Expr::Slice(inner, _) => held.extend(self.held_value(inner)?),
+            Expr::Constructor(_, arguments) => {
+                for argument in arguments {
+                    let (CallArg::Positional(argument)
+                    | CallArg::Named(_, argument)
+                    | CallArg::PositionalUnpack(argument)
+                    | CallArg::KeywordUnpack(argument)) = argument;
+                    held.extend(self.held_value(argument)?);
+                }
+            }
+            Expr::Try(inner) | Expr::Slice(inner, _) | Expr::Unary(_, inner) | Expr::Yield(Some(inner)) => {
+                held.extend(self.held_value(inner)?)
+            }
+            Expr::Field(base, _) | Expr::Index(base, _) => held.extend(self.held_value(base)?),
             Expr::Binary(left, _, right) => {
                 held.extend(self.held_value(left)?);
                 held.extend(self.held_value(right)?);
@@ -582,9 +635,39 @@ impl Builder<'_> {
                     held.loans.extend(captures.loans.iter().map(|(_, loan)| *loan));
                 }
             }
-            _ => {}
+            Expr::Surface(surface) if let Some(awaited) = super::super::builtins::awaited(surface) => {
+                held.extend(self.held_sources(awaited)?)
+            }
+            Expr::Match(_, arms) => {
+                for arm in arms {
+                    let crate::ast::MatchBody::Expr(result) = &arm.node.body else {
+                        return Err(unknown_held_value(value.span));
+                    };
+                    held.extend(self.held_value(result)?);
+                }
+            }
+            // A declared function, static or constant outlives every local; its value holds no local loan.
+            Expr::Ident(_) if self.held_declaration(value) => {}
+            Expr::Literal(_) | Expr::FString(_) | Expr::Range { .. } => {}
+            // A kind whose stored sources are not followed would otherwise be stored as holding nothing.
+            _ => return Err(unknown_held_value(value.span)),
         }
         Ok(held)
+    }
+
+    /// Whether a name without a place resolves to a declaration rather than to a value of this body.
+    fn held_declaration(&self, value: &Spanned<Expr>) -> bool {
+        self.checker
+            .type_info
+            .resolved_identity(value.span)
+            .is_some_and(|identity| {
+                !matches!(
+                    identity.kind,
+                    super::SemanticSourceTargetKind::Local
+                        | super::SemanticSourceTargetKind::Parameter
+                        | super::SemanticSourceTargetKind::Receiver
+                )
+            })
     }
 
     /// A borrowed constructor field lends its source even when the argument itself has an owned type. Other fields
@@ -619,5 +702,13 @@ impl Builder<'_> {
             }
         }?;
         self.graph.loans.get(loan.0)
+    }
+}
+
+/// Refuse a loan-holding stored value whose sources the held-store tracking does not follow.
+fn unknown_held_value(span: Span) -> Unavailable {
+    Unavailable {
+        span,
+        reason: "a stored value holding a borrow needs checked dependency facts for its expression".into(),
     }
 }

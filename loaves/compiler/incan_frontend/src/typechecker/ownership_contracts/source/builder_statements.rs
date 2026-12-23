@@ -473,6 +473,14 @@ impl Builder<'_> {
             self.retain_dependent_local(assignment, root, result.loans, "generic result local")?;
             return Ok((result.incoming, true));
         }
+        // A list of returned views stores the views themselves, never copies of their referents.
+        if let Expr::List(entries) = &assignment.value.node
+            && let Some((incoming, loans)) = self.dependent_list(entries, &incoming)?
+        {
+            self.retain_dependent_local(assignment, root, loans, "reference-carrying list")?;
+            self.graph.dependent_values.insert(assignment.value.span);
+            return Ok((incoming, true));
+        }
         // A Result or Option local keeps the source alias until `?` or a match consumes it; a tuple local keeps the
         // whole carrier through its last use without making its borrowed element directly nameable.
         let Some(relation) = self.call_relation(&assignment.value)? else {
@@ -724,7 +732,10 @@ impl Builder<'_> {
             && matches!(target, Some(ResolvedType::Generic(name, _))
                 if incan_lang::lang::types::collections::from_str(name)
                     == Some(incan_lang::lang::types::collections::CollectionTypeId::List))
-            && info.expr_type(assignment.value.span) == target;
+            && info
+                .expr_type(assignment.value.span)
+                .zip(target)
+                .is_some_and(|(value, target)| self.same_source_value_type(value, target));
         let checked_text = target == Some(&ResolvedType::Str)
             && assignment.op == crate::ast::CompoundOp::Add
             && info
@@ -753,6 +764,8 @@ impl Builder<'_> {
             assignment.name_span,
         );
         let incoming = self.expression(&assignment.value, incoming, false)?;
+        // A list extended in place keeps every loan its new elements hold, as an append does.
+        let incoming = self.store_held_value(&assignment.value, &path.place, false, incoming)?;
         Ok(self.event(
             incoming,
             Event::Access {
@@ -795,6 +808,7 @@ impl Builder<'_> {
             None => self.expression(iter, incoming, takes_items)?,
         };
         let direct_read = evaluated.first().copied().filter(|_| evaluated.len() == 1);
+        let (mut item_loans, item_sources, mut evaluated) = self.iterable_holdings(iter, evaluated)?;
         let iteration = match iterable {
             Some(path) => {
                 let place = path.place.clone();
@@ -821,26 +835,8 @@ impl Builder<'_> {
             None => vec![header],
         };
         if let Some(result) = retained {
-            for loan in result.loans {
-                let source = self
-                    .graph
-                    .loans
-                    .get(loan.0)
-                    .map(|loan| loan.source.clone())
-                    .ok_or(Unavailable {
-                        span: iter.span,
-                        reason: "iterator loop has no retained source loan".into(),
-                    })?;
-                poll = self.event(
-                    poll,
-                    Event::Access {
-                        place: source,
-                        access: Access::Read,
-                        through: Some(loan),
-                    },
-                    iter.span,
-                );
-            }
+            item_loans.extend(result.loans.iter().copied());
+            poll = self.poll_retained_loans(&result.loans, iter.span, poll)?;
         }
         if let Some(candidate) = candidate {
             for item in &candidate.items {
@@ -856,6 +852,7 @@ impl Builder<'_> {
                         // permission only for the loop header's producer-owned replacement on every poll.
                         writable: true,
                         transferable: true,
+                        caller_visible: false,
                     },
                 );
                 self.constrained.insert(root);
@@ -884,8 +881,38 @@ impl Builder<'_> {
                 pattern.span,
             );
         }
-        let poll = self.store_held_pattern(pattern, iter, poll)?;
+        let poll = self.store_held_pattern(pattern, &item_loans, &item_sources, poll)?;
         Ok((header, poll))
+    }
+
+    /// Each poll of an iterator result reads its retained sources through the loans the iterator holds.
+    fn poll_retained_loans(
+        &mut self,
+        loans: &[LoanId],
+        span: Span,
+        mut poll: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        for &loan in loans {
+            let source = self
+                .graph
+                .loans
+                .get(loan.0)
+                .map(|loan| loan.source.clone())
+                .ok_or(Unavailable {
+                    span,
+                    reason: "iterator loop has no retained source loan".into(),
+                })?;
+            poll = self.event(
+                poll,
+                Event::Access {
+                    place: source,
+                    access: Access::Read,
+                    through: Some(loan),
+                },
+                span,
+            );
+        }
+        Ok(poll)
     }
 
     /// Register each canonical local a loop pattern binds as a fresh owner replaced on every poll, and return them in
@@ -923,6 +950,7 @@ impl Builder<'_> {
                             // The binding stays source-immutable; only the authenticated loop poll replaces it.
                             writable: true,
                             transferable: true,
+                            caller_visible: false,
                         });
                     items.push(identity);
                 }

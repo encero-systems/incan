@@ -10,6 +10,18 @@ use super::{
     SemanticSourceTargetKind, ast, bir, hir_span,
 };
 
+/// Name a messageless boolean assertion's condition in its failure, as authored: `assert <expression>`. The text is a
+/// constant the failure branch materializes, so a passing assertion does no work for it.
+fn condition_text(kind: &ast::AssertKind) -> Option<bir::Constant> {
+    let ast::AssertKind::Condition(condition) = kind else {
+        return None;
+    };
+    Some(bir::Constant::Str(format!(
+        "assert {}",
+        incan_format::expression_text(condition)
+    )))
+}
+
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Lower RFC 018 assertions with explicit panic facts. A branch selects whether to compute a condition's or
     /// pattern's message. A successful pattern assertion leaves its payload binding in the enclosing scope.
@@ -44,8 +56,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 let failure = self.lower_assertion_failure(message, scope, span);
                 self.lower_pattern_message(scrutinee, *pattern, failure, scope, span, out);
             }
-            (kind, message) => {
-                let message = message.map(|message| self.lower_expr_to_operand(message, scope, out));
+            (kind, Some(message)) => {
+                let message = self.lower_expr_to_operand(message, scope, out);
+                self.push_assertion(kind, Some(message), span, out);
+            }
+            (kind, None) => {
+                let message = condition_text(&assert_stmt.kind).map(bir::Operand::Constant);
                 self.push_assertion(kind, message, span, out);
             }
         }

@@ -1,7 +1,9 @@
 //! Keyed plan products name models and enums by declaration identity, never by a position in the unit's tables.
 
-use super::support::{block, local, place_at, returning};
-use crate::body::{Callee, CalleeKind, Parameter, Projection, Terminator, TerminatorKind, Unwind};
+use super::support::{block, literal, local, place_at, returning};
+use crate::body::{
+    Callee, CalleeKind, Constant, Operand, OperandKind, Parameter, Projection, Terminator, TerminatorKind, Unwind,
+};
 use crate::nominal::{
     NominalKind, NominalReference, ProductNominal, UnitNominals, describe_nominals, resolve_nominals, unit_nominals,
 };
@@ -9,6 +11,7 @@ use crate::plan::{ExternalFunction, Function};
 use crate::records::function::{decode_product, encode_product, product_identities, product_nominals};
 use crate::records::lowering_events::{EventReference, LoweringEvent, decode_lowering_event, encode_lowering_event};
 use crate::types::{ListLeaf, PlanType, SourceSpan, source_span};
+use crate::unit_cells::{BEGIN_MODULE_INITIALIZATION, named_cells};
 
 /// A product captured with `Point` at model 0 binds to model 1 after an unrelated model is declared before it.
 ///
@@ -193,6 +196,46 @@ fn product_names_static_cells_by_declaration() -> Result<(), String> {
     Ok(())
 }
 
+/// A scalar cell is read, written and initialized through unit-keyed runtime calls whose second argument is its slot.
+/// The product names that cell by its static, so a reused reader and a relowered writer address one cell after a
+/// static is added to or removed from an earlier module.
+#[test]
+fn a_unit_keyed_runtime_call_names_its_cell_by_declaration() -> Result<(), String> {
+    let span = source_span("nominal_products.incn", 3, 1);
+    let before =
+        unit(Vec::new(), Vec::new(), &[], &[]).with_statics(vec![cell("app::first", "v1"), cell("app::counter", "v1")]);
+    let captured = unit_cell_function(1, &span);
+    let product = keyed_product(&captured, &[], &before)?;
+    let identities = product_identities(&product)?;
+    let added = unit(Vec::new(), Vec::new(), &[], &[]).with_statics(vec![
+        cell("lib::added", "v1"),
+        cell("app::first", "v1"),
+        cell("app::counter", "v1"),
+    ]);
+    let removed = unit(Vec::new(), Vec::new(), &[], &[]).with_statics(vec![cell("app::counter", "v1")]);
+    for (table, slot) in [(&added, 2), (&removed, 0)] {
+        let resolved = resolve_nominals(&identities, table).ok_or("a moved static cell made the product miss")?;
+        let (restored, _) = decode_product(&product, &resolved)?;
+        assert!(
+            restored == unit_cell_function(slot, &span),
+            "a unit-keyed call kept its captured slot instead of its static's current slot"
+        );
+    }
+    Ok(())
+}
+
+/// Native code spells every static cell a function names as a literal slot, so native reuse reads those slots: the
+/// static callee kinds and the unit-keyed runtime calls, never a callable registration's digest key.
+#[test]
+fn a_function_names_the_slots_of_its_static_cells() {
+    let span = source_span("nominal_products.incn", 3, 1);
+    assert!(named_cells(&static_function(2, &span)) == [2, 2, 2, 2]);
+    assert!(named_cells(&unit_cell_function(5, &span)) == [5, 5, 5]);
+    assert!(named_cells(&unit_cell_function(-9, &span)).is_empty());
+    let (unrelated, _) = point_function(0, 0, "Point", "Shape", &span);
+    assert!(named_cells(&unrelated).is_empty());
+}
+
 /// A lowering event names the static cells its product binds, beside its models and enums, so a module page that
 /// restores the product reads the event back.
 #[test]
@@ -256,6 +299,57 @@ fn static_function(slot: i64, span: &SourceSpan) -> Function {
             block(
                 Vec::new(),
                 call(CalleeKind::StaticMethod(slot, "push".to_owned()), 4),
+                span,
+            ),
+            block(Vec::new(), returning(span), span),
+        ],
+        span.clone(),
+    )
+}
+
+/// A function that initializes, reads and writes the cell at unit slot `slot` through the unit-keyed runtime calls.
+fn unit_cell_function(slot: i64, span: &SourceSpan) -> Function {
+    let unit_id = || Operand {
+        kind: OperandKind::Literal(Constant::Numeric("0".to_owned(), PlanType::U64)),
+        span: span.clone(),
+    };
+    let call = |path: &str, mut arguments: Vec<Operand>, target: i64| {
+        arguments.insert(0, unit_id());
+        Terminator {
+            kind: TerminatorKind::Call(
+                Callee {
+                    kind: CalleeKind::External(path.to_owned()),
+                    span: span.clone(),
+                },
+                arguments,
+                place_at(0, Projection::Whole, span),
+                target,
+                Unwind::Continue,
+            ),
+            span: span.clone(),
+        }
+    };
+    let read = "incan_native_runtime::read_static_int_in_unit";
+    let write = "incan_native_runtime::write_static_int_in_unit";
+    Function::new(
+        "count".to_owned(),
+        Vec::new(),
+        PlanType::Unit,
+        vec![local(PlanType::Int, span)],
+        vec![
+            block(
+                Vec::new(),
+                call(BEGIN_MODULE_INITIALIZATION, vec![literal(slot, span)], 1),
+                span,
+            ),
+            block(
+                Vec::new(),
+                call(read, vec![literal(slot, span), literal(0, span)], 2),
+                span,
+            ),
+            block(
+                Vec::new(),
+                call(write, vec![literal(slot, span), literal(7, span)], 3),
                 span,
             ),
             block(Vec::new(), returning(span), span),

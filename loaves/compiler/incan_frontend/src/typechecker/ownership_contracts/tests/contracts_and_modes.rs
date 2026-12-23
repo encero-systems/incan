@@ -48,19 +48,13 @@ fn explicit_bodies_propagate_construct_and_match_results() -> Result<(), Box<dyn
         "{:?}",
         refused.errors
     );
-    // A carrier consumes an owned payload through the same checked move as an explicit owned call argument.
+    // A carrier consumes an owned payload through the same checked move as an explicit owned call argument, and
+    // receives a copy of a borrowed one, as a list or tuple element does (RFC 164).
     let accepted = checked("def wrap(text: Owned[str]) -> Option[str]:\n    return Some(text)\n")?;
     assert!(accepted.errors.is_empty(), "{:?}", accepted.errors);
-    let refused =
+    let copied =
         checked("def wrap(text: Borrowed[str], proof: Owned[int] = 0) -> Option[str]:\n    return Some(text)\n")?;
-    assert!(
-        refused
-            .errors
-            .iter()
-            .any(|error| error.stable_code() == Some("INCAN-T0126")),
-        "{:?}",
-        refused.errors
-    );
+    assert!(copied.errors.is_empty(), "{:?}", copied.errors);
     Ok(())
 }
 

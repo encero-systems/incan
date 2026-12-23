@@ -388,3 +388,29 @@ def basket_size() -> int:
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }
+
+/// In a unit build the checked statements of every other body are detached from the module before lowering, so a
+/// loop cannot see what a callee does. A loop whose callee's statements are detached keeps its snapshot instead of
+/// holding a guard the callee may change, and a static method whose body is detached is left to the runtime.
+#[test]
+fn detached_callee_bodies_keep_the_snapshot() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"static ROWS: list[str] = ["a", "bb"]
+
+def change_rows() -> None:
+    ROWS.append("changed")
+
+def observed() -> int:
+    mut total = 0
+    for row in ROWS:
+        change_rows()
+        total += len(row)
+    return total
+"#;
+    let mut module = super::borrowed_plans::body_ir_module(source)?;
+    for body in module.bodies.iter_mut().filter(|body| body.name == "change_rows") {
+        drop(incan_lowering::BodyExecution::detach(body));
+    }
+    let plan = super::borrowed_plans::lower_modules(source, std::slice::from_ref(&module))?;
+    assert_eq!(super::static_reads::copies(&plan, "observed")?, 1);
+    Ok(())
+}

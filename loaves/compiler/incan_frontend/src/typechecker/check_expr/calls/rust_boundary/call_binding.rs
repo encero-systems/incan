@@ -465,7 +465,7 @@ impl TypeChecker {
             self.errors.push(errors::async_call_without_await(path, span));
         }
         let expected_params = self.rust_params_as_callable_params(&sig.params, path);
-        let arg_types = self.check_call_arg_types_for_params(args, &expected_params);
+        let arg_types = self.check_rust_call_argument_types(sig, args, &expected_params);
         // A closure passed to a callable-bounded binder takes its parameter types from the bound, as for a method.
         let arg_types = self.contextualize_rust_bound_closures(sig, path, args, &arg_types, expected_return_ty);
         self.record_rust_call_site_params(span, &sig.params, path);
