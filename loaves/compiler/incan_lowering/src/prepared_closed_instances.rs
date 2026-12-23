@@ -206,7 +206,7 @@ impl DeclaredInstances {
     }
 
     /// Check the exact application without materializing another copy of its arguments.
-    fn contains_application(
+    pub(super) fn contains_application(
         &self,
         template: usize,
         arguments: &[IncanType],

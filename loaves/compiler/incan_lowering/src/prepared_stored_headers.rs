@@ -2,9 +2,9 @@
 //! when its checked input changed.
 //!
 //! rustc reuses an unchanged frame's MIR under the frame's checked input. A stored header is that frame's projected
-//! product under the same input, so it stands for the MIR it was stored with. A frame whose product no publication
-//! keeps, such as a closed instance, an initializer or a decorated original, stores the product itself: when rustc
-//! asks for its MIR after all, the frame still isn't lowered again.
+//! product under the same input, so it stands for the MIR it was stored with. A frame whose product isn't settled from
+//! publication when rustc asks for it, such as a closed instance, an initializer or a decorated original, stores the
+//! product itself: when rustc asks for its MIR after all, the frame still isn't lowered again.
 //!
 //! A header names each model and enum by checked declaration, and it keeps the calls the frame makes before a runtime
 //! facade redirects them: each build redirects a stored header through its own runtime modules, as it redirects a

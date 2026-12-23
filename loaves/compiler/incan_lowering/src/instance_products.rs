@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use incan_mir_plan_native::record_types::CheckedType;
 use incan_mir_plan_native::{
-    CHECKED_MEMBER_INSTANCE, CallableDefaultInstanceRecord, ExternalFunction, Function, UnitNominals,
+    CHECKED_MEMBER_INSTANCE, CallableDefaultInstanceRecord, ExternalFunction, Function, NominalReference, UnitNominals,
     decode_callable_default_instance, decode_instance_request, encode_callable_default_instance,
     encode_instance_request,
 };
@@ -28,13 +28,14 @@ use crate::compiler_record_adapters::{checked_type, checked_type_matches_native,
 use crate::function_frames::FrameRequests;
 use crate::generic_callable_defaults::{current_default_requests, encode_supplier, restore_supplier};
 use crate::nominal_frames::closed_type;
-use crate::nominal_records::retain_named_scalar;
+use crate::nominal_records::encode_named_scalar;
 use crate::plan_product_inputs::{
     ProductInputs, graph_owner, ordinary_product_inputs, producer_generation, recorded_frame, signed_template,
 };
 use crate::program_context::ProgramContext;
 use crate::scalar_store::{
-    ProductEvent, report_retained_scalar, report_scalar_product, report_scalar_refusal, reported, restore_keyed_product,
+    KeyedCapture, ProductEvent, report_retained_scalar, report_scalar_product, report_scalar_refusal, reported,
+    restore_keyed_product,
 };
 use crate::trace_channel::frame_product;
 use crate::type_parameters::{Instance, request_instance_with_defaults};
@@ -57,7 +58,8 @@ const RUNTIME_BODY: &str = "runtime-body:incan_native_runtime";
 pub struct InstanceProducts {
     pub directory: String,
     pub generation: Option<String>,
-    pub admitted: BTreeMap<CompilerNodeId, String>,
+    /// The checker's witness of each body it could name completely, shared with the unit's ordinary products.
+    pub admitted: Arc<BTreeMap<CompilerNodeId, String>>,
     pub report: Option<String>,
     pub overflow_checks: bool,
     /// The link domain a restored instance can name in its native functions and values.
@@ -70,6 +72,8 @@ pub struct InstanceProduct {
     pub runtime: Vec<ExternalFunction>,
     pub frames: Vec<Function>,
     pub requests: FrameRequests,
+    /// The unit's declarations the restored product names.
+    pub references: Vec<NominalReference>,
 }
 
 /// The source frame a closed instance lowers in.
@@ -85,6 +89,13 @@ pub type LoweredInstance<'a> = (&'a Function, &'a [ExternalFunction], &'a [Funct
 pub struct InstanceKey<'a> {
     inputs: ProductInputs<'a>,
     identity: String,
+}
+
+impl<'a> InstanceKey<'a> {
+    /// Lend the product key and the template's node positions it is placed at.
+    pub(crate) fn inputs(&self) -> &ProductInputs<'a> {
+        &self.inputs
+    }
 }
 
 /// Name a free generic request without source coordinates, preserving its existing wire.
@@ -385,22 +396,31 @@ fn read_requests(
     Some(restored)
 }
 
-/// Read a closed instance's product when its generic body and request identity are unchanged.
-///
-/// Restore the product at the template's current node positions with the requests it carries. Report the reuse
-/// unless an earlier pass of the request already reported it.
+/// Read a closed instance's product when its generic body and request identity are unchanged, and report the reuse.
 pub fn reused_instance(
     products: &InstanceProducts,
     context: &BodyIrModule,
     program: &ProgramContext,
-    InstanceKey { inputs, identity }: &InstanceKey<'_>,
+    key: &InstanceKey<'_>,
     nominals: &UnitNominals,
 ) -> Result<Option<InstanceProduct>, String> {
-    // A runtime retry drains the instances again. The first pass already reused or retained this product and reported
-    // which, so the retry restores the same product and keeps that verdict.
-    let settled = reported(products.report.as_deref(), &inputs.key)?;
-    // A missing or stale product, or a generic it requests that is gone, is an ordinary miss.
-    let Ok(((function, runtime, references, frames, encoded), capture)) = restore_keyed_product(
+    let Some((product, capture)) = restore_instance(products, context, program, key, nominals) else {
+        return Ok(None);
+    };
+    report_reused_instance(products, key, &product, capture)?;
+    Ok(Some(product))
+}
+
+/// Restore a closed instance's product at the template's current node positions with the requests it carries, and
+/// the record it was read from. A missing or stale product, or a generic it requests that is gone, is a miss.
+pub(crate) fn restore_instance<'a>(
+    products: &'a InstanceProducts,
+    context: &BodyIrModule,
+    program: &ProgramContext,
+    InstanceKey { inputs, .. }: &'a InstanceKey<'_>,
+    nominals: &UnitNominals,
+) -> Option<(InstanceProduct, KeyedCapture<'a>)> {
+    let ((function, runtime, references, frames, encoded), capture) = restore_keyed_product(
         &products.directory,
         &inputs.key,
         nominals,
@@ -408,39 +428,51 @@ pub fn reused_instance(
         None,
         Some(&inputs.span),
         &inputs.positions,
-    ) else {
-        return Ok(None);
+    )
+    .ok()?;
+    let requests = FrameRequests::restore(&encoded, context, program)?;
+    let product = InstanceProduct {
+        function,
+        runtime,
+        frames,
+        requests,
+        references,
     };
-    let Some(requests) = FrameRequests::restore(&encoded, context, program) else {
-        return Ok(None);
-    };
-    // Only the first pass that reads the product counts it.
-    if !settled {
+    Some((product, capture))
+}
+
+/// Report a restored instance's reuse, unless an earlier pass of the request already reported it.
+pub(crate) fn report_reused_instance(
+    products: &InstanceProducts,
+    InstanceKey { inputs, identity }: &InstanceKey<'_>,
+    product: &InstanceProduct,
+    capture: KeyedCapture<'_>,
+) -> Result<(), String> {
+    // A runtime retry drains the instances again. The first pass already reused or retained this product and reported
+    // which, so the retry restores the same product and keeps that verdict.
+    if !reported(products.report.as_deref(), &inputs.key)? {
         let event = ProductEvent {
             products: &products.directory,
             inputs: &inputs.key,
             identity,
-            function: &function.name,
+            function: &product.function.name,
             reused: true,
-            runtime: runtime.len(),
-            references: &references,
+            runtime: product.runtime.len(),
+            references: &product.references,
             positions: &inputs.positions,
             module: "",
         };
         report_retained_scalar(products.report.as_deref(), &event, capture)?;
     }
-    frame_product("reused", "instance", &function.name);
-    Ok(Some(InstanceProduct {
-        function,
-        runtime,
-        frames,
-        requests,
-    }))
+    frame_product("reused", "instance", &product.function.name);
+    Ok(())
 }
 
-/// Retain a freshly lowered closed instance as its own product, or report why it has none.
+/// Report a freshly lowered closed instance as its own product, or report why it has none.
 ///
 /// Every instance of a records request ends in a product event or a refusal, so publication sees each plan function.
+/// The event carries the record; Oven keeps it and stages it under its key for the next request, so the compiler never
+/// writes into the directory it reads products from.
 pub fn retain_instance_product(
     products: &InstanceProducts,
     context: &BodyIrModule,
@@ -459,12 +491,11 @@ pub fn retain_instance_product(
         Ok(encoded) => encoded,
         Err(reason) => return report_scalar_refusal(report, identity, &function.name, &reason),
     };
-    match retain_named_scalar(
-        &products.directory,
-        &inputs.key,
+    match encode_named_scalar(
         function,
         runtime,
         nominals,
+        &inputs.key,
         &inputs.positions,
         frames,
         &encoded,
@@ -621,7 +652,7 @@ pub fn instance_transport(
     let generation = producer_generation(Some(&root));
     Some(InstanceProducts {
         directory: root,
-        admitted: admitted.clone(),
+        admitted: Arc::new(admitted.clone()),
         report,
         overflow_checks,
         generation,
