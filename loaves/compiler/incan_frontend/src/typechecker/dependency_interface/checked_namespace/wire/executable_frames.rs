@@ -8,6 +8,7 @@ use incan_semantics_core::executable_representation::{
 };
 use incan_semantics_core::{CompilerNodeId, encode_checked_declaration_identity};
 use internal_models::{NamespaceAtom, PreparedWireReader};
+use internal_models_native::lowered_inputs::LoweredInput;
 use internal_models_native::namespace_rows::{decode_prepared_checked_projection, encode_prepared_checked_projection};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -98,8 +99,9 @@ impl ExecutableScopeRecords {
                     "expected checked executable scope mapping".into(),
                 ));
             };
-            let encoded =
-                internal_models::encode_executable_scope(&source, entries).map_err(CheckedNamespaceError::Codec)?;
+            let mut held = Some(entries);
+            let encoded = internal_models::encode_executable_scope(&source, LoweredInput::lowered(&mut held))
+                .map_err(CheckedNamespaceError::Codec)?;
             #[cfg(test)]
             PACK_DIGESTS.with(|count| count.set(count.get() + 1));
             let digest = hex::encode(Sha256::digest(&encoded));
