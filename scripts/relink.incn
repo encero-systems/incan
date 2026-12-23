@@ -95,6 +95,9 @@ pub model Relink:
     # the release's own archive of it. A changed or unavailable source identity requires this tree's Oven first.
     # A release installs its bundle itself, so only a standalone standard relink asks.
     pub install: bool = false
+    # Build this tree's Oven and support reader beside the driver, before it is installed: a release whose seed's tools
+    # speak other driver protocols than the candidate driver needs tools of the candidate's generation.
+    pub candidate_tools: bool = false
 
     pub def compiler_home(self) -> Path:
         """Select the candidate's provider home for releases and the derived home for standalone relinks."""
@@ -134,6 +137,8 @@ pub model DriverBuild:
     pub executable: Path
     pub companion: Path
     pub compiler_home: Path
+    # The candidate's Oven and support reader, when the relink built them before installing the driver.
+    pub tools: RelinkTools = RelinkTools()
 
 
 pub def relink_arguments(arguments: list[str], installs: bool) -> Result[tuple[str, bool], str]:
@@ -253,9 +258,10 @@ def run_relink(relink: Relink, bootstrap: Option[tuple[Path, bool]]) -> Result[D
     if rebuild_native:
         remove_resident_scratch(Path(relink.builder), prepared.home)?
     compiled = outcome?
-    built = compiled.built
+    mut built = compiled.built.clone()
+    built.tools = compiled.tools
     helper = candidate_support?
-    if compiled.tools.support is not None:
+    if compiled.tools.support is not None and relink.install:
         helper = compiled.tools.support
     if get_or("INCAN_DRIVER_INSTALL", "1") == "0":
         timings = relink_timings(compiled.prepared, compiled.compiled, started.elapsed().as_secs_f64(), false)
@@ -400,6 +406,8 @@ def compile_relink(
         else:
             println("building this tree's Oven: the home's source identity differs or is unavailable")
             compiled.tools = build_relink_tools(tools, support)?
+    elif relink.candidate_tools:
+        compiled.tools = build_relink_tools(tools, true)?
     return Ok(compiled)
 
 
