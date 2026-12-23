@@ -58,5 +58,9 @@ jobs:
         run: incan run scripts/check_agents_doc_sync.incn
       - name: Check the release-script inventory
         run: incan run scripts/check_script_inventory.incn
+      - name: Check the Oven test list
+        run: incan run scripts/check_oven_test_list.incn
+      - name: Check the launcher copies
+        run: incan run scripts/check_launcher_copies.incn
       - name: Lint the Rust facets with clippy
         run: make lint
