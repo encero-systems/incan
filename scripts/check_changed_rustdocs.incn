@@ -6,6 +6,7 @@ from std.fs import Path
 from check_support import compile_pattern, git, read, repository_from_working_directory, source_lines, write_stderr
 
 const USAGE: str = "usage: incan run scripts/check_changed_rustdocs.incn -- [-h] [--base BASE]"
+const WORD: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
 const HELP: str = """
 
 Fail when changed Rust source files contain undocumented non-test functions or
@@ -131,10 +132,15 @@ def diff_files(root: Path, arguments: list[str]) -> Result[list[ChangedFile], st
     return Ok(files)
 
 
-def production_source(path: str) -> bool:
-    """Exclude tests and examples from the production documentation contract."""
+pub def production_source(path: str) -> bool:
+    """
+    Exclude tests, examples and the contract fixtures, which are test inputs, from the production documentation
+    contract. A `*_tests.rs` name is not enough: a production module can carry it, such as the `isinstance` tests over
+    an Option.
+    """
     return not (
-        "/tests/" in path
+        path.startswith("workspaces/contracts/fixtures/")
+        or "/tests/" in path
         or path.startswith("tests/")
         or path.endswith("/tests.rs")
         or "/examples/" in path
@@ -148,14 +154,17 @@ pub def missing_docs(lines: list[str], changed: list[int]) -> Result[list[str], 
         "^\\s*(?:(?:pub(?:\\([^)]*\\))?\\s+)?(?:async\\s+)?(?:const\\s+)?" + "(?:unsafe\\s+)?(?:extern\\s+\"[^\"]+\"\\s+)?)fn\\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\\b",
     )?
     excluded = excluded_lines(lines)
+    mut text = RustText()
     mut findings: list[str] = []
     for index in range(len(lines)):
-        if index + 1 in excluded:
+        inside = text.starts_inside()
+        text.read(lines[index])
+        if inside or index + 1 in excluded:
             continue
         if let Some(capture) = functions.captures(lines[index]):
             name = capture.group("name").unwrap_or("")
             if name != "main" and intersects(changed, index + 1, function_end_line(lines, index)):
-                if not has_doc_comment(lines, index):
+                if not has_doc_comment(lines, index) and not test_function(lines, index):
                     findings.append(f"{index + 1}: fn `{name}`")
     return Ok(findings)
 
@@ -176,6 +185,26 @@ pub def has_doc_comment(lines: list[str], function: int) -> bool:
             index -= 1
             continue
         return doc_comment(line)
+    return false
+
+
+pub def test_function(lines: list[str], function: int) -> bool:
+    """Whether `#[test]`, or a runtime's `#[…::test]`, marks the function at `function` as test code."""
+    mut index = function - 1
+    while index >= 0:
+        line = lines[index].strip()
+        compact = "".join(line.split(" "))
+        if compact == "#[test]" or (compact.startswith("#[") and compact.endswith("::test]")):
+            return true
+        if line == "" or attribute(line) or doc_comment(line) or line.startswith("//"):
+            index -= 1
+            continue
+        if line.endswith("]"):
+            while index >= 0 and not attribute(lines[index].strip()):
+                index -= 1
+            index -= 1
+            continue
+        return false
     return false
 
 
@@ -283,3 +312,96 @@ def intersects(changed: list[int], start: int, end: int) -> bool:
         if start <= line and line <= end:
             return true
     return false
+
+
+class RustText:
+    """The string literal or block comment a Rust source is inside, carried from one line to the next."""
+
+    closing: str = ""
+    comment_depth: int = 0
+
+    pub def starts_inside(self) -> bool:
+        """Whether the next line starts inside a string literal or a block comment, where its text is not code."""
+        return self.closing != "" or self.comment_depth > 0
+
+    pub def read(mut self, line: str) -> None:
+        """Follow one line's literals and comments to the state at its end."""
+        characters = [character for character in line]
+        mut index = 0
+        while index < len(characters):
+            index = self.step(characters, index)
+
+    def step(mut self, characters: list[str], index: int) -> int:
+        """Read the lexeme at `index` and return the position after it."""
+        character = characters[index]
+        following = at(characters, index + 1)
+        if self.comment_depth > 0:
+            if character == "/" and following == "*":
+                self.comment_depth += 1
+                return index + 2
+            if character == "*" and following == "/":
+                self.comment_depth -= 1
+                return index + 2
+            return index + 1
+        if self.closing == "\"":
+            if character == "\\":
+                return index + 2
+            if character == "\"":
+                self.closing = ""
+            return index + 1
+        if self.closing != "":
+            width = len(self.closing)
+            if "".join(characters[index : index + width]) == self.closing:
+                self.closing = ""
+                return index + width
+            return index + 1
+        if character == "/" and following == "/":
+            return len(characters)
+        if character == "/" and following == "*":
+            self.comment_depth = 1
+            return index + 2
+        if character == "\"":
+            self.closing = "\""
+            return index + 1
+        if character == "'":
+            return character_literal_end(characters, index)
+        if character == "r" and not continues_word(characters, index):
+            return self.raw_string_start(characters, index)
+        return index + 1
+
+    def raw_string_start(mut self, characters: list[str], index: int) -> int:
+        """Open the raw string an `r` starts with its hashes and quote, or step past an ordinary `r`."""
+        mut end = index + 1
+        while at(characters, end) == "#":
+            end += 1
+        if at(characters, end) != "\"":
+            return index + 1
+        self.closing = "\"" + "".join(characters[index + 1 : end])
+        return end + 1
+
+
+def at(characters: list[str], index: int) -> str:
+    """The character at `index`, or an empty string past the end."""
+    if index < len(characters):
+        return characters[index]
+    return ""
+
+
+def continues_word(characters: list[str], index: int) -> bool:
+    """Whether the character at `index` continues an identifier, other than after a `b` or `c` literal prefix."""
+    if index == 0 or characters[index - 1] not in WORD:
+        return false
+    prefix = characters[index - 1]
+    return not ((prefix == "b" or prefix == "c") and (index == 1 or characters[index - 2] not in WORD))
+
+
+def character_literal_end(characters: list[str], index: int) -> int:
+    """The position after a character literal at `index`, or after the quote of a lifetime or label."""
+    if at(characters, index + 1) == "\\":
+        mut end = index + 3
+        while end < len(characters) and characters[end] != "'":
+            end += 1
+        return end + 1
+    if at(characters, index + 2) == "'":
+        return index + 3
+    return index + 1

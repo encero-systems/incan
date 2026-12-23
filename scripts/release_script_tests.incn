@@ -20,11 +20,11 @@ pub const GATE: str = "release-script-tests"
 # The Oven gate's test-state root, which the installed verifier selects for itself.
 pub const OVEN_TEST_STATE_ROOT: str = "OVEN_TEST_STATE_ROOT"
 
-model ScriptInventory:
+pub model ScriptInventory:
     """The source files to run and their declared requirements on the current host."""
 
-    sources: list[Path]
-    requirements: Dict[str, list[str]]
+    pub sources: list[Path]
+    pub requirements: Dict[str, list[str]]
 
 
 pub model ScriptTests:
@@ -129,7 +129,7 @@ pub model ScriptTests:
         return Ok(planned)
 
 
-def inventory(scripts: Path) -> Result[ScriptInventory, str]:
+pub def inventory(scripts: Path) -> Result[ScriptInventory, str]:
     """Check that the inventory covers exactly the test files present, with no duplicates or empty prerequisites."""
     manifest = scripts.joinpath(INVENTORY)
     declared = inventory_requirements(manifest)?

@@ -1,0 +1,11 @@
+"""Verify that the release-script inventory check reads the inventory the release gate reads."""
+
+from check_support import repository_from_working_directory
+from release_script_tests import inventory
+
+
+def test_the_repository_inventory_names_every_script_test() -> Result[None, str]:
+    """The checked-in inventory has one row for each `scripts/test_*.incn` file and none for a missing file."""
+    scripts = repository_from_working_directory()?.joinpath("scripts")
+    _ = inventory(scripts)?
+    return Ok(None)
