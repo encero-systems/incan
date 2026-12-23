@@ -1206,7 +1206,7 @@ def standalone_selector(epoch: Borrowed[BuildEpoch], producer: str) -> Result[Op
         return Ok(None)
     source = Path(epoch.roots[0])
     prefix = source.parent().0 + "/"
-    mut inputs = ["incan.engine.standalone-inputs/2", producer, source.name(), epoch.selection.profile]
+    mut inputs = ["incan.engine.standalone-inputs/3", producer, source.name(), epoch.selection.profile]
     inputs.extend([f"admitted:{item}" for item in epoch.admitted])
     mut bindings: list[str] = []
     for input in epoch.inputs:
@@ -1265,6 +1265,7 @@ def indexed_program(
                     binary = executable_view(Path(epoch.roots[0]).parent(), epoch.selection.profile, "bin", unit.binary)
                     local_unit = NativeUnit(
                         identity=unit.identity, payload=unit.payload, binary=binary.0, warnings=unit.warnings,
+                        position_sources=unit.position_sources,
                     )
                     return Ok(Some((local_unit, entry_only)))
 
@@ -1291,6 +1292,7 @@ pub def index_program(
                 None => begin(current)
             descriptor = NativeUnit(
                 identity=unit.identity, payload=unit.payload, binary=Path(unit.binary).name(), warnings=unit.warnings,
+                position_sources=unit.position_sources,
             )
             stage_put(transaction, key, descriptor.encoded(key, entry_only=entry_only)?, EXPECT_REPAIR)
             for overflow in displaced_standalone_selectors(current, store, key)?:
