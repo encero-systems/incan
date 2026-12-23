@@ -64,6 +64,9 @@ from error_text import intake_result
 
 # The selection under which a root lock's last no-change reconciliation is retained beside the lock.
 const SETTLED_LOCK: str = "incan.oven.settled-lock/2"
+# A settled lock recorded by another compiler build of this version is retained under its own question, so a lock of
+# the active build is known settled without parsing it.
+const ANOTHER_BUILD: str = "\nanother-compiler-build"
 
 
 pub model LockResult:
@@ -217,9 +220,9 @@ pub def ensure_project_lock_with_admission(
     `oven lock`, which this returns. A compiler-only change selects the active build in memory without a stale notice;
     locked execution still requires the recorded compiler.
 
-    1. A lock last reconciled to no change, under the same question, is not resolved again while it and the one
-       manifest that reconciliation read keep the identities they had. A settled lock from another build of this
-       version still selects its closure sealed for the active build, as its reconciliation did.
+    1. A lock last reconciled to no change, under the same question, is not resolved again, or parsed, while it and
+       the one manifest that reconciliation read keep the identities they had. A settled lock from another build of
+       this version still selects its closure sealed for the active build, as its reconciliation did.
     2. Otherwise reconcile without publishing, and retain a no-change result for the next command.
     3. A changed resolution is selected in memory; a lock file it differs from is stale.
     """
@@ -235,11 +238,16 @@ pub def ensure_project_lock_with_admission(
                 lock = content_identity(lock_path(root))?
                 if standard_source_root(root)?:
                     question += "\ninstalled-standard-registry"
+            # A lock of the active build is selected from its file by whoever reads it next, so it is not parsed here.
             if settled(root, question, lock)?:
+                return Ok(None)
+            if settled(root, question + ANOTHER_BUILD, lock)?:
                 return select_active_build(root, identity, reader)
             # 2. Only a no-change result is retained, for the lock bytes it compared against.
             result = reconcile(root, profile, request, substitutes, reader, "", locked, false, admission)?
             if not result.changed and result.interop == 0:
+                if result.build_only:
+                    question += ANOTHER_BUILD
                 remember_settled(root, question, reader, lock)
             # 3. The file keeps its bytes; this process selects the closure it resolved.
             match result.resolved:
