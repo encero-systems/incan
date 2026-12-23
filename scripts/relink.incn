@@ -659,6 +659,12 @@ pub def withdraw_seed_providers(home: Path) -> Result[None, str]:
     if not loaves.is_symlink():
         return Err(f"expected the disposable seed Loaf link: {loaves.0}")
     io_result(loaves.unlink())?
+    return withdraw_support_providers(home)
+
+
+pub def withdraw_support_providers(home: Path) -> Result[None, str]:
+    """Name no extern and no search directory in the home's manifest, so its next support closure is its only one."""
+    toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
     mut fields = json_result(read_manifest(toolchain)?.expect_object())?
     fields["externs"] = JsonValue.array([])
     fields["search"] = JsonValue.array([])

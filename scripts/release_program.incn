@@ -19,6 +19,7 @@ from native_build import (
     StandardProfile,
     build_shipped_tools,
     build_standard_packages,
+    publish_support,
     readmit_build_home,
     require_unique_runtime_root,
 )
@@ -126,7 +127,7 @@ from release_verification import (
 )
 from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseTrace, finish_traced_result, traced_result
 from release_verifier_teardown import finish_installed_verifier
-from relink import DriverBuild, Relink, release_relink
+from relink import DriverBuild, Relink, release_relink, withdraw_support_providers
 from release_tool_protocols import tool_protocol_changes
 from verify_fixed_point import prove_fixed_point
 from verification_options import RECLAIM_VERIFICATION_WORK, RETAIN_VERIFICATION_BAKERY, RETIRE_BUILDER_BAKERY
@@ -593,6 +594,8 @@ def build_candidate_compiler(run: ReleaseRun, candidate: Candidate) -> Result[Ca
     context = native_context(run, conductor, run.paths.home)
     built, retained = retain_candidate_compiler(context, helper, relink, first)?
     evidence = retain_driver_build_evidence(run.paths.toolchain, run.paths.source, run.paths.output, built.executable, built.companion)?
+    if conductor.0 != candidate.oven.0:
+        candidate_support_closure(context, helper)?
     # The language server's and Oven's Rust closures import the release providers, so they are published first.
     build_standard_packages(context, helper, "candidate-", [StandardProfile.Release])?
     return Ok(Candidate(
@@ -623,6 +626,20 @@ def select_candidate_tools(seed_oven: Path, helper: Path, built: DriverBuild) ->
             if let Some(support) = built.tools.support:
                 _ = io_result(support.copy(helper, true, true))?
             return Ok(conductor)
+
+
+def candidate_support_closure(context: NativeContext, helper: Path) -> Result[None, str]:
+    """
+    Replace the source closure's support providers with the candidate's own, as a home relink rebuilds its support
+    crates after its driver changes (`rebuild_standard`). The seed's support reader published them in its generation's
+    forms, such as its Rust ABI cache version and registry units; the candidate's tools read only their own.
+    """
+    mut support = context.clone()
+    support.evidence = context.evidence.joinpath("candidate-support")
+    make_directory(support.evidence)?
+    withdraw_support_providers(context.home)?
+    publish_support(support, helper)?
+    return require_unique_runtime_root(context)
 
 
 def build_bridge_compiler(run: ReleaseRun, candidate: Candidate) -> Result[None, str]:
