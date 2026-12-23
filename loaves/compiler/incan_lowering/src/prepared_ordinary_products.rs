@@ -1,8 +1,10 @@
-//! Read and retain the keyed product of each ordinary callable as the unit settles it.
+//! Read and retain the keyed product of each ordinary callable and closed instance as the unit settles it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use incan_mir_plan_native::{AdmittedFunction, AdmittedPlacement, EnumDeclaration, UnitNominals};
+use incan_semantics_core::CompilerNodeId;
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 
 use super::positioned_modules::SelectedPages;
@@ -11,6 +13,10 @@ use super::staged_products::{ProductExtent, RecordPlacement, RetainedFrame, Stag
 use crate::SourceInputs;
 use crate::async_::evaluator_name;
 use crate::function_frames::{FrameRequests, LoweredFrame};
+use crate::instance_products::{
+    InstanceKey, InstanceProducts, InstanceSource, instance_key, report_reused_instance, restore_instance,
+    retain_instance_product,
+};
 use crate::nominal_records::{product_nominal_table, sync_carriers, sync_product_models};
 use crate::plan_modules::AdmittedProduct;
 use crate::plan_product_inputs::{
@@ -27,13 +33,14 @@ use crate::type_parameters::Instance;
 
 /// One native compilation's authenticated product generation and named declaration lookup.
 pub(super) struct OrdinaryProducts {
-    directory: String,
     pub(super) report: String,
     generation: String,
     pub(super) checked_links: BTreeSet<String>,
-    linked: BTreeSet<String>,
     nominals: UnitNominals,
     pub(super) pages: SelectedPages,
+    /// The products' directory and link domain, which the closed instances the unit lowers share. Instances are keyed
+    /// as every route keys them.
+    instances: InstanceProducts,
 }
 
 /// An ordinary callable whose product publication can hold, and what that product is known by.
@@ -55,7 +62,7 @@ impl OrdinaryProducts {
         program: &mut ProgramContext,
         context: &BodyIrModule,
         intrinsics: &[EnumDeclaration],
-        inputs: &SourceInputs,
+        (inputs, witnesses): (&SourceInputs, &Arc<BTreeMap<CompilerNodeId, String>>),
         pages: SelectedPages,
     ) -> Option<Self> {
         let directory = inputs.scalar_products.clone()?;
@@ -63,21 +70,27 @@ impl OrdinaryProducts {
         let generation = producer_generation(Some(&directory))?;
         let nominals = product_nominal_table(program, intrinsics, Some(&directory));
         let checked_links = linked_crates(context);
-        let linked = inputs.linked_native_crates.union(&checked_links).cloned().collect();
-        Some(Self {
+        let instances = InstanceProducts {
             directory,
+            generation: Some(generation.clone()),
+            admitted: Arc::clone(witnesses),
+            report: Some(report.clone()),
+            overflow_checks: inputs.overflow_checks,
+            linked: Arc::new(inputs.linked_native_crates.union(&checked_links).cloned().collect()),
+        };
+        Some(Self {
             report,
             generation,
             checked_links,
-            linked,
             nominals,
             pages,
+            instances,
         })
     }
 
     /// Lend the unit's named declarations and linked crates, which bind every product this unit reads or keeps.
     pub(super) fn authority(&self) -> (&UnitNominals, &BTreeSet<String>) {
-        (&self.nominals, &self.linked)
+        (&self.nominals, &self.instances.linked)
     }
 
     /// Name the compiler generation whose lowering the unit's products come from.
@@ -87,7 +100,7 @@ impl OrdinaryProducts {
 
     /// Name the directory that Oven staged the unit's published products in.
     pub(super) fn directory(&self) -> &str {
-        &self.directory
+        &self.instances.directory
     }
 
     /// Describe the carriers that closed instances added to the unit since the last product was read or kept.
@@ -117,7 +130,7 @@ impl OrdinaryProducts {
             "",
             &scope.files[source],
             scope.program.overflow_checks,
-            Some(&self.directory),
+            Some(&self.instances.directory),
             scope.witnesses,
             true,
             Some(&self.generation),
@@ -152,10 +165,10 @@ impl OrdinaryProducts {
             return Ok(Some(held));
         }
         let Ok((product, capture)) = restore_keyed_product(
-            &self.directory,
+            &self.instances.directory,
             &inputs.key,
             &self.nominals,
-            &self.linked,
+            &self.instances.linked,
             Some(scope.context),
             Some(&inputs.span),
             &inputs.positions,
@@ -173,7 +186,7 @@ impl OrdinaryProducts {
         report_retained_scalar(
             Some(&self.report),
             &demand.owner.event(
-                &self.directory,
+                &self.instances.directory,
                 &inputs.key,
                 &function.name,
                 true,
@@ -198,14 +211,18 @@ impl OrdinaryProducts {
         admits: &dyn Fn(&[Instance]) -> bool,
     ) -> Result<Option<HeldProduct>, String> {
         let owner = &demand.owner;
-        let Some(page) = self.pages.open(&owner.module, &self.directory, &self.generation)? else {
+        let Some(page) = self
+            .pages
+            .open(&owner.module, &self.instances.directory, &self.generation)?
+        else {
             return Ok(None);
         };
         let name = evaluator_name(scope.context, demand.body);
         let Ok(Some(selected)) = page.select_event(&name, &owner.identity) else {
             return Ok(None);
         };
-        let Some(restored) = retained_module_scalar(&selected, inputs, &self.nominals, &self.linked, scope.context)
+        let Some(restored) =
+            retained_module_scalar(&selected, inputs, &self.nominals, &self.instances.linked, scope.context)
         else {
             return Ok(None);
         };
@@ -262,6 +279,68 @@ impl OrdinaryProducts {
             &demand.owner,
             demand.inputs.as_ref(),
             None,
+        )
+    }
+
+    /// Select what a closed instance's product is known by: its generic body's witness and its request's identity. The
+    /// inner refusal is an instance that publication can't hold.
+    pub(super) fn instance_key<'a>(
+        &self,
+        scope: FrameScope<'a>,
+        request: &Instance,
+        (source, text): (usize, &str),
+    ) -> Result<Result<InstanceKey<'a>, String>, String> {
+        let file = &scope.files[source];
+        instance_key(
+            &self.instances,
+            scope.context,
+            scope.program,
+            request,
+            &InstanceSource { source: text, file },
+        )
+    }
+
+    /// Read the product publication already holds for a closed instance under its key, stage the record it came from
+    /// and report the reuse.
+    pub(super) fn restore_instance(
+        &mut self,
+        scope: FrameScope<'_>,
+        intrinsics: &[EnumDeclaration],
+        key: &InstanceKey<'_>,
+        staged: &mut StagedProducts,
+    ) -> Result<Option<HeldProduct>, String> {
+        self.describe_carriers(intrinsics);
+        let Some((product, capture)) =
+            restore_instance(&self.instances, scope.context, scope.program, key, &self.nominals)
+        else {
+            return Ok(None);
+        };
+        let frame = retained_frame(key.inputs(), product.references.iter().map(event_reference).collect());
+        let record = staged.retain(&product.function.name, capture.encoded(), &frame)?;
+        report_reused_instance(&self.instances, key, &product, capture)?;
+        Ok(Some((
+            (product.function, product.runtime, product.requests, product.frames),
+            record,
+        )))
+    }
+
+    /// Publish the product this build lowered for a closed instance, or report why publication can't hold it.
+    pub(super) fn publish_instance(
+        &mut self,
+        scope: FrameScope<'_>,
+        intrinsics: &[EnumDeclaration],
+        key: Result<&InstanceKey<'_>, &str>,
+        (function, externals, requests, helpers): &LoweredFrame,
+    ) -> Result<(), String> {
+        self.describe_carriers(intrinsics);
+        let lowered = (function, externals.as_slice(), helpers.as_slice(), requests);
+        retain_instance_product(
+            &self.instances,
+            scope.context,
+            scope.program,
+            key,
+            lowered,
+            &self.nominals,
         )
     }
 

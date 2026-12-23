@@ -23,6 +23,7 @@ use crate::classes::body_module_identity;
 use crate::computed_statics::{static_initializer_name, static_owner};
 use crate::decorator_caches::DecoratorFrame;
 use crate::function_frames::{FrameSelection, LoweredFrame};
+use crate::instance_products::InstanceKey;
 use crate::namespace_executable::NamespaceBodyDemand;
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_frames::per_instantiation_binding_index;
@@ -257,7 +258,7 @@ impl SettledFrames {
             &mut prepared.program,
             &prepared.context,
             &prepared.intrinsics,
-            inputs,
+            (inputs, &witnesses),
             pages,
         );
         let provenance = prepared.owners.iter().cloned().zip(0..).collect();
@@ -348,20 +349,21 @@ impl SettledFrames {
         source: usize,
     ) -> Result<(), LoweringError> {
         if !self.checked.contains_key(&address) {
-            let frame = self.declare(unit, &OrdinaryRecipe::Checked(address), source)?;
+            let frame = self.declare(unit, &OrdinaryRecipe::Checked(address), source, None)?;
             self.checked.insert(address, frame);
         }
         Ok(())
     }
 
     /// Declare one frame from what an earlier build stored of it, from the product publication already holds for it, or
-    /// from the product it lowers to now. A frame whose product publication holds stores only its header; every other
-    /// frame's product is stored whole.
+    /// from the product it lowers to now. A callable whose product publication holds stores only its header; every
+    /// other frame's product is stored whole. A closed instance's product is found by its instance key.
     fn declare(
         &mut self,
         unit: &mut UnitScope<'_>,
         recipe: &OrdinaryRecipe,
         source: usize,
+        instance: Option<&Result<InstanceKey<'_>, String>>,
     ) -> Result<DeclaredFrame, LoweringError> {
         let lines = self.lines(unit.sources, source);
         let scope = unit.frames();
@@ -393,9 +395,12 @@ impl SettledFrames {
             (Some(keyed), Some(position)) => keyed.demand(scope, position, source)?,
             _ => None,
         };
-        let held = match (&mut self.keyed, &demand) {
-            (Some(keyed), Some(demand)) => {
+        let held = match (&mut self.keyed, &demand, instance) {
+            (Some(keyed), Some(demand), _) => {
                 keyed.restore(scope, unit.intrinsics, demand, &mut self.staged, &|_| true)?
+            }
+            (Some(keyed), None, Some(Ok(instance))) => {
+                keyed.restore_instance(scope, unit.intrinsics, instance, &mut self.staged)?
             }
             _ => None,
         };
@@ -403,7 +408,8 @@ impl SettledFrames {
             Some(((function, externals, requests, helpers), record)) => {
                 let frame = DeclaredFrame::retained(&function, externals, &helpers, Some(record))?;
                 let encoded = key.is_some().then(|| requests.encode(scope.context, scope.program));
-                (frame, None, requests, encoded)
+                // Only a callable's header is settled from publication later, so an instance's header keeps it whole.
+                (frame, instance.map(|_| (function, helpers)), requests, encoded)
             }
             None => {
                 let read = NamespaceBodyDemand::OrdinaryFrame {
@@ -421,9 +427,14 @@ impl SettledFrames {
                     }
                     _ => false,
                 };
+                if let (Some(keyed), Some(instance)) = (&mut self.keyed, instance) {
+                    let named = instance.as_ref().map_err(String::as_str);
+                    keyed.publish_instance(scope, unit.intrinsics, named, &product)?;
+                }
                 let (function, externals, requests, helpers) = product;
                 let frame = self.staged.stage_frame(&function, externals, &helpers)?;
-                (frame, (!published).then_some((function, helpers)), requests, encoded)
+                let whole = !published || instance.is_some();
+                (frame, whole.then_some((function, helpers)), requests, encoded)
             }
         };
         if let (Some(stored), Some(keyed), Some(key), Some(encoded)) = (&mut self.stored, &self.keyed, key, encoded) {
@@ -460,6 +471,18 @@ impl SettledFrames {
             .provenance
             .get(body_module_identity(&request.body)?.as_str())
             .ok_or("unsupported Body IR instance without source provenance")?;
+        let (arguments, slots) = (&request.arguments, &request.owned_callable_slots);
+        if self
+            .declared
+            .contains_application(template, arguments, slots, &request.callable_defaults)
+        {
+            return Ok(());
+        }
+        // The request names the instance's product; its decorator's original and initializer keep none.
+        let key = match &self.keyed {
+            Some(keyed) => Some(keyed.instance_key(unit.frames(), &request, (source, &unit.sources[source]))?),
+            None => None,
+        };
         let application = InstanceApplication::from(request);
         if !self.declared.admit(template, &application) {
             return Ok(());
@@ -474,7 +497,8 @@ impl SettledFrames {
         let mut role = |role| -> Result<_, LoweringError> {
             let (closed, refusal) = ClosedInstanceFrame::close(unit, template, role, application.clone(), source)?;
             let recipe = OrdinaryRecipe::Instance(Box::new(closed));
-            let frame = self.declare(unit, &recipe, source)?;
+            let keyed = matches!(role, InstanceRole::Callable).then_some(key.as_ref()).flatten();
+            let frame = self.declare(unit, &recipe, source, keyed)?;
             // An ABI refusal follows the body's own, which names the refusing statement.
             refusal.map_or(Ok((recipe, frame)), |refusal| Err(refusal.into()))
         };

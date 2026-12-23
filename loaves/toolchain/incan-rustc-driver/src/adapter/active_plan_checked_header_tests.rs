@@ -103,6 +103,22 @@ struct Build {
 impl Build {
     /// Declare a unit whose native state lives in one directory from build to build.
     fn declare(state: &Path, source: &str, kind: &str, module: BodyIrModule) -> TestResult<Self> {
+        Self::declare_in(state, source, kind, module, Some(state.join("native")))
+    }
+
+    /// Declare a unit as a release build does, with no stored headers: only publication keeps its products.
+    fn declare_published(state: &Path, source: &str, kind: &str) -> TestResult<Self> {
+        Self::declare_in(state, source, kind, check(source, kind)?, None)
+    }
+
+    /// Declare a unit that keeps its frame headers in `incremental`, when it has one.
+    fn declare_in(
+        state: &Path,
+        source: &str,
+        kind: &str,
+        module: BodyIrModule,
+        incremental: Option<std::path::PathBuf>,
+    ) -> TestResult<Self> {
         let mut module = module;
         let products = state.join("products");
         std::fs::create_dir_all(&products)?;
@@ -135,7 +151,7 @@ impl Build {
         };
         let stores = NativeFrameStores {
             staging: Some(private.path().to_owned()),
-            incremental: Some(state.join("native")),
+            incremental,
             pages: None,
         };
         let attempt = PreparedOrdinaryFrames::start_borrowed(&[module], inputs, &[source.to_owned()], stores, 0, kind)?;
@@ -264,17 +280,21 @@ fn unchanged_frames_declare_from_their_stored_headers() -> TestResult<()> {
             "one lowering for each instance: {:?}",
             first.declared_from
         );
-        // Publication holds an ordinary callable's product. The rest is stored whole. A program checks a method of each
-        // closed model it names; a library closes the method for each instance.
-        let names = match kind {
-            "program" => "double doubled first held held held_values lifted main unchanged",
-            _ => "double doubled first held_values lifted unchanged",
+        // Publication holds the product of each ordinary callable and closed instance. The rest is stored whole. A
+        // program checks a method of each closed model it names; a library closes the method for each instance.
+        let (names, instances) = match kind {
+            "program" => ("double doubled first held held held_values lifted main unchanged", 1),
+            _ => ("double doubled first held_values lifted unchanged", 3),
         };
         let ordinary = names
             .split(' ')
             .map(|name| format!("Callable {name}"))
             .collect::<Vec<_>>();
-        assert_eq!(published(&state)?, ordinary.len(), "{kind} published products");
+        assert_eq!(
+            published(&state)?,
+            ordinary.len() + instances,
+            "{kind} published products"
+        );
 
         // This fixture's publication lost what the first build gave it, so each of those callables lowers again.
         let unchanged = rebuild(&state, &unit, kind)?;
@@ -283,6 +303,7 @@ fn unchanged_frames_declare_from_their_stored_headers() -> TestResult<()> {
         let (late, mut reads) = unchanged.claim_all()?;
         reads.sort();
         assert_eq!(reads, ordinary, "{kind}");
+        // An instance declared from its stored header reads nothing from publication, so it reports nothing.
         assert_eq!(published(&state)?, ordinary.len(), "{kind} published products again");
         let (fresh, reads) = first.claim_all()?;
         assert_eq!(reads, [""; 0], "{kind} settled when it was declared");
@@ -415,5 +436,75 @@ fn edited_callee_keeps_unchanged_frame_declarations() -> TestResult<()> {
     );
     let (_, reads) = repeated.claim_all()?;
     assert!(reads.is_empty(), "all three unchanged products must restore: {reads:?}");
+    Ok(())
+}
+
+/// The frames whose products no publication keeps: a build without stored headers lowers them every time.
+const UNPUBLISHED: [&str; 3] = [
+    "OriginalCallable double",
+    "StaticInitializer START",
+    "StaticInitializer double",
+];
+/// The closed instance of the generic function, named for its argument.
+const IDENTITY_INSTANCE: &str = "Callable identity_3_105_110_116";
+
+/// Run one build with no stored headers, publish its products as Oven does, and name the executables it read beside
+/// the unpublished frames.
+fn published_build(state: &Path, source: &str) -> TestResult<Vec<String>> {
+    std::fs::create_dir_all(state.join("reports"))?;
+    let build = Build::declare_published(state, source, "program")?;
+    let mut read = build.declared_from.clone();
+    let (_, reads) = build.claim_all()?;
+    assert!(reads.is_empty(), "a frame settled after it was declared: {reads:?}");
+    retain_products(state)?;
+    std::fs::remove_dir_all(state.join("reports"))?;
+    for frame in UNPUBLISHED {
+        let position = read.iter().position(|read| read == frame);
+        read.remove(position.ok_or_else(|| format!("{frame} was not lowered: {read:?}"))?);
+    }
+    read.sort();
+    Ok(read)
+}
+
+/// A closed instance publishes its own product, so a build without stored headers reuses every instance whose generic
+/// body and request are unchanged. An edit of the caller alone lowers the caller and nothing else.
+#[test]
+fn closed_instances_survive_a_caller_edit_without_headers() -> TestResult<()> {
+    let unit = format!("{UNIT}{MAIN}");
+    let directory = tempfile::tempdir()?;
+    let state = directory.path();
+    let first = published_build(state, &unit)?;
+    assert!(first.iter().any(|read| read == IDENTITY_INSTANCE), "{first:?}");
+    let unchanged = published_build(state, &unit)?;
+    assert_eq!(unchanged, [""; 0], "an unchanged unit lowered again");
+    let edited = unit.replace("return double(value) + 7\n", "return double(value) + 8\n");
+    let caller = published_build(state, &edited)?;
+    assert_eq!(caller, ["Callable doubled"], "a caller edit lowered other frames");
+    Ok(())
+}
+
+/// Editing a generic body lowers each of its closed instances again, and nothing else: its callers keep their products.
+#[test]
+fn an_edited_generic_body_lowers_only_its_instances() -> TestResult<()> {
+    let unit = format!("{UNIT}{MAIN}");
+    let directory = tempfile::tempdir()?;
+    let state = directory.path();
+    published_build(state, &unit)?;
+    let marked = "    marker = 1\n    return value\n\npub def held_values";
+    let edited = unit.replace("    return value\n\npub def held_values", marked);
+    assert_ne!(edited, unit);
+    let generic = published_build(state, &edited)?;
+    assert_eq!(generic, [IDENTITY_INSTANCE], "the generic edit lowered other frames");
+    let held = unit.replace(
+        "        return self.item\n",
+        "        marker = 1\n        return self.item\n",
+    );
+    assert_ne!(held, unit);
+    let member = published_build(state, &held)?;
+    assert_eq!(
+        member,
+        ["Callable held", "Callable held"],
+        "the method edit lowered other frames"
+    );
     Ok(())
 }
