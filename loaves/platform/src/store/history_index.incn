@@ -54,6 +54,8 @@ pub model RetainedGeneration:
     pub generation: int
     pub digest: str
     pub views: list[str]
+    # The views whose oldest revision this is and has the shape a view's creation once wrote; see `opening`.
+    pub opening: list[str] = []
 
 
 pub class RetainedGenerations:
@@ -63,8 +65,10 @@ pub class RetainedGenerations:
     """
 
     names: list[str] = []
+    heads: list[int] = []
     histories: list[HistoryCursor] = []
     waiting: list[Option[HistoricalRevision]] = []
+    first: list[bool] = []
 
     @staticmethod
     pub def open(
@@ -78,6 +82,8 @@ pub class RetainedGenerations:
             merged.waiting.append(cursor.next()?)
             merged.histories.append(cursor)
             merged.names.append(name)
+            merged.heads.append(state.head)
+            merged.first.append(true)
         return Ok(merged)
 
     pub def next(mut self) -> Result[Option[RetainedGeneration], StoreError]:
@@ -92,13 +98,33 @@ pub class RetainedGenerations:
                     oldest = Some(revision)
         if let Some(selected) = oldest:
             mut views: list[str] = []
+            mut opening: list[str] = []
             for position in range(len(self.names)):
                 if let Some(revision) = self.waiting[position].clone():
                     if revision.generation == selected.generation and revision.digest == selected.digest:
                         views.append(self.names[position])
                         self.waiting[position] = self.histories[position].next()?
-            return Ok(Some(RetainedGeneration(generation=selected.generation, digest=selected.digest, views=views)))
+                        following = self.waiting[position].clone()
+                        if self.first[position] and opening_shape(revision, following, self.heads[position]):
+                            opening.append(self.names[position])
+                        self.first[position] = false
+            return Ok(Some(RetainedGeneration(
+                generation=selected.generation, digest=selected.digest, views=views, opening=opening,
+            )))
         return Ok(None)
+
+
+def opening_shape(revision: HistoricalRevision, following: Option[HistoricalRevision], head: int) -> bool:
+    """
+    Whether a view's oldest retained revision has the shape earlier toolchains wrote when a commit created a view with
+    a history default: the commit numbered the parent generation as a revision of the view, so the revision names its
+    own generation, and the view's next revision, or its head when there is none, is the one that commit published.
+    """
+    if revision.revision != revision.generation:
+        return false
+    match following:
+        Some(next) => return next.revision == revision.generation + 1
+        None => return head == revision.generation + 1
 
 
 pub def historical_revision(

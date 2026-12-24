@@ -17,6 +17,7 @@ from verify_installation import (
     CENSUS_WORKER_RESERVATION_BYTES,
     Installation,
     LSP_CONTRACT_CASE,
+    VerificationPhase,
     builder_environment,
     census_jobs,
     installed_verification_failure,
@@ -24,6 +25,8 @@ from verify_installation import (
     oven_test_arguments,
     record_driver_identity_skip,
     require_lsp_contract,
+    rust_facet_reservation,
+    rust_facets_reservation,
     verification_gate_width,
     verification_phase_arguments,
     verification_phase_names,
@@ -47,6 +50,17 @@ def test_driver_identity_records_root_as_not_run() -> Result[None, str]:
     assert not log.exists()
     assert record_driver_identity_skip(log, "0\n")?
     assert read(log)? == "NOT RUN driver identity: effective user ID 0 can write to a read-only home\n"
+    return Ok(None)
+
+
+def test_the_frontend_facet_reserves_what_its_test_build_was_measured_to_need() -> Result[None, str]:
+    """The frontend's release test build reserves 8 GiB; any other facet 2 GiB; the phase its largest at once."""
+    assert rust_facet_reservation("loaves/compiler/incan_frontend") == 8 * GIB
+    assert rust_facet_reservation("loaves/compiler/incan_lowering") == 2 * GIB
+    assert rust_facets_reservation(1) == 8 * GIB
+    assert rust_facets_reservation(4) == 14 * GIB
+    facets = [plan for plan in verification_phase_plans(4) if plan.phase == VerificationPhase.RustFacets]
+    assert len(facets) == 1 and facets[0].reservation == 14 * GIB
     return Ok(None)
 
 

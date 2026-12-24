@@ -1,6 +1,7 @@
 """Disk placement for the shared segment-store engine."""
 
 from rust::std::fs import File, metadata, read_dir, symlink_metadata
+from rust::std::io import ErrorKind
 from rust::std::os::unix::fs import MetadataExt
 from rust::std::path import Path as RustPath
 from std.primitives.hash import sha256
@@ -9,7 +10,7 @@ from std.primitives.locking import LockGuard
 from std.primitives.fs import MappedFile, Path, exclusive, map_read, try_exclusive, shared
 from std.primitives.fs import open_read, read_chunk
 from loaf.durability import barrier, sync_ordered
-from loaf.store.path import StoreContextRef, StorePath, StorePathOps, directory_entry_bytes, store_context
+from loaf.store.path import StoreContextRef, StoreIoError, StorePath, StorePathOps, directory_entry_bytes, store_context
 from loaf.store.segment_data import SegmentData
 from loaf.store.backing import CapturedPayload, StoreBacking, disk_generation, disk_observation
 
@@ -131,9 +132,12 @@ def _children(_context: StoreContextRef, path: str, maximum: int) -> Result[Opti
     return Ok(Some(values))
 
 
-def _length(_context: StoreContextRef, path: str) -> Result[int, str]:
-    """Return one disk file's length."""
-    return _path(path).length()
+def _length(_context: StoreContextRef, path: str) -> Result[int, StoreIoError]:
+    """Return one disk file's length, or a failure that says whether the metadata read found the file gone."""
+    match metadata(path):
+        Ok(found) => return Ok(int(found.len()))
+        Err(error) =>
+            return Err(StoreIoError(path=path, detail=str(error), missing=error.kind() == ErrorKind.NotFound))
 
 
 def _copy(_context: StoreContextRef, source: str, target: str) -> Result[None, str]:

@@ -1,0 +1,270 @@
+"""
+A collection of an unchanged store uses the last collection's recorded mark and reads no index page. Every change the
+mark does not cover sends the collection to full marking, and no live layout is unlinked.
+"""
+
+from rust::std::mem import drop
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from loaf.error_text import io_result, store_io_result, store_result
+from loaf.store import begin, commit, get, lease, put, snapshot
+from loaf.store.collection import Reclaimed, collect_layouts, collect_records
+from loaf.store.disk import root as disk_root
+from loaf.store.index import page_reads, pages_checked, pages_written
+from loaf.store.path import StorePath
+
+# Keys in each of the three batches that build a test store.
+const BATCH: int = 300
+
+
+model Pass:
+    """What one collection read, hashed and removed."""
+
+    reads: int
+    hashed: int
+    removed: int
+    segment_bytes: int
+    live_segment_bytes: int
+
+
+pub def test_a_steady_collection_reads_no_index_page_and_a_commit_restores_full_marking() -> Result[None, str]:
+    """
+    Once a collection has recorded its mark, the next one of the unchanged store reads no index page. A commit moves
+    the generation, so the following collection marks in full, and the one after it reads nothing again.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store = steady_store(temporary.path().0)?
+    steady = collected(store)?
+    println(f"steady collection: index pages read={steady.reads}; hashed={steady.hashed}; removed={steady.removed}")
+    assert steady.reads == 0 and steady.hashed == 0 and steady.removed == 0, "a steady collection read pages"
+    assert store.joinpath("MARKED").is_file(), "the collection recorded no mark"
+    written = pages_written()
+    _ = store_result(commit(put(begin(store_result(snapshot(store))?), "key-1-10100", b"changed")))?
+    new_pages = pages_written() - written
+    after = collected(store)?
+    println(f"after a commit that wrote {new_pages} pages: index pages read={after.reads}; hashed={after.hashed}")
+    assert after.reads > 0, "a collection after a commit used the mark of the previous generation"
+    again = collected(store)?
+    assert again.reads == 0, f"the collection after full marking read {again.reads} pages"
+    assert again.segment_bytes == after.segment_bytes and again.live_segment_bytes == after.live_segment_bytes, (
+        "the mark reports other segment bytes than full marking"
+    )
+    values_present(store, "key-1-10100", b"changed")?
+    return Ok(None)
+
+
+pub def test_a_lease_that_adds_a_selection_leaves_no_mark() -> Result[None, str]:
+    """
+    A lease on an older generation adds its selection to the mark, so no mark is recorded while it lives and each
+    collection marks in full; once it ends, a full collection expires it and records the mark again.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store = steady_store(temporary.path().0)?
+    older = store_result(snapshot(store))?
+    held = store_result(lease(older))?
+    _ = store_result(commit(put(begin(store_result(snapshot(store))?), "key-0-10000", b"newer")))?
+    first = collected(store)?
+    assert first.reads > 0 and not store.joinpath("MARKED").exists(), "a leased selection was recorded in the mark"
+    second = collected(store)?
+    assert second.reads > 0, "a collection used a mark while a lease held another selection"
+    assert store_result(get(older, "key-0-10000"))? == Some(b"value 0 0"), "the leased generation lost its records"
+    drop(held)
+    drop(older)
+    third = collected(store)?
+    assert third.reads > 0 and store.joinpath("MARKED").is_file(), "the collection after the lease recorded no mark"
+    assert collected(store)?.reads == 0, "the mark recorded after the lease ended was not used"
+    values_present(store, "key-0-10000", b"newer")?
+    return Ok(None)
+
+
+pub def test_a_lease_since_the_mark_holds_a_root_the_mark_covers() -> Result[None, str]:
+    """
+    A lease registered since the mark on the current view holds a root the mark covers, so the collection still reads
+    no page and the leased view keeps every value. A selection the mark does not cover cannot be leased: `RETAINED`
+    refuses it until a commit moves the generation, which marks in full.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store = steady_store(temporary.path().0)?
+    current = store_result(snapshot(store))?
+    held = store_result(lease(current))?
+    assert collected(store)?.reads == 0, "a lease on a covered root sent the collection to full marking"
+    values_present(store, "", b"")?
+    unlisted = store_result(snapshot(store, "unlisted"))?
+    match lease(unlisted):
+        Ok(_) => return Err("a selection outside the mark was leased without a commit")
+        Err(error) =>
+            assert "not retained by collection" in error.message(), error.message()
+            assert "`unlisted`" in error.message() and store.value in error.message(), error.message()
+    drop(held)
+    drop(current)
+    return Ok(None)
+
+
+pub def test_a_pack_whose_stamp_moved_sends_collection_to_full_marking() -> Result[None, str]:
+    """A pack written again with its own bytes has another stamp: marking is full and hashes that pack again."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store = steady_store(temporary.path().0)?
+    pack = first_file(store, "indexes", ".pack")?
+    store_io_result(pack.store_write_bytes(store_io_result(pack.store_read_bytes())?))?
+    before = layout_files(store)?
+    changed = collected(store)?
+    println(f"after a pack's stamp moved: index pages read={changed.reads}; hashed={changed.hashed}")
+    assert changed.reads > 0 and changed.hashed > 0, "a collection trusted a pack whose stamp moved"
+    assert layout_files(store)? == before, "a collection unlinked a live layout"
+    values_present(store, "", b"")?
+    assert collected(store)?.reads == 0, "no mark was recorded after full marking"
+    return Ok(None)
+
+
+pub def test_a_segment_whose_stamp_moved_sends_collection_to_full_marking() -> Result[None, str]:
+    """A segment written again with its own bytes has another stamp, so the mark is not used."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store = steady_store(temporary.path().0)?
+    segment = first_file(store, "segments", ".seg")?
+    store_io_result(segment.store_write_bytes(store_io_result(segment.store_read_bytes())?))?
+    before = layout_files(store)?
+    assert collected(store)?.reads > 0, "a collection used the mark although a segment's stamp moved"
+    assert layout_files(store)? == before, "a collection unlinked a live layout"
+    values_present(store, "", b"")?
+    return Ok(None)
+
+
+pub def test_a_missing_segment_sends_collection_to_full_marking() -> Result[None, str]:
+    """A recorded segment that is gone sends the collection to full marking, which unlinks nothing else."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store = steady_store(temporary.path().0)?
+    segment = first_file(store, "segments", ".seg")?
+    aside = store.parent().joinpath("aside.seg")
+    _ = io_result(Path(segment.value).rename(aside.value))?
+    before = layout_files(store)?
+    assert collected(store)?.reads > 0, "a collection used the mark although a recorded segment is missing"
+    assert layout_files(store)? == before, "a collection unlinked a live layout"
+    _ = io_result(Path(aside.value).rename(segment.value))?
+    values_present(store, "", b"")?
+    return Ok(None)
+
+
+pub def test_a_layout_file_outside_the_mark_sends_collection_to_full_marking() -> Result[None, str]:
+    """A segment the mark does not name sends the collection to full marking, which removes it and nothing live."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store = steady_store(temporary.path().0)?
+    before = layout_files(store)?
+    stray = store.joinpath("segments").joinpath(
+        "0123456789abcdef0123456789abcdef" + "0123456789abcdef0123456789abcdef.seg",
+    )
+    store_io_result(stray.store_write_bytes(b"not referenced"))?
+    outside = collected(store)?
+    assert outside.reads > 0 and outside.removed == 1, "a collection used the mark beside a file outside it"
+    assert layout_files(store)? == before, "a collection unlinked a live layout or kept the stray segment"
+    values_present(store, "", b"")?
+    return Ok(None)
+
+
+pub def test_a_damaged_mark_sends_collection_to_full_marking() -> Result[None, str]:
+    """A mark that does not decode under this profile is not used, and full marking records a new one."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store = steady_store(temporary.path().0)?
+    store_io_result(store.joinpath("MARKED").store_write_bytes(b"incan.store.collection-mark/0"))?
+    before = layout_files(store)?
+    assert collected(store)?.reads > 0, "a collection used a mark that does not decode"
+    assert layout_files(store)? == before, "a collection unlinked a live layout"
+    assert collected(store)?.reads == 0, "full marking recorded no new mark"
+    values_present(store, "", b"")?
+    return Ok(None)
+
+
+pub def test_a_replaced_retention_boundary_sends_collection_to_full_marking() -> Result[None, str]:
+    """A `RETAINED` other than the one the mark was recorded with is not trusted with it."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store = steady_store(temporary.path().0)?
+    boundary = store.joinpath("RETAINED")
+    mut extended: list[u8] = [value.saturating_resize[u8]() for value in store_io_result(boundary.store_read_bytes())?]
+    extended.append(10u8)
+    store_io_result(boundary.store_write_bytes(extended))?
+    before = layout_files(store)?
+    assert collected(store)?.reads > 0, "a collection used a mark recorded with another boundary"
+    assert layout_files(store)? == before, "a collection unlinked a live layout"
+    values_present(store, "", b"")?
+    return Ok(None)
+
+
+pub def test_a_payload_collection_marks_in_full() -> Result[None, str]:
+    """A collection that marks payload ownership reads every record's owner, so it never uses the layout mark."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store = steady_store(temporary.path().0)?
+    before = layout_files(store)?
+    reads = page_reads()
+    _ = store_result(collect_records(store, (_key, _value) => Ok([]), true))?
+    assert page_reads() - reads > 0, "a payload collection used the layout mark"
+    assert layout_files(store)? == before, "a collection unlinked a live layout"
+    values_present(store, "", b"")?
+    return Ok(None)
+
+
+def steady_store(directory: str) -> Result[StorePath, str]:
+    """
+    A store of three committed batches, moved after it is written so this process has checked none of its pages, and
+    collected until a collection reads no index page.
+    """
+    build = disk_root(directory).managed().joinpath("build")
+    store = build.parent().joinpath("store")
+    store_io_result(build.store_mkdir(true, true))?
+    for batch in range(3):
+        mut writes = begin(store_result(snapshot(build))?)
+        for number in range(BATCH):
+            writes = put(writes, f"key-{batch}-{10000 + number}", f"value {batch} {number}".encode("utf-8"))
+        _ = store_result(commit(writes))?
+    _ = io_result(Path(build.value).rename(store.value))?
+    for _attempt in range(4):
+        if collected(store)?.reads == 0:
+            return Ok(store)
+    return Err("four collections of an unchanged store all read index pages")
+
+
+def collected(store: StorePath) -> Result[Pass, str]:
+    """Collect layouts once and count what that collection read, hashed and removed."""
+    reads = page_reads()
+    hashed = pages_checked()
+    reclaimed: Reclaimed = store_result(collect_layouts(store))?
+    return Ok(Pass(
+        reads=page_reads() - reads, hashed=pages_checked() - hashed, removed=reclaimed.files,
+        segment_bytes=reclaimed.segment_bytes, live_segment_bytes=reclaimed.live_segment_bytes,
+    ))
+
+
+def values_present(store: StorePath, changed: str, value: bytes) -> Result[None, str]:
+    """Every key of the store reads its value, `changed` the one it was given."""
+    current = store_result(snapshot(store))?
+    for batch in range(3):
+        for number in range(BATCH):
+            key = f"key-{batch}-{10000 + number}"
+            mut expected = f"value {batch} {number}".encode("utf-8")
+            if key == changed:
+                expected = value
+            assert store_result(get(current, key))? == Some(expected), f"{key} lost its value"
+    return Ok(None)
+
+
+def first_file(store: StorePath, directory: str, suffix: str) -> Result[StorePath, str]:
+    """The first file by name in one of the store's layout directories."""
+    for path in sorted_children(store.joinpath(directory))?:
+        if path.name().endswith(suffix):
+            return Ok(path)
+    return Err(f"the store has no {suffix} file in {directory}")
+
+
+def sorted_children(directory: StorePath) -> Result[list[StorePath], str]:
+    """A directory's children, ordered by name."""
+    children = store_io_result(directory.store_children())?
+    names = sorted([child.name() for child in children])
+    return Ok([directory.joinpath(name) for name in names])
+
+
+def layout_files(store: StorePath) -> Result[list[str], str]:
+    """The manifests, index files, segments and relocated frames a store holds, sorted."""
+    mut names: list[str] = []
+    for directory in ["snapshots", "indexes", "segments", "evacuated"]:
+        if store.joinpath(directory).is_dir():
+            for path in store_io_result(store.joinpath(directory).store_children())?:
+                names.append(path.value)
+    return Ok(sorted(names))

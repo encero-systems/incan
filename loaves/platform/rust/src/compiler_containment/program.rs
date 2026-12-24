@@ -63,6 +63,7 @@ pub fn contained_program(
         directories: Vec::new(),
         write: canonical_paths(rights.write)?,
         execute,
+        job_pipe: None,
     };
     command.env_clear().envs(rights.environment);
     #[cfg(target_os = "linux")]

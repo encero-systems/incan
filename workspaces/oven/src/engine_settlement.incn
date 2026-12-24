@@ -28,6 +28,7 @@ from engine_state import service_generation
 from engine_wire import Refusal, RefusalKind, zero_id
 from jec import begin as begin_work, record as record_work
 from observation import reasoning_traced, trace
+from native_jobs import close_request_jobs
 from native_macro_handoff import retire_native_macro_worker
 from request_environment import begin_environment, begin_request, end_environment
 from request_directory import serve_from, served
@@ -104,9 +105,7 @@ pub class Settlement:
         """Own the worker's store context until its coordinator closes the private stream."""
         fault_at(FaultBoundary.Waiting)
         mut settlement = Settlement(store=store, producer=producer, records=records, channel=channel)
-        result = settlement.serve()
-        retire_native_macro_worker()
-        return result
+        return settlement.serve()
 
     def serve(mut self) -> Result[None, Refusal]:
         """
@@ -152,7 +151,11 @@ pub class Settlement:
         served()
         end_environment()
         reset_sdk_diagnostic()
-        # Request values and observations are gone. Return their free heap pages while keeping the worker and its pins.
+        # The request's native compiler served every handoff of this request and goes with it: what it still holds is
+        # freed heap its allocator keeps, which only its exit returns. The next request that hands off starts one.
+        retire_native_macro_worker()
+        close_request_jobs()
+        # Request values and observations are gone. Return their free heap pages while keeping the pins.
         release_request_heap()
         return settled
 
