@@ -23,10 +23,11 @@ use std::sync::OnceLock;
 pub use filesystem_volume::{
     anonymous_input_clock, followed_volume, named_entry, opened_volume, timestamp_ns, volume_scratch,
 };
+pub use ownership::{EntropySource, only_owner_reaches, path_owner, peer_owner, restrict_to_owner};
 #[cfg(unix)]
 pub use process_boundary::{
-    CancellablePipe, PipeCancellation, ProcessProbe, dial_nonblocking, peer_pid, read_socket, spawn_unmasked,
-    wait_socket, write_socket,
+    CancellablePipe, LocalListener, LocalStream, PipeCancellation, ProcessProbe, dial_nonblocking, listener_descriptor,
+    peer_pid, read_socket, spawn_unmasked, stream_descriptor, wait_socket, write_socket,
 };
 pub use process_group::{ProcessGroup, ended_by_kill, exit_code, exit_signal, kill_child, signal_name};
 pub use stamp_clock::{settled_change, stamp_clock};
@@ -34,6 +35,11 @@ pub use stamp_clock::{settled_change, stamp_clock};
 pub use windows_host::{NOFILE_UNLIMITED, kill_process_group, read_nofile, set_nofile, spawn_unmasked, wait_readable};
 #[cfg(windows)]
 pub use windows_pipes::{CancellablePipe, PipeCancellation};
+#[cfg(windows)]
+pub use windows_sockets::{
+    LocalListener, LocalStream, ProcessProbe, dial_nonblocking, listener_descriptor, peer_pid, read_socket,
+    stream_descriptor, wait_socket, write_socket,
+};
 
 pub use compiler_containment::{
     CompilerPipe, ProgramContainment, contained_compiler, contained_compiler_with_jobs, contained_program,
@@ -42,6 +48,9 @@ pub use compiler_containment::{
 
 mod compiler_containment;
 mod filesystem_volume;
+#[cfg(test)]
+mod local_sockets_tests;
+mod ownership;
 #[cfg(unix)]
 mod process_boundary;
 mod process_group;
@@ -49,7 +58,11 @@ mod stamp_clock;
 #[cfg(windows)]
 mod windows_host;
 #[cfg(windows)]
+mod windows_ownership;
+#[cfg(windows)]
 mod windows_pipes;
+#[cfg(windows)]
+mod windows_sockets;
 
 #[cfg(target_os = "macos")]
 type MemoryReader = Option<

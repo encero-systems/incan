@@ -18,6 +18,8 @@ const THREAD_SUSPEND_RESUME: u32 = 0x2;
 const POLL_READABLE: i16 = 0x300;
 /// The error for a right a handle lacks, and for ending a process that is already ending.
 const ERROR_ACCESS_DENIED: i32 = 5;
+/// `POLLWRNORM`: what `POLLOUT` means to `WSAPoll`.
+const POLL_WRITABLE: i16 = 0x10;
 /// Winsock 2.2, the version every supported Windows has.
 const WINSOCK_VERSION: u16 = 0x202;
 
@@ -225,6 +227,24 @@ pub fn wait_readable(descriptors: &[i64], timeout_ms: i64) -> io::Result<bool> {
         std::thread::sleep(Duration::from_millis(milliseconds));
         return Ok(false);
     }
+    poll(&mut polled, timeout_ms)
+}
+
+/// Wait on one socket until it can be read or written, has hung up or failed, or `timeout_ms` passes.
+pub(crate) fn poll_socket(socket: usize, writing: bool, timeout_ms: i64) -> io::Result<bool> {
+    let events = if writing { POLL_WRITABLE } else { POLL_READABLE };
+    poll(
+        &mut [PollSocket {
+            socket,
+            events,
+            returned: 0,
+        }],
+        timeout_ms,
+    )
+}
+
+/// Wait on the sockets of `polled`, which names at least one; a negative timeout waits without bound.
+fn poll(polled: &mut [PollSocket], timeout_ms: i64) -> io::Result<bool> {
     let timeout = i32::try_from(timeout_ms.max(-1)).unwrap_or(i32::MAX);
     let count = u32::try_from(polled.len()).map_err(|_| io::Error::other("too many sockets to wait on"))?;
     // SAFETY: `polled` holds `count` initialized records that live for the call; it writes only their `returned`.
@@ -237,7 +257,7 @@ pub fn wait_readable(descriptors: &[i64], timeout_ms: i64) -> io::Result<bool> {
 }
 
 /// Start Winsock once for this process. A socket may come from code that started it already; starts are counted.
-fn start_winsock() -> io::Result<()> {
+pub(crate) fn start_winsock() -> io::Result<()> {
     static STARTED: OnceLock<i32> = OnceLock::new();
     let code = *STARTED.get_or_init(|| {
         // `WSADATA` takes 408 bytes on 64-bit Windows, with pointer alignment.
