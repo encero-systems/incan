@@ -87,7 +87,20 @@ pub def unit_receipt(project: Path, publication: JsonValue) -> Result[None, str]
             if required_text(native, "unit")? == unit:
                 if required_text(native, "payload")? != required_text(publication, "payload_digest")?:
                     return Err("the Rust declaration names a different native artifact payload")
-                for member in [graph, graph + ".rustabi"]:
+                # The graph's Rust fact set is a publication named for the graph: its marker, receipt and records,
+                # and nothing else beside the graph.
+                mut members = [graph]
+                for entry in io_result(directory.iterdir())?:
+                    name = entry.name()
+                    if name.startswith(graph + ".") and not name.endswith(".oven-unit"):
+                        members.append(name)
+                markers = [name for name in members if name.endswith(".incnlib")]
+                if len(markers) != 1:
+                    return Err("the Rust graph has no single fact set beside it")
+                stem = markers[0][:-len(".incnlib")]
+                if len(members) != 4 or stem + ".incnfacts" not in members or stem + ".incnrecords" not in members:
+                    return Err(f"the Rust graph's fact set {stem} is not its marker, receipt and records alone")
+                for member in members:
                     sidecar = parse_json(read(directory.joinpath(member + ".oven-unit"))?)?
                     if required_text(sidecar, "unit")? != unit:
                         return Err(f"{member} and the Rust archive name different Oven producers")

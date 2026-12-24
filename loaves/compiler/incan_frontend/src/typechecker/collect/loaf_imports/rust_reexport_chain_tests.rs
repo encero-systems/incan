@@ -13,14 +13,12 @@ use crate::ast::Program;
 use crate::library_exports::{CheckedNamedExport, collect_checked_public_exports};
 use crate::library_manifest::{LibraryManifest, LibraryRustAbi};
 use crate::loaf_index::{LoafEntry, LoafIndex};
-use crate::rust_abi_cache::encode_rust_abi_cache;
 use crate::typechecker::TypeChecker;
 use incan_lang::interop::{
     RustFieldInfo, RustFunctionSig, RustItemKind, RustItemMetadata, RustParam, RustTypeInfo, RustTypeShape,
     RustVisibility,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SymbolOrigin};
-use sha2::{Digest, Sha256};
 
 pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -145,18 +143,12 @@ fn installed_with_rust_abi(root: &Path, mut manifest: LibraryManifest) -> TestRe
         .rust_abi
         .as_mut()
         .ok_or("Rust re-export fixture requires an ABI")?;
-    let items: BTreeMap<_, _> = std::mem::take(&mut abi.items)
-        .into_iter()
-        .map(|item| (item.canonical_path.clone(), item))
-        .collect();
-    abi.binding_paths = items.keys().cloned().collect();
-    let bytes = encode_rust_abi_cache(&items)?;
-    abi.cache_digest = Some(format!("sha256:{:x}", Sha256::digest(&bytes)));
+    abi.binding_paths = abi.items.iter().map(|item| item.canonical_path.clone()).collect();
+    let native = manifest.prepare_native_records()?;
     let record = TypeChecker::new().loaf_install_record(&manifest.name, &manifest);
     let sidecar = manifest.prepare_install_record(&record, true)?;
     let header = manifest.publication_header()?;
-    let facts = manifest.prepare_loaf_facts(&header, Some(sidecar))?;
-    fs::write(path.with_extension("rustabi"), bytes)?;
+    let facts = manifest.prepare_loaf_publication_facts(&header, Some(sidecar), None, None, native)?;
     fs::write(path.with_extension("incnfacts"), facts.receipt)?;
     fs::write(path.with_extension("incnrecords"), facts.records)?;
     fs::write(&path, header)?;

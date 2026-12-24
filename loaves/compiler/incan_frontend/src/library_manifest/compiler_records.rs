@@ -194,11 +194,20 @@ impl LibraryManifest {
         path: &std::path::Path,
         declarations: Vec<CompilerRecord>,
     ) -> Result<(), LibraryManifestError> {
+        let (marker, facts) = self.prepare_native_interface(declarations)?;
+        Self::write_prepared_interface(path, &marker, &facts)
+    }
+
+    /// Prepare an extracted Rust library's publication, its marker and its facts, to be written or read in memory.
+    pub(super) fn prepare_native_interface(
+        &self,
+        declarations: Vec<CompilerRecord>,
+    ) -> Result<(Vec<u8>, PreparedLoafFacts), LibraryManifestError> {
         let marker = self.publication_header()?;
         let digest = sha256_hex(&marker);
         let records = self.compiler_records_with_named_install(&digest, None, None, declarations, None, None)?;
         let facts = seal_loaf_facts(records, digest)?;
-        Self::write_prepared_interface(path, &marker, &facts)
+        Ok((marker, facts))
     }
 
     /// Publish the selected records and their byte proof before the marker an opener reads.

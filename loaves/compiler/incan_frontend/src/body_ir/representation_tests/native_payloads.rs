@@ -150,8 +150,7 @@ fn generic_wrapper_payload_keeps_no_layout() -> Result<(), Box<dyn std::error::E
 /// paths declare `records::scope::RecordKey`, which the nested path displays by the crate's shorter one.
 fn record_at_two_paths() -> Result<LoafIndex, Box<dyn std::error::Error>> {
     use crate::rust_abi_cache::{
-        LibraryDeclarationKey, LibraryDeclarationKind, NativeDeclaration, RustAbiCache,
-        encode_selected_rust_abi_entries,
+        LibraryDeclarationKey, LibraryDeclarationKind, NativeDeclaration, NativeFacts, RustAbiCache,
     };
     let item = |path: &str, displayed: Option<&str>| RustItemMetadata {
         canonical_path: path.into(),
@@ -197,9 +196,13 @@ fn record_at_two_paths() -> Result<LoafIndex, Box<dyn std::error::Error>> {
         ("records::RecordKey".to_owned(), exported),
         ("records::scope::RecordKey".to_owned(), declared),
     ]);
-    let bytes = encode_selected_rust_abi_entries(items.iter().map(|(path, item)| (*path, item)), &declarations)?;
+    let facts = NativeFacts {
+        items: items.into_iter().map(|(path, item)| (path.to_owned(), item)).collect(),
+        declarations,
+        ..NativeFacts::new()
+    };
     let mut loaves = LoafIndex::default();
-    loaves.add_rust_abi_cache(Arc::new(RustAbiCache::decode_owned(bytes)?));
+    loaves.add_rust_abi_cache(Arc::new(RustAbiCache::from_facts("records", &facts)?));
     Ok(loaves)
 }
 

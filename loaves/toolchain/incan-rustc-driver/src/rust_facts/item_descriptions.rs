@@ -30,11 +30,13 @@ struct ImplTemplate {
     dependencies: HashSet<DefId>,
 }
 
-/// Session-owned projections and shared native receiver buckets, released together after extraction.
+/// Session-owned projections, shared native receiver buckets and each owner shape's ordered candidates, released
+/// together after extraction.
 #[derive(Default)]
 struct ImplTemplates {
     templates: HashMap<DefId, ImplTemplate>,
     candidates: HashMap<Option<SimplifiedType>, Rc<[DefId]>>,
+    ordered: HashMap<Option<SimplifiedType>, Rc<[DefId]>>,
     reused: usize,
 }
 
@@ -599,21 +601,16 @@ pub(super) fn trait_impls<'tcx>(
         ty::Param(_) => return Vec::new(),
         _ => {}
     }
-    let mut implementations = HashSet::new();
     let receivers = [
         owner,
         Ty::new_imm_ref(tcx, tcx.lifetimes.re_erased, owner),
         Ty::new_mut_ref(tcx, tcx.lifetimes.re_erased, owner),
     ];
-    for receiver in receivers {
-        implementations.extend(relevant_implementations(tcx, receiver).iter().copied());
-    }
-    let mut implementations = implementations.into_iter().collect::<Vec<_>>();
-    sort_trait_implementations(tcx, &mut implementations);
     // The structural comparison rejects most impls on other references before any inference context is built.
     let shapes = ty::fast_reject::DeepRejectCtxt::relate_infer_infer(tcx);
-    implementations
-        .into_iter()
+    ordered_candidates(tcx, receivers)
+        .iter()
+        .copied()
         .filter_map(|implementation| {
             if tcx.impl_polarity(implementation) != ty::ImplPolarity::Positive {
                 return None;
@@ -628,6 +625,24 @@ pub(super) fn trait_impls<'tcx>(
             trait_impl_template(tcx, implementation, named)
         })
         .collect()
+}
+
+/// Order an owner's candidates once per owner bucket. A borrow's bucket is the same for every referent, so the owner's
+/// own key selects the whole union; every alias and instantiation of one nominal owner shares its ordered list.
+fn ordered_candidates<'tcx>(tcx: TyCtxt<'tcx>, receivers: [Ty<'tcx>; 3]) -> Rc<[DefId]> {
+    let key = simplify_type(tcx, receivers[0], TreatParams::AsRigid);
+    if let Some(ordered) = IMPL_TEMPLATES.with_borrow(|memo| memo.ordered.get(&key).cloned()) {
+        return ordered;
+    }
+    let mut implementations = HashSet::new();
+    for receiver in receivers {
+        implementations.extend(relevant_implementations(tcx, receiver).iter().copied());
+    }
+    let mut implementations = implementations.into_iter().collect::<Vec<_>>();
+    sort_trait_implementations(tcx, &mut implementations);
+    let ordered: Rc<[DefId]> = implementations.into();
+    IMPL_TEMPLATES.with_borrow_mut(|memo| memo.ordered.insert(key, Rc::clone(&ordered)));
+    ordered
 }
 
 /// Discover candidates once per rustc receiver bucket. `for_each_relevant_impl` uses exactly this rigid simplified
@@ -995,25 +1010,31 @@ pub(super) fn concrete_impl_may_apply<'tcx>(tcx: TyCtxt<'tcx>, implementation: D
     }
 
     // ---- Conditional native applicability ----
-    // Applicability is a may-hold query, not a proof of every existential input. Rustc's overlap check uses eight
-    // levels for its shallow probe too, so each predicate is first probed that deep: starting near the native limit
-    // lets the recursion guard return an overflow without emitting a diagnostic. An overflow there settles nothing,
-    // so that predicate alone is asked again at rustc's own limit, where an overflow is one rustc reports as well: the
-    // impl does not apply. The selected closed consumer still proves the retained predicates.
+    // Applicability is a may-hold query, not a proof of every existential input. A predicate the owner closes names
+    // no inference variable: rustc answers it at its own limit, where an overflow is one rustc reports as well, and
+    // its session cache shares the answer and every nested one with each later owner that asks. A predicate that
+    // still names an impl binder is an existential search: like rustc's overlap check it is probed eight levels deep,
+    // starting near the native limit so the recursion guard returns an overflow without a diagnostic. An overflow
+    // there settles nothing and the impl stays a candidate; searching on to the native limit multiplies with every
+    // nested impl over a growing receiver. The selected closed consumer still proves the retained predicates.
     const APPLICABILITY_DEPTH: usize = 8;
     let mut selection = SelectionContext::with_query_mode(&infcx, TraitQueryMode::Canonical);
     tcx.predicates_of(implementation)
         .instantiate(tcx, arguments)
         .into_iter()
         .all(|(clause, _)| {
-            let mut obligation =
-                rustc_infer::traits::Obligation::new(tcx, cause.clone(), param_env, clause.skip_normalization());
-            obligation.recursion_depth = tcx.recursion_limit().0.saturating_sub(APPLICABILITY_DEPTH);
-            let probed = selection.evaluate_root_obligation(&obligation).or_else(|_| {
-                obligation.recursion_depth = 0;
-                selection.evaluate_root_obligation(&obligation)
-            });
-            probed.is_ok_and(|result| result.may_apply())
+            let clause = infcx.resolve_vars_if_possible(clause.skip_normalization());
+            let mut obligation = rustc_infer::traits::Obligation::new(tcx, cause.clone(), param_env, clause);
+            if clause.has_non_region_infer() {
+                obligation.recursion_depth = tcx.recursion_limit().0.saturating_sub(APPLICABILITY_DEPTH);
+                return selection
+                    .evaluate_root_obligation(&obligation)
+                    .ok()
+                    .is_none_or(|result| result.may_apply());
+            }
+            selection
+                .evaluate_root_obligation(&obligation)
+                .is_ok_and(|result| result.may_apply())
         })
 }
 

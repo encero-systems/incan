@@ -1023,7 +1023,7 @@ mod tests {
     #[test]
     fn known_native_and_source_nominals_remain_distinct() -> Result<(), Box<dyn std::error::Error>> {
         use crate::loaf_index::LoafIndex;
-        use crate::rust_abi_cache::{RustAbiCache, encode_rust_abi_cache};
+        use crate::rust_abi_cache::{NativeFacts, RustAbiCache};
         use incan_lang::interop::{RustItemKind, RustItemMetadata, RustTypeInfo, RustVisibility};
         use std::{collections::BTreeMap, sync::Arc};
         let paths = ["std::io::Error", "std::io::error::Error"];
@@ -1042,7 +1042,10 @@ mod tests {
             })
             .collect::<BTreeMap<_, _>>();
         let mut loaves = LoafIndex::default();
-        loaves.add_rust_abi_cache(Arc::new(RustAbiCache::decode_owned(encode_rust_abi_cache(&items)?)?));
+        loaves.add_rust_abi_cache(Arc::new(RustAbiCache::from_facts(
+            "fixture",
+            &NativeFacts::from(items),
+        )?));
         let loaves = Arc::new(loaves);
         for (error, accepted) in [("IoError", true), ("NativeError", false)] {
             let source = format!(

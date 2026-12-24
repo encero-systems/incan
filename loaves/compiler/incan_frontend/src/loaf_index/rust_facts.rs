@@ -104,7 +104,7 @@ impl LoafIndex {
                 return None;
             }
         };
-        let lookup = self.cache_fact(cache.get_with_origin(path), || entry.dir.clone())?;
+        let lookup = self.cache_fact(cache.get_with_origin(path, self), || entry.dir.clone())?;
         let item = Arc::new(lookup.item);
         let fact = ResolvedRustFact {
             item: Arc::clone(&item),
@@ -139,12 +139,9 @@ impl LoafIndex {
     /// Keep a linked library's receipt name alongside its canonical shared cache handle. The canonical payload
     /// filename may be a digest. A library's private API observations grant no authority over another declared crate.
     pub fn admit_rust_abi_cache(&mut self, path: &Path) -> Result<(), LoafIndexError> {
-        let library = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_suffix(".incngraph.rustabi"))
-            .map(str::to_owned);
         let cache = Self::read_rust_abi_cache(path)?;
+        // A graph's set describes one library, the crate its publication is named for.
+        let library = crate::rust_abi_cache::is_graph_fact_set(path).then(|| cache.publication_name().to_owned());
         let receipt = library.as_ref().map(|_| path.to_owned());
         self.rust_abi_caches.push(BoundRustAbi {
             cache,
@@ -195,13 +192,13 @@ impl LoafIndex {
                     return None;
                 }
                 let library = binding.library.as_deref()?;
-                let names = self.cache_fact(binding.cache.type_names(), || cache_origin(&binding.cache))?;
+                let names = self.cache_fact(binding.cache.type_names(self), || cache_origin(&binding.cache))?;
                 let root = names.roots.get(library)?;
                 Some(binding.aliases.iter().map(move |alias| (alias.as_str(), root)))
             })
             .flatten();
         let acquired = self.rust_fact_cache.iter().flat_map(|cache| {
-            self.cache_fact(cache.type_names(), || cache_origin(cache))
+            self.cache_fact(cache.type_names(self), || cache_origin(cache))
                 .into_iter()
                 .flat_map(|names| &names.roots)
                 .filter(|(root, _)| self.bound_rust_crates.contains(root.as_str()))
@@ -243,6 +240,7 @@ impl LoafIndex {
                             None
                         },
                         RustSignatureView::Metadata,
+                        self,
                     )
                     .map(|lookup| lookup.map(|_| ()))
             },
@@ -268,6 +266,7 @@ impl LoafIndex {
                             select_rust_type(name, id, roots.iter().copied())
                         },
                         RustSignatureView::Publication,
+                        self,
                     )
                 },
             );
@@ -525,7 +524,7 @@ impl LoafIndex {
             path,
             |item| NativeLookup::from(item.clone()),
             |cache, path| {
-                if !cache.contains(path) {
+                if !cache.answers(path) {
                     return Ok(None);
                 }
                 let templates = items.implementations.for_reader(cache);
@@ -534,7 +533,7 @@ impl LoafIndex {
                 } else {
                     RustSignatureView::Checking(templates)
                 };
-                cache.get_with_type_projection(path, &select, view)
+                cache.get_with_type_projection(path, &select, view, self)
             },
         );
         // An absence after a refused trial read is not shared, as an answer isn't.
@@ -614,21 +613,23 @@ impl LoafIndex {
     }
 
     /// Name the dependency Loaves' published Rust selectors, including those reached through an Incan interface.
-    /// Frozen standard inputs use the compiler generation and need no project graph entry.
-    pub fn published_rust_record_paths(&self) -> Result<BTreeSet<String>, LoafIndexError> {
+    /// Frozen standard inputs use the compiler generation and need no project graph entry. The set is built once per
+    /// inventory: every unit's clone of this index shares it.
+    pub fn published_rust_record_paths(&self) -> Result<Arc<BTreeSet<String>>, LoafIndexError> {
+        if let Some(paths) = self.published_rust_paths.get() {
+            return Ok(Arc::clone(paths));
+        }
         let mut paths = BTreeSet::new();
         for entry in self.entries.values() {
             if matches!(entry.namespace, LoafNamespace::Dependency { .. }) {
                 paths.extend(entry.summary()?.rust_paths.iter().cloned());
             }
         }
-        Ok(paths)
+        Ok(Arc::clone(self.published_rust_paths.get_or_init(|| Arc::new(paths))))
     }
 }
 
 /// Locate a naming-record refusal at its cache, including in-memory compiler facts.
 fn cache_origin(cache: &RustAbiCache) -> std::path::PathBuf {
-    cache
-        .source_path()
-        .map_or_else(|| "Rust type names".into(), Path::to_path_buf)
+    cache.source_path().to_path_buf()
 }

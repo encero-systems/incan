@@ -540,7 +540,7 @@ pub(crate) fn format(arguments: &[String]) -> Result<i32, Box<dyn std::error::Er
 
 /// Select the requested publication of a single rustc extraction.
 enum RustFactsOutput {
-    /// A keyed cache for a native fact request.
+    /// One fact set for a native fact request, published at the output's `.incnlib`.
     Cache,
     /// One compiled library record set per defining crate.
     LibraryRecords,
@@ -586,9 +586,12 @@ fn rust_facts_output(arguments: &[String], mode: RustFactsOutput) -> Result<(), 
     let started = timed.then(std::time::Instant::now);
     let write = match published {
         None => {
-            let encoded = incan_frontend::rust_abi_cache::encode_native_facts(&facts)?;
             let write = timed.then(std::time::Instant::now);
-            std::fs::write(output, encoded)?;
+            incan_frontend::library_manifest::write_rust_fact_set(
+                Path::new(output),
+                crate::rust_record_export::EXTRACTION_SET,
+                &facts,
+            )?;
             write
         }
         Some(crates) => {

@@ -56,14 +56,14 @@ from rust_registry import bind_installed_standard_registry, read_registry_units,
 from rust_manifest import rust_facet
 from mixed_rust_inputs import prepare_mixed_rust
 from rust_freshness import RELAXED_MACRO_REFUSAL
-from rust_library_items import append_linked_record_sets
+from rust_library_items import append_linked_record_sets, registry_crates
 from registry_units import RegistryUnits
 from rust_target import target_configuration
 from search_index import search_index
 from target_link import dual_macro_builds, shipped_host_units, with_shipped_externs
 from sysroot_access import declared_libraries, runtime_sysroot
 from toolchain import NativeCrate, Toolchain, load_toolchain, rust_compiler
-from standalone_rust import bind_published, standalone_crates
+from standalone_rust import bind_published, standalone_selection
 from unit import CheckedProductRefusal, UnitDescription, UnitLoaf, describe
 from observation import reasoning_traced, trace
 from intake import ManifestReader
@@ -131,6 +131,7 @@ pub def compile_incan_library(
     features: list[str],
     output: str,
     bindings: list[Tuple[str, str]],
+    linked: list[Tuple[str, str]],
     loaves: list[Tuple[str, str]],
     search: list[str],
     toolchain: Toolchain,
@@ -172,6 +173,9 @@ pub def compile_incan_library(
         else:
             unit = add_extern(unit, native)?
     unit.search = search
+    # Its selected sets may forward to any crate it links, which is every crate its libraries link, not only its own
+    # bindings: the graph's built units and selected registry entries.
+    unit.linked_crates = [NativeCrate(name=name, path=path) for name, path in linked]
     ready = prepare_linked(unit, toolchain)?
     # 3. The ordinary library stamp preserves a current artifact for either language's consumer.
     prepared = with_callable_products(ready, toolchain)
@@ -807,11 +811,12 @@ pub def prepare_native(
         unit = resolve_dependencies(unit, toolchain, provider_body_work)?
     else:
         linked = prepare_linked(unit, toolchain)?
-        natives = standalone_crates(unit, toolchain, Some(linked))?
+        natives, registry = standalone_selection(unit, toolchain, Some(linked))?
         if len(natives) == 0:
             return Ok(linked)
         for native in natives:
             unit = add_rust_root(unit, native)?
+        unit.linked_crates = registry_crates(registry)?
     # 2. No source graph is selected again while the prepared unit is linked.
     return prepare_linked(unit, toolchain)
 
@@ -892,7 +897,7 @@ pub def prepare_linked_inputs(
         for cache in rust_fact_files(unit.rust_abi):
             admit_fact(Path(cache))?
     if supports_rust_records(toolchain):
-        append_linked_record_sets(unit.externs, unit.rust_crates, unit.rust_abi, toolchain.driver)?
+        append_linked_record_sets(unit.externs, unit.rust_crates, unit.rust_abi, toolchain.driver, unit.linked_crates)?
     return Ok(unit)
 
 
@@ -1059,7 +1064,18 @@ def resolve_dependencies(
             if let Some(own) = built.get(facet.key()):
                 result = add_rust_root(result, NativeCrate(name=own.crate_name, path=own.artifact))?
             result = bind_edges(result, facet, built, registry)?
+    result.linked_crates = linked_crates(built, registry)?
     return Ok(result)
+
+
+pub def linked_crates(built: Dict[str, BuiltUnit], registry: RegistryUnits) -> Result[list[NativeCrate], str]:
+    """The libraries the resolved graph links: each local unit built for it, then each selected registry entry."""
+    mut crates: list[NativeCrate] = []
+    for key in sorted([key for key in built.keys()]):
+        unit = built[key]
+        if unit.artifact != "":
+            crates.append(NativeCrate(name=unit.crate_name, path=unit.artifact))
+    return Ok(crates + registry_crates(registry)?)
 
 
 pub def selected_dependencies(
