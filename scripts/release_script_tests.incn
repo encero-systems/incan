@@ -15,6 +15,7 @@ from oven_test_program import (
 )
 from release_script_prerequisites import PrerequisiteCheck
 from shared_residents import shared_places
+from verification_gate_records import GATE_BUNDLE, GATE_IDENTITY, GATE_OUTPUT, REUSED_GATES
 
 pub const INVENTORY: str = "release-script-tests.tsv"
 pub const GATE: str = "release-script-tests"
@@ -116,10 +117,12 @@ pub model ScriptTests:
                     # This outer pool applies the release memory guard.
                     # The verifier's test-state root is the Oven gate's; a script test that plans Oven tests reads
                     # its own default from the checkout, and none may plan into or remove the verifier's root.
+                    # A test never records into, or reuses from, the release that runs it.
                     remove_environment=[
                         "INCAN_RELEASE_TRACE_DIR", "INCAN_RELEASE_TRACE_PARENT",
                         "INCAN_ENGINE_TRACE", "INCAN_NATIVE_TIMING", "INCAN_RELEASE_ARCHIVE", "RUSTC_BOOTSTRAP",
                         str(OVEN_TEST_STATE_ROOT),
+                        str(GATE_OUTPUT), str(GATE_IDENTITY), str(GATE_BUNDLE), str(REUSED_GATES),
                     ],
                     timeout_seconds=self.timeout_seconds,
                     name=source.name(),

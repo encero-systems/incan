@@ -90,6 +90,9 @@ def test_darwin_installed_verification_requires_the_bundled_dispatcher() -> Resu
         Ok(_) => return Err("installed verification accepted the stock Darwin Rust standard library")
         Err(reason) => assert "missing Mach-O section __incan_alloc" in reason, reason
     build_rust_std_dispatch(repository_from_working_directory()?, toolchain)?
+    # The linked archives lie in the toolchain's sysroot; a debug map would name them in the shipped library.
+    linked = RustString.from_utf8_lossy(io_result(asset.read_bytes())?).into_owned()
+    assert toolchain.0 not in linked and sysroot.0 not in linked, "the dispatcher names the build's sysroot"
     selected = toolchain.joinpath("installed-rust").joinpath(member)
     make_directory(selected.parent())?
     _ = io_result(asset.copy(selected, true, true))?
@@ -292,7 +295,9 @@ def test_the_relocation_audit_refuses_text_naming_any_builder_path() -> Result[N
         write(note, f"made in {builder}/loaves/x\n")?
         match audit_relocation(home, builders):
             Ok(_) => return Err(f"installed text naming {builder} passed the relocation audit")
-            Err(message) => assert message == f"installed records name the builder: {builder}", message
+            Err(message) =>
+                assert message.split("\n")[0] == f"installed records name the builder: {builder}", message
+                assert f"share/note.txt: {builder}/loaves/x\n" in message, message
     io_result(note.write_bytes(b"\xff\xfe/build/home/x"))?
     audit_relocation(home, builders)?
     set_permissions(note.0, Permissions.from_mode(0)).map_err((error) => str(error))?

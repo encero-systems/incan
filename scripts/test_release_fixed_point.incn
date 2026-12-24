@@ -2,27 +2,33 @@
 
 from rust::std::time import Instant
 from std.fs import Path
-from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from check_support import io_result, json_result, make_directory, read, required_flag, required_text, write
+from check_support import io_result, make_directory, read, write
 from release_fixed_point import FixedPointCandidate, record_fixed_point_candidate, retained_fixed_point_candidate
-from portable_driver_pair import DriverReceipts
 from release_git import command_text
-from release_helpers import host_target, read_json
+from release_helpers import host_target
 from release_program import complete_receipt
 from release_receipts import (
     FIXED_POINT_PHASE,
     FIXED_POINT_RESUME,
     INSTALLED_VERIFICATION_PHASE,
-    RELEASE_RECEIPT,
     phase,
-    release_receipt,
     write_fixed_point_receipt,
     write_receipt,
 )
+from release_receipt_record import (
+    RELEASE_RECEIPT,
+    ReceiptDriver,
+    ReceiptInstallation,
+    STAGE_INSTALLATION,
+    ReleaseReceipt,
+    read_fixed_point_receipt,
+    read_release_receipt,
+    write_release_receipt,
+)
 from release_run import ReleasePaths, ReleaseRun, release_paths
 from release_seed import STAGE_INSTALLED
-from release_support import Counts, ReleaseOptions, digest, parse_release_options, write_json
+from release_support import Counts, ReleaseOptions, digest, parse_release_options
 from release_trace import ReleaseTrace
 
 
@@ -77,7 +83,7 @@ def test_fixed_point_only_names_each_missing_or_differing_candidate_input() -> R
         source_sha=sha, driver=driver, build_invocation=trace.invocation(), source_targets=[OVEN_TARGET],
     )
     selected.write(paths.output)?
-    assert "fixed-point-candidate.json source SHA" in candidate_refusal(paths, SHA)
+    assert "fixed-point-candidate.comic source SHA" in candidate_refusal(paths, SHA)
     assert "missing fixed-point build lane: " + paths.lane.0 == candidate_refusal(paths, sha)
     make_directory(paths.lane)?
     target = paths.source.joinpath(OVEN_TARGET)
@@ -127,15 +133,13 @@ def test_resumed_fixed_point_receipt_preserves_the_original_refusal() -> Result[
     make_directory(resumed)?
     receipt = resumed.joinpath(RELEASE_RECEIPT)
     phase(run, FIXED_POINT_PHASE, Some(original.invocation()))?
-    assert required_text(read_json(receipt)?, "outcome")? == "running"
+    assert read_fixed_point_receipt(receipt)?.outcome == "running"
     run.trace.complete()?
     write_fixed_point_receipt(run, original.invocation(), "passed")?
-    verdict = read_json(receipt)?
-    assert required_text(verdict, "outcome")? == "passed"
-    assert required_text(verdict, "source_sha")? == SHA
-    assert required_text(verdict, "phase")? == FIXED_POINT_PHASE
-    assert required_text(verdict, "build_invocation")? == original.invocation()
-    assert required_text(verdict, "proof_invocation")? == run.trace.invocation()
+    verdict = read_fixed_point_receipt(receipt)?
+    assert verdict.outcome == "passed" and verdict.source_sha == SHA and verdict.phase == FIXED_POINT_PHASE
+    assert verdict.build_invocation == original.invocation()
+    assert verdict.proof_invocation == run.trace.invocation()
     assert original.invocation() != run.trace.invocation()
     assert read(refusal)? == initial
     return Ok(None)
@@ -151,25 +155,21 @@ def test_release_receipt_requires_a_compared_census_for_parity() -> Result[None,
     for name in ["toolchain.tar.zst", "incan", "incan-lsp"]:
         place(paths.bundle.joinpath(name), name)?
     run.admit_bundle()?
-    write_receipt(run, "packed", "passed", Some(0), None, JsonValue.null(), JsonValue.null())?
-    packed = read_json(receipt)?
-    match packed.get("baseline_parity"):
-        Some(parity) => assert parity.is_null()
-        None => return Err("packed receipt has no baseline parity field")
+    write_receipt(run, "packed", "passed", Some(0))?
+    packed = read_release_receipt(receipt)?
+    assert not packed.counted and not packed.baseline_parity
 
     # Receipt refresh still describes the admitted packed archive after the file is unavailable.
     io_result(paths.bundle.joinpath("toolchain.tar.zst").unlink())?
-    write_receipt(run, "packed", "refused", Some(1), None, JsonValue.null(), JsonValue.null())?
-    refreshed = read_json(receipt)?
-    refreshed_digests = json_result(refreshed.require("sha256"))?
-    packed_digests = json_result(packed.require("sha256"))?
+    write_receipt(run, "packed", "refused", Some(1))?
+    refreshed = read_release_receipt(receipt)?
     for name in ["toolchain.tar.zst", "incan", "incan-lsp"]:
-        assert required_text(refreshed_digests, name)? == required_text(packed_digests, name)?
+        assert refreshed.artifact(name) != "" and refreshed.artifact(name) == packed.artifact(name)
 
     qualified = fixture_run(paths, parse_release_options([SHA, paths.output.0])?)?
     counts = Counts(passed=1, failed=0, pending=0)
-    write_receipt(qualified, "complete", "passed", Some(0), Some(counts), JsonValue.null(), JsonValue.null())?
-    assert required_flag(read_json(receipt)?, "baseline_parity")?
+    write_receipt(qualified, "complete", "passed", Some(0), Some(counts))?
+    assert read_release_receipt(receipt)?.baseline_parity
     return Ok(None)
 
 
@@ -190,14 +190,14 @@ def test_a_stage_receipt_completes_without_installed_ci() -> Result[None, str]:
     # 1. The stage's receipt.
     stage = fixture_run(paths, parse_release_options([SHA, paths.output.0, "--build-stage"])?)?
     stage.admit_bundle()?
-    identity = JsonValue.object({"source_sha": JsonValue.string(SHA)})
-    complete_receipt(stage, None, identity, DriverReceipts())?
-    stored = read_json(receipt)?
-    assert required_text(stored, "outcome")? == "passed"
-    assert required_text(stored, "phase")? == STAGE_INSTALLED
+    identity = ReceiptInstallation(kind=STAGE_INSTALLATION, source_sha=SHA)
+    complete_receipt(stage, None, identity, ReceiptDriver())?
+    stored = read_release_receipt(receipt)?
+    assert stored.outcome == "passed" and stored.phase == STAGE_INSTALLED
+    assert stored.installation.kind == STAGE_INSTALLATION and stored.installation.source_sha == SHA
     # 2. The qualified release's.
     qualified = fixture_run(paths, parse_release_options([SHA, paths.output.0])?)?
-    match complete_receipt(qualified, None, JsonValue.null(), DriverReceipts()):
+    match complete_receipt(qualified, None, ReceiptInstallation(), ReceiptDriver()):
         Ok(_) => return Err("a qualified release completed its receipt without installed CI")
         Err(message) => assert "ci" in message, message
     return Ok(None)
@@ -232,12 +232,12 @@ def create_source(source: Path) -> Result[str, str]:
 
 def write_refusal(paths: ReleasePaths, sha: str, oven_sha: str) -> Result[None, str]:
     """Leave a genuine release receipt at the installed-verification refusal boundary."""
-    value = release_receipt(
-        sha, host_target()?, "refused", INSTALLED_VERIFICATION_PHASE, Some(1), 0, JsonValue.null(),
-        {"incan": JsonValue.string(oven_sha)}, "native-fixed-point",
-        JsonValue.null(), JsonValue.null(), JsonValue.null(),
+    receipt = ReleaseReceipt(
+        source_sha=sha, host=host_target()?, outcome="refused", phase=INSTALLED_VERIFICATION_PHASE, exited=true,
+        exit_code=1, artifacts=["incan"], artifact_sha256=[oven_sha], compiler_build="native-fixed-point",
     )
-    return write_json(paths.output.joinpath(RELEASE_RECEIPT), value)
+    make_directory(paths.output)?
+    return write_release_receipt(paths.output.joinpath(RELEASE_RECEIPT), receipt)
 
 
 def place(path: Path, text: str) -> Result[None, str]:

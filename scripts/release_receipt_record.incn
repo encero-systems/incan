@@ -1,0 +1,446 @@
+"""
+The release receipt, a resumed proof's receipt and the census counts the receipt takes in, as typed COMIC records.
+
+The receipt is one record of the family of `release_steps`: `receipt.comic` beside the bundle says the outcome and
+phase, the counts and digests, the installed identity, and by itself whether the run was continued and which step and
+gate records it reused, each by the digest of its text. Every record is printed and read only by `std.primitives.crumb`,
+written by atomic rename, and accepted only in canonical text. Records hold no JSON.
+"""
+
+from std.fs import Path
+from std.primitives.crumb.values import Value
+from check_support import read
+from release_gate_totals import OvenTestTotals
+from release_helpers import ReleaseTreeBytes
+from release_steps import (
+    FieldValue,
+    count_field,
+    count_of,
+    flag_field,
+    flag_of,
+    names_field,
+    names_of,
+    publish_record,
+    read_fields,
+    read_versioned_fields,
+    require_canonical,
+    text_field,
+    text_of,
+    versioned_type,
+)
+from release_support import Counts
+
+pub const RELEASE_RECEIPT: str = "receipt.comic"
+pub const VERIFIED_INSTALLATION: str = "verified"
+pub const STAGE_INSTALLATION: str = "stage"
+# A stage's receipt is written by the stage commit's scripts and read by a later commit's: the family carries its
+# version, and the version rises with every change to the receipt's fields.
+const RECEIPT_FAMILY: str = "incan.ReleaseReceipt"
+const RECEIPT_VERSION: int = 1
+const RECEIPT_REBUILD: str = "release again with this commit's release scripts (a stage: rebuild the stage)"
+const FIXED_POINT_RECEIPT_TYPE: str = "incan.ReleaseFixedPointReceipt"
+const COUNTS_TYPE: str = "incan.ContractCounts"
+
+
+pub model ReceiptInstallation:
+    """
+    The installed members a receipt binds: a complete run's verified installation, or a stage's own installation.
+    `kind` is empty when the run installed nothing it keeps.
+    """
+
+    pub kind: str = ""
+    pub home: str = ""
+    pub source_sha: str = ""
+    # Verified installations only: the committed tree, manifest member, census log and resolved sysroot.
+    pub source_tree: str = ""
+    pub manifest: str = ""
+    pub manifest_sha256: str = ""
+    pub launcher_sha256: str = ""
+    pub lsp_sha256: str = ""
+    pub contracts_log: str = ""
+    pub contracts_log_sha256: str = ""
+    pub sysroot: str = ""
+
+
+pub model BinaryBinding:
+    """One binary of the portable driver pair: its Bakery unit, installed member and retained dependency scan."""
+
+    pub unit_identity: str = ""
+    pub archive_member: str = ""
+    pub executable_sha256: str = ""
+    pub executable_mode: int = 0
+    pub dependency_scan: str = ""
+    pub dependency_sha256: str = ""
+
+
+pub model ReceiptDriver:
+    """
+    The candidate driver's retained diagnostics, and the portable pair when this release installed its own archive. The
+    pair's original Bakery Facts stay in Oven's Fact report, which `facts_sha256` binds.
+    """
+
+    pub diagnostics_manifest: str = ""
+    pub diagnostics_sha256: str = ""
+    pub facts_sha256: str = ""
+    pub driver: BinaryBinding = BinaryBinding()
+    pub companion: BinaryBinding = BinaryBinding()
+
+
+pub model PinnedBundle:
+    """
+    The pinned bundle a `--verify-pinned` run adopted for its source: the pin's reference, the commit the bundle was
+    built from, and the changed paths the release programs' graphs placed outside what they read.
+    """
+
+    pub reference: str = ""
+    pub revision: str = ""
+    pub outside_graph: list[str] = []
+
+
+pub model ReleaseReceipt:
+    """One release invocation's outcome, while it runs and once it has stopped."""
+
+    pub source_sha: str
+    pub host: str
+    pub outcome: str
+    pub phase: str
+    # A running receipt has not exited.
+    pub exited: bool = false
+    pub exit_code: int = 0
+    pub elapsed_seconds: int = 0
+    pub measured: bool = false
+    pub tree_bytes: ReleaseTreeBytes = ReleaseTreeBytes(
+        build_home=0, source=0, verification_source=0, verification_home=0, relocated_rust=0, lane=0, bundle=0, ci=0,
+        total=0,
+    )
+    # The sampled peak of logical bytes under the output, at phase entry, after each reclaim and after verification.
+    pub tree_peak_file: str = ""
+    pub tree_samples_file: str = ""
+    pub artifacts: list[str] = []
+    pub artifact_sha256: list[str] = []
+    pub compiler_build: str = "native"
+    pub counted: bool = false
+    pub counts: Counts = Counts(passed=0, failed=0, pending=0)
+    pub oven_tested: bool = false
+    pub oven_tests: OvenTestTotals = OvenTestTotals()
+    pub baseline_parity: bool = false
+    # A reference census read back from the cache names the release and commit that measured it.
+    pub reference_release: str = ""
+    pub reference_source_sha: str = ""
+    pub reference_census: str = ""
+    pub timings_directory: str = ""
+    pub timings_root_stream: str = ""
+    pub published_seed: str = ""
+    pub stage_seed_source: str = ""
+    pub stage_seed_bundle: str = ""
+    pub pinned: PinnedBundle = PinnedBundle()
+    pub installation: ReceiptInstallation = ReceiptInstallation()
+    pub driver: ReceiptDriver = ReceiptDriver()
+    pub reused_steps: list[str] = []
+    pub reused_step_records: list[str] = []
+    pub reused_gates: list[str] = []
+    pub reused_gate_records: list[str] = []
+
+    pub def continued(self) -> bool:
+        """Whether the run reused any step or gate an earlier invocation completed."""
+        return len(self.reused_steps) > 0 or len(self.reused_gates) > 0
+
+    pub def artifact(self, name: str) -> str:
+        """The digest of one bundle artifact, empty when the receipt names none."""
+        for index in range(len(self.artifacts)):
+            if self.artifacts[index] == name:
+                return self.artifact_sha256[index]
+        return ""
+
+
+pub model FixedPointReceipt:
+    """A resumed proof's own verdict, linking it and the candidate build to their invocation traces."""
+
+    pub source_sha: str
+    pub host: str
+    pub outcome: str
+    pub phase: str
+    pub build_invocation: str
+    pub proof_invocation: str
+    pub timings_directory: str
+    pub timings_root_stream: str
+
+
+def tree_fields(tree: ReleaseTreeBytes) -> list[tuple[str, FieldValue]]:
+    """The measured trees in record order."""
+    return [
+        ("tree_build_home", count_field(tree.build_home)),
+        ("tree_source", count_field(tree.source)),
+        ("tree_verification_source", count_field(tree.verification_source)),
+        ("tree_verification_home", count_field(tree.verification_home)),
+        ("tree_relocated_rust", count_field(tree.relocated_rust)),
+        ("tree_lane", count_field(tree.lane)),
+        ("tree_bundle", count_field(tree.bundle)),
+        ("tree_ci", count_field(tree.ci)),
+        ("tree_total", count_field(tree.total)),
+    ]
+
+
+def installation_fields(installation: ReceiptInstallation) -> list[tuple[str, FieldValue]]:
+    """The installed identity in record order."""
+    return [
+        ("installation_kind", text_field(installation.kind)),
+        ("installation_home", text_field(installation.home)),
+        ("installation_source_sha", text_field(installation.source_sha)),
+        ("installation_source_tree", text_field(installation.source_tree)),
+        ("installation_manifest", text_field(installation.manifest)),
+        ("installation_manifest_sha256", text_field(installation.manifest_sha256)),
+        ("installation_launcher_sha256", text_field(installation.launcher_sha256)),
+        ("installation_lsp_sha256", text_field(installation.lsp_sha256)),
+        ("installation_contracts_log", text_field(installation.contracts_log)),
+        ("installation_contracts_log_sha256", text_field(installation.contracts_log_sha256)),
+        ("installation_sysroot", text_field(installation.sysroot)),
+    ]
+
+
+def binary_fields(role: str, binary: BinaryBinding) -> list[tuple[str, FieldValue]]:
+    """One portable binary's binding in record order."""
+    return [
+        (f"{role}_unit_identity", text_field(binary.unit_identity)),
+        (f"{role}_archive_member", text_field(binary.archive_member)),
+        (f"{role}_executable_sha256", text_field(binary.executable_sha256)),
+        (f"{role}_executable_mode", count_field(binary.executable_mode)),
+        (f"{role}_dependency_scan", text_field(binary.dependency_scan)),
+        (f"{role}_dependency_sha256", text_field(binary.dependency_sha256)),
+    ]
+
+
+def receipt_fields(receipt: ReleaseReceipt) -> list[tuple[str, FieldValue]]:
+    """A receipt's fields in record order."""
+    mut fields: list[tuple[str, FieldValue]] = [
+        ("source_sha", text_field(receipt.source_sha)),
+        ("host", text_field(receipt.host)),
+        ("outcome", text_field(receipt.outcome)),
+        ("phase", text_field(receipt.phase)),
+        ("exited", flag_field(receipt.exited)),
+        ("exit_code", count_field(receipt.exit_code)),
+        ("elapsed_seconds", count_field(receipt.elapsed_seconds)),
+        ("measured", flag_field(receipt.measured)),
+    ]
+    fields += tree_fields(receipt.tree_bytes)
+    fields += [
+        ("tree_peak_file", text_field(receipt.tree_peak_file)),
+        ("tree_samples_file", text_field(receipt.tree_samples_file)),
+        ("artifacts", names_field(receipt.artifacts)),
+        ("artifact_sha256", names_field(receipt.artifact_sha256)),
+        ("compiler_build", text_field(receipt.compiler_build)),
+        ("counted", flag_field(receipt.counted)),
+        ("contracts_pass", count_field(receipt.counts.passed)),
+        ("contracts_fail", count_field(receipt.counts.failed)),
+        ("contracts_pending", count_field(receipt.counts.pending)),
+        ("oven_tested", flag_field(receipt.oven_tested)),
+        ("oven_tests_passed", count_field(receipt.oven_tests.passed)),
+        ("oven_tests_failed", count_field(receipt.oven_tests.failed)),
+        ("oven_tests_expected", count_field(receipt.oven_tests.expected)),
+        ("baseline_parity", flag_field(receipt.baseline_parity)),
+        ("reference_release", text_field(receipt.reference_release)),
+        ("reference_source_sha", text_field(receipt.reference_source_sha)),
+        ("reference_census", text_field(receipt.reference_census)),
+        ("timings_directory", text_field(receipt.timings_directory)),
+        ("timings_root_stream", text_field(receipt.timings_root_stream)),
+        ("published_seed", text_field(receipt.published_seed)),
+        ("stage_seed_source", text_field(receipt.stage_seed_source)),
+        ("stage_seed_bundle", text_field(receipt.stage_seed_bundle)),
+        ("pinned_reference", text_field(receipt.pinned.reference)),
+        ("pinned_revision", text_field(receipt.pinned.revision)),
+        ("pinned_outside_graph", names_field(receipt.pinned.outside_graph)),
+    ]
+    fields += installation_fields(receipt.installation)
+    fields += [
+        ("driver_diagnostics_manifest", text_field(receipt.driver.diagnostics_manifest)),
+        ("driver_diagnostics_sha256", text_field(receipt.driver.diagnostics_sha256)),
+        ("driver_facts_sha256", text_field(receipt.driver.facts_sha256)),
+    ]
+    fields += binary_fields("driver", receipt.driver.driver)
+    fields += binary_fields("companion", receipt.driver.companion)
+    fields += [
+        ("reused_steps", names_field(receipt.reused_steps)),
+        ("reused_step_records", names_field(receipt.reused_step_records)),
+        ("reused_gates", names_field(receipt.reused_gates)),
+        ("reused_gate_records", names_field(receipt.reused_gate_records)),
+    ]
+    return fields
+
+
+def fixed_point_fields(receipt: FixedPointReceipt) -> list[tuple[str, FieldValue]]:
+    """A resumed proof's receipt fields in record order."""
+    return [
+        ("source_sha", text_field(receipt.source_sha)),
+        ("host", text_field(receipt.host)),
+        ("outcome", text_field(receipt.outcome)),
+        ("phase", text_field(receipt.phase)),
+        ("build_invocation", text_field(receipt.build_invocation)),
+        ("proof_invocation", text_field(receipt.proof_invocation)),
+        ("timings_directory", text_field(receipt.timings_directory)),
+        ("timings_root_stream", text_field(receipt.timings_root_stream)),
+    ]
+
+
+def counts_fields(counts: Counts) -> list[tuple[str, FieldValue]]:
+    """A census's contract counts in record order."""
+    return [
+        ("pass", count_field(counts.passed)),
+        ("fail", count_field(counts.failed)),
+        ("pending", count_field(counts.pending)),
+    ]
+
+
+
+pub def write_release_receipt(path: Path, receipt: ReleaseReceipt) -> Result[None, str]:
+    """Publish a complete receipt."""
+    return publish_record(path, versioned_type(RECEIPT_FAMILY, RECEIPT_VERSION), receipt_fields(receipt))
+
+
+pub def read_release_receipt(path: Path) -> Result[ReleaseReceipt, str]:
+    """
+    Read a receipt of this receipt version: this run's, a continued run's, or a stage's that an earlier commit's
+    release scripts wrote. A receipt of another version is refused by both versions, with the release that writes it
+    again.
+    """
+    text = read(path)?
+    fields = read_versioned_fields(path, text, RECEIPT_FAMILY, RECEIPT_VERSION, RECEIPT_REBUILD)?
+    receipt = ReleaseReceipt(
+        source_sha=text_of(path, fields, "source_sha")?,
+        host=text_of(path, fields, "host")?,
+        outcome=text_of(path, fields, "outcome")?,
+        phase=text_of(path, fields, "phase")?,
+        exited=flag_of(path, fields, "exited")?,
+        exit_code=count_of(path, fields, "exit_code")?,
+        elapsed_seconds=count_of(path, fields, "elapsed_seconds")?,
+        measured=flag_of(path, fields, "measured")?,
+        tree_bytes=read_tree(path, fields)?,
+        tree_peak_file=text_of(path, fields, "tree_peak_file")?,
+        tree_samples_file=text_of(path, fields, "tree_samples_file")?,
+        artifacts=names_of(path, fields, "artifacts")?,
+        artifact_sha256=names_of(path, fields, "artifact_sha256")?,
+        compiler_build=text_of(path, fields, "compiler_build")?,
+        counted=flag_of(path, fields, "counted")?,
+        counts=Counts(
+            passed=count_of(path, fields, "contracts_pass")?,
+            failed=count_of(path, fields, "contracts_fail")?,
+            pending=count_of(path, fields, "contracts_pending")?,
+        ),
+        oven_tested=flag_of(path, fields, "oven_tested")?,
+        oven_tests=OvenTestTotals(
+            passed=count_of(path, fields, "oven_tests_passed")?,
+            failed=count_of(path, fields, "oven_tests_failed")?,
+            expected=count_of(path, fields, "oven_tests_expected")?,
+        ),
+        baseline_parity=flag_of(path, fields, "baseline_parity")?,
+        reference_release=text_of(path, fields, "reference_release")?,
+        reference_source_sha=text_of(path, fields, "reference_source_sha")?,
+        reference_census=text_of(path, fields, "reference_census")?,
+        timings_directory=text_of(path, fields, "timings_directory")?,
+        timings_root_stream=text_of(path, fields, "timings_root_stream")?,
+        published_seed=text_of(path, fields, "published_seed")?,
+        stage_seed_source=text_of(path, fields, "stage_seed_source")?,
+        stage_seed_bundle=text_of(path, fields, "stage_seed_bundle")?,
+        pinned=PinnedBundle(
+            reference=text_of(path, fields, "pinned_reference")?,
+            revision=text_of(path, fields, "pinned_revision")?,
+            outside_graph=names_of(path, fields, "pinned_outside_graph")?,
+        ),
+        installation=read_installation(path, fields)?,
+        driver=ReceiptDriver(
+            diagnostics_manifest=text_of(path, fields, "driver_diagnostics_manifest")?,
+            diagnostics_sha256=text_of(path, fields, "driver_diagnostics_sha256")?,
+            facts_sha256=text_of(path, fields, "driver_facts_sha256")?,
+            driver=read_binary(path, fields, "driver")?,
+            companion=read_binary(path, fields, "companion")?,
+        ),
+        reused_steps=names_of(path, fields, "reused_steps")?,
+        reused_step_records=names_of(path, fields, "reused_step_records")?,
+        reused_gates=names_of(path, fields, "reused_gates")?,
+        reused_gate_records=names_of(path, fields, "reused_gate_records")?,
+    )
+    require_paired(path, receipt.artifacts, receipt.artifact_sha256, "artifacts", "artifact_sha256")?
+    require_paired(path, receipt.reused_steps, receipt.reused_step_records, "reused_steps", "reused_step_records")?
+    require_paired(path, receipt.reused_gates, receipt.reused_gate_records, "reused_gates", "reused_gate_records")?
+    require_canonical(path, text, versioned_type(RECEIPT_FAMILY, RECEIPT_VERSION), receipt_fields(receipt))?
+    return Ok(receipt)
+
+
+def require_paired(
+    path: Path, names: Borrowed[list[str]], values: Borrowed[list[str]], names_name: str, values_name: str,
+) -> Result[None, str]:
+    """Refuse two parallel lists of a receipt whose lengths differ, before a reader indexes one by the other."""
+    if len(names) != len(values):
+        return Err(f"{path.0} names {len(names)} {names_name} but {len(values)} {values_name}")
+    return Ok(None)
+
+
+def read_tree(path: Path, fields: Borrowed[Dict[str, Value]]) -> Result[ReleaseTreeBytes, str]:
+    """Decode the measured trees."""
+    return Ok(ReleaseTreeBytes(
+        build_home=count_of(path, fields, "tree_build_home")?,
+        source=count_of(path, fields, "tree_source")?,
+        verification_source=count_of(path, fields, "tree_verification_source")?,
+        verification_home=count_of(path, fields, "tree_verification_home")?,
+        relocated_rust=count_of(path, fields, "tree_relocated_rust")?,
+        lane=count_of(path, fields, "tree_lane")?,
+        bundle=count_of(path, fields, "tree_bundle")?,
+        ci=count_of(path, fields, "tree_ci")?,
+        total=count_of(path, fields, "tree_total")?,
+    ))
+
+
+def read_installation(path: Path, fields: Borrowed[Dict[str, Value]]) -> Result[ReceiptInstallation, str]:
+    """Decode the installed identity."""
+    return Ok(ReceiptInstallation(
+        kind=text_of(path, fields, "installation_kind")?,
+        home=text_of(path, fields, "installation_home")?,
+        source_sha=text_of(path, fields, "installation_source_sha")?,
+        source_tree=text_of(path, fields, "installation_source_tree")?,
+        manifest=text_of(path, fields, "installation_manifest")?,
+        manifest_sha256=text_of(path, fields, "installation_manifest_sha256")?,
+        launcher_sha256=text_of(path, fields, "installation_launcher_sha256")?,
+        lsp_sha256=text_of(path, fields, "installation_lsp_sha256")?,
+        contracts_log=text_of(path, fields, "installation_contracts_log")?,
+        contracts_log_sha256=text_of(path, fields, "installation_contracts_log_sha256")?,
+        sysroot=text_of(path, fields, "installation_sysroot")?,
+    ))
+
+
+def read_binary(path: Path, fields: Borrowed[Dict[str, Value]], role: str) -> Result[BinaryBinding, str]:
+    """Decode one portable binary's binding."""
+    return Ok(BinaryBinding(
+        unit_identity=text_of(path, fields, f"{role}_unit_identity")?,
+        archive_member=text_of(path, fields, f"{role}_archive_member")?,
+        executable_sha256=text_of(path, fields, f"{role}_executable_sha256")?,
+        executable_mode=count_of(path, fields, f"{role}_executable_mode")?,
+        dependency_scan=text_of(path, fields, f"{role}_dependency_scan")?,
+        dependency_sha256=text_of(path, fields, f"{role}_dependency_sha256")?,
+    ))
+
+
+pub def write_fixed_point_receipt_record(path: Path, receipt: FixedPointReceipt) -> Result[None, str]:
+    """Publish a resumed proof's receipt."""
+    return publish_record(path, FIXED_POINT_RECEIPT_TYPE, fixed_point_fields(receipt))
+
+
+pub def read_fixed_point_receipt(path: Path) -> Result[FixedPointReceipt, str]:
+    """Read a resumed proof's receipt."""
+    text = read(path)?
+    fields = read_fields(path, text, FIXED_POINT_RECEIPT_TYPE)?
+    receipt = FixedPointReceipt(
+        source_sha=text_of(path, fields, "source_sha")?,
+        host=text_of(path, fields, "host")?,
+        outcome=text_of(path, fields, "outcome")?,
+        phase=text_of(path, fields, "phase")?,
+        build_invocation=text_of(path, fields, "build_invocation")?,
+        proof_invocation=text_of(path, fields, "proof_invocation")?,
+        timings_directory=text_of(path, fields, "timings_directory")?,
+        timings_root_stream=text_of(path, fields, "timings_root_stream")?,
+    )
+    require_canonical(path, text, FIXED_POINT_RECEIPT_TYPE, fixed_point_fields(receipt))?
+    return Ok(receipt)
+
+
+pub def write_census_counts(path: Path, counts: Counts) -> Result[None, str]:
+    """Publish a census's contract counts."""
+    return publish_record(path, COUNTS_TYPE, counts_fields(counts))

@@ -15,13 +15,12 @@ from publish_build_toolchain import valid_digest
 from registry_checksums import REGISTRY_CHECKSUMS
 from release_archive_writer import PROJECT as ARCHIVE_WRITER_PROJECT
 from release_git import command_text, require_commit
-from release_pin_graph import collect_changed_graphs, graph_refusals, place_changes, program_graph_record
+from release_pin_graph import collect_changed_graphs, graph_refusals, place_changes
+from release_receipt_record import PinnedBundle
 from release_programs import ReleaseProgram, bundle_programs
 from release_signer import SIGNED_ASSETS
-from release_support import digest, full_sha, write_json
+from release_support import digest, full_sha
 
-# The pin, the commit it was built from and the checked-out commit, kept beside the release evidence.
-pub const PIN_RECORD: str = "pinned-bundle.json"
 const TOOLCHAIN_ARTIFACT: str = "application/vnd.incan.toolchain.v1"
 const COMMIT_ANNOTATION: str = "dev.incan.toolchain.commit"
 const TARGET_ANNOTATION: str = "dev.incan.toolchain.target"
@@ -174,9 +173,10 @@ pub def require_pinned_source(
     bundle: Path,
     output: Path,
     seed_home: Path,
-) -> Result[str, str]:
+) -> Result[PinnedBundle, str]:
     """
-    Refuse a pinned bundle that does not stand for the checked-out toolchain source, and record the one that does.
+    Refuse a pinned bundle that does not stand for the checked-out toolchain source, and name the one that does: the
+    receipt says which pinned bundle, built from which commit, stood for this source.
 
     1. Read this host's pin from the checkout and fetch its manifest by digest.
     2. Require the bundle on disk to be the manifest's layers, and read the commit the manifest names.
@@ -197,12 +197,6 @@ pub def require_pinned_source(
     placement = place_changes(changed, candidates, collections)
     if len(placement.sources) > 0:
         return Err(pinned_source_refusal(revision, sha, placement.sources, graph_refusals(placement)))
-    record = JsonValue.object(
-        {"reference": JsonValue.string(reference), "revision": JsonValue.string(revision), "source_sha": JsonValue.string(
-            sha,
-        ), "target": JsonValue.string(target), "program_graphs": program_graph_record(placement)},
-    )
-    write_json(output.joinpath(PIN_RECORD), record)?
     mut other = ""
     if len(placement.outside_graph) > 0:
         println(
@@ -212,7 +206,7 @@ pub def require_pinned_source(
         )
         other = "other "
     println(f"pinned bundle: {reference}, built from {revision}; no {other}toolchain source differs in {sha}")
-    return Ok(revision)
+    return Ok(PinnedBundle(reference=reference, revision=revision, outside_graph=placement.outside_graph.clone()))
 
 
 pub def adopt_pinned_bundle(pinned: Path, bundle: Path) -> Result[int, str]:

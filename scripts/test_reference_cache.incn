@@ -2,12 +2,12 @@
 
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
-from check_support import git, io_result, make_directory, read, required_text
+from check_support import git, io_result, make_directory, read
 from reference_cache import (
     CensusInputs, CensusOrigin, CensusSnapshot, census_entry, census_inputs, reference_cache_root,
     reuse_census, store_census,
 )
-from reference_cache_storage import prune_censuses
+from reference_cache_storage import LEGACY_ORIGIN, ORIGIN, prune_censuses
 from release_git import command_text
 from release_support import FAMILIES
 
@@ -133,8 +133,8 @@ def test_only_a_finished_census_is_stored_once_and_read_back_with_its_origin() -
     other_entry = census_entry(root, other)
     assert reuse_census(other_entry, copied)? is None
     assert store_census(other_entry, admitted, later)?
-    _ = command_text("touch", ["-t", "200001010000", entry.joinpath("origin.json").0])?
-    _ = command_text("touch", ["-t", "200001010000", other_entry.joinpath("origin.json").0])?
+    _ = command_text("touch", ["-t", "200001010000", entry.joinpath(ORIGIN).0])?
+    _ = command_text("touch", ["-t", "200001010000", other_entry.joinpath(ORIGIN).0])?
     mut incomplete = inputs()
     incomplete.stdlib = "incomplete"
     unfinished_entry = census_entry(root, incomplete)
@@ -162,9 +162,32 @@ def test_a_reused_census_names_the_release_it_came_from() -> Result[None, str]:
     """The timing row of a reuse carries the measuring release and its source commit."""
     origin = CensusOrigin(release="release-C13", source_sha=SHA, census="installed")
     assert origin.hit_row() == f"reference-cache-hit/release-C13/{SHA}"
-    document = origin.json()
-    assert required_text(document, "release")? == "release-C13"
-    assert required_text(document, "census")? == "installed"
+    temporary = io_result(TemporaryDirectory.try_new())?
+    path = temporary.path().joinpath(ORIGIN)
+    origin.write(path)?
+    stored = CensusOrigin.read(path)?
+    assert stored.release == "release-C13" and stored.source_sha == SHA and stored.census == "installed"
+    return Ok(None)
+
+
+def test_an_entry_stored_before_the_typed_origin_is_still_read_and_pruned() -> Result[None, str]:
+    """
+    An entry a dev.16 seed or stage stored names its origin in JSON; it is read back with that origin and retired like
+    any other, until the pin names a seed built with the typed origin.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = reference_cache_root(temporary.path())
+    entry = census_entry(root, inputs())
+    write(entry, "contracts.log", COMPLETE_LOG)?
+    legacy = "{\n  \"release\": \"release-C12\",\n  \"source_sha\": \"" + SHA + "\",\n  \"census\": \"installed\"\n}\n"
+    write(entry, LEGACY_ORIGIN, legacy)?
+    copied = temporary.path().joinpath("copied.log")
+    match reuse_census(entry, copied)?:
+        None => return Err("an entry stored with a JSON origin was not found")
+        Some(found) => assert found.release == "release-C12" and found.census == "installed"
+    assert read(copied)? == COMPLETE_LOG
+    _ = command_text("touch", ["-t", "200001010000", entry.joinpath(LEGACY_ORIGIN).0])?
+    assert prune_censuses(root, 86400)? == 1 and not entry.exists()
     return Ok(None)
 
 
