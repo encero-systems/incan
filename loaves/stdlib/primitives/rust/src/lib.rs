@@ -23,6 +23,7 @@ mod image_load;
 pub mod iter;
 #[doc(hidden)]
 pub mod json;
+pub mod links;
 pub mod locking;
 pub mod mapping;
 pub mod num;
