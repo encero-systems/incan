@@ -87,11 +87,15 @@ pub fn selected_windows_sdk(executable: &Path, target: &str) -> Option<SelectedC
 }
 
 /// The `windows` SDK capability named by a Clang driver's command text: the version folder after the first
-/// `Windows Kits\10\Include`, whatever the text's separators and escaping.
+/// `Windows Kits\10\Include`, whatever the text's case, separators and escaping. A developer prompt's `INCLUDE`,
+/// which Clang uses when it is set, spells that folder `10\include` and `10\\include`.
 fn windows_sdk_in(commands: &str) -> Option<SelectedCapability> {
-    let spelled = commands.replace("\\\\", "/").replace('\\', "/");
-    let (_, after) = spelled.split_once("Windows Kits/10/Include/")?;
-    let version = after.split(['/', '"', ' ']).next()?;
+    let spelled = commands.to_ascii_lowercase().replace('\\', "/");
+    let names: Vec<&str> = spelled.split('/').filter(|name| !name.is_empty()).collect();
+    let folder = names
+        .windows(4)
+        .find(|names| names[0].ends_with("windows kits") && names[1] == "10" && names[2] == "include")?;
+    let version = folder[3].split(['"', ' ']).next()?;
     (!version.is_empty()
         && version
             .chars()
@@ -233,6 +237,15 @@ mod tests {
             Some(selected("windows", "10.0.22621.0"))
         );
         assert_eq!(super::windows_sdk_in(plain), Some(selected("windows", "10.0.26100.0")));
+        // The two spellings a Visual Studio developer prompt puts in `INCLUDE`, plain and escaped.
+        for prompt in [
+            r#""C:\Program Files (x86)\Windows Kits\10\include\10.0.26100.0\ucrt""#,
+            r#""C:\Program Files (x86)\Windows Kits\10\\include\10.0.26100.0\\um""#,
+            r#""C:\\Program Files (x86)\\Windows Kits\\10\\\\include\\10.0.26100.0\\\\um""#,
+        ] {
+            let found = super::windows_sdk_in(prompt);
+            assert_eq!(found, Some(selected("windows", "10.0.26100.0")), "{prompt}");
+        }
         assert_eq!(super::windows_sdk_in("-internal-isystem /usr/include"), None);
     }
 }
