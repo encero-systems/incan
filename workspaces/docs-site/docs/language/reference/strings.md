@@ -146,6 +146,10 @@ def main() -> None:
 
 An f-string interpolates any expression between `{` and `}`; the value is formatted through `Display`. The only supported format spec is `?`, which selects `Debug`. Any other format spec is refused with `INCAN-T0001`.
 
+The braces hold exactly one expression, optionally followed by `:` and a format spec. Spaces around the expression are allowed, and a string literal or a nested f-string in it may hold `{` and `}`. A line break inside an interpolation is allowed only within an open bracket of its expression, as in a call wrapped over several lines.
+
+Refused (`INCAN-P0001`), at the first token that does not belong: empty braces; text that is not an expression, such as `{a +}` or `{g(a}`; anything after the expression, such as a second expression (`{a b}`, `{a, b}`), a keyword (`{1 if c else 0}`), `=` or a comment; and text after the `?` spec. Incan has no conditional expression of the form `a if condition else b`: choose the value with a [`match` expression](match_patterns.md#match-values) before the f-string and interpolate its name.
+
 | Spec | Formatting |
 | --- | --- |
 | `{value}` | The value's display text (see [Display](#display)) |

@@ -121,6 +121,60 @@ impl TypeChecker {
         candidates
     }
 
+    /// Add to each diagnostic at the span of a method call typed through an adopted trait whose spelling binds another
+    /// trait of this module that declares a method of that name too (see
+    /// [`Self::adoption_spelling_binds_another_trait`]) the note that names both traits with their modules. The call's
+    /// trait is the dispatch it recorded at that span; a diagnostic at any other span is left as it is.
+    pub(in crate::typechecker) fn note_shadowed_adoption_refusals(&mut self) {
+        let errors = std::mem::take(&mut self.errors);
+        self.errors = errors
+            .into_iter()
+            .map(|error| match self.shadowed_adoption_note(error.span) {
+                Some(note) => error.with_note(note),
+                None => error,
+            })
+            .collect();
+    }
+
+    /// The note for a method call at `span` whose recorded trait dispatch names a trait of another module that a
+    /// same-named trait of this module, declaring the same method, shadows here; `None` for any other span.
+    fn shadowed_adoption_note(&self, span: Span) -> Option<String> {
+        let call = self.type_info.calls.resolved_method_calls.get(&span)?;
+        let crate::typechecker::ResolvedMethodDispatch::Trait {
+            trait_name,
+            module_path: Some(module_path),
+            ..
+        } = &call.dispatch
+        else {
+            return None;
+        };
+        let adopted = TypeBoundInfo {
+            name: trait_name.clone(),
+            source_name: Some(trait_name.clone()),
+            type_args: Vec::new(),
+            module_path: Some(module_path.clone()),
+            implementation_type_params: Vec::new(),
+            inferred: false,
+        };
+        if !self.adoption_spelling_binds_another_trait(&adopted)
+            || !self
+                .lookup_trait_info(trait_name)
+                .is_some_and(|info| info.methods.contains_key(&call.method))
+        {
+            return None;
+        }
+        let here = self.resolve_bound_trait_path(trait_name).map_or_else(
+            || "this module".to_owned(),
+            |(module, _)| format!("module `{}`", module.join(".")),
+        );
+        Some(format!(
+            "`{}` is the method of trait `{trait_name}` of module `{}`, which the receiver's type adopts; the trait \
+             `{trait_name}` of {here} is a different trait",
+            call.method,
+            module_path.join("."),
+        ))
+    }
+
     /// The type's own methods named `method`, in declaration order, each with the trait method it implements. By RFC
     /// 025's pairing, an overload implements the first trait method it fills that no earlier overload took, so two
     /// overloads of one signature come from two instantiations; one that finds none untaken shares the first it fills.

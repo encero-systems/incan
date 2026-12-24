@@ -188,6 +188,7 @@ mod project;
 mod provider_calls;
 mod races;
 mod range_storage_inputs;
+mod range_values;
 mod ranges;
 mod receipt_fields;
 #[cfg(test)]

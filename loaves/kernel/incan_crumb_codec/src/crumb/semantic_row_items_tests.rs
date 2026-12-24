@@ -40,6 +40,7 @@ fn unrelated() -> Meta {
     described(b"aaaaaa\x00", "example.Unrelated", "boolean")
 }
 
+/// A budget of 16 MiB, a million elements and a depth of 64, which no value of these tests reaches.
 fn budget() -> Budget {
     Budget::new(1 << 24, 1 << 20, 64)
 }
@@ -53,6 +54,7 @@ fn dictionary(descriptions: Vec<Meta>) -> Result<Vec<Stored>, &'static str> {
     )
 }
 
+/// The one canonical field these tests write, holding `value`.
 fn field(value: Value) -> Field {
     Field {
         identity: b"field1".to_vec(),
@@ -67,6 +69,7 @@ fn wrapped(number: u128) -> Value {
     Value::Record(vec![field(Value::Record(vec![field(Value::Integer(false, number))]))])
 }
 
+/// The position of the description `nominal` in `dictionary`; refuses a description it does not hold.
 fn slot(dictionary: &[Stored], nominal: &[u8]) -> Result<usize, &'static str> {
     dictionary
         .iter()

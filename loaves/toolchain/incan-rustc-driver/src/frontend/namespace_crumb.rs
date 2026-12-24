@@ -97,7 +97,7 @@ impl GraphNamespaceInterface for RetainedInterface {
     }
 
     /// Share the same completed immutable tables for each consumer of the exact same checked namespace.
-    fn installable(&self) -> Result<Arc<ModuleDependencyInterface>, String> {
+    fn installable(&self, _: &Arc<LoafIndex>) -> Result<Arc<ModuleDependencyInterface>, String> {
         self.installed
             .get_or_init(|| {
                 let _trace =
@@ -114,16 +114,22 @@ impl GraphNamespaceInterface for RetainedInterface {
     }
 
     /// Return the immutable module facts under this interface's admitted identity.
-    fn publication(&self) -> Result<Option<Arc<incan_frontend::library_publication::ModulePublication>>, String> {
+    fn publication(
+        &self,
+        _: &Arc<LoafIndex>,
+    ) -> Result<Option<Arc<incan_frontend::library_publication::ModulePublication>>, String> {
         Ok(self.checked.publication())
     }
 
     /// Lend the same checked nominal names used by ordinary library documentation validation.
-    fn publication_type_info(&self) -> Result<Option<Arc<incan_frontend::typechecker::TypeCheckInfo>>, String> {
+    fn publication_type_info(
+        &self,
+        _: &Arc<LoafIndex>,
+    ) -> Result<Option<Arc<incan_frontend::typechecker::TypeCheckInfo>>, String> {
         Ok(self.checked.publication_type_info())
     }
 
-    fn lowering_member_owners(&self) -> Result<BTreeMap<CanonicalSymbolId, String>, String> {
+    fn lowering_member_owners(&self, _: &Arc<LoafIndex>) -> Result<BTreeMap<CanonicalSymbolId, String>, String> {
         Ok(self.checked.lowering_member_owners())
     }
 }
@@ -131,13 +137,15 @@ impl GraphNamespaceInterface for RetainedInterface {
 /// Resident builds can consume the same physical namespace the compiler just published. Its full Crumb
 /// digest includes documentation and positions as well as the semantic projection. A namespace that names package
 /// declarations by path is served only while the Loaves it was resolved against are still the ones admitted, so an
-/// entry is keyed by its bytes' digest and those Loaves' digests. The bytes hold one entry: restoring them against
-/// other Loaves replaces it, so an entry for a superseded Loaf leaves the set when the bytes are next restored, and the
-/// count and byte bounds below remove the rest, oldest first.
+/// entry is keyed by what its decode read: its bytes' digest and the interfaces of those Loaves. The same bytes
+/// restored against two Loaf sets are two entries, so a process that alternates between them decodes each once; an
+/// entry for a superseded Loaf is never served again, and the count and byte bounds below remove it, oldest first.
 #[derive(Default)]
 struct PublishedInterfaces {
-    entries: HashMap<[u8; 32], PublishedInterface>,
-    order: VecDeque<[u8; 32]>,
+    /// The entries of each digest, one per Loaf set its bytes were resolved against.
+    entries: HashMap<[u8; 32], Vec<PublishedInterface>>,
+    order: VecDeque<([u8; 32], PackageInterfaces)>,
+    count: usize,
     wire_bytes: usize,
 }
 
@@ -152,37 +160,60 @@ const MAX_INTERFACES: usize = 512;
 static PUBLISHED: LazyLock<Mutex<PublishedInterfaces>> = LazyLock::new(Mutex::default);
 
 impl PublishedInterfaces {
-    /// Retain the checked interface under the digest and size of its complete encoded declaration.
+    /// Retain the checked interface under the digest and size of its complete encoded declaration and the Loaf
+    /// interfaces it was resolved against.
     fn keep(&mut self, digest: [u8; 32], size: usize, interface: Arc<RetainedInterface>) {
         if size > MAX_WIRE_BYTES {
             return;
         }
-        if let Some(kept) = self.entries.get(&digest) {
-            if kept.interface.package_interfaces == interface.package_interfaces {
-                return;
-            }
-            let superseded = self.entries.remove(&digest).map_or(0, |entry| entry.wire_bytes);
-            self.wire_bytes -= superseded;
-            self.order.retain(|kept| *kept != digest);
+        let resolved = &interface.package_interfaces;
+        if self
+            .entries
+            .get(&digest)
+            .is_some_and(|kept| kept.iter().any(|entry| entry.interface.package_interfaces == *resolved))
+        {
+            return;
         }
-        while self.entries.len() >= MAX_INTERFACES || self.wire_bytes > MAX_WIRE_BYTES - size {
-            let Some(oldest) = self.order.pop_front() else {
+        while self.count >= MAX_INTERFACES || self.wire_bytes > MAX_WIRE_BYTES - size {
+            let Some((oldest, resolved)) = self.order.pop_front() else {
                 return;
             };
-            let Some(entry) = self.entries.remove(&oldest) else {
-                return;
-            };
+            self.remove(&oldest, &resolved);
+        }
+        self.order.push_back((digest, resolved.clone()));
+        self.entries.entry(digest).or_default().push(PublishedInterface {
+            interface,
+            wire_bytes: size,
+        });
+        self.count += 1;
+        self.wire_bytes += size;
+    }
+
+    /// Drop the entry of `digest` resolved against `resolved`.
+    fn remove(&mut self, digest: &[u8; 32], resolved: &PackageInterfaces) {
+        let Some(kept) = self.entries.get_mut(digest) else {
+            return;
+        };
+        if let Some(position) = kept
+            .iter()
+            .position(|entry| entry.interface.package_interfaces == *resolved)
+        {
+            let entry = kept.swap_remove(position);
+            self.count -= 1;
             self.wire_bytes -= entry.wire_bytes;
         }
-        self.order.push_back(digest);
-        self.entries.insert(
-            digest,
-            PublishedInterface {
-                interface,
-                wire_bytes: size,
-            },
-        );
-        self.wire_bytes += size;
+        if kept.is_empty() {
+            self.entries.remove(digest);
+        }
+    }
+
+    /// The entry of `digest` that `loaves`, when known, still admit.
+    fn current(&self, digest: &[u8; 32], loaves: Option<&LoafIndex>) -> Option<Arc<RetainedInterface>> {
+        self.entries
+            .get(digest)?
+            .iter()
+            .find(|entry| entry.interface.current_in(loaves))
+            .map(|entry| Arc::clone(&entry.interface))
     }
 }
 
@@ -227,9 +258,7 @@ pub(super) fn resident_interface(digest: &[u8; 32]) -> Option<Arc<dyn GraphNames
 /// The retained interface under `digest`, while the process-wide cache still holds it and, for one that names package
 /// declarations by path, while `loaves` still admit the Loaves it was resolved against.
 fn published(digest: &[u8; 32], loaves: Option<&LoafIndex>) -> Option<Arc<RetainedInterface>> {
-    let cache = PUBLISHED.lock().ok()?;
-    let entry = cache.entries.get(digest)?;
-    entry.interface.current_in(loaves).then(|| Arc::clone(&entry.interface))
+    PUBLISHED.lock().ok()?.current(digest, loaves)
 }
 
 /// An admitted interface's bytes inside their authenticated namespace frame, with the identity the compiler's proof
@@ -243,8 +272,9 @@ pub(super) struct EncodedInterface {
     source: String,
     proof: Vec<u8>,
     digest: OnceLock<[u8; 32]>,
-    /// The declarations as the first checker that installed them restored them, for the consumers that follow it.
-    installed: OnceLock<Arc<RetainedInterface>>,
+    /// The declarations as the first consumer restored them against the session's Loaves, for every consumer that
+    /// follows it: the checker, library publication and lowering read one decode.
+    restored: OnceLock<Arc<RetainedInterface>>,
 }
 
 impl EncodedInterface {
@@ -277,14 +307,13 @@ impl EncodedInterface {
 }
 
 impl EncodedInterface {
-    /// Authenticate and share the same checked declaration revision for either consumer. A consumer without Loaves
-    /// reads the declarations a checker installed, if one did.
-    fn checked_interface(&self, loaves: Option<&Arc<LoafIndex>>) -> Result<Arc<RetainedInterface>, String> {
-        if loaves.is_none()
-            && let Some(installed) = self.installed.get()
-        {
-            return Ok(Arc::clone(installed));
+    /// Authenticate the checked declaration revision once, resolving the package paths it names against the session's
+    /// `loaves`, and share it with every later consumer. One unit's consumers load the same Loaves.
+    fn checked_interface(&self, loaves: &Arc<LoafIndex>) -> Result<Arc<RetainedInterface>, String> {
+        if let Some(restored) = self.restored.get() {
+            return Ok(Arc::clone(restored));
         }
+        let loaves = Some(loaves);
         let byte_count = self.bytes.0.as_bytes().len();
         let checked = restore_digest(byte_count, self.verified_digest()?, loaves, || {
             if byte_count > 64 * 1024 * 1024 {
@@ -296,10 +325,7 @@ impl EncodedInterface {
         if !checked.belongs_to(&self.name, &self.path) {
             return Err("checked namespace identity disagrees with the admitted root".into());
         }
-        if loaves.is_some() {
-            let _ = self.installed.set(Arc::clone(&checked));
-        }
-        Ok(checked)
+        Ok(Arc::clone(self.restored.get_or_init(|| checked)))
     }
 }
 
@@ -347,33 +373,39 @@ impl GraphNamespaceInterface for EncodedInterface {
         self.name == name && self.path == path
     }
 
-    fn installable(&self) -> Result<Arc<ModuleDependencyInterface>, String> {
-        self.checked_interface(None)?.installable()
+    fn restore(&self, loaves: &Arc<LoafIndex>) -> Result<(), String> {
+        self.checked_interface(loaves).map(drop)
     }
 
-    fn installable_in(&self, loaves: &Arc<LoafIndex>) -> Result<Arc<ModuleDependencyInterface>, String> {
-        self.checked_interface(Some(loaves))?.installable()
+    fn installable(&self, loaves: &Arc<LoafIndex>) -> Result<Arc<ModuleDependencyInterface>, String> {
+        self.checked_interface(loaves)?.installable(loaves)
     }
 
     fn package_interfaces(&self) -> PackageInterfaces {
-        self.installed
+        self.restored
             .get()
-            .map(|installed| installed.package_interfaces.clone())
+            .map(|restored| restored.package_interfaces.clone())
             .unwrap_or_default()
     }
 
     /// Decode the same admitted namespace once when the library publisher consumes its contribution.
-    fn publication(&self) -> Result<Option<Arc<incan_frontend::library_publication::ModulePublication>>, String> {
-        self.checked_interface(None)?.publication()
+    fn publication(
+        &self,
+        loaves: &Arc<LoafIndex>,
+    ) -> Result<Option<Arc<incan_frontend::library_publication::ModulePublication>>, String> {
+        self.checked_interface(loaves)?.publication(loaves)
     }
 
     /// Lend the same checked nominal names used by ordinary library documentation validation.
-    fn publication_type_info(&self) -> Result<Option<Arc<incan_frontend::typechecker::TypeCheckInfo>>, String> {
-        self.checked_interface(None)?.publication_type_info()
+    fn publication_type_info(
+        &self,
+        loaves: &Arc<LoafIndex>,
+    ) -> Result<Option<Arc<incan_frontend::typechecker::TypeCheckInfo>>, String> {
+        self.checked_interface(loaves)?.publication_type_info(loaves)
     }
 
-    fn lowering_member_owners(&self) -> Result<BTreeMap<CanonicalSymbolId, String>, String> {
-        self.checked_interface(None)?.lowering_member_owners()
+    fn lowering_member_owners(&self, loaves: &Arc<LoafIndex>) -> Result<BTreeMap<CanonicalSymbolId, String>, String> {
+        self.checked_interface(loaves)?.lowering_member_owners(loaves)
     }
 }
 
@@ -412,7 +444,7 @@ pub(super) fn admit(
             source: source.to_owned(),
             proof: proof.to_vec(),
             digest: OnceLock::new(),
-            installed: OnceLock::new(),
+            restored: OnceLock::new(),
         });
         return Ok((
             Arc::clone(&interface) as Arc<dyn GraphNamespaceInterface>,
@@ -437,7 +469,7 @@ pub(super) fn admit(
         source: source.to_owned(),
         proof: Vec::new(),
         digest: OnceLock::from(digest),
-        installed: OnceLock::new(),
+        restored: OnceLock::new(),
     };
     Ok((Arc::new(interface), InterfaceDigest::Known(digest)))
 }
@@ -535,6 +567,13 @@ mod tests {
     use super::{CheckedNamespaceCrumb, GraphNamespaceInterface};
     use incan_frontend::typechecker::{CheckedNamespaceInterface, TypeChecker};
 
+    /// The Loaves of a session that loads none, enough for a namespace that names no package declaration by path.
+    pub(super) fn no_loaves() -> Result<std::sync::Arc<incan_frontend::loaf_index::LoafIndex>, String> {
+        Ok(std::sync::Arc::new(
+            incan_frontend::loaf_index::LoafIndex::new([]).map_err(|error| error.to_string())?,
+        ))
+    }
+
     fn program(source: &str) -> Result<incan_frontend::ast::Program, String> {
         let tokens = incan_frontend::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
         incan_frontend::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))
@@ -562,6 +601,7 @@ mod tests {
 
     #[test]
     fn documentation_changes_the_hover_product_and_preserves_checked_meaning() -> Result<(), String> {
+        let loaves = no_loaves()?;
         fn publication(
             doc: &str,
             ty: &str,
@@ -598,8 +638,8 @@ mod tests {
         assert_eq!(original.checked.to_bytes(&CheckedNamespaceCrumb)?, before.interface);
         assert_eq!(moved_value.checked.to_bytes(&CheckedNamespaceCrumb)?, moved.interface);
         assert!(std::sync::Arc::ptr_eq(&moved_value, &super::restore(&moved.interface)?));
-        let installed = moved_value.installable()?;
-        let second = super::restore(&moved.interface)?.installable()?;
+        let installed = moved_value.installable(&loaves)?;
+        let second = super::restore(&moved.interface)?.installable(&loaves)?;
         assert!(std::sync::Arc::ptr_eq(&installed, &second));
         assert!(super::restore(&moved.interface[..moved.interface.len() - 1]).is_err());
         let mut warm = super::PublishedInterfaces::default();
@@ -616,13 +656,13 @@ mod tests {
         assert_eq!(warm.entries.len(), super::MAX_INTERFACES);
         assert!(warm.wire_bytes <= super::MAX_WIRE_BYTES);
         assert!(!warm.entries.contains_key(&key(0)));
-        let kept = warm.entries.get(&key(1)).ok_or("warm declaration was evicted")?;
-        assert!(std::sync::Arc::ptr_eq(&kept.interface, &original));
+        assert_eq!(warm.count, super::MAX_INTERFACES);
+        let kept = warm.current(&key(1), None).ok_or("warm declaration was evicted")?;
+        assert!(std::sync::Arc::ptr_eq(&kept, &original));
         let edited = warm
-            .entries
-            .get(&key(super::MAX_INTERFACES))
+            .current(&key(super::MAX_INTERFACES), None)
             .ok_or("edited declaration was not retained")?;
-        assert!(std::sync::Arc::ptr_eq(&edited.interface, &moved_value));
+        assert!(std::sync::Arc::ptr_eq(&edited, &moved_value));
         Ok(())
     }
 
@@ -632,6 +672,7 @@ mod tests {
     /// refused there.
     #[test]
     fn an_interface_is_hashed_and_its_proof_checked_only_when_installed() -> Result<(), String> {
+        let loaves = no_loaves()?;
         let provider = program(
             "pub model Line:\n    pub width: int\n\npub def width(line: Line) -> int:\n    return line.width\n",
         )?;
@@ -654,17 +695,17 @@ mod tests {
             before,
             "admission hashed an interface no checker installed"
         );
-        admitted.installable()?;
+        admitted.installable(&loaves)?;
         assert_eq!(super::interface_digests(), before + 1);
 
         let (renamed, _) = super::admit("renamed.incn", &proof, view(&bytes)?)?;
         assert!(
-            renamed.installable().is_err(),
+            renamed.installable(&loaves).is_err(),
             "a proof for another source was installed"
         );
         let (truncated, _) = super::admit("shapes.incn", &proof, view(&bytes[..bytes.len() - 1])?)?;
         assert!(
-            truncated.installable().is_err(),
+            truncated.installable(&loaves).is_err(),
             "bytes the proof does not name were installed"
         );
         Ok(())
@@ -674,6 +715,7 @@ mod tests {
     /// published can supply the callable, its model, the field type and the initializer's ownership proof.
     #[test]
     fn checked_namespace_crumb_installs_for_an_ordinary_consumer() -> Result<(), String> {
+        let loaves = no_loaves()?;
         let provider = program(
             "pub model Order:\n    pub quantity: int\n    pub labels: list[str] = []\n\npub def quantity(order: Order) -> int:\n    return order.quantity\n",
         )?;
@@ -696,13 +738,13 @@ mod tests {
         assert!(
             super::admit("renamed.incn", &proof, view(&bytes)?)?
                 .0
-                .installable()
+                .installable(&loaves)
                 .is_err()
         );
         assert!(
             super::admit("domain.incn", &proof, view(truncated)?)?
                 .0
-                .installable()
+                .installable(&loaves)
                 .is_err()
         );
         assert!(super::admit("domain.incn", &proof[..proof.len() - 1], view(&bytes)?).is_err());
@@ -719,7 +761,7 @@ mod tests {
         let mut consumer = TypeChecker::new();
         consumer.set_current_module_path(Some(vec!["app".into()]));
         consumer.register_dependency_module_path_segments("domain", path);
-        consumer.select_dependency_interfaces(vec![selected.installable()?]);
+        consumer.select_dependency_interfaces(vec![selected.installable(&loaves)?]);
         let source = program(
             "from domain import Order, quantity\n\npub def total(seed: Borrowed[int]) -> int:\n    order = Order(quantity=seed)\n    return quantity(order)\n",
         )?;

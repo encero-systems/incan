@@ -127,12 +127,7 @@ impl CheckedNamespaceInterface {
         publication: Option<Arc<crate::library_publication::ModulePublication>>,
     ) -> Result<Option<Self>, CheckedNamespaceError> {
         if let Some(value) = &publication {
-            value.validate().map_err(CheckedNamespaceError::Invalid)?;
-            if value.module_path != module_path {
-                return Err(CheckedNamespaceError::Invalid(
-                    "library publication belongs to another namespace".into(),
-                ));
-            }
+            rows::admit_publication(value, module_path)?;
         }
         if !declarations::supports_namespace(program, publication.is_some()) {
             return Ok(None);
@@ -385,12 +380,13 @@ impl CheckedNamespaceInterface {
             let Some(declared) = self.members.get(name) else {
                 continue;
             };
+            let owner = self.identities.get(name);
             let mut names = std::collections::HashMap::new();
             for method in methods {
                 *names.entry(&method.name).or_insert(0) += 1;
             }
             for method in methods {
-                let Some(id) = declared.method(method) else {
+                let Some(id) = declared.method(method).filter(|id| declares_member(owner, id)) else {
                     continue;
                 };
                 if names.get(&method.name) != Some(&1) || id.kind != SemanticSourceTargetKind::Method {
@@ -420,12 +416,12 @@ impl CheckedNamespaceInterface {
 
     /// Rebuild the exact immutable dependency tables consumed by downstream editable modules.
     pub fn installable(&self) -> Result<Arc<ModuleDependencyInterface>, CheckedNamespaceError> {
-        self.install().map_err(CheckedNamespaceError::Invalid)
+        self.install().map(Arc::new).map_err(CheckedNamespaceError::Invalid)
     }
 
     /// Rebuild the dependency tables. Forward imported callables to the selected Loaf so a retained facade cannot
     /// install a previous publication's declaration span or signature as a direct member.
-    fn install(&self) -> Result<Arc<ModuleDependencyInterface>, String> {
+    fn install(&self) -> Result<ModuleDependencyInterface, String> {
         self.validate()?;
         let mut converter = TypeChecker::new();
         let foreign_aliases = checked_namespace_foreign_nominal_remapping(&self.api);
@@ -491,9 +487,10 @@ impl CheckedNamespaceInterface {
             compiled_libraries: self.compiled_libraries.iter().cloned().collect(),
             public_library_type_identities: Arc::new(self.restore_compiled_types()?),
             symbol_rows: Arc::from(symbol_rows),
+            checked_rows: None,
             state: Default::default(),
         };
-        Ok(Arc::new(interface))
+        Ok(interface)
     }
 
     /// Restore checked declaration rows in source order. Unmaterialized aliases retain their exact facade links.
@@ -546,7 +543,7 @@ impl CheckedNamespaceInterface {
                 reexports.insert(
                     name.to_owned(),
                     DependencyMemberReexport {
-                        target_module: ImportPath::simple(target_module.to_vec()),
+                        target_module: alias_target_module(target_module),
                         target_name: target_name.clone(),
                         declaration_origin: match &self.publication {
                             Some(publication) => SymbolOrigin::Package {
@@ -729,12 +726,17 @@ impl CheckedNamespaceInterface {
                 ApiDeclaration::Newtype(value) => &value.methods,
                 _ => continue,
             };
+            let owner = self.identities.get(&key);
             for method in methods {
+                let id = self
+                    .members
+                    .get(declaration.name())
+                    .and_then(|group| group.method(method));
+                // An inherited method's contract is its declaring owner's, which that owner's namespace publishes.
+                if id.is_some_and(|id| !declares_member(owner, id)) {
+                    continue;
+                }
                 if let Some(contract) = &method.ownership {
-                    let id = self
-                        .members
-                        .get(declaration.name())
-                        .and_then(|group| group.method(method));
                     add(&method.name, id, SemanticSourceTargetKind::Method, contract)?;
                 }
             }
@@ -792,6 +794,17 @@ impl CheckedNamespaceInterface {
         if self.members.keys().any(|name| !self.identities.contains_key(name)) {
             return Err("checked namespace interface has members of an undeclared name".into());
         }
+        // A package module's declarations name their package: its publication's, or, for a module checked without one,
+        // the one package all of its own declarations name.
+        let package = match &self.publication {
+            Some(facts) => Some(facts.value.package.as_str()),
+            None => self.identities.values().find_map(|identity| match &identity.origin {
+                SymbolOrigin::Package { library, module_path } if module_path == &self.module_path => {
+                    Some(library.as_str())
+                }
+                _ => None,
+            }),
+        };
         for (declaration, key) in self
             .api
             .declarations
@@ -817,11 +830,7 @@ impl CheckedNamespaceInterface {
                     || !match &identity.origin {
                         SymbolOrigin::Module(path) => path == &self.module_path,
                         SymbolOrigin::Package { library, module_path } => {
-                            module_path == &self.module_path
-                                && self
-                                    .publication
-                                    .as_ref()
-                                    .is_some_and(|facts| facts.value.package == *library)
+                            module_path == &self.module_path && package == Some(library.as_str())
                         }
                         _ => false,
                     })
@@ -857,6 +866,37 @@ fn checked_namespace_foreign_nominal_remapping(
     });
     remapping
 }
+
+/// The module a stored alias names, read back from the prefixed form its API row stores it in: a leading `crate` for a
+/// path from the source root (`loaf.`), a leading `super` for each parent level. A row whose path lost that form would
+/// resolve beside the facade instead, where no module is found, and its re-export would never settle.
+fn alias_target_module(segments: &[String]) -> ImportPath {
+    let (is_absolute, rest) = match segments.split_first() {
+        Some((root, rest)) if root == "crate" => (true, rest),
+        _ => (false, segments),
+    };
+    let parent_levels = rest.iter().take_while(|segment| segment.as_str() == "super").count();
+    ImportPath {
+        parent_levels,
+        is_absolute,
+        segments: rest[parent_levels..].to_vec(),
+    }
+}
+
+/// Whether `member` is declared inside the declaration `owner` names, rather than inherited from another one. A
+/// declaration with no recorded identity keeps every method it lists, as before inherited rows were stored.
+fn declares_member(owner: Option<&CanonicalSymbolId>, member: &CanonicalSymbolId) -> bool {
+    owner.is_none_or(|owner| {
+        owner.origin == member.origin
+            && owner.declaration_span.start <= member.declaration_span.start
+            && member.declaration_span.end <= owner.declaration_span.end
+    })
+}
+
+mod rows;
+
+#[cfg(test)]
+mod consumer_lookups;
 
 #[cfg(test)]
 mod import_refusals;

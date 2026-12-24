@@ -175,10 +175,12 @@ fn cut(hashes: &[u64]) -> Vec<usize> {
     ends
 }
 
+/// The cell of a page: its entries and its page references.
 fn page_cell(entries: Vec<Cell>, pages: Vec<Cell>) -> Cell {
     Cell::Record(vec![(ENTRIES, Cell::List(entries)), (PAGES, Cell::List(pages))])
 }
 
+/// The cell of a page reference: its digest's bytes, the number of entries under it and its first key.
 fn reference_cell(reference: &PageReference) -> Cell {
     Cell::Tuple(vec![
         Cell::Binary(hex::decode(&reference.address.digest).unwrap_or_default()),
@@ -203,6 +205,7 @@ fn cell_hash(cell: &Cell) -> u64 {
     mix(hash.0)
 }
 
+/// The mixed FNV-1a hash of `bytes`, length first.
 fn bytes_hash(bytes: &[u8]) -> u64 {
     let mut hash = Fnv::default();
     hash.bytes(bytes);
@@ -225,6 +228,7 @@ impl Default for Fnv {
 }
 
 impl Fnv {
+    /// Add the length of `bytes`, then each byte.
     fn bytes(&mut self, bytes: &[u8]) {
         self.word(bytes.len() as u64);
         for byte in bytes {
@@ -232,12 +236,14 @@ impl Fnv {
         }
     }
 
+    /// Add the eight big-endian bytes of `word`.
     fn word(&mut self, word: u64) {
         for byte in word.to_be_bytes() {
             self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
 
+    /// Add `cell`: a tag for its kind, then its contents.
     fn cell(&mut self, cell: &Cell) {
         match cell {
             Cell::Text(text) => {
@@ -375,6 +381,7 @@ pub(super) struct PageCache {
 /// Supply the bytes of the named pages, in their order, each authenticated under its digest.
 pub(super) type PageSupply<'a, E> = dyn FnMut(&[ExecutableItemAddress]) -> Result<Vec<ItemBytes>, E> + 'a;
 
+/// The error that refuses a stored list as invalid, with `message`.
 pub(super) fn invalid<E: From<CheckedNamespaceError>>(message: impl Into<String>) -> E {
     E::from(CheckedNamespaceError::Invalid(message.into()))
 }
@@ -399,6 +406,8 @@ impl PagedList {
         }
     }
 
+    /// Read a list's top page from its directory cell, giving each page reference the list's item kind; refuses a keyed
+    /// leaf page whose keys are not strictly ascending.
     fn read(kind: u64, key: Option<EntryKey>, cell: Cell) -> Result<Self, String> {
         let mut root = Page::read(cell)?;
         if let Page::Index(references) = &mut root {
@@ -676,6 +685,7 @@ impl PageCache {
         }
     }
 
+    /// The page with `digest` if the cache holds it.
     fn held(&self, digest: &str) -> Option<Arc<Page>> {
         self.pages.lock().ok()?.get(digest).cloned()
     }
@@ -740,6 +750,7 @@ fn check_page(list: &PagedList, reference: &PageReference, page: &Page) -> Resul
     Ok(())
 }
 
+/// Refuse entries whose keys are not strictly ascending.
 fn check_ascending(key: EntryKey, entries: &[Cell]) -> Result<(), String> {
     let keys = entries.iter().map(key).collect::<Result<Vec<_>, _>>()?;
     if keys.windows(2).any(|pair| pair[0] >= pair[1]) {
@@ -748,6 +759,7 @@ fn check_ascending(key: EntryKey, entries: &[Cell]) -> Result<(), String> {
     Ok(())
 }
 
+/// The number of pages under the list's top page, or one when the top page holds the entries itself.
 #[cfg(test)]
 pub(super) fn page_count(list: &PagedList) -> usize {
     match &*list.root {

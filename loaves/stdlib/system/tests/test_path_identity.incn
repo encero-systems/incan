@@ -1,0 +1,72 @@
+"""Which file a path names: resolution, sameness, the home marker and removing a link."""
+
+from std.fs import Path
+from std.primitives.io import IoError
+from std.tempfile import TemporaryDirectory
+
+
+def test_samefile_compares_files_not_spellings() -> Result[None, str]:
+    """
+    1. A file is the same file as itself spelled through a link to its folder, and as a hard link to it.
+    2. Two files with equal contents are not the same file.
+    """
+    directory = io_result(TemporaryDirectory.try_new())?
+    folder = directory.path() / "folder"
+    io_result(folder.mkdir(false, false))?
+    original = folder / "file.txt"
+    io_result(original.write_bytes(b"same"))?
+    # 1. Another spelling and another name of one file.
+    linked_folder = directory.path() / "linked"
+    io_result(linked_folder.symlink_to(folder))?
+    hard = directory.path() / "hard.txt"
+    io_result(hard.hardlink_to(original))?
+    assert io_result(original.samefile(linked_folder / "file.txt"))?
+    assert io_result(original.samefile(hard))?
+    # 2. Equal bytes in another file.
+    other = directory.path() / "other.txt"
+    io_result(other.write_bytes(b"same"))?
+    assert not io_result(original.samefile(other))?
+    return Ok(None)
+
+
+def test_resolve_spells_a_path_plainly() -> Result[None, str]:
+    """A resolved path is absolute, names the same file, and carries no verbatim prefix."""
+    directory = io_result(TemporaryDirectory.try_new())?
+    path = directory.path() / "plain.txt"
+    io_result(path.write_bytes(b"x"))?
+    resolved = io_result(path.resolve())?
+    assert not resolved.0.startswith("\\\\?\\"), resolved.0
+    assert resolved.name() == "plain.txt"
+    assert io_result(resolved.samefile(path))?
+    return Ok(None)
+
+
+def test_expanduser_reads_only_the_home_marker() -> Result[None, str]:
+    """`~` and `~/x` name the home folder and a path below it; `~name` and a later `~` are left as written."""
+    home = io_result(Path.home())?
+    assert io_result(Path("~").expanduser())?.0 == home.0
+    assert io_result(Path("~/notes").expanduser())?.0 == home.joinpath("notes").0
+    assert io_result(Path("~someone/notes").expanduser())?.0 == "~someone/notes"
+    assert io_result(Path("notes/~").expanduser())?.0 == "notes/~"
+    return Ok(None)
+
+
+def test_unlink_removes_a_folder_link_and_keeps_the_folder() -> Result[None, str]:
+    """Removing a link to a folder removes the link only; the folder and its file stay."""
+    directory = io_result(TemporaryDirectory.try_new())?
+    folder = directory.path() / "kept"
+    io_result(folder.mkdir(false, false))?
+    io_result((folder / "file.txt").write_bytes(b"x"))?
+    link = directory.path() / "link"
+    io_result(link.symlink_to(folder))?
+    io_result(link.unlink())?
+    assert not link.is_symlink()
+    assert (folder / "file.txt").is_file()
+    return Ok(None)
+
+
+def io_result[T](result: Result[T, IoError]) -> Result[T, str]:
+    """Preserve the IoError boundary failure as its exact message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

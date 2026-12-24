@@ -79,6 +79,8 @@ Set `INCAN_DRIVER_INSTALL=0` for a build-only measurement, which may leave `--st
 INCAN_DRIVER_INSTALL=0 incan run scripts/relink_start/relink_driver.incn --profile release -- --release --support loaves/platform loaves/stdlib/primitives
 ```
 
+The crates are all the native crates the support closure names, the kernel ones (`incan_authority`, `incan_crumb_codec`, `incan_frozen_index`, `incan_platform_clock`) among them, so `--support loaves/kernel/incan_authority` runs that crate's tests. Uncommitted and untracked edits count. When the seed's standard modules differ from the checkout's, the standard Loaves are built from a private checkout that holds the seed's modules and the working tree's other changes, so a one-line red edit reaches both the support crates and the standard Loaves that link them.
+
 `INCAN_DRIVER_INSTALL=oven` builds the driver and then this tree's Oven, and installs nothing: the compile proof of an Oven-only or Platform-only change before a whole relink. The Oven is built by the home's Oven and compiler, as a relink builds it when the home's Oven sources differ, so it does not prove that the new driver compiles the Oven, anything a relink does from its candidate on, the candidate's support reader, or that the Oven runs a program (`relink_install_mode.incn` says why).
 
 A relink builds the home's next generation in a candidate home beside the installation, as a release builds its own from its seed, and commits it last. It leaves the home's Oven and compiler of one generation:

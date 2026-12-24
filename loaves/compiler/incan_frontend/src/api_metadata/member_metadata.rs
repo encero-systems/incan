@@ -112,7 +112,49 @@ pub(super) fn methods(
             defaults,
         ));
     }
+    if matches!(defaults, ParameterDefaults::SourceNamespace) {
+        out.extend(inherited_methods(
+            checked_methods,
+            &checked_by_name,
+            checker,
+            module_path,
+            owner,
+        ));
+    }
     out
+}
+
+/// The checked methods an owner inherits, which no declaration of its own visits: a reader of the editable namespace
+/// installs the owner's whole method table, as the owner's module checked it. Each row keeps the declaring method's
+/// identity and is anchored at that declaration, so the installed method keeps its identity too.
+fn inherited_methods<'a>(
+    checked_methods: &'a [CheckedMethod],
+    unvisited: &HashMap<&str, VecDeque<&'a CheckedMethod>>,
+    checker: &'a TypeChecker,
+    module_path: &'a [String],
+    owner: &'a str,
+) -> impl Iterator<Item = ApiMethod> + 'a {
+    let unvisited = unvisited
+        .values()
+        .flatten()
+        .map(|method| std::ptr::from_ref::<CheckedMethod>(method))
+        .collect::<HashSet<_>>();
+    checked_methods.iter().filter_map(move |checked| {
+        let identity = checked.canonical.as_ref()?;
+        let inherited = unvisited.contains(&std::ptr::from_ref(checked))
+            && checked.alias_of.is_none()
+            && !checker.type_info().is_compiler_generated_member_identity(identity);
+        inherited.then(|| {
+            method_without_source_body(
+                checked,
+                checker,
+                module_path,
+                owner,
+                identity.declaration_span,
+                ParameterDefaults::SourceNamespace,
+            )
+        })
+    })
 }
 
 /// Project a checked alias or generated member without inventing an authored body, docstring or decorator.

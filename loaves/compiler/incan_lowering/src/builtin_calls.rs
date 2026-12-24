@@ -689,7 +689,8 @@ fn lower_zip_builtin(
     Ok(())
 }
 
-/// Construct bounds once, keeping a lazy producer for direct iteration and collecting once for list semantics.
+/// Evaluate the bounds once. A range stored as its bounds is validated now and keeps them; every other range is
+/// collected once into the list that its readers observe.
 fn lower_range_builtin(
     builder: &mut Builder,
     arguments: &[ArgumentElement],
@@ -705,6 +706,9 @@ fn lower_range_builtin(
         operands.push(coerce_numeric_operand(builder, operand, &PlanType::Int, span)?);
     }
     let bounds = builtin_range_bounds(operands, span)?;
+    if let Some(stored) = crate::range_values::stored_destination(builder, destination, span)? {
+        return crate::range_values::store_bounds(builder, bounds, stored, span);
+    }
     let list = PlanType::List(ListLeaf::Int, 1);
     let output = call_destination(builder, destination, list.clone(), span)?;
     if output.projection != Projection::Whole || builder.owned.contains(&output.local) {
@@ -714,20 +718,12 @@ fn lower_range_builtin(
         return Err("unsupported Body IR builtin range destination type".into());
     }
     let declaration = FrameRuntimeCall::ConstructRange.declare(span);
-    let lazy = builder.lazy_ranges.contains(&output.local);
-    let producer = if lazy {
-        builder.locals[table_position(output.local)].ty = declaration.return_type.clone();
-        output.clone()
-    } else {
-        temporary(builder, declaration.return_type.clone(), span)
-    };
+    let producer = temporary(builder, declaration.return_type.clone(), span);
     builder
         .claim_declared(declaration, span)?
         .emit(builder, bounds, producer.clone(), span)?;
     builder.owned.push(producer.local);
-    if !lazy {
-        crate::generators::generator_collect(builder, producer, output.clone(), span)?;
-        builder.owned.push(output.local);
-    }
+    crate::generators::generator_collect(builder, producer, output.clone(), span)?;
+    builder.owned.push(output.local);
     Ok(())
 }

@@ -144,12 +144,13 @@ def test_verification_phases_reserve_their_complete_parallel_work() -> Result[No
         VerificationPhase.ReleaseScripts,
         VerificationPhase.Memory,
     ]
-    gib = [2, 48, 12, 6, 26, 24, 6]
+    # The Rust facets: the frontend's 8 GiB build and five others of 2 GiB at once; with one worker, the frontend's.
+    gib = [2, 48, 18, 6, 26, 24, 6]
     assert [plan.reservation for plan in plans] == [amount * GIB for amount in gib]
     positions = [position for position in range(len(plans))]
     assert admitted([plan.reservation for plan in plans], positions, [], len(plans), 0) == positions
     assert verification_phase_plans(0)[1].reservation == 8 * GIB
-    assert verification_phase_plans(0)[2].reservation == 2 * GIB
+    assert verification_phase_plans(0)[2].reservation == 8 * GIB
     assert verification_phase_plans(0)[4].reservation == 6 * GIB
     assert len(verification_trace_environment(Path("/evidence"), "census", false)) == 0
     traces = verification_trace_environment(Path("/evidence"), "census", true)

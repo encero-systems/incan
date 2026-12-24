@@ -18,14 +18,17 @@ pub mod directory;
 pub mod errors;
 pub mod file;
 pub mod file_status;
+pub mod filesystem;
 pub mod frozen;
 mod image_load;
 pub mod iter;
 #[doc(hidden)]
 pub mod json;
+pub mod links;
 pub mod locking;
 pub mod mapping;
 pub mod num;
+pub mod path_spelling;
 mod positions;
 pub mod race;
 pub mod reflection;
@@ -45,6 +48,8 @@ pub use reflection::{HasClassName, HasFieldInfo, HasFieldValueReflection, HasTyp
 pub mod __private {
     #[cfg(all(target_os = "linux", target_pointer_width = "64", target_endian = "little"))]
     pub use crate::image_load::main_executable_load_bias;
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    pub use crate::image_load::{main_executable_base, main_executable_headers};
     #[cfg(all(target_os = "macos", target_pointer_width = "64"))]
     pub use crate::image_load::{main_executable_load_commands, main_executable_mapped_segment, main_executable_slide};
     pub use tokio;
