@@ -1,0 +1,9 @@
+"""An integer entry of the same project."""
+
+from values import answer
+
+
+def main() -> int:
+    """Print the next value and return it."""
+    println(answer() + 1)
+    return answer() + 1

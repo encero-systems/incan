@@ -49,7 +49,7 @@ mod type_names;
 
 use crate::ownership_metadata::StoredBorrows;
 pub(crate) use checked_collection::collect_checked_namespace_api;
-pub use checked_collection::{collect_checked_api_alias_metadata, collect_checked_api_metadata};
+pub use checked_collection::{checked_program_entry, collect_checked_api_alias_metadata, collect_checked_api_metadata};
 use declaration_builders::{
     api_class, api_const, api_enum, api_function, api_model, api_newtype, api_partial, api_trait, api_type_alias,
     checked_api_aliases_for_declaration, checked_api_ownership,
@@ -199,6 +199,23 @@ impl ApiDeclaration {
             Self::Static(item) => &item.name,
             Self::Alias(item) => &item.name,
             Self::Partial(item) => &item.name,
+        }
+    }
+
+    /// Where the declaration is declared: the span its canonical identity carries.
+    pub fn anchor_span(&self) -> SourceSpan {
+        match self {
+            Self::Function(item) => item.anchor.span,
+            Self::Model(item) => item.anchor.span,
+            Self::Class(item) => item.anchor.span,
+            Self::Trait(item) => item.anchor.span,
+            Self::Enum(item) => item.anchor.span,
+            Self::Newtype(item) => item.anchor.span,
+            Self::TypeAlias(item) => item.anchor.span,
+            Self::Const(item) => item.anchor.span,
+            Self::Static(item) => item.anchor.span,
+            Self::Alias(item) => item.anchor.span,
+            Self::Partial(item) => item.anchor.span,
         }
     }
 

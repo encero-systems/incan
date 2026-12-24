@@ -41,7 +41,7 @@ pub(super) fn authored_declaration_sources(
     modules: &[ParsedModule],
 ) -> Result<incan_frontend::library_manifest::compiler_records::AuthoredDeclarationSources, String> {
     use incan_frontend::library_manifest::compiler_records::{AuthoredDeclarationSources, AuthoredSource};
-    use incan_frontend::module::{canonicalize_library_declaration_module_path, canonicalize_source_module_segments};
+    use incan_frontend::module::canonicalize_source_module_segments;
     use sha2::{Digest, Sha256};
 
     let Some(inputs) = &unit.authored_source_inputs else {
@@ -68,8 +68,7 @@ pub(super) fn authored_declaration_sources(
                 "checked source differs from the selected authored input: {path}"
             ));
         }
-        let name =
-            canonicalize_library_declaration_module_path(&canonicalize_source_module_segments(&module.path_segments));
+        let name = canonicalize_source_module_segments(&module.path_segments);
         let source = AuthoredSource {
             path: path.to_owned(),
             digest: *expected,

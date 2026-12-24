@@ -77,9 +77,11 @@ pub mod lowered_inputs;
 pub mod manifest_cache;
 pub mod namespace_headers;
 pub mod namespace_layout_records;
+pub mod namespace_loaf_interfaces;
 pub mod namespace_nominal_records;
 pub mod namespace_order;
 pub mod namespace_proof;
+pub mod namespace_publication;
 pub mod namespace_references;
 pub mod namespace_rows;
 pub mod namespace_schema;
@@ -185,6 +187,10 @@ pub use namespace_headers::{
     NamespaceHeaderValue, decode_namespace_header, encode_namespace_header, namespace_admission_records,
     namespace_header_of,
 };
+pub use namespace_loaf_interfaces::{
+    LoafInterfaceRead, NAMESPACE_LOAF_INTERFACES_MODEL, decode_namespace_loaf_interfaces,
+    encode_namespace_loaf_interfaces, keyed_namespace_page, namespace_loaf_interfaces_page,
+};
 pub use namespace_order::{
     CHECKING_BASIS, IMPORT_ORDER_FILE, LIBRARY_OWNER_OUTPUT_SUFFIX, NamespaceOrder, certified_namespace_order,
     checking_basis_key, checking_completion_receipt, decode_namespace_order, encode_checking_basis,
@@ -249,6 +255,8 @@ pub use unit_document::{
 
 #[cfg(test)]
 mod namespace_header_tests;
+#[cfg(test)]
+mod namespace_package_path_tests;
 #[cfg(test)]
 mod ported_tests;
 #[cfg(test)]

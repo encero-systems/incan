@@ -14,10 +14,12 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock, OnceLock};
 
-use super::executable::decorated::{DecoratedBindingRow, DecoratedPositions, StaticRow};
+use super::executable::decorated::{DecoratedBindingRow, DecoratedPositions, RebuiltBinding, StaticRow};
 
 #[cfg(test)]
 mod decorated_growth_tests;
+#[cfg(test)]
+mod decorated_sharing_tests;
 pub mod nominal_planning;
 mod planning_roster;
 mod scope_bytes;
@@ -673,7 +675,7 @@ impl GraphExecutableBodyRows {
     ) -> Result<Body, String> {
         let body = Body::restore(to_cell(self.rows.body(position)?)?)?;
         let body = match self.decorated()?.binding_at(position) {
-            Some(binding) => self.decorated_row(binding)?.rebuild(&body)?.wrapper,
+            Some(binding) => self.rebuild_row(&self.decorated_row(binding)?, &body)?.wrapper,
             None => body,
         };
         self.restore_selected_scope(body, frame, position, resolve)
@@ -692,7 +694,8 @@ impl GraphExecutableBodyRows {
         let body = match self.decorated()?.static_row(position) {
             StaticRow::Decorated(binding) => {
                 let row = self.decorated_row(binding)?;
-                row.rebuild(&self.frame_original(row.frame)?)?.initializer()?
+                self.rebuild_row(&row, &self.frame_original(row.frame)?)?
+                    .initializer()?
             }
             StaticRow::Stored(position) => {
                 let row = self.rows.static_initializer(position)?;
@@ -721,7 +724,9 @@ impl GraphExecutableBodyRows {
         if row.storage.is_some() {
             return Err("selected checked decorator has no per-instance initializer".into());
         }
-        let body = row.rebuild(&self.frame_original(row.frame)?)?.initializer()?;
+        let body = self
+            .rebuild_row(&row, &self.frame_original(row.frame)?)?
+            .initializer()?;
         Self::restore_embedded_scope(body, frame)
     }
 
@@ -739,6 +744,15 @@ impl GraphExecutableBodyRows {
     /// Read one decorated binding's row.
     fn decorated_row(&self, binding: usize) -> Result<DecoratedBindingRow, String> {
         DecoratedBindingRow::restore(to_cell(self.rows.decorators()?.item(binding)?)?)
+    }
+
+    /// Rebuild a binding from its original and the one stored application its row points at.
+    fn rebuild_row(&self, row: &DecoratedBindingRow, original: &Body) -> Result<RebuiltBinding, String> {
+        let stored = self.rows.decorator_applications()?.item(row.application)?;
+        row.rebuild(
+            &crate::body_ir::DecoratorApplication::restore(to_cell(stored)?)?,
+            original,
+        )
     }
 
     /// Read the original that a decorated binding's frame position holds in the record.

@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use incan_frontend::body_ir::{CallRebindings, apply_body_call_rebindings, visit_receiver_argument_calls};
+use incan_frontend::body_ir::{
+    CallRebindings, apply_body_call_rebindings, retained_dependency_call_targets, visit_receiver_argument_calls,
+};
 use incan_frontend::checker_records::NamespacePlanningSource;
 use incan_frontend::typechecker::executable_frames::{
     ExecutableScopeRecords, encode_namespace_plan_roster, has_deferred_declaration,
@@ -104,6 +106,7 @@ pub(super) fn project(
     Ok(NamespacePlanningProjection {
         declarations,
         nominal_frames,
+        call_targets: retained_dependency_call_targets(module),
         preparation: NamespacePreparationRecord {
             calls: call_sites(module),
             constructed_rust,

@@ -1,0 +1,6 @@
+from main import shown
+
+
+pub def doubled() -> int:
+    """Double the value that the program's entry module names."""
+    return shown() * 2

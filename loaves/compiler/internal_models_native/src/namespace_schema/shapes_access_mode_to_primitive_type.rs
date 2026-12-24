@@ -714,8 +714,9 @@ fn shape_checked_api_metadata() -> Description {
     )
 }
 
-/// Describe the registry-subject extension only when public registries contribute it.
-pub(crate) fn checked_namespace_interface_description(registries: bool) -> Description {
+/// Include publication only in namespace frames; ordinary library signatures keep their existing dictionary.
+/// Registry subjects remain conditional on the namespace's public registry contributions.
+pub(crate) fn checked_namespace_interface_description(registries: bool, publication: bool) -> Description {
     let mut fields = vec![
         ModelField::new(NAMESPACE_SCHEMA, "schema", "u32"),
         ModelField::new(NAMESPACE_MODULE_NAME, "module_name", "string"),
@@ -759,11 +760,25 @@ pub(crate) fn checked_namespace_interface_description(registries: bool) -> Descr
             "map<string,record@488634673770>",
         ),
     ];
+    if publication {
+        fields.push(ModelField::non_canonical(
+            b"\x3f\x66\x20\x04\xcb\x46",
+            "publication",
+            "option<binary>",
+        ));
+    }
     if registries {
         fields.push(ModelField::new(
             b"\x25\x8f\xb4\x24\x05\xb7",
             "registry_subjects",
             "list<tuple<string,list<u32>>>",
+        ));
+    }
+    if publication {
+        fields.push(ModelField::new(
+            PACKAGE_PATHS,
+            "package_paths",
+            "list<record@4354dbcc30e7>",
         ));
     }
     crate::crumb_rows::model_description_with(
@@ -1190,6 +1205,38 @@ fn shape_incan_primitive_type() -> Description {
             variant_schema(b"\x4f\xab\xe1\x57\xe8\xf9", "FrozenStr", &[]),
             variant_schema(b"\xa5\x1a\x55\xd1\x3b\xee", "FrozenBytes", &[]),
             variant_schema(b"\x4e\x54\x59\x60\xf1\xbf", "Unit", &[]),
+        ],
+    )
+}
+
+/// The namespace frame field holding the package path table: absent when the namespace names no package declaration.
+const PACKAGE_PATHS: &[u8; 6] = b"\x27\xaf\xa8\xcc\xc6\xc0";
+
+/// The `checked_namespace.PackageDeclarationPath` record description: a package declaration's library and module, then
+/// the steps from its top-level declaration to it.
+pub(crate) fn shape_package_declaration_path() -> Description {
+    model_description(
+        b"\x43\x54\xdb\xcc\x30\xe7\x00",
+        "checked_namespace.PackageDeclarationPath",
+        &[
+            ModelField::new(CANONICAL_ORIGIN, "origin", "enum@ca6e161f17e2"),
+            ModelField::new(b"\xb7\x59\x5e\x2a\x86\x39", "steps", "list<record@091837d746ad>"),
+        ],
+    )
+}
+
+/// The `checked_namespace.PackagePathStep` record description: one declaration on a package path, by namespace, name,
+/// kind and signature, and whether the compiler generated it.
+pub(crate) fn shape_package_path_step() -> Description {
+    model_description(
+        b"\x09\x18\x37\xd7\x46\xad\x00",
+        "checked_namespace.PackagePathStep",
+        &[
+            ModelField::new(b"\x93\x59\xf3\xbb\x2e\xfa", "namespace", "enum@b3ba1ed741db"),
+            ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
+            ModelField::new(b"\x0b\x27\xc1\x58\xfe\xb3", "kind", "enum@a9554703fa2e"),
+            ModelField::new(b"\x1a\x2f\xc2\x6d\xc7\xea", "signature", "option<string>"),
+            ModelField::new(b"\xe0\xcb\x80\x0a\x5c\xcd", "generated", "boolean"),
         ],
     )
 }

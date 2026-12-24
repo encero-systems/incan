@@ -682,6 +682,7 @@ pub(super) fn project_stored_callable_calls(
                 positions.identity(&call.slot)?,
                 positions.identity(&call.caller)?,
                 call.mutable_reach.to_string(),
+                call.root.clone().unwrap_or_default(),
             ],
         )?);
     }
@@ -700,11 +701,13 @@ pub(super) fn restore_stored_callable_calls(
     let mutable_reach = next(values)?
         .parse::<bool>()
         .map_err(|_| NodeBindingError::MissingNode)?;
+    let root = Some(next(values)?).filter(|root| !root.is_empty()).map(str::to_owned);
     calls.push(crate::typechecker::stored_callable_contracts::SlotCall {
         slot,
         caller,
         span,
         mutable_reach,
+        root,
     });
     Ok(())
 }

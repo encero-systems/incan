@@ -594,6 +594,11 @@ fn validate_declarations(
         }
     }
     for name in plan.programs {
+        // A linked entry is the compiled item of the project library's own frame; lowering checked its signature
+        // from that frame, and the library compiled its body.
+        if plan.function(name).is_none() && crate::program_entries::linked_entry_path(name).is_some() {
+            continue;
+        }
         let entry = plan
             .function(name)
             .ok_or_else(|| PlanError::UnknownCallee(name.clone()))?;

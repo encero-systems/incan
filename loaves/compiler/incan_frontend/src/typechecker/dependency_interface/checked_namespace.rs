@@ -17,6 +17,7 @@ use incan_semantics_core::{SemanticRegistrySubjectKind, SemanticRegistryValue};
 
 mod declarations;
 mod member_identities;
+mod publication;
 mod registry_subjects;
 mod wire;
 use declarations::{
@@ -52,6 +53,8 @@ struct RestoredDeclarations {
 #[derive(Clone, Debug)]
 pub struct CheckedNamespaceInterface {
     schema: u32,
+    /// Library publication facts share this namespace and its complete input identity.
+    publication: Option<NamespacePublication>,
     module_name: String,
     module_path: Vec<String>,
     api: crate::api_metadata::CheckedApiMetadata,
@@ -78,6 +81,13 @@ pub struct CheckedNamespaceInterface {
     registry_subjects: Vec<(String, Vec<SemanticRegistrySubjectKind>)>,
 }
 
+/// A typed publication frame travels inside the namespace's exact source and dependency identity.
+#[derive(Clone, Debug)]
+struct NamespacePublication {
+    value: Arc<crate::library_publication::ModulePublication>,
+    encoded: Vec<u8>,
+}
+
 /// One checked binding into the compiled Loaf environment already admitted by the unit.
 /// Most canonical declarations are already in the namespace's nominal scope. The differing or legacy entries
 /// retain their original evidence instead of treating a spelling as a declaration.
@@ -92,7 +102,7 @@ struct NamespaceCompiledType {
 
 impl CheckedNamespaceInterface {
     /// Schema of the compiler-owned checked declaration root and its identity projection.
-    pub const SCHEMA: u32 = 15;
+    pub const SCHEMA: u32 = 18;
 
     /// Capture one complete installable public namespace from an accepted editable module.
     ///
@@ -104,24 +114,27 @@ impl CheckedNamespaceInterface {
         program: &Program,
         checker: &TypeChecker,
     ) -> Result<Option<Self>, CheckedNamespaceError> {
-        if program.declarations.iter().any(|declaration| {
-            !matches!(
-                declaration.node,
-                Declaration::Function(_)
-                    | Declaration::Model(_)
-                    | Declaration::Class(_)
-                    | Declaration::Trait(_)
-                    | Declaration::Enum(_)
-                    | Declaration::Newtype(_)
-                    | Declaration::TypeAlias(_)
-                    | Declaration::Const(_)
-                    | Declaration::Static(_)
-                    | Declaration::Alias(_)
-                    | Declaration::Partial(_)
-                    | Declaration::Import(_)
-                    | Declaration::Docstring(_)
-            )
-        }) {
+        Self::from_checked_with_publication(module_name, module_path, program, checker, None)
+    }
+
+    /// Capture the same declaration surface with its complete library contribution, including empty modules.
+    /// A capability's checked source contract travels in the capsule rather than being approximated as a value type.
+    pub fn from_checked_with_publication(
+        module_name: &str,
+        module_path: &[String],
+        program: &Program,
+        checker: &TypeChecker,
+        publication: Option<Arc<crate::library_publication::ModulePublication>>,
+    ) -> Result<Option<Self>, CheckedNamespaceError> {
+        if let Some(value) = &publication {
+            value.validate().map_err(CheckedNamespaceError::Invalid)?;
+            if value.module_path != module_path {
+                return Err(CheckedNamespaceError::Invalid(
+                    "library publication belongs to another namespace".into(),
+                ));
+            }
+        }
+        if !declarations::supports_namespace(program, publication.is_some()) {
             return Ok(None);
         }
         let mut api = crate::api_metadata::collect_checked_namespace_api(program, checker, module_path.to_vec());
@@ -132,7 +145,7 @@ impl CheckedNamespaceInterface {
             .declarations
             .iter()
             .any(|declaration| matches!(declaration.node, Declaration::Import(_) | Declaration::Alias(_)));
-        if api.declarations.is_empty() && !imports_project_namespace {
+        if api.declarations.is_empty() && !imports_project_namespace && publication.is_none() {
             return Ok(None);
         }
         let mut identities = std::collections::BTreeMap::new();
@@ -191,6 +204,10 @@ impl CheckedNamespaceInterface {
         registry_subjects.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
         let retained = Self {
             schema: Self::SCHEMA,
+            publication: publication.map(|value| NamespacePublication {
+                value,
+                encoded: Vec::new(),
+            }),
             constructor_defaults,
             private_borrows: Arc::clone(&checker.private_storage.own),
             module_name: module_name.to_owned(),
@@ -419,7 +436,14 @@ impl CheckedNamespaceInterface {
             registry_consts,
             symbol_rows,
         } = self.restore_declared_symbols(&mut converter, &foreign_aliases, &keys)?;
-        let (exports, mut identities) = self.exports_and_identities(&keys);
+        let (mut exports, mut identities) = self.exports_and_identities(&keys);
+        if let Some(publication) = &self.publication {
+            for capability in &publication.value.capabilities {
+                let name = &capability.capability.declaration_name;
+                exports.push(ExportedSymbol::Capability(name.clone()));
+                identities.insert(name.clone(), capability.capability.clone());
+            }
+        }
         identities.retain(|name, _| !reexports.contains_key(name));
         self.retain_interface_nominal_scope(&mut converter, &symbols, &identities)?;
         let layouts = provider_layouts(&symbols, &identities);
@@ -473,6 +497,7 @@ impl CheckedNamespaceInterface {
     }
 
     /// Restore checked declaration rows in source order. Unmaterialized aliases retain their exact facade links.
+    /// A reexport span belongs to this declaring namespace, while its target retains its canonical owner.
     fn restore_declared_symbols(
         &self,
         converter: &mut TypeChecker,
@@ -523,7 +548,13 @@ impl CheckedNamespaceInterface {
                     DependencyMemberReexport {
                         target_module: ImportPath::simple(target_module.to_vec()),
                         target_name: target_name.clone(),
-                        declaration_origin: SymbolOrigin::Module(self.module_path.clone()),
+                        declaration_origin: match &self.publication {
+                            Some(publication) => SymbolOrigin::Package {
+                                library: publication.value.package.clone(),
+                                module_path: self.module_path.clone(),
+                            },
+                            None => SymbolOrigin::Module(self.module_path.clone()),
+                        },
                         declaration_span: namespace_declaration_span(declaration),
                     },
                 );
@@ -548,6 +579,7 @@ impl CheckedNamespaceInterface {
                 Some(identity),
             ));
         }
+        self.restore_library_capabilities(&mut symbols, &mut symbol_rows)?;
         Ok(RestoredDeclarations {
             symbols,
             reexports,
@@ -712,6 +744,13 @@ impl CheckedNamespaceInterface {
 
     /// Refuse crossed module identities, duplicate names and schema drift before installation.
     fn validate(&self) -> Result<(), String> {
+        if self
+            .publication
+            .as_ref()
+            .is_some_and(|publication| publication.encoded.is_empty())
+        {
+            return Err("checked library namespace publication has not completed native preparation".into());
+        }
         if self.schema != Self::SCHEMA
             || self.api.module_path != self.module_path
             || self.api.schema_version != crate::api_metadata::CHECKED_API_METADATA_SCHEMA_VERSION
@@ -775,7 +814,17 @@ impl CheckedNamespaceInterface {
             }
             if !matches!(declaration, crate::api_metadata::ApiDeclaration::Alias(_))
                 && (identity.declaration_name != name
-                    || !matches!(&identity.origin, SymbolOrigin::Module(path) if path == &self.module_path))
+                    || !match &identity.origin {
+                        SymbolOrigin::Module(path) => path == &self.module_path,
+                        SymbolOrigin::Package { library, module_path } => {
+                            module_path == &self.module_path
+                                && self
+                                    .publication
+                                    .as_ref()
+                                    .is_some_and(|facts| facts.value.package == *library)
+                        }
+                        _ => false,
+                    })
             {
                 return Err("checked namespace interface declaration identity disagrees with its module".into());
             }
@@ -816,6 +865,9 @@ mod import_refusals;
 mod overloads;
 
 #[cfg(test)]
+mod package_row_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
         Arc, BTreeSet, CanonicalSymbolId, CheckedNamespaceInterface, LoafIdentity, Program, PublicLibraryTypeIdentity,
@@ -846,6 +898,32 @@ mod tests {
             installed.direct_member_identities.get("process_id"),
             saved.identities.get("process_id")
         );
+        // Deferred public links retain the import's coordinates, independently of the target declaration.
+        let mut facade = saved;
+        let Some(crate::api_metadata::ApiDeclaration::Alias(alias)) = facade.api.declarations.first_mut() else {
+            return Err("the Rust reexport has no alias metadata".into());
+        };
+        alias.target_path = vec![
+            crate::typechecker::PUBLIC_LIBRARY_NAMESPACE.into(),
+            "remote".into(),
+            "origin".into(),
+            "process_id".into(),
+        ];
+        let identity = facade
+            .identities
+            .get_mut("process_id")
+            .ok_or("missing alias identity")?;
+        identity.kind = SemanticSourceTargetKind::Function;
+        identity.origin = SymbolOrigin::Package {
+            library: "remote".into(),
+            module_path: vec!["origin".into()],
+        };
+        let installed = facade.installable()?;
+        let link = installed
+            .member_reexports
+            .get("process_id")
+            .ok_or("missing deferred alias")?;
+        assert_eq!(link.declaration_origin, SymbolOrigin::Module(module_path));
         Ok(())
     }
 
@@ -1093,8 +1171,7 @@ mod tests {
         assert_eq!(expected.len(), 2);
         let selected = CheckedNamespaceInterface::from_checked("parcels", &path, &program, &checker)?
             .ok_or("provider was not captured")?;
-        let reopened = wire::restore(selected.wire_value()?)?;
-        reopened.validate()?;
+        let reopened = CheckedNamespaceInterface::from_wire_value(selected.wire_value()?)?;
         let installed = reopened.installable()?;
         assert_eq!(*installed.input_contracts, expected);
         Ok(())

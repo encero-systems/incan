@@ -234,6 +234,14 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
         self.namespaces.read_header(source)
     }
 
+    /// Read the Loaf interfaces row offered beside a namespace selected by a key alone.
+    fn read_namespace_loaf_interfaces(
+        &self,
+        source: &str,
+    ) -> Result<Option<Vec<u8>>, incan_frontend::checker_records::RecordAdapterFault> {
+        namespace_pages::read_loaf_interfaces(&self.root, source)
+    }
+
     /// Bind preparation emission to the graph transport that can stage its selected companions.
     fn publishes_namespace_planning(&self) -> bool {
         self.namespaces.publishes_planning()
