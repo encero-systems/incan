@@ -23,6 +23,7 @@ use std::sync::OnceLock;
 pub use filesystem_volume::{
     anonymous_input_clock, followed_volume, named_entry, opened_volume, timestamp_ns, volume_scratch,
 };
+pub use mirror_path::mirror_relative;
 pub use ownership::{
     EntropySource, create_private, only_owner_opens, only_owner_reaches, path_owner, peer_owner, restrict_to_owner,
 };
@@ -57,6 +58,7 @@ mod compiler_containment;
 mod filesystem_volume;
 #[cfg(test)]
 mod local_sockets_tests;
+mod mirror_path;
 mod ownership;
 #[cfg(unix)]
 mod process_boundary;
