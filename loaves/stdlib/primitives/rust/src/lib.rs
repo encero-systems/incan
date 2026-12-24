@@ -29,6 +29,7 @@ pub mod links;
 pub mod locking;
 pub mod mapping;
 pub mod num;
+pub mod os_text;
 pub mod ownership;
 mod positions;
 pub mod program_files;
