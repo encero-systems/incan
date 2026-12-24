@@ -5,7 +5,7 @@ from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from build_toolchain_pin import PIN_FILE, BuildToolchainPin
 from check_support import io_result, json_result, make_directory, repository_from_working_directory, write
-from release_helpers import command_text
+from release_git import command_text
 from release_pin import (
     bundle_inputs,
     changed_toolchain_sources,

@@ -5,7 +5,8 @@ from std.json import JsonValue
 from build_toolchain_pin import PIN_FILE, BuildToolchainPin
 from check_support import json_result, required_text
 from publish_build_toolchain import valid_digest
-from release_helpers import SEED_GENERATION_SOURCES, command_text, read_json
+from release_git import SEED_GENERATION_SOURCES, command_text
+from release_helpers import read_json
 from release_pin import pinned_reference, pinned_seed_source
 from release_receipts import RELEASE_RECEIPT
 from release_run import ReleaseSeed

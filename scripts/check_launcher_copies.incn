@@ -1,78 +1,58 @@
 """
-Refuse a relink launcher copy that differs from its original, and every copy once the seed can link them.
+Refuse a relink launcher source that repeats a source elsewhere in the repository instead of linking to it.
 
 The relink launcher in `scripts/relink_start` runs on the pinned seed before any Platform is selected, so it cannot
-depend on the Platform Loaf. The 0.6.0-dev.15 seed also lowers a function imported through a source symlink as
-unknown (#4561), so the launcher keeps copies of the sources below instead of links. Each copy is compared with its
-original: a whole file, the text after a file's imports, or named top-level definitions. Once `build-toolchain.comic`
-pins another seed, every copy is refused, naming the files that must become links.
+depend on the Platform Loaf. It reads the sources it shares with Platform and with the release scripts through relative
+source symlinks, and the release scripts read Platform's two through links of their own, so that the seed selection
+both sides compile imports the same module names. Each entry below must be a relative link that resolves to its
+original, and the original must be the one physical file: a copy, a dangling link or a link elsewhere is refused.
 
-Run `incan run scripts/check_launcher_copies.incn [-- --root ROOT]`; it exits 1 and names each refused copy.
+Run `incan run scripts/check_launcher_copies.incn [-- --root ROOT]`; it exits 1 and names each refused entry.
 """
 
 from rust::std::env import args
+from rust::std::fs import read_link
 from rust::std::process import exit
 from std.fs import Path
-from build_toolchain_pin import PIN_FILE, read_pin
-from check_support import read, repository_root, source_lines, write_stderr
+from check_support import io_result, repository_root, write_stderr
 
-# The pinned seed that cannot lower a function imported through a source symlink (#4561).
-const LINK_REFUSING_SEED: str = "0.6.0-dev.15"
 # Where the root sits in the command line `--root ROOT`, after the program.
 const ROOT_ARGUMENT: int = 2
-# The first words of the top-level lines that end a file's docstring and imports.
-const DECLARATION_STARTS: FrozenList[str] = [
-    "model ", "pub model ", "class ", "pub class ", "def ", "pub def ", "const ", "pub const ", "enum ", "pub enum ",
-]
 
 
-pub enum Part(str):
-    """The part of a copy that must equal its original."""
+pub model LauncherLink:
+    """One source read through a link from an original elsewhere in the repository."""
 
-    Whole = "whole file"
-    Declarations = "text after the imports"
-    Definitions = "named definitions"
-
-
-pub model LauncherCopy:
-    """One launcher source kept equal to an original elsewhere in the repository."""
-
-    pub copy: str
+    pub link: str
     pub original: str
-    pub part: Part
-    # The top-level definitions a `Definitions` copy shares with its original.
-    pub names: list[str] = []
 
 
-pub def launcher_copies() -> list[LauncherCopy]:
-    """Every launcher source that repeats a source elsewhere, with its original."""
+pub def launcher_links() -> list[LauncherLink]:
+    """Every source the launcher or the release scripts share through a link, with its original."""
     return [
-        LauncherCopy(
-            copy="scripts/relink_start/native_source_evidence.incn",
+        LauncherLink(
+            link="scripts/relink_start/native_source_evidence.incn",
             original="loaves/platform/src/native_source_evidence.incn",
-            part=Part.Whole,
         ),
-        LauncherCopy(
-            copy="scripts/relink_start/toolchain_location.incn",
+        LauncherLink(
+            link="scripts/relink_start/toolchain_location.incn",
             original="loaves/platform/src/toolchain_location.incn",
-            part=Part.Whole,
         ),
-        LauncherCopy(
-            copy="scripts/relink_start/relink_seed_selection.incn",
+        LauncherLink(
+            link="scripts/relink_start/relink_seed_selection.incn",
             original="scripts/relink_seed_selection.incn",
-            part=Part.Declarations,
         ),
-        LauncherCopy(
-            copy="scripts/relink_start/release_git.incn",
-            original="scripts/release_helpers.incn",
-            part=Part.Definitions,
-            names=["SEED_GENERATION_SOURCES", "command_text", "require_commit"],
+        LauncherLink(link="scripts/relink_start/release_git.incn", original="scripts/release_git.incn"),
+        LauncherLink(
+            link="scripts/native_source_evidence.incn",
+            original="loaves/platform/src/native_source_evidence.incn",
         ),
+        LauncherLink(link="scripts/toolchain_location.incn", original="loaves/platform/src/toolchain_location.incn"),
     ]
 
 
 def main() -> None:
-    """Report each refused copy, exiting 1 when there is one and 2 when the tree cannot be read."""
+    """Report each refused entry, exiting 1 when there is one and 2 when the tree cannot be read."""
     match options().and_then((root) => check(root)):
         Ok(findings) =>
             for finding in findings:
@@ -81,7 +61,7 @@ def main() -> None:
                 exit(1)
             exit(0)
         Err(message) =>
-            write_stderr(f"launcher copy check: {message}\n")
+            write_stderr(f"launcher link check: {message}\n")
             exit(2)
 
 
@@ -96,65 +76,27 @@ def options() -> Result[Path, str]:
 
 
 pub def check(root: Path) -> Result[list[str], str]:
-    """Every refused copy as `COPY: message`, in table order, after the pin's own refusal when there is one."""
-    copies = launcher_copies()
-    pin = read_pin(read(root.joinpath(PIN_FILE))?)?
-    if pin.version != LINK_REFUSING_SEED:
-        names = ", ".join([entry.copy for entry in copies])
-        return Ok([f"{PIN_FILE}: the seed is {pin.version}, so these copies must become links now: {names}"])
+    """Every refused entry as `LINK: message`, in table order."""
     mut findings: list[str] = []
-    for entry in copies:
-        if let Some(finding) = compare(root, entry)?:
-            findings.append(f"{entry.copy}: {finding}")
+    for entry in launcher_links():
+        if let Some(finding) = refusal(root, entry)?:
+            findings.append(f"{entry.link}: {finding}")
     return Ok(findings)
 
 
-def compare(root: Path, entry: LauncherCopy) -> Result[Option[str], str]:
-    """Why `entry` differs from its original, or None when its compared part is equal."""
-    copied = read(root.joinpath(entry.copy))?
-    original = read(root.joinpath(entry.original))?
-    match entry.part:
-        Part.Whole =>
-            if copied != original:
-                return Ok(Some(f"differs from {entry.original}; copy it again"))
-        Part.Declarations =>
-            if declarations(copied)? != declarations(original)?:
-                return Ok(Some(f"the text after its imports differs from {entry.original}"))
-        Part.Definitions =>
-            for name in entry.names:
-                if definition(copied, name)? != definition(original, name)?:
-                    return Ok(Some(f"`{name}` differs from its definition in {entry.original}"))
+def refusal(root: Path, entry: LauncherLink) -> Result[Option[str], str]:
+    """Why `entry` is not a relative link to its physical original, or None when it is."""
+    path = root.joinpath(entry.link)
+    original = root.joinpath(entry.original)
+    if original.is_symlink() or not original.is_file():
+        return Ok(Some(f"its original {entry.original} must be a physical file"))
+    if not path.is_symlink():
+        if path.exists():
+            return Ok(Some(f"a copy of {entry.original}; make it a relative link to that file"))
+        return Ok(Some(f"missing; make it a relative link to {entry.original}"))
+    target = str(read_link(path.0).map_err((error) => f"cannot read {path.0}: {error}")?.to_string_lossy())
+    if target.startswith("/"):
+        return Ok(Some(f"links to the absolute path {target}; link to {entry.original} by a relative path"))
+    if not path.exists() or io_result(path.resolve())? != io_result(original.resolve())?:
+        return Ok(Some(f"links to {target}, not to {entry.original}"))
     return Ok(None)
-
-
-pub def declarations(source: str) -> Result[list[str], str]:
-    """The lines from the first top-level declaration on: a file without its docstring and imports."""
-    lines = source_lines(source)?
-    for index, line in enumerate(lines):
-        for start in DECLARATION_STARTS:
-            if line.startswith(start):
-                return Ok(lines[index:])
-    return Ok([])
-
-
-pub def definition(source: str, name: str) -> Result[list[str], str]:
-    """
-    The lines of the top-level function or constant `name`, from its header to the line before the first blank line.
-
-    The compared definitions hold no blank line of their own. A missing definition is an empty list, which differs
-    from any present one.
-    """
-    lines = source_lines(source)?
-    headers = [f"pub def {name}(", f"pub def {name}[", f"pub const {name}:", f"def {name}(", f"const {name}:"]
-    mut found: list[str] = []
-    for line in lines:
-        if len(found) > 0:
-            if line.strip() == "":
-                return Ok(found)
-            found.append(line)
-            continue
-        for header in headers:
-            if line.startswith(header):
-                found.append(line)
-                break
-    return Ok(found)

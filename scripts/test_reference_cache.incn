@@ -8,7 +8,7 @@ from reference_cache import (
     reuse_census, store_census,
 )
 from reference_cache_storage import prune_censuses
-from release_helpers import command_text
+from release_git import command_text
 from release_support import FAMILIES
 
 const SHA: str = "0123456789abcdef0123456789abcdef01234567"

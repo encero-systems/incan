@@ -3,7 +3,7 @@
 from std.fs import Path
 from native_build import BOOTSTRAP_OMITTED_STANDARD, NativeContext, project_name
 from check_support import io_result, read, write
-from release_helpers import command_text
+from release_git import command_text
 
 
 pub const SEED_STANDARD_SOURCE: str = "seed-standard-source"

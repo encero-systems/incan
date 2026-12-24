@@ -4,7 +4,7 @@ from std.compression import CompressionError, zstd
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from check_support import io_result, make_directory, write
-from release_helpers import command_text
+from release_git import command_text
 from bundle_sizes import (
     ARCHIVE_COMPONENT,
     RECORD_HEADER,
