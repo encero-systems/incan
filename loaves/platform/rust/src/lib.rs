@@ -34,6 +34,7 @@ pub use process_boundary::{
 };
 pub use process_group::{ProcessGroup, ended_by_kill, exit_code, exit_signal, kill_child, signal_name};
 pub use process_leases::{hold_lease, open_free_lease};
+pub use process_list::process_commands;
 pub use stamp_clock::{settled_change, stamp_clock};
 #[cfg(windows)]
 pub use windows_host::{NOFILE_UNLIMITED, kill_process_group, read_nofile, set_nofile, spawn_unmasked, wait_readable};
@@ -64,6 +65,7 @@ mod ownership;
 mod process_boundary;
 mod process_group;
 mod process_leases;
+mod process_list;
 mod stamp_clock;
 #[cfg(windows)]
 mod windows_host;
