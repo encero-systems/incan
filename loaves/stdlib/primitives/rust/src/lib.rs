@@ -31,6 +31,7 @@ pub mod mapping;
 pub mod num;
 pub mod os_text;
 pub mod ownership;
+pub mod pipes;
 mod positions;
 pub mod program_files;
 pub mod race;
