@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io;
 
 pub use incan_std_primitives::ownership::{
-    create_private, only_owner_opens, only_owner_reaches, path_owner, restrict_to_owner,
+    create_private, only_owner_opens, only_owner_reaches, path_owner, refuse_writes, restrict_to_owner,
 };
 
 use crate::LocalStream;

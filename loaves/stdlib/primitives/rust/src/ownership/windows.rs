@@ -7,6 +7,7 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io;
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::path::Path;
 
 /// `TOKEN_QUERY`.
 const QUERY_TOKEN: u32 = 0x8;
@@ -30,6 +31,9 @@ const SHARED: u32 = 0x7;
 const CREATE_NEW: u32 = 1;
 /// The longest path, its closing zero included, that every call takes without the long form.
 const SHORT_PATH: usize = 248;
+/// `FILE_ADD_FILE` (which is `FILE_WRITE_DATA`), `FILE_ADD_SUBDIRECTORY`, `FILE_DELETE_CHILD` and
+/// `FILE_WRITE_ATTRIBUTES`: the rights that [`refuse_writes`] takes away.
+const REFUSED_WRITES: u32 = 0x2 | 0x4 | 0x40 | 0x100;
 /// The one version of the security text format.
 const TEXT_REVISION: u32 = 1;
 
@@ -58,6 +62,8 @@ unsafe extern "system" {
 
 #[link(name = "advapi32")]
 unsafe extern "system" {
+    /// Set the parts of `descriptor` that `parts` names on one file or folder, exactly as given, and nothing below it.
+    fn SetFileSecurityW(name: *const u16, parts: u32, descriptor: *const c_void) -> i32;
     fn OpenProcessToken(process: RawHandle, access: u32, token: *mut RawHandle) -> i32;
     fn GetTokenInformation(token: RawHandle, class: u32, buffer: *mut c_void, size: u32, needed: *mut u32) -> i32;
     fn ConvertSidToStringSidW(sid: *const c_void, text: *mut *mut u16) -> i32;
@@ -255,18 +261,7 @@ fn private_list(owner: &str, folder: bool) -> String {
 
 /// The security of a file or folder that belongs to `user` and that only `user` reaches.
 fn private_security(user: &str, folder: bool) -> io::Result<Allocated> {
-    let text = wide(&format!("O:{user}{}", private_list(user, folder)))?;
-    let mut descriptor = std::ptr::null_mut();
-    // SAFETY: the text is zero-ended, the descriptor is one writable pointer, and its size is not asked for.
-    check(unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            text.as_ptr(),
-            TEXT_REVISION,
-            &raw mut descriptor,
-            std::ptr::null_mut(),
-        )
-    })?;
-    Ok(Allocated(descriptor))
+    descriptor(&format!("O:{user}{}", private_list(user, folder)))
 }
 
 /// The account that a process runs as; the handle must allow querying the process.
@@ -410,4 +405,56 @@ fn owner_alone(descriptor: &Allocated) -> io::Result<bool> {
         let mut fields = entry.split(';');
         fields.next() == Some("A") && fields.nth(1) == Some("FA") && fields.nth(2) == Some(owner.as_str())
     }))
+}
+
+/// Add or remove the one entry that refuses this user's writes into a folder. The list is edited as text, so every
+/// other entry stays as Windows wrote it, and nothing is recomputed from the parent folder or passed to what the folder
+/// holds.
+pub(super) fn refuse_writes(path: &Path, refused: bool) -> io::Result<()> {
+    // The entry belongs to the folder a link leads to. This form also serves a long path.
+    let physical = std::fs::canonicalize(path)?;
+    let path = physical
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a path is not Unicode"))?;
+    // SAFETY: the call returns a constant that stands for this process.
+    let user = account(unsafe { GetCurrentProcess() }, TOKEN_USER)?;
+    // Windows spells the rights its own way, so the entry is searched for in the form Windows gives it.
+    let list = list_text(&descriptor(&format!("D:(D;;{REFUSED_WRITES:#x};;;{user})"))?)?;
+    let entry = list.trim_start_matches("D:");
+    let current = list_text(&security(path, ACCESS)?)?;
+    let (flags, entries) = current.split_at(current.find('(').unwrap_or(current.len()));
+    if flags.contains("NO_ACCESS_CONTROL") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("{path} has no access list"),
+        ));
+    }
+    let entries = match (refused, entries.contains(entry)) {
+        // Windows reads the entries in order, so a refusal comes first.
+        (true, false) => format!("{entry}{entries}"),
+        (false, true) => entries.replacen(entry, "", 1),
+        _ => return Ok(()),
+    };
+    // Without this request Windows drops the mark that the list takes entries from its parent folder.
+    let request = if flags.contains("AI") { "AR" } else { "" };
+    let changed = descriptor(&format!("{flags}{request}{entries}"))?;
+    let name = wide(path)?;
+    // SAFETY: the name is zero-ended, and the descriptor is valid and lives for the call.
+    check(unsafe { SetFileSecurityW(name.as_ptr(), ACCESS, changed.0) })
+}
+
+/// The descriptor that a security text stands for.
+fn descriptor(text: &str) -> io::Result<Allocated> {
+    let text = wide(text)?;
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: the text is zero-ended, the descriptor is one writable pointer, and its size is not asked for.
+    check(unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            text.as_ptr(),
+            TEXT_REVISION,
+            &raw mut descriptor,
+            std::ptr::null_mut(),
+        )
+    })?;
+    Ok(Allocated(descriptor))
 }

@@ -29,7 +29,8 @@ pub use filesystem_volume::{
 };
 pub use mirror_path::mirror_relative;
 pub use ownership::{
-    EntropySource, create_private, only_owner_opens, only_owner_reaches, path_owner, peer_owner, restrict_to_owner,
+    EntropySource, create_private, only_owner_opens, only_owner_reaches, path_owner, peer_owner, refuse_writes,
+    restrict_to_owner,
 };
 #[cfg(unix)]
 pub use process_boundary::{
