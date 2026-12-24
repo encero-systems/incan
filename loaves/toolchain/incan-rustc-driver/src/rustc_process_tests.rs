@@ -185,15 +185,16 @@ fn checked_native_handoff_refuses_a_legacy_fixture_packet() -> Result<(), Box<dy
 
 /// A handed-off compile watches the pipe its caller holds: a byte the caller writes changes nothing, and once the
 /// caller's end closes, as it does when the caller's process ends, the watch returns, so the orphan exits.
-#[cfg(unix)]
 #[test]
 fn a_handed_off_compile_sees_its_caller_leave() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Write;
-    use std::os::fd::AsRawFd;
     let (reader, mut writer) = std::io::pipe()?;
-    let caller = reader.as_raw_fd();
     let (left, observed) = std::sync::mpsc::channel();
     let watch = std::thread::spawn(move || {
+        #[cfg(unix)]
+        let caller = std::os::fd::AsRawFd::as_raw_fd(&reader);
+        #[cfg(windows)]
+        let caller = &reader;
         let _ = left.send(crate::rustc_process::caller_pipe_closed(caller));
         drop(reader);
     });
