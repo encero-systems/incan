@@ -2,7 +2,8 @@
 //!
 //! On Unix a private record is created with mode `0600`. On Windows a new file takes whatever access its folder
 //! grants to others, so the record is created with a protected access list that grants the current user alone, before
-//! any byte is written; the record keeps that list when it is renamed into place on the same volume.
+//! any byte is written; the record keeps that list when it is renamed into place on the same volume. Until its
+//! creating handle is closed nobody else can open it, so no handle from before the list was set can read the record.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -90,11 +91,13 @@ mod host {
         fn CloseHandle(handle: *mut c_void) -> i32;
     }
 
-    /// Create the file with the right to replace its access list, then give it the owner-only list. A file whose list
-    /// cannot be set is removed and the failure returned.
+    /// Create the file with the right to replace its access list, shared with nobody, then give it the owner-only list.
+    /// Windows checks access only when a file is opened, so a handle another account opened between the two steps would
+    /// go on reading. A file whose list cannot be set is removed and the failure returned.
     pub(super) fn create(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
         let file = options
             .access_mode(FILE_GENERIC_WRITE | WRITE_DAC | READ_CONTROL)
+            .share_mode(0)
             .open(path)?;
         if let Err(error) = restrict(&file) {
             drop(file);
@@ -202,6 +205,28 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
         }
+        Ok(())
+    }
+
+    /// Nobody can open a private record while its creating handle is open, so no reader holds a handle from before its
+    /// access list was set; once it is closed its owner reads it, and its list is one entry that is not inherited.
+    #[cfg(windows)]
+    #[test]
+    fn a_private_record_is_not_shared_before_it_is_closed() -> Result<(), Box<dyn std::error::Error>> {
+        /// `ERROR_SHARING_VIOLATION`.
+        const SHARING_VIOLATION: i32 = 32;
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("record");
+        let file = super::create_owner_only(&path)?;
+        let early = std::fs::File::open(&path).err().and_then(|error| error.raw_os_error());
+        assert_eq!(early, Some(SHARING_VIOLATION));
+        drop(file);
+        assert_eq!(std::fs::read(&path)?, b"");
+        let listed = std::process::Command::new("icacls").arg(&path).output()?;
+        let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+        assert_eq!(listed.matches(":(").count(), 1, "{listed}");
+        assert!(listed.contains(":(F)"), "{listed}");
         Ok(())
     }
 }
