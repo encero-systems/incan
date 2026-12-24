@@ -26,7 +26,7 @@ from release_processes import (
 )
 from release_residents import ReleaseResidents
 
-pub const TOOLCHAIN_VERSION: str = "0.6.0-dev.16"
+pub const TOOLCHAIN_VERSION: str = "0.6.0-dev.17"
 pub const TOOLCHAIN_DIRECTORY: str = "toolchains/" + TOOLCHAIN_VERSION
 # How long one release step may run unless `--timeout` says otherwise. The longest step a release runs, the seed's
 # support-tool build, takes about 1,200 s on the Mac and longer on Linux; the release workflow passes the same value.

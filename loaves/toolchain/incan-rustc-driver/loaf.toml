@@ -1,6 +1,6 @@
 [project]
 name = "incan-rustc-driver"
-version = "0.6.0-dev.16"
+version = "0.6.0-dev.17"
 private = true
 
 [dependencies]
@@ -30,12 +30,14 @@ incan_semantics_core = { loaf = "incan_semantics_core", path = "../../kernel/inc
 incan_lang = { loaf = "incan_lang", path = "../../kernel/incan_lang" }
 incan_frontend = { loaf = "incan_frontend", path = "../../compiler/incan_frontend" }
 
-# The driver test harness embeds these Plan selection records with include_bytes!.
+# The driver test harness embeds these Plan selection records and Windows rlibs with include_bytes!.
 [rust.source]
 inputs = [
     "src/fixtures/plan_module_selection/70726f6265.incnmodule.positioned",
     "src/fixtures/plan_module_selection/selection-a.crumb",
     "src/fixtures/plan_module_selection/selection-b.crumb",
+    "src/fixtures/windows_rlib/name-table.rlib",
+    "src/fixtures/windows_rlib/short-names.rlib",
 ]
 
 [[rust.bin]]

@@ -43,6 +43,18 @@ pub(crate) fn walked_collection(checked: &IncanType) -> Option<(StoredSequenceKi
     }
 }
 
+/// The set or dictionary a polled iterator local of this checked type names by value, which its loop also walks.
+pub(crate) fn polled_collection(checked: &IncanType) -> Option<(StoredSequenceKind, &[IncanType])> {
+    let IncanType::Generic { base, args } = checked else {
+        return None;
+    };
+    match collections::from_str(base)? {
+        CollectionTypeId::Set => Some((StoredSequenceKind::Set, args)),
+        CollectionTypeId::Dict => Some((StoredSequenceKind::Dict, args)),
+        _ => None,
+    }
+}
+
 /// The native calls and the item layout of the walk whose iterator the checked body holds in `iterator`.
 struct LoopWalk {
     abi: StoredHashWalk,
@@ -73,7 +85,12 @@ impl LoopWalk {
                 },
                 _ => None,
             });
-        let Some((kind, arguments)) = guarded.or_else(|| checked.and_then(walked_collection)) else {
+        // A loop whose checked body leaves its iterator the collection itself, as some comprehensions over a binding
+        // do, still holds a shared reference in its frame: it walks that reference, and its items stay copies.
+        let Some((kind, arguments)) = guarded
+            .or_else(|| checked.and_then(walked_collection))
+            .or_else(|| checked.and_then(polled_collection))
+        else {
             return Ok(None);
         };
         let (native, exclusive) = reference_contract(&place_type(&builder.locals, iterator))?;
@@ -178,8 +195,12 @@ pub(crate) struct WalkedEntry {
 /// The value of the entry the walk of `container` visits, when `index` is that entry's polled key: the exclusive
 /// reference the walk lends for an exclusive read, and the value itself for a shared one, as a lookup returns them. A
 /// loop over `values()` reads the entry this way, and so does a loop that changes the value of its own key.
+///
+/// A shared value is read through a copy of the walk's reference held in a whole local, as a lookup's result is: a
+/// reader that copies the value out, a tuple's fields for one, starts from that local and not from the pair the walk
+/// polled.
 pub(crate) fn walked_value(
-    builder: &Builder,
+    builder: &mut Builder,
     container: &Place,
     index: &SourceOperand,
     exclusive: bool,
@@ -188,9 +209,18 @@ pub(crate) fn walked_value(
     let Some(value) = walked_entry(builder, container, index) else {
         return Ok(None);
     };
-    match reference_contract(&place_type(&builder.locals, &value))? {
+    let reference = place_type(&builder.locals, &value);
+    match reference_contract(&reference)? {
         (_, true) if exclusive => Ok(Some(value)),
-        (referent, _) if !exclusive => Ok(Some(dereferenced_place(&value, referent, span)?)),
+        (referent, _) if !exclusive => {
+            let held = temporary(builder, reference, span);
+            builder.emit(plan_assign(
+                held.clone(),
+                RvalueKind::Use(read_place(value, false, span)),
+                span,
+            ));
+            Ok(Some(dereferenced_place(&held, referent, span)?))
+        }
         _ => Ok(None),
     }
 }

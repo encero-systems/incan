@@ -605,7 +605,7 @@ fn lift_closure(
         lifted.callable_identity = Some(owner.clone());
     }
     lifted.consuming_closure_frame = closure.consumes_environment;
-    lay_out_cursors(&mut lifted, closure.statements)?;
+    lay_out_cursors(&mut lifted, closure.statements, None)?;
     for (index, captured_local) in closure.capture_locals.iter().enumerate().take(capture_count) {
         let destination = i64::from(captured_local.0) + 1 + count;
         // A borrowed capture retains the reference that the callback lends to this invocation.
@@ -1032,7 +1032,7 @@ fn lift_generator_step(
     let mut bindings = step.capture_locals;
     bindings.push(step.item_local);
     let mut lifted = lifted_frame(builder, step.name, arguments.iter(), step.result.clone(), span);
-    lay_out_cursors(&mut lifted, &block.stmts)?;
+    lay_out_cursors(&mut lifted, &block.stmts, None)?;
     lifted.step_element = Some(generator_element(&leaf, depth));
     lifted.step_clauses = later_clauses(block);
     bind_step_arguments(&mut lifted, &arguments, &bindings, capture_count, span)?;

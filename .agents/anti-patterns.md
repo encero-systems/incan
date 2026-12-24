@@ -238,7 +238,7 @@ Every remaining hit was reviewed. IN1 has five protected journal-test sites awai
 ### IN15 One fact, one home: the toolchain version
 
 - Source: `.agents/skills/review/SKILL.md`, Checklist 8 ("Single source of truth is preserved"); `.agents/learnings.md`, "Single-source plans prevent split brain".
-- Search: `rg -n -F '0.6.0-dev.16' -g '*.incn' -g '*.rs' -g '!**/fixtures/**'`
+- Search: `rg -n -F '0.6.0-dev.17' -g '*.incn' -g '*.rs' -g '!**/fixtures/**'`
 - Homes: `TOOLCHAIN` in `workspaces/oven/src/home_paths.incn`, `TOOLCHAIN_VERSION` in `scripts/release_support.incn` and `TOOLCHAIN_NAME` in `workspaces/benchmarks/benchmark_support.incn`; the other three are examples: one in rustdoc and two in a comment and a docstring of `workspaces/contracts/src/compare.incn`. Real: none; the spellings beside the homes now read them.
 
 ### IN16 Failure messages that name no subject

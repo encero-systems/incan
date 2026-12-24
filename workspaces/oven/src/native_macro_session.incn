@@ -52,7 +52,7 @@ pub model MacroSession:
     pub def grant(self) -> Result[str, str]:
         """Name the folder and the file object a compiler process is granted, by which a retained one is reused."""
         match query_status(self.directory, required=true)?:
-            Some(found) => return Ok(f"{self.directory.0} {found.device}:{found.inode}")
+            Some(found) => return Ok(f"{self.directory.0} {found.device}:{found.file_id()}")
             None => return Err(f"native macro session disappeared: {self.directory.0}")
 
     pub def retire_others(self) -> None:

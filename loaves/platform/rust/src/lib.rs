@@ -27,6 +27,7 @@ pub use process_boundary::{
     CancellablePipe, PipeCancellation, ProcessProbe, dial_nonblocking, peer_pid, read_socket, spawn_unmasked,
     wait_socket, write_socket,
 };
+pub use stamp_clock::{settled_change, stamp_clock};
 #[cfg(windows)]
 pub use windows_pipes::{CancellablePipe, PipeCancellation};
 
@@ -39,6 +40,7 @@ mod compiler_containment;
 mod filesystem_volume;
 #[cfg(unix)]
 mod process_boundary;
+mod stamp_clock;
 #[cfg(windows)]
 mod windows_pipes;
 

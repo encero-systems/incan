@@ -70,10 +70,12 @@ impl FileStamp {
         })
     }
 
-    /// Without a host clock witness the reader keeps no reusable proof.
+    /// Elsewhere, Windows among them, read the clock the host stamps file times from: a recorded time strictly before
+    /// it can no longer be kept by a rewrite. A network drive stamps with the server's clock, which this does not read.
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn clock(&self, _path: &Path) -> Option<i64> {
-        None
+        let (seconds, nanos) = incan_platform_clock::stamp_clock()?;
+        Some(timestamp_ns(seconds, nanos))
     }
 }
 

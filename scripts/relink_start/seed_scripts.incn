@@ -34,7 +34,25 @@ pub def installed_platform(home: Path) -> Result[Path, str]:
 pub def run_seed_script(entry: str) -> None:
     """Forward the public entry's arguments and return the seed program's status."""
     arguments = [argument for argument in args()]
-    match relink_location().and_then((location) => seed_script(location, "run", entry, ["--"] + arguments[1:])):
+    forward(entry, arguments[1:])
+
+
+pub def run_seed_check() -> None:
+    """Run the check program named by the first argument with the rest of the arguments, and return its status."""
+    arguments = [argument for argument in args()]
+    if len(arguments) < 2:
+        write_stderr("usage: check.incn -- scripts/CHECK.incn [ARGUMENT...]\n")
+        exit(2)
+    if arguments[1] not in CHECK_ENTRIES:
+        checks = ", ".join([check for check in CHECK_ENTRIES])
+        write_stderr(f"{arguments[1]} is not a repository check; the checks are: {checks}\n")
+        exit(2)
+    forward(arguments[1], arguments[2:])
+
+
+def forward(entry: str, arguments: list[str]) -> None:
+    """Run `entry` on the seed with `arguments` and exit with its status, or with 1 and why it could not start."""
+    match relink_location().and_then((location) => seed_script(location, "run", entry, ["--"] + arguments)):
         Ok(code) => exit(code)
         Err(reason) =>
             write_stderr(f"{reason}\n")
@@ -44,6 +62,18 @@ pub def run_seed_script(entry: str) -> None:
 # The public release and Oven test entries, as callers name them from the checkout root.
 pub const RELEASE_ENTRY: str = "scripts/relink_start/release.incn"
 pub const OVEN_TESTS_ENTRY: str = "scripts/relink_start/oven_tests.incn"
+
+# The repository checks, which read this checkout from the working directory. They compile on the seed's Platform as
+# the release scripts do, so a checkout whose Platform differs from the installed one still runs them.
+pub const CHECK_ENTRIES: FrozenList[str] = [
+    "scripts/check_changed_rustdocs.incn",
+    "scripts/check_agents_doc_sync.incn",
+    "scripts/check_script_inventory.incn",
+    "scripts/check_oven_test_list.incn",
+    "scripts/check_launcher_copies.incn",
+    "scripts/check_tracked_links.incn",
+    "scripts/check_seed_facets.incn",
+]
 
 
 # Programs a release has the seed build from this checkout with the seed's own shipped standard Loaves: the contract
@@ -55,7 +85,7 @@ const SEED_BUILT_PROGRAMS: FrozenList[str] = [
 
 
 pub def seed_script(location: RelinkLocation, action: str, entry: str, arguments: list[str]) -> Result[i32, str]:
-    """Run or check a release entry with the seed's Platform and shipped standard Loaves."""
+    """Run or check a release entry or a repository check with the seed's Platform and shipped standard Loaves."""
     started = Instant.now()
     if entry in SEED_BUILT_PROGRAMS:
         if action != "check":
@@ -64,6 +94,8 @@ pub def seed_script(location: RelinkLocation, action: str, entry: str, arguments
     mut program = "scripts/release_program.incn"
     if entry == OVEN_TESTS_ENTRY:
         program = "scripts/oven_test_program.incn"
+    elif entry in CHECK_ENTRIES:
+        program = entry
     elif entry != RELEASE_ENTRY:
         return Err(f"--seed-scripts has no entry {entry}")
     make_directory(location.lane)?

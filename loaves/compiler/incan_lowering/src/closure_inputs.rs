@@ -1,7 +1,7 @@
 //! Lay out a lifted closure's frame: the inputs its body reads and the cursors its loops poll.
 
 use incan_mir_plan_native::{PlanType, RvalueKind, SourceSpan, assign as plan_assign, place as plan_place};
-use incan_semantics_core::body_ir::Statement;
+use incan_semantics_core::body_ir::{Operand, Statement};
 
 use crate::callable_adapters::materialize_input;
 use crate::carrier_operands::copied_native_scalar_referent;
@@ -14,9 +14,14 @@ use crate::plan_indices::table_position;
 use crate::statements::owns_resources;
 
 /// Give each slot that a loop of the closure polls, and each range it stores as bounds, the storage that a function's
-/// frame gives it, so a comprehension in a closure iterates as one in a function does.
-pub(crate) fn lay_out_cursors(lifted: &mut Builder, statements: &[Statement]) -> Result<(), String> {
-    let storage = FrameStorage::of_closure(statements);
+/// frame gives it, so a comprehension in a closure iterates as one in a function does. `result` is the operand a
+/// default argument's computation hands to its call, which keeps a range it names a list.
+pub(crate) fn lay_out_cursors(
+    lifted: &mut Builder,
+    statements: &[Statement],
+    result: Option<&Operand>,
+) -> Result<(), String> {
+    let storage = FrameStorage::of_closure(statements, result);
     for &slot in &storage.ranges.values {
         lifted.locals[table_position(slot + lifted.local_offset)].ty = PlanType::RangeValue;
     }

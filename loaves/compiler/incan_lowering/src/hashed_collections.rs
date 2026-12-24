@@ -17,7 +17,7 @@ use crate::carrier_operands::{element_operand, element_plan_operand};
 use crate::collections::{
     begin_collection, borrow_collection, collection_arguments, collection_call, collection_owned, collection_reference,
     dictionary_method_signature, emit_collection_declaration, extend_collection, finish_collection, insert_collection,
-    is_collection, require_mutable_receiver, transfer_collection,
+    require_mutable_receiver, transfer_collection,
 };
 use crate::display_projections::shared_dictionary_element;
 use crate::frame::{Builder, drop_owned, literal, place_type, read_place, temporary};

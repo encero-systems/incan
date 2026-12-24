@@ -117,11 +117,14 @@ pub model FileMetadata:
         """The metadata as one comparable text, as ledgers and stamps record it."""
         modified = f"{self.modified_ns // NANOSECONDS}.{self.modified_ns % NANOSECONDS}"
         changed = f"{self.changed_ns // NANOSECONDS}.{self.changed_ns % NANOSECONDS}"
-        identity = file_id_text(self.inode, self.inode_high)
-        local = f"{self.device}:{identity}:{self.size}:{self.mode}:{modified}:{changed}"
+        local = f"{self.device}:{self.file_id()}:{self.size}:{self.mode}:{modified}:{changed}"
         if self.volume != "":
             return f"{self.volume}:{local}"
         return local
+
+    pub def file_id(self) -> str:
+        """The whole file id as every stamp and key spells it: the id, or `{id}+{high}` where it has a high half."""
+        return file_id_text(self.inode, self.inode_high)
 
     pub def filesystem(self) -> str:
         """The identity used to compare clock witnesses, following links to their actual volume."""
@@ -376,7 +379,7 @@ pub model Observation:
     pub def physical_key(self) -> str:
         """Name the object a native grant binds, reusing an admitted identity for a frozen path."""
         if let Some(info) = self.metadata:
-            return f"{info.device}:{info.inode}"
+            return f"{info.device}:{info.file_id()}"
         return self.stamp
 
     pub def retained(self, mut clock: BorrowedMut[ObservationClock]) -> str:

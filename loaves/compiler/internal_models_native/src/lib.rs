@@ -73,6 +73,8 @@ pub mod library_type_scope;
 mod library_typed_row;
 /// Typed vocabulary registration and provider grammar records.
 pub mod library_vocabulary_facts;
+/// One status observation of a file, for compiler crates that reach the standard library only through this crate.
+pub use internal_models_bindings::FileStatus;
 pub use internal_models_bindings::render_compiler_facts;
 pub mod lowered_inputs;
 /// The call form into Incan-lowered functions, for hand-written Rust that reaches the kernel through this crate.

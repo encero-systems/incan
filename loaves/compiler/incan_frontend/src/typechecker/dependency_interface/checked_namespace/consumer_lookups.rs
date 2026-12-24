@@ -13,8 +13,9 @@ const PARTS: &str = concat!(
     "pub def find(key: int) -> Lookup:\n    if key > 0:\n        return Lookup.Found(key)\n    return Lookup.Missing\n",
 );
 
-/// A subclass of `Cells` declared in another module than its base.
-const USES: &str = "from parts import Cells\n\npub class Grid extends Cells:\n    pub rows: int\n";
+/// A subclass of `Cells` declared in another module than its base. `extends` reuses the parent's members but not its
+/// trait adoptions, so the subclass adopts `Named` itself to have its default method.
+const USES: &str = "from parts import Cells, Named\n\npub class Grid extends Cells with Named:\n    pub rows: int\n";
 
 /// A facade that re-exports the enum of `parts` and a function returning it.
 const FACADE: &str = "pub from parts import Lookup, find\n";
@@ -85,7 +86,7 @@ struct Sealed {
 }
 
 /// Seal the namespace of `name` from `checker`, which checked `source`.
-fn seal(name: &str, source: &Program, checker: &TypeChecker) -> Result<Sealed, String> {
+fn seal(name: &str, source: &Program, checker: &mut TypeChecker) -> Result<Sealed, String> {
     let path = vec![name.to_owned()];
     let fresh = checker.seal_current_module_dependency_interface(
         name,
@@ -115,7 +116,7 @@ fn providers() -> Result<(Vec<Program>, Vec<Sealed>), String> {
     checker
         .check_test_program(&sources[0])
         .map_err(|errors| format!("parts: {errors:?}"))?;
-    let mut sealed = vec![seal("parts", &sources[0], &checker)?];
+    let mut sealed = vec![seal("parts", &sources[0], &mut checker)?];
     let empty = program("")?;
     for (name, source) in MODULES.into_iter().zip(&sources).skip(1) {
         let mut checker = configured(name);
@@ -123,7 +124,7 @@ fn providers() -> Result<(Vec<Program>, Vec<Sealed>), String> {
         checker
             .check_test_program_with_imports(source, &[("parts", &empty)])
             .map_err(|errors| format!("{name}: {errors:?}"))?;
-        sealed.push(seal(name, source, &checker)?);
+        sealed.push(seal(name, source, &mut checker)?);
     }
     Ok((sources, sealed))
 }

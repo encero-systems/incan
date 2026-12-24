@@ -31,6 +31,14 @@ pub(crate) struct RangeStorage {
 }
 
 impl RangeReaders {
+    /// Record a read that is no statement of the frame, such as the result a default argument's computation hands to
+    /// its call: the reader takes the value itself, so a range in that slot is the list.
+    pub(crate) fn observe_operand(&mut self, operand: &Operand) {
+        if let Operand::Place(read) = operand {
+            self.observed.extend(slot_of(&read.place));
+        }
+    }
+
     /// Record how the statement writes and reads whole slots during the existing frame walk. A generator
     /// expression's whole source is the one read that is neither a copy nor an observation: the expression starts
     /// its own cursor from it.

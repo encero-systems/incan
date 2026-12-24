@@ -12,6 +12,10 @@ use std::path::Path;
 ///
 /// `volume`, `file_id` and `file_id_high` together name the file. Times are seconds since the Unix epoch with their
 /// nanoseconds. At most one of `regular`, `directory` and `link` is true; a socket or a device has none of them.
+///
+/// A limit on Windows: a write through a mapped view (`CreateFileMapping`, `MapViewOfFile`) need not update the
+/// last-write time, as Microsoft documents, and was measured to keep the size, both times and the file id. There an
+/// equal status does not prove equal content for a file another program may rewrite in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileStatus {
     /// The device number on Unix; the volume serial number on Windows.
@@ -42,7 +46,9 @@ pub struct FileStatus {
     /// The object is a link (Unix: a symbolic link; Windows: a name surrogate such as a symbolic link or a junction).
     /// Only an observation that did not follow can see one.
     pub link: bool,
-    /// The object has no write permission (Unix: no write bit; Windows: the read-only attribute).
+    /// The object has no write permission (Unix: no write bit; Windows: the read-only attribute). On Windows the
+    /// attribute does not stop anyone from creating, renaming or deleting entries in a directory, so for a directory
+    /// it is not a promise that nothing changes there.
     pub readonly: bool,
 }
 
@@ -80,10 +86,12 @@ mod host {
     /// The write bits of a Unix mode.
     const WRITE_BITS: u32 = 0o222;
 
+    /// The status of the open `file`.
     pub(super) fn of_file(file: &File) -> io::Result<FileStatus> {
         Ok(project(&file.metadata()?))
     }
 
+    /// The status of `path`, of the final link's target when `follow` is set, else of the link itself.
     pub(super) fn of_path(path: &Path, follow: bool) -> io::Result<FileStatus> {
         let info = if follow {
             fs::metadata(path)?
@@ -93,6 +101,7 @@ mod host {
         Ok(project(&info))
     }
 
+    /// The status the `stat` fields of `info` give.
     fn project(info: &Metadata) -> FileStatus {
         FileStatus {
             volume: info.dev().cast_signed(),
@@ -197,8 +206,11 @@ mod host {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        /// The kind of object the handle `file` is open on, such as a disk file.
         fn GetFileType(file: *mut c_void) -> u32;
+        /// Fill `information` with the handle's by-handle file information; returns zero on failure.
         fn GetFileInformationByHandle(file: *mut c_void, information: *mut HandleInformation) -> i32;
+        /// Fill `information`, of `size` bytes, with the handle's information of `class`; returns zero on failure.
         fn GetFileInformationByHandleEx(file: *mut c_void, class: i32, information: *mut c_void, size: u32) -> i32;
     }
 
@@ -235,6 +247,7 @@ mod host {
         }
     }
 
+    /// The status of the open `file`; refuses a handle that is not on a disk file.
     pub(super) fn of_file(file: &File) -> io::Result<FileStatus> {
         let handle = file.as_raw_handle();
         // SAFETY: the handle is open for the borrow of `file`.
@@ -280,6 +293,7 @@ mod host {
         })
     }
 
+    /// The status of `path`, of the final link's target when `follow` is set, else of the link itself.
     pub(super) fn of_path(path: &Path, follow: bool) -> io::Result<FileStatus> {
         match observe(path, follow) {
             // A followed open that the object itself refuses is observed without following when the object is not a

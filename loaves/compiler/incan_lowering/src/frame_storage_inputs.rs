@@ -34,28 +34,37 @@ impl FrameStorage {
             .iter()
             .map(|parameter| i64::from(parameter.local.0) + 1)
             .collect();
-        let mut storage = Self::cursors(&body.block.stmts, &inputs, |statement| {
+        let mut storage = Self::cursors(&body.block.stmts, &inputs, None, |statement| {
             observe_pair_slot(body, &statement.kind, &mut pairs);
         });
         storage.pairs = pairs;
         storage
     }
 
-    /// Read the slots that the loops of a closure's own frame poll or take.
-    pub(crate) fn of_closure(statements: &[Statement]) -> Self {
-        Self::cursors(statements, &BTreeSet::new(), |_| {})
+    /// Read the slots that the loops of a closure's own frame poll or take. A default argument's computation also
+    /// hands its `result` to the call, which reads it as the value itself.
+    pub(crate) fn of_closure(statements: &[Statement], result: Option<&Operand>) -> Self {
+        Self::cursors(statements, &BTreeSet::new(), result, |_| {})
     }
 
     /// Read only the slots a consuming cursor takes, for a caller that lays out no pair storage.
     pub(crate) fn taking_slots(body: &Body) -> BTreeSet<i64> {
-        Self::cursors(&body.block.stmts, &BTreeSet::new(), |_| {}).taking
+        Self::cursors(&body.block.stmts, &BTreeSet::new(), None, |_| {}).taking
     }
 
     /// Collect each builtin cursor's poll slot, the moves that initialize one of those slots, and the ranges stored as
     /// bounds. `inputs` are parameter slots, whose storage the signature decides.
-    fn cursors(statements: &[Statement], inputs: &BTreeSet<i64>, mut observe: impl FnMut(&Statement)) -> Self {
+    fn cursors(
+        statements: &[Statement],
+        inputs: &BTreeSet<i64>,
+        result: Option<&Operand>,
+        mut observe: impl FnMut(&Statement),
+    ) -> Self {
         let mut storage = Self::default();
         let mut ranges = RangeReaders::default();
+        if let Some(result) = result {
+            ranges.observe_operand(result);
+        }
         let _: Result<(), Infallible> = visit_frame_statements(statements, &mut |statement| {
             match &statement.kind {
                 StatementKind::IterNext { iterator, protocol, .. } if is_builtin_iteration(protocol) => {

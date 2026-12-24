@@ -22,6 +22,7 @@ concurrency:
   group: release-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# The Linux bundle links against this image's glibc (2.39 on ubuntu-24.04), so its glibc floor follows the image.
 jobs:
   qualification:
     name: Release (${{ matrix.target }})
@@ -31,7 +32,7 @@ jobs:
         include:
           - runner: macos-26
             target: aarch64-apple-darwin
-          - runner: ubuntu-latest
+          - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
     steps:
@@ -232,7 +233,7 @@ jobs:
       fail-fast: false
       matrix:
         target: [aarch64-apple-darwin, x86_64-unknown-linux-gnu]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       id-token: write
@@ -312,7 +313,7 @@ jobs:
         include:
           - runner: macos-26
             target: aarch64-apple-darwin
-          - runner: ubuntu-latest
+          - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
     steps:
@@ -486,7 +487,7 @@ jobs:
     name: Publish the qualified package assets
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [verify, docs]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
@@ -553,7 +554,7 @@ jobs:
 
   docs:
     name: US English and strict docs
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6

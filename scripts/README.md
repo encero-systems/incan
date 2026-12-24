@@ -60,6 +60,15 @@ incan run scripts/relink_start/relink_driver.incn --profile release -- --seed-sc
 
 The last two check what the release has the seed build from the checkout with the seed's own standard Loaves: the reference census's contract runner and the pinned C toolchain's archive unpacker.
 
+The repository's check programs take the same route, so they run on a checkout whose Platform differs from the installed one. Start each from the repository root with the check's path and its own arguments; CI's hygiene job starts them this way:
+
+```sh
+incan run scripts/relink_start/check.incn -- scripts/check_oven_test_list.incn
+incan run scripts/relink_start/check.incn -- scripts/check_changed_rustdocs.incn --base origin/main
+```
+
+The launcher runs only the checks listed in `CHECK_ENTRIES` in `scripts/relink_start/seed_scripts.incn`, and each check reads the checkout from the working directory.
+
 `incan run scripts/check_seed_facets.incn` checks the other direction of that hop: a release builds its first standard Loaves from the seed's Incan modules and this commit's Rust facets, so every facet item a seed module imports keeps the signatures the seed calls. New behavior arrives under new facet items.
 
 Set `INCAN_DRIVER_INSTALL=0` for a build-only measurement, which may leave `--standard` out. Either form builds the bootstrap from the installed generation's sources. A checkout that changes an installed native crate builds its driver against providers published from the checkout in a private home under `relink-work/`, which the build-only form removes when the driver is built; it installs nothing. Every relink, build-only too, ends by printing its phase durations as `relink timing PHASE: SECONDS` lines; `INCAN_RELINK_LOG` selects the retained build log. Each step of a relink appends its duration to `timings.tsv` in the `relink-standard` folder beside that log: the native steps, and the steps that run in the relink itself, which are the driver placement, the standard Rust records and each re-admission.
@@ -69,6 +78,8 @@ Set `INCAN_DRIVER_INSTALL=0` for a build-only measurement, which may leave `--st
 ```sh
 INCAN_DRIVER_INSTALL=0 incan run scripts/relink_start/relink_driver.incn --profile release -- --release --support loaves/platform loaves/stdlib/primitives
 ```
+
+The crates are all the native crates the support closure names, the kernel ones (`incan_authority`, `incan_crumb_codec`, `incan_frozen_index`, `incan_platform_clock`) among them, so `--support loaves/kernel/incan_authority` runs that crate's tests. Uncommitted and untracked edits count. When the seed's standard modules differ from the checkout's, the standard Loaves are built from a private checkout that holds the seed's modules and the working tree's other changes, so a one-line red edit reaches both the support crates and the standard Loaves that link them.
 
 `INCAN_DRIVER_INSTALL=oven` builds the driver and then this tree's Oven, and installs nothing: the compile proof of an Oven-only or Platform-only change before a whole relink. The Oven is built by the home's Oven and compiler, as a relink builds it when the home's Oven sources differ, so it does not prove that the new driver compiles the Oven, anything a relink does from its candidate on, the candidate's support reader, or that the Oven runs a program (`relink_install_mode.incn` says why).
 

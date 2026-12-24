@@ -1,6 +1,6 @@
 [project]
 name = "incan_publication_codec"
-version = "0.6.0-dev.16"
+version = "0.6.0-dev.17"
 description = "Standard Crumb envelope for checked executable projections"
 license = "Apache-2.0"
 private = true

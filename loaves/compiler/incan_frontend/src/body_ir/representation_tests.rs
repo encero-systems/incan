@@ -37,6 +37,7 @@ mod generic_method_enums;
 mod hashed_loop_walks;
 mod index_order;
 mod lent_reads;
+mod loop_form_table;
 mod metadata;
 mod module_path_newtypes;
 mod named_payloads;

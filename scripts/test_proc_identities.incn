@@ -1,11 +1,12 @@
 """Verify the Linux `/proc` reading of each process's group and start time."""
 
 from rust::std::env::consts import OS
+from rust::std::os::unix::process import parent_id
 from rust::std::process import Command, id
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.fs import Path
-from proc_identities import identity_row, linux_identity_rows
+from proc_identities import identity_row, linux_command_rows, linux_identity_rows, live_parent
 from release_processes import parse_process_identities, process_identities
 from check_support import read
 
@@ -25,6 +26,28 @@ def test_a_stat_record_gives_its_group_and_start_time() -> Result[None, str]:
     assert identity_row("4242", stat.replace(") S ", ") X ")) is None
     identities = parse_process_identities("4242 4200 98765\n")
     assert identities[4242].group == 4200 and identities[4242].started == "98765"
+    return Ok(None)
+
+
+def test_a_stat_record_gives_the_parent_of_a_live_process() -> Result[None, str]:
+    """The parent is the second field after the command's last parenthesis; an exited process has none."""
+    stat = "4242 (odd (name) here) S 17 4200 4200 0 -1 4194560 10 0 0 0 1 2 0 0 20 0 1 0 98765 1000 100\n"
+    assert live_parent(stat) == Some("17")
+    assert live_parent(stat.replace(") S ", ") Z ")) is None
+    assert live_parent("7 (cut") is None
+    assert live_parent("7 (bad) S one") is None
+    return Ok(None)
+
+
+def test_linux_command_rows_name_this_process_with_its_parent_and_arguments() -> Result[None, str]:
+    """On Linux the resident census reads `/proc` and gives the row `ps -o pid=,ppid=,command=` would give."""
+    if OS != "linux":
+        return Ok(None)
+    pid = str(int(id()))
+    parent = str(int(parent_id()))
+    rows = [row for row in linux_command_rows()?.split("\n") if row.startswith(f"{pid} ")]
+    assert len(rows) == 1, f"the census gave {rows} for this process"
+    assert rows[0].startswith(f"{pid} {parent} ") and len(rows[0]) > len(f"{pid} {parent} "), rows[0]
     return Ok(None)
 
 

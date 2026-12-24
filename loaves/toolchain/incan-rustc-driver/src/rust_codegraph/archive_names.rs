@@ -18,6 +18,7 @@ pub(super) enum NameTableForm {
 }
 
 impl NameTableForm {
+    /// The bytes that end each name in this form.
     fn terminator(self) -> &'static [u8] {
         match self {
             Self::Gnu => b"/\n",
@@ -25,6 +26,7 @@ impl NameTableForm {
         }
     }
 
+    /// The form's name in a message.
     fn label(self) -> &'static str {
         match self {
             Self::Gnu => "GNU",
@@ -55,6 +57,7 @@ impl NameTable {
         Ok(Self { start, names, form })
     }
 
+    /// The form the table ends its names in.
     pub(super) fn form(&self) -> NameTableForm {
         self.form
     }
@@ -181,6 +184,7 @@ mod tests {
         Ok((read, table.map(|table| table.form())))
     }
 
+    /// One `ar` member header: the name field, zero times and owners, mode 644 and the payload size.
     fn header(name: &str, size: usize) -> Vec<u8> {
         format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{size:<10}`\n", 0, 0, 0, 644).into_bytes()
     }
