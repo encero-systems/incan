@@ -571,7 +571,7 @@ pub def test_superseded_and_orphaned_registrations_expire() -> Result[None, str]
     linked_fact = match find(store, linked)?:
         Some(fact) => fact
         None => return Err("the linked unit was not baked")
-    installed = [store.joinpath("libraries").joinpath(layout_identity(linked_fact, false)?).joinpath("payload")]
+    installed = [store.joinpath("libraries").joinpath(layout_identity(linked_fact)?).joinpath("payload")]
     gone_layout = bind_library_fact(store, baked(store, gone)?)?
     linked_layout = bind_library_fact(store, linked_fact)?
     preview = collection_preview(store, installed)?

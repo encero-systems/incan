@@ -1084,7 +1084,21 @@ const CONSTRAINED_SCALAR_VALUE: DiagnosticCatalogEntry = DiagnosticCatalogEntry 
 /// Stable diagnostic identity for a known value that violates a constrained scalar bound.
 pub const CONSTRAINED_SCALAR_VALUE_CODE: &str = CONSTRAINED_SCALAR_VALUE.code;
 
+const RETIRED_RUST_IMPORT_PATH: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0150",
+    title: "Removed Rust import path",
+    severity: "error",
+    phase: "typecheck",
+    summary: "A `rust::` import spells a path an earlier release documented and this release removed.",
+    explanation: "Incan 0.5 documented `TestEnv` under `rust::incan_stdlib::testing`. The standard testing crate is now `rust::incan_std_testing`, and the earlier path is refused wherever the file is checked, tested or built. The diagnostic names the path to write instead.",
+    examples: &["from rust::incan_stdlib::testing import TestEnv"],
+    common_causes: &["A test written for Incan 0.5 that imports `TestEnv` from its earlier path."],
+    fixes: &["Import from `rust::incan_std_testing`, for example `from rust::incan_std_testing import TestEnv`."],
+    docs_url: None,
+};
+
 pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
+    RETIRED_RUST_IMPORT_PATH,
     CONSTRAINED_SCALAR_VALUE,
     STORED_CALLABLE_CAPTURE_NOT_THREAD_SAFE,
     BARE_CALLABLE_SIGNATURE,

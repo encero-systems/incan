@@ -16,7 +16,10 @@ from graph_queries import nested, text
 from home_paths import home
 from json_fields import required_text
 from library_publication import library_header_fields
-from observation import PROVEN_STAMP_PREFIX, Observation, ObservationClock, file_digest, observe
+from observation import (
+    PROVEN_STAMP_PREFIX, FileMetadata, Observation, ObservationClock, file_digest, hash_file_bytes, observe,
+    observed_metadata,
+)
 from publication import publish_binary
 from retained_reading_records import DESUGARER, NATIVE_REVISION, PUBLIC_RUST_SURFACE, VOCABULARY, ReadingKind
 from pub::incan_platform.trace import Operation
@@ -98,6 +101,60 @@ pub def installed_digest_observation(source: Path) -> Result[tuple[str, Observat
     digest = file_digest(source)?
     receipt.retain(JsonValue.string(digest))
     return Ok((digest, receipt.observed))
+
+
+pub def installed_content(source: Path) -> Result[tuple[bytes, str], str]:
+    """
+    An installed file's bytes and their SHA-256, hashing them only when this file generation has no retained digest.
+
+    1. Recall the digest retained for this generation, or prove the stamp before the read.
+    2. Read the bytes once.
+    3. A recalled digest holds only while the file kept that generation through the read; a fresh digest is retained.
+    """
+    # 1. The retained digest is keyed by the generation observed before the read.
+    mut receipt = file_reading(source, INSTALLED_DIGEST)?
+    recalled = receipt.recalled()
+    if recalled is None:
+        receipt.before_read()
+    # 2. The caller uses these exact bytes, so they are read once whether or not they are hashed.
+    clock = begin()
+    content = source.read_bytes().map_err((error) => f"{source.0}: {error.message()}")?
+    record(Operation.FileRead, source.0, clock, len(content))
+    # 3. Any write between the observation and the read gives the file another generation, read without a proof.
+    match recalled:
+        Some(value) =>
+            if let Some(digest) = value.as_str():
+                if receipt.observed.current(source)?:
+                    return Ok((content, digest))
+            return Ok((content, hash_file_bytes(source, content)))
+        None =>
+            digest = hash_file_bytes(source, content)
+            receipt.retain(JsonValue.string(digest))
+            return Ok((content, digest))
+
+
+pub def retain_placed_digest(target: Path, hashed: FileMetadata, digest: str) -> None:
+    """
+    Retain `digest`, which this process computed from a staged file before moving it to `target`, for that file.
+
+    A move keeps the hashed file's inode, size, mode and modification time and changes only its status change time, so
+    a placed file that still has exactly those is the file that was hashed. Its next reader recalls the digest instead
+    of hashing the bytes again. Any other generation is not retained and is hashed on its next read.
+    """
+    _ = placed_reading(target, hashed, digest)
+
+
+def placed_reading(target: Path, hashed: FileMetadata, digest: str) -> Result[None, str]:
+    """Retain the digest only for the placed file that was hashed; a refusal retains nothing."""
+    mut receipt = file_reading(target, INSTALLED_DIGEST)?
+    placed = observed_metadata(target)?
+    if placed.stamp() != receipt.observed.stamp or not hashed.same_inode(placed):
+        return Ok(None)
+    if placed.size != hashed.size or placed.mode != hashed.mode or placed.modified_ns != hashed.modified_ns:
+        return Ok(None)
+    receipt.before_read()
+    receipt.retain(JsonValue.string(digest))
+    return Ok(None)
 
 
 pub def recall(source: Path, selection: str, stamp: str, kind: ReadingKind = ReadingKind.Digest) -> Option[JsonValue]:

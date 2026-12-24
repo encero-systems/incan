@@ -4,7 +4,7 @@ from std.fs import Path
 from std.environ import get_or
 from rust::std::env import current_exe
 from rust::std::process import Command
-from rust::incan_stdlib::testing import TestEnv
+from rust::incan_std_testing import TestEnv
 from pub::incan_platform.error_text import io_result, store_result
 from bakery import claim, find
 from files import read, read_bytes, write

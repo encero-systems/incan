@@ -13,7 +13,7 @@ from publication import publish
 from registry_units import RegistryUnit
 
 pub const LOCK_FORMAT: int = 1
-pub const LOCK_NAME: str = "oven.lock"
+pub from project_files import LOCK_NAME
 pub const DEFAULT_MODE: str = "lowest"
 pub const LOCK_MODES: FrozenList[str] = ["lowest", "lowest-direct", "newest"]
 

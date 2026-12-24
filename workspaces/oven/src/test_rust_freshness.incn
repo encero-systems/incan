@@ -907,6 +907,12 @@ def verify_relocated_rust_producer(
     remove(proof)?
     require_installed_refusal(facet, declared, output, moved_request, relocated, "replaced")?
     write(proof, saved)?
+    # A shipped producer carries only its content proof, so a fresh home has no stamp to name a changed input by.
+    remove(directory.joinpath("library.oven-inputs"))?
+    moved_request.native_compiler = "another compiler installed elsewhere"
+    cold = output.parent().joinpath("cold-home-rebuild")
+    require_installed_refusal(facet, declared, cold, moved_request, relocated, "compiler")?
+    moved_request.native_compiler = request.native_compiler
     retained = compile_rust_library(facet, declared, output, moved_request, relocated, [])?
     assert retained.reused and retained.artifact == moved.0
     assert read(moved)? == "one installed library"

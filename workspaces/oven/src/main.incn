@@ -15,7 +15,9 @@ from engine_proofs import report as proof_report
 from engine_service import serve as serve_engine, refusal_code
 from engine_settlement import serve as serve_settlement
 from native_macro_handoff import retire_native_macro_worker
-from bakery import bakery, bakery_command, parse_bakery, repair_payload_command
+from bakery import bakery, parse_bakery, repair_payload_command
+from bakery_gc import gc_command
+from generation_folders import announce
 from storage_admission import take_decision
 from store_status import parse_status, status_command
 from store_path_conversion import ClientStoreAdmission
@@ -23,7 +25,8 @@ from home import dependency_artifact_dir
 from intake import admission_lines, read_project, source_root_of, entry_selection, entry_source
 from files import json_text, read
 from manifest_tolerance import tolerated_warnings
-from unit import describe, project_root_of, retired_refusal, with_c_abi_target
+from unit import command_project, describe, project_root_of, retired_refusal, with_c_abi_target
+from project_files import LOCK_NAME, MANIFEST_NAME, discover_project_file, start_project_file_checks
 from unit_rust import compile_incan_library, describe_native, prepare_native, toolchain_for
 from incan_units import ProgramLaunch, make_unit, program_binary, report_dependencies
 from unit_compiler import crate_name, run_compiler
@@ -43,7 +46,7 @@ from dependency_commands import dependency_command, parse_dependency_command
 from closure_compile import closure_options
 from closure_launcher_binding import lock_project, run_compile_closure
 from toolchain import installed_libraries, load_toolchain, readmit_relinked_installation, rust_compiler
-from home_paths import release_directory
+from home_paths import created_generation_line, release_directory
 from target_selection import TargetRequest, require_target_support, run_for_target, supported_targets, target_request
 from formatting import format_paths, parse_arguments as format_options
 from testing import (
@@ -59,6 +62,8 @@ from inline_source import inline, inline_arguments
 from resident_stop import stop_residents
 from observation import trace_boundary
 from installation_page import begin_command as begin_installation_command
+from installation_page import report_seed_driver
+from seed_driver_answer import SEED_DRIVER_COMMAND
 from installation_page import close_scope as close_installation_scope
 from home_views import rebind_command, selected_home_view
 from graph_inspection import inspect_codegraph, options as graph_options
@@ -204,6 +209,8 @@ def dispatch(command: str, rest: list[str]) -> None:
                     Err(reason) => fail(f"{invoked()} check: {reason}", 1)
                     Ok(_) => pass
         return
+    if not command.startswith("--internal"):
+        start_project_file_checks()
     if command in ["new", "init"] or (command == "version" and len(rest) > 0):
         project_command(command, rest)
         return
@@ -326,6 +333,14 @@ def dispatch_internal_command(command: str, rest: list[str]) -> bool:
         match supply_reopened_peers(rest):
             Err(reason) => fail("reopened peer selection: " + reason, 1)
             Ok(_) => return true
+        return true
+    if command == SEED_DRIVER_COMMAND:
+        # A newer toolchain that inherits this home's driver asks for its capabilities, since only this toolchain
+        # reads this home's store.
+        begin_installation_command()
+        match report_seed_driver(rest):
+            Err(reason) => fail(f"{invoked()}: cannot report the admitted driver: {reason}", 1)
+            Ok(text) => println(text)
         return true
     if command == "--internal-readmit":
         # A relink rewrote the installation it owns; this is its explicit re-admission, never a user command. Engines and
@@ -458,7 +473,7 @@ def dispatch_inspection_or_maintenance(command: str, rest: list[str]) -> bool:
         match parse_bakery(rest):
             Err(reason) => argument_error("bakery", reason)
             Ok(keep_days) =>
-                finish("bakery", installed_libraries().and_then((installed) => bakery_command(keep_days, installed)))
+                finish("bakery", installed_libraries().and_then((installed) => gc_command(keep_days, installed)))
         return true
     return false
 
@@ -646,7 +661,7 @@ def records_command(command: str, arguments: list[str]) -> None:
             if command != "check":
                 prepared_lock_with_admission(command, options, admission)
             else:
-                warn_tolerated_entries(command, Path(options.path))
+                checked_project_lock(Path(options.path))
             mut authority = ProgramPolicy()
             if command == "run":
                 match program_policy(options, source, command):
@@ -774,7 +789,8 @@ def enclosing_loaf(directory: Path) -> Result[Path, str]:
     """The nearest directory at or above `directory` that holds a `loaf.toml`."""
     mut current = directory.absolute().map_err((error) => f"cannot {error.message()}")?
     while true:
-        if current.joinpath("loaf.toml").is_file():
+        manifest = current.joinpath(MANIFEST_NAME)
+        if discover_project_file(manifest)?:
             return Ok(current)
         match retired_refusal(current):
             Some(reason) => return Err(reason)
@@ -784,6 +800,17 @@ def enclosing_loaf(directory: Path) -> Result[Path, str]:
             break
         current = parent
     return Err(f"{directory.0}: no loaf.toml in this directory or above it; name a source file")
+
+
+def checked_project_lock(path: Path) -> None:
+    """Check lock spelling before the engine captures a checked project's inputs."""
+    match command_project(path):
+        Err(reason) => fail(f"{invoked()} check: {reason}", 1)
+        Ok(Some(root)) =>
+            match discover_project_file(root.joinpath(LOCK_NAME)):
+                Err(reason) => fail(f"{invoked()} check: {reason}", 1)
+                Ok(_) => warn_project_tolerance("check", root)
+        Ok(None) => pass
 
 
 def prepared_lock(command: str, options: Options) -> None:
@@ -826,25 +853,30 @@ def warn_tolerated_entries(command: str, path: Path) -> None:
     without reading (`manifest_tolerance`): so does 0.6, but never silently. A manifest that cannot be read or that
     intake refuses gets no warnings here: the command itself reads it next and reports why.
     """
-    mut root = project_root_of(path)
-    if path.is_dir() and path.joinpath("loaf.toml").is_file():
+    mut root: Option[Path] = None
+    if path.is_dir() and path.joinpath(MANIFEST_NAME).is_file():
         root = Some(path)
-    match root:
-        None => return
-        Some(directory) =>
-            manifest = directory.joinpath("loaf.toml")
-            match read(manifest):
-                Err(_) => return
-                Ok(source) =>
-                    mut ignored: Dict[str, str] = {}
-                    match read_project(directory):
-                        Ok(project) => ignored = project.library_scripts
-                        Err(_) => pass
-                    mut err = stderr()
-                    for warning in tolerated_warnings(manifest.0, source, ignored):
-                        text = f"{invoked()} {command}: warning: {warning}\n"
-                        # A closed standard error cannot be told about, so a failed write is ignored.
-                        _ = err.write_all(RustString.from(text).into_bytes())
+    else:
+        root = project_root_of(path)
+    if let Some(directory) = root:
+        warn_project_tolerance(command, directory)
+
+
+def warn_project_tolerance(command: str, directory: Path) -> None:
+    """Report the tolerance notices from the manifest of a selected project."""
+    manifest = directory.joinpath(MANIFEST_NAME)
+    match read(manifest):
+        Err(_) => return
+        Ok(source) =>
+            mut ignored: Dict[str, str] = {}
+            match read_project(directory):
+                Ok(project) => ignored = project.library_scripts
+                Err(_) => pass
+            mut err = stderr()
+            for warning in tolerated_warnings(manifest.0, source, ignored):
+                text = f"{invoked()} {command}: warning: {warning}\n"
+                # A closed standard error cannot be told about, so a failed write is ignored.
+                _ = err.write_all(RustString.from(text).into_bytes())
 
 
 def ran(options: Options, passed: list[str]) -> Result[i32, str]:
@@ -908,7 +940,8 @@ def tested(options: Options, runner: RunnerOptions) -> Result[i32, str]:
     """Collect a Loaf's, a directory's or one module's tests, then run them as one session."""
     path = Path(options.path)
     mut collected = Collected()
-    if path.joinpath("loaf.toml").is_file():
+    # A directory whose manifest is named in another case is refused, not tested as loose modules.
+    if discover_project_file(path.joinpath(MANIFEST_NAME))?:
         collected = project_cases(options, runner)?
     elif runner.rust_only:
         return Err("--rust-only requires a Loaf directory with a Rust facet")
@@ -969,7 +1002,12 @@ def operand_values() -> list[str]:
 
 
 def finish(command: str, result: Result[i32, str], format: str = "text") -> None:
-    """Exit with a command's exit code, its decision-required storage outcome, or report why it could not run."""
+    """
+    Exit with a command's exit code, its decision-required storage outcome, or report why it could not run. A command
+    that created its store generation's folder beside another generation's store says so first, in one line.
+    """
+    if let Some(line) = created_generation_line():
+        announce(line)
     match result:
         Err(reason) =>
             decide(command, reason, format)
@@ -1029,8 +1067,11 @@ def print_description(options: Options) -> None:
         print_executable(options)
         return
     # 2. A unit that cannot be described against the toolchain ends the command with status 1.
+    source = Path(options.path)
+    if let Err(reason) = command_project(source, report_retired=true):
+        fail(f"oven describe-unit: {reason}", 1)
     consumer_crumb = get_or("INCAN_DESCRIBE_SEARCH_INDEX", "") == "crumb"
-    match describe_native(Path(options.path), options.profile, options.request, options.unattended, consumer_crumb):
+    match describe_native(source, options.profile, options.request, options.unattended, consumer_crumb):
         Err(reason) => fail(f"oven describe-unit: {reason}", 1)
         Ok(unit) =>
             if unit.trust_stop != "":

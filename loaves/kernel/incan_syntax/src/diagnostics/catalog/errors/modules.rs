@@ -323,6 +323,20 @@ pub fn rust_crate_not_declared(crate_name: &str, span: Span) -> CompileError {
     .with_note("Cached Rust metadata does not grant a project dependency authority")
 }
 
+/// A `rust::` import spells a Rust path an earlier release documented and this release removed; `current` is the path
+/// that replaced it.
+pub fn retired_rust_import_path(retired: &str, current: &str, span: Span) -> CompileError {
+    CompileError::type_error(
+        format!("`rust::{retired}` has been removed; import from `rust::{current}` instead"),
+        span,
+    )
+    .with_stable_code("INCAN-T0150")
+    .with_primary_label("removed import path")
+    .with_hint(format!(
+        "Replace `rust::{retired}` with `rust::{current}` in this import"
+    ))
+}
+
 /// Soft keyword usage requires importing its stdlib namespace.
 pub fn soft_keyword_requires_import(keyword: &str, namespace: &str, span: Span) -> CompileError {
     CompileError::new(

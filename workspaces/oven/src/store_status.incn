@@ -12,7 +12,9 @@ each project's own total. Filesystem allocation and copy-on-write sharing are no
 
 from std.fs import Path
 from std.json import JsonValue
-from home_paths import BakeryLocation, bakery_location, storage_policy
+from home_paths import BakeryLocation, home, selected_bakery, storage_policy
+from bakery_generations import generation_lines, own_store_bytes
+from home_views import binding_note
 from bakery_records import Fact, staging_root
 from bakery_roots import (
     ProjectRoots,
@@ -83,6 +85,8 @@ pub model StoreStatus:
     pub ended: list[Reservation]
     pub unrecorded: int
     pub unrecorded_bytes: int
+    # The readable line of each store generation in the resolved location; the document does not carry them.
+    pub generations: list[str] = []
 
     pub def reserved(self) -> int:
         """The bytes live reservations hold back from admission."""
@@ -168,7 +172,7 @@ pub def store_status(location: BakeryLocation, installed: list[Path] = []) -> Re
             policy=policy,
             available=available_space(location.path)?,
             reservations=reservations,
-            total_bytes=tree_bytes(location.path),
+            total_bytes=own_store_bytes(location)?,
             units=retained_by(every, facts),
             live=retained_by(live, facts),
             live_projects=live_projects,
@@ -180,6 +184,7 @@ pub def store_status(location: BakeryLocation, installed: list[Path] = []) -> Re
             ended=[reservation for reservation in reservations if not reservation.live],
             unrecorded=unrecorded,
             unrecorded_bytes=unrecorded_bytes,
+            generations=generation_lines(location)?,
         ),
     )
 
@@ -357,6 +362,9 @@ pub def status_text(status: StoreStatus) -> str:
     lines.append(f"    {status.unrecorded} without a reservation, {unrecorded}")
     for reservation in status.ended:
         lines.append(ended_line(reservation, status))
+    if len(status.generations) > 0:
+        lines.append("  store generations in this location:")
+        lines = lines + status.generations
     return "\n".join(lines)
 
 
@@ -412,9 +420,12 @@ pub def parse_status(arguments: list[str]) -> Result[str, str]:
 
 pub def status_command(format: str) -> Result[i32, str]:
     """Print the selected bakery's status as text or as one JSON document."""
-    status = store_status(bakery_location()?, installed_libraries()?)?
+    location = selected_bakery()?
+    status = store_status(location, installed_libraries()?)?
     if format == "json":
         println(json_text(status_document(status))?)
     else:
         println(status_text(status))
+        if let Some(note) = binding_note(home()?, location)?:
+            println(f"  view: {note}")
     return Ok(0)

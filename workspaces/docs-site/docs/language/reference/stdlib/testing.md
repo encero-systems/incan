@@ -115,7 +115,7 @@ Built-in fixtures are provided by parameter name:
 - `tmp_workdir`
 - `env`
 
-`env` restores environment changes at the fixture's scope boundary.
+`tmp_path` is a fresh directory under the temporary directory; `tmp_workdir` is one that is also the working directory. Each is removed when its test process exits, also after a failed test, so a test run leaves nothing in the temporary directory. `env` restores environment changes at the fixture's scope boundary.
 
 Fixture scopes:
 

@@ -19,6 +19,7 @@ from engine_programs import index_program
 from pub::incan_platform.store import begin, commit, delete, get, put
 from store_path_conversion import snapshot
 from files import json_text, make_directory, write as write_file
+from darwin_debug_positions import mapped_link_input
 from scratch import scratch_directory
 from unit_freshness import fingerprint
 from pub::incan_platform.error_text import store_result
@@ -91,6 +92,24 @@ pub def test_collection_keeps_only_the_link_inputs_retained_units_read() -> Resu
     assert inputs.kept == 1 and inputs.removed == 2, f"kept {inputs.kept}, removed {inputs.removed}"
     assert reused.is_file() and not loose_object.exists() and not loose_archive.exists()
     assert find(store, program)?.is_some(), "the registered executable expired"
+    # 3. A debug map entry names its input in every spelling a link has written, whether or not the input exists.
+    digest = digest_of("d1")
+    entry = "0000000000000000 - 00 0001   OSO "
+    for path in [
+        f"link-inputs/sha256/d1/{digest}.o",
+        f"/Volumes/Old Bakery/native-shared/link-inputs/sha256/d1/{digest}.o",
+        f"Users/someone/bakery/native-shared/link-inputs/sha256/d1/{digest}.o",
+    ]:
+        assert mapped_link_input(entry + path) == Some(f"{digest}.o"), f"unnamed debug map entry {path}"
+    member = mapped_link_input(entry + f"link-inputs/sha256/d1/{digest}.a(lib-app.o)")
+    assert member == Some(f"{digest}.a"), "an archive member names its archive"
+    for other in [
+        entry + "/toolchain/lib/rustlib/libstd.rlib(std.o)",
+        entry + f"link-inputs/sha256/d2/{digest}.o",
+        entry + f"link-inputs/sha256/d1/{digest[:63]}x.o",
+        f"0000000000000000 T _main link-inputs/sha256/d1/{digest}.o",
+    ]:
+        assert mapped_link_input(other) == None, f"named a line that is no store input: {other}"
     return Ok(None)
 
 

@@ -145,6 +145,7 @@ fn pin_functions_i_to_o() {
     let _: fn(std::string::String, std::string::String, fn(), usize, usize, std::string::String) =
         crate::initialize_binding;
     let _: fn() = crate::initialize_panic_hook;
+    let _: fn() = crate::initialize_test_panic_hook;
     let _: fn(f32) -> i64 = crate::int_f32;
     let _: fn(f64) -> i64 = crate::int_f64;
     let _: fn(i128) -> i64 = crate::int_i128;

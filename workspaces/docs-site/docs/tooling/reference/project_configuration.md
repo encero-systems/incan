@@ -142,7 +142,7 @@ Other keys are refused. `rust-dependencies` is refused with the `[envs.NAME.depe
 
 An environment resolves through its overlay chain: the project, then `dev` unless the environment is `dev` or `detached`, then the chain of each environment it `extends`, in order, then the environment itself. An environment appears in a chain once. A cycle is refused with ``environment `NAME` extends itself through A -> B -> NAME``, and an environment that is neither standard nor declared with ``environment `NAME` is not configured``. A later layer replaces `cwd` and adds or replaces each variable, script and dependency entry by name. Every `requires-incan` along the chain, the project's included, applies.
 
-`incan test` selects the root project's `test` environment in addition to its production dependencies, including for a Rust facet's unit-test harness. Ordinary builds do not select that overlay, and a dependency's own test environment does not propagate to consumers.
+`incan test` selects the root project's `test` environment in addition to its production dependencies, including for a Rust facet's unit-test harness. `incan check` of a test module (`test_*.incn`, `*_test.incn` or `conftest.incn`), and an editor's check of one, selects the same environment, so it reports what `incan test` reports for that file. Ordinary builds, and checks of other modules, do not select that overlay, and a dependency's own test environment does not propagate to consumers.
 
 ## `[incan]`
 

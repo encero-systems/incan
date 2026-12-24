@@ -1,0 +1,17 @@
+"""A contained test reads a disk store in a folder it may read and write."""
+
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store import begin, commit, get, put, snapshot
+from pub::incan_platform.store.disk import root
+
+
+pub def test_a_contained_test_reads_its_own_disk_store() -> Result[None, str]:
+    """A value committed to a fresh disk store in the test's private folder reads back through the store's index."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    store = root(scratch.path().joinpath("store").0)
+    committed = store_result(commit(put(begin(store_result(snapshot(store))?), "key", b"value")))?
+    assert store_result(get(committed, "key"))? == Some(b"value"), "the store does not read back its own value"
+    reopened = store_result(snapshot(store))?
+    assert store_result(get(reopened, "key"))? == Some(b"value"), "a reopened store does not read back its value"
+    return Ok(None)
