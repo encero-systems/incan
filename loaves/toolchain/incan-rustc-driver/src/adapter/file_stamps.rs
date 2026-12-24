@@ -36,12 +36,6 @@ pub(crate) fn file_id(status: &FileStatus) -> String {
     }
 }
 
-/// Whether only the owner may open the file by its mode. Windows keeps no mode: there a private file is as private as
-/// the folder that holds it, which this does not judge.
-pub(super) fn owner_only(status: &FileStatus) -> bool {
-    cfg!(windows) || status.mode & 0o777 == 0o600
-}
-
 /// Open the object a name holds, never one a link leads to. On Unix a link fails the open and a pipe does not wait; on
 /// Windows a link is opened itself, so the caller must still find a regular file in the open handle's status.
 pub(crate) fn open_unfollowed(options: &mut OpenOptions, path: &Path) -> io::Result<File> {

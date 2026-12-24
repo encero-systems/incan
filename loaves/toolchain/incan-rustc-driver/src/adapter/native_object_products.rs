@@ -1,17 +1,19 @@
 //! Preserve one ordinary link's regular products for a later, independently selected request.
 
 use super::PrivateOutput;
+use super::stable_link::issued_note::NOTE_PREFIX;
 use super::stable_link::{
     COMPLETED_ARGUMENT, LinkedObjects, PreviousObject, RegularDigestMemo, content_object_digest, content_object_path,
     file_identity, file_name, open_unfollowed, remember_regular_digest,
 };
 use crate::byte_lengths::recorded_length;
+use incan_platform_clock::create_private;
 use internal_models_bindings::FileStatus;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Read, Seek, Write};
+use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 #[path = "saved_link_slots.rs"]
@@ -42,9 +44,8 @@ impl<'a> LinkCapture<'a> {
     ) -> Option<Self> {
         let (held, native_store) = environment?;
         let incremental = held.session.as_deref()?;
-        let receipt = tempfile::Builder::new()
-            .prefix(".incan-completed-objects-")
-            .tempfile_in(held.path.parent()?)
+        let receipt = issue_note(held.path.parent()?)
+            .inspect_err(|reason| eprintln!("warning: the next link cannot reuse this link's objects: {reason}"))
             .ok()?;
         let status = FileStatus::of_file(receipt.as_file()).ok()?;
         arguments.push(format!(
@@ -54,7 +55,12 @@ impl<'a> LinkCapture<'a> {
         ));
         let selected = match admitted {
             Some(root) => read_admitted(root).map(SelectedLink::Canonical),
-            None => locator.and_then(|path| read_previous(path, native_store)),
+            None => locator.and_then(|path| {
+                read_previous(path, native_store).unwrap_or_else(|reason| {
+                    eprintln!("warning: this link does not reuse the previous link's objects: {reason}");
+                    None
+                })
+            }),
         };
         let previous = previous(selected, native_store, incremental, admitted);
         Some(Self {
@@ -77,6 +83,16 @@ impl<'a> LinkCapture<'a> {
     pub(super) fn store_result(self, output: &Path) {
         store_result(self.receipt.as_file(), output, self.native_store, self.incremental);
     }
+}
+
+/// Create the note of one link in `folder`, which its owner alone can reach from its first moment.
+fn issue_note(folder: &Path) -> io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new().prefix(NOTE_PREFIX).make_in(folder, |path| {
+        create_private(
+            path.to_str()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the output folder is not Unicode"))?,
+        )
+    })
 }
 
 #[derive(Deserialize)]
@@ -398,21 +414,55 @@ fn read_admitted(root: &Path) -> Option<StoredLink> {
     serde_json::from_slice(&read_regular(&root.join(PREDECESSOR_LOCATOR), PRODUCT_LIMIT)?).ok()
 }
 
-/// Resolve only the named CAS member, and admit it by the independent selected publication's digest.
-fn read_previous(locator: &Path, native_store: &Path) -> Option<SelectedLink> {
+/// Resolve only the named CAS member, and admit it by the independent selected publication's digest. A record that
+/// another user could have read or replaced is refused with the reason; one that is absent or names nothing usable
+/// gives nothing.
+fn read_previous(locator: &Path, native_store: &Path) -> Result<Option<SelectedLink>, String> {
+    let Some((request, products)) = request_folders(locator) else {
+        return Ok(None);
+    };
+    let (Ok(request_metadata), Ok(products_metadata)) = (fs::symlink_metadata(request), fs::symlink_metadata(products))
+    else {
+        return Ok(None);
+    };
+    if !request_metadata.is_dir() || !products_metadata.is_dir() {
+        return Ok(None);
+    }
+    if !one_private_owner(request, &request_metadata, products, &products_metadata) {
+        return Err(format!("another user can reach {}", request.display()));
+    }
+    let Some(record) = open_record(locator)? else {
+        return Ok(None);
+    };
+    Ok(read_open(record, locator, 16 * 1024).and_then(|record| selected_link(&record, native_store)))
+}
+
+/// The request folder and its products folder, by the names Oven gives them.
+fn request_folders(locator: &Path) -> Option<(&Path, &Path)> {
     let products = locator.parent()?;
     let request = products.parent()?;
-    let products_metadata = fs::symlink_metadata(products).ok()?;
-    let request_metadata = fs::symlink_metadata(request).ok()?;
-    if products.file_name()? != "products"
-        || !products_metadata.is_dir()
-        || !request_metadata.is_dir()
-        || !one_private_owner(request, &request_metadata, products, &products_metadata)
-        || !request.file_name()?.to_str()?.starts_with("plan-admission-")
-    {
-        return None;
+    (products.file_name()? == "products" && request.file_name()?.to_str()?.starts_with("plan-admission-"))
+        .then_some((request, products))
+}
+
+/// Open the record of the previous link, if there is one. On Windows each file has an access list of its own, so the
+/// open file is checked too; on Unix the folder already keeps every other user out.
+fn open_record(locator: &Path) -> Result<Option<File>, String> {
+    let record = match open_unfollowed(OpenOptions::new().read(true), locator) {
+        Ok(record) => record,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{}: {error}", locator.display())),
+    };
+    #[cfg(windows)]
+    if !incan_platform_clock::only_owner_opens(&record).map_err(|error| format!("{}: {error}", locator.display()))? {
+        return Err(format!("another user can read or write {}", locator.display()));
     }
-    let selected: SelectedReceipt = serde_json::from_slice(&read_regular(locator, 16 * 1024)?).ok()?;
+    Ok(Some(record))
+}
+
+/// Read the link that a record selects, from the store member that carries exactly its digest.
+fn selected_link(record: &[u8], native_store: &Path) -> Option<SelectedLink> {
+    let selected: SelectedReceipt = serde_json::from_slice(record).ok()?;
     let digest = selected.sha256.as_str();
     if digest.len() != 64
         || !digest
@@ -482,7 +532,11 @@ fn finalized_name(path: &Path) -> bool {
 
 /// Only a complete regular file from the same observed physical generation can supply optional evidence.
 fn read_regular(path: &Path, limit: u64) -> Option<Vec<u8>> {
-    let mut file = open_unfollowed(OpenOptions::new().read(true), path).ok()?;
+    read_open(open_unfollowed(OpenOptions::new().read(true), path).ok()?, path, limit)
+}
+
+/// Read a file opened from `path`, while that path still holds it.
+fn read_open(mut file: File, path: &Path, limit: u64) -> Option<Vec<u8>> {
     let before = FileStatus::of_file(&file).ok()?;
     let length = before.size.cast_unsigned();
     if !before.regular || length > limit {
@@ -580,12 +634,14 @@ fn linked_products(receipt: &File, native_store: &Path, incremental: &Path) -> O
 mod tests {
     use super::{
         FORMAT, FileStatus, StoredLink, canonical_products, collect_canonical_products, content_object_path, fs,
-        linked_products, saved_link_slots::LOCATOR,
+        issue_note, linked_products, read_previous, saved_link_slots::LOCATOR,
     };
     use crate::adapter::stable_link::tests::take_link_work;
     use crate::adapter::stable_link::{
-        CompletedObject, LinkedObject, LinkedObjects, RegularDigestMemo, file_identity, settle_test_inputs,
+        CompletedObject, LinkedObject, LinkedObjects, RegularDigestMemo, file_identity, file_name, issued_note,
+        settle_test_inputs,
     };
+    use incan_platform_clock::restrict_to_owner;
     use sha2::{Digest, Sha256};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -604,6 +660,62 @@ mod tests {
         assert_eq!(witness["products"][0]["saved_name"], "regular.o");
         assert_eq!(witness["products"][0]["sha256"], hex::encode(Sha256::digest(OBJECT)));
         assert_eq!(witness["products"][0].as_object().map(|member| member.len()), Some(3));
+        Ok(())
+    }
+
+    /// The linker accepts the note as the compiler makes it, in a folder that other users can reach.
+    #[test]
+    fn an_issued_note_is_accepted_by_the_linker() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = tempfile::tempdir()?;
+        let mut note = issue_note(scratch.path())?;
+        std::io::Write::write_all(&mut note, OBJECT)?;
+        let issued = file_name(&FileStatus::of_file(note.as_file())?);
+        let (_, status) = issued_note::open(note.path(), &issued, 1024)?;
+        assert_eq!(status.size, FileStatus::of_file(note.as_file())?.size);
+        Ok(())
+    }
+
+    /// The record of the previous link is used while its owner alone reaches it and refused with a reason otherwise;
+    /// a record that is not there is no refusal.
+    #[test]
+    fn a_previous_link_that_others_can_reach_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = tempfile::tempdir()?;
+        let store = scratch.path().join("native-shared");
+        let payload = serde_json::to_vec(&StoredLink {
+            format: FORMAT,
+            products: Vec::new(),
+        })?;
+        let digest = hex::encode(Sha256::digest(&payload));
+        let stored = scratch.path().join("payloads").join(&digest[..2]).join(&digest);
+        fs::create_dir_all(stored.parent().ok_or("no parent")?)?;
+        fs::write(&stored, payload)?;
+
+        let request = scratch.path().join("plan-admission-1");
+        let locator = request.join("products/native-link-predecessor.json");
+        fs::create_dir_all(locator.parent().ok_or("no parent")?)?;
+        restrict_to_owner(request.to_str().ok_or("not Unicode")?)?;
+        assert!(matches!(read_previous(&locator, &store), Ok(None)));
+        fs::write(
+            &locator,
+            serde_json::to_vec(&serde_json::json!({ "path": stored, "sha256": digest }))?,
+        )?;
+        assert!(matches!(read_previous(&locator, &store), Ok(Some(_))));
+
+        #[cfg(windows)]
+        {
+            // A move keeps the access list that the file had in the other folder.
+            let elsewhere = scratch.path().join("elsewhere");
+            fs::copy(&locator, &elsewhere)?;
+            fs::rename(&elsewhere, &locator)?;
+            let reason = read_previous(&locator, &store).err().ok_or("the record was used")?;
+            assert!(reason.starts_with("another user can read or write "), "{reason}");
+            fs::remove_file(&locator)?;
+        }
+        let open_request = scratch.path().join("plan-admission-2");
+        let locator = open_request.join("products/native-link-predecessor.json");
+        fs::create_dir_all(locator.parent().ok_or("no parent")?)?;
+        let reason = read_previous(&locator, &store).err().ok_or("an open folder was used")?;
+        assert!(reason.starts_with("another user can reach "), "{reason}");
         Ok(())
     }
 

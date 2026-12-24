@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod completed_objects;
 #[path = "file_stamps.rs"]
 mod file_stamps;
+#[path = "issued_note.rs"]
+pub(crate) mod issued_note;
 #[cfg(windows)]
 #[path = "windows_link_command.rs"]
 mod windows_link_command;
@@ -22,8 +24,8 @@ mod windows_link_command;
 mod windows_replace;
 
 pub(crate) use completed_objects::{CompletedObject, CompletedObjects, LinkedObject, LinkedObjects, PreviousObject};
+use file_stamps::newest_change;
 pub(crate) use file_stamps::{file_id, file_identity, file_name, open_unfollowed};
-use file_stamps::{newest_change, owner_only};
 
 /// Private argument through which the adapter supplies its already validated absolute native store.
 /// A governed link can use only the predecessor objects staged by Oven for this request.
@@ -72,7 +74,7 @@ pub(crate) fn received(arguments: Vec<String>) -> io::Result<Vec<String>> {
 pub(crate) fn run(arguments: &[String]) -> io::Result<i32> {
     let store = link_store(arguments)?;
     let admitted = selected_path(arguments, ADMITTED_OBJECTS_ARGUMENT)?;
-    let mut completed = CompletedLink::open(arguments);
+    let mut completed = CompletedLink::open(arguments)?;
     let mut rewritten = stable_arguments(&store, admitted, arguments, completed.as_mut())?;
     let mut link = match selected_path(arguments, NATIVE_LINKER_ARGUMENT)? {
         Some(program) => Command::new(program),
@@ -153,14 +155,25 @@ fn stable_arguments(
 }
 
 impl CompletedLink {
-    /// Accept one compiler-owned private note beside the exact output this invocation will link.
-    fn open(arguments: &[String]) -> Option<Self> {
+    /// Accept one compiler-owned private note beside the exact output this invocation will link. A note that is not the
+    /// issued file, or that another user can reach, ends the link with the reason.
+    fn open(arguments: &[String]) -> io::Result<Option<Self>> {
+        let Some((note, issued, directory)) = Self::issued(arguments) else {
+            return Ok(None);
+        };
+        let (receipt, status) = issued_note::open(note, issued, COMPLETED_LIMIT)?;
+        Ok(Self::read(note, &directory, receipt, &status))
+    }
+
+    /// The one note these arguments name beside their one output, the file name it was issued under, and its folder.
+    fn issued(arguments: &[String]) -> Option<(&Path, &str, PathBuf)> {
         let mut notes = arguments
             .iter()
             .filter_map(|value| value.strip_prefix(COMPLETED_ARGUMENT));
-        let mut issued = notes.next()?.splitn(3, ':');
-        let (device, inode) = (issued.next()?, issued.next()?);
-        let note = Path::new(issued.next()?);
+        let named = notes.next()?;
+        let (device, _) = named.split_once(':')?;
+        let (inode, note) = named[device.len() + 1..].split_once(':')?;
+        let note = Path::new(note);
         let mut outputs = link_outputs(arguments);
         let output = outputs.next()?;
         let directory = output.parent()?;
@@ -168,23 +181,16 @@ impl CompletedLink {
             || outputs.next().is_some()
             || !note.is_absolute()
             || note.parent()? != directory
-            || !note.file_name()?.to_str()?.starts_with(".incan-completed-objects-")
-            || !FileStatus::of_path(note, false).ok()?.regular
+            || !note.file_name()?.to_str()?.starts_with(issued_note::NOTE_PREFIX)
         {
             return None;
         }
+        Some((note, &named[..device.len() + 1 + inode.len()], directory.to_owned()))
+    }
 
-        let mut receipt = open_unfollowed(OpenOptions::new().read(true).write(true), note).ok()?;
-        let status = FileStatus::of_file(&receipt).ok()?;
-        if !status.regular
-            || file_name(&status) != format!("{device}:{inode}")
-            || !owner_only(&status)
-            || status.links != 1
-            || status.size.cast_unsigned() > COMPLETED_LIMIT
-        {
-            return None;
-        }
-        let received_identity = file_identity(&status);
+    /// Read the objects an accepted note names; contents that do not describe this link give none.
+    fn read(note: &Path, directory: &Path, mut receipt: File, status: &FileStatus) -> Option<Self> {
+        let received_identity = file_identity(status);
         let completed: CompletedObjects = serde_json::from_reader((&mut receipt).take(COMPLETED_LIMIT)).ok()?;
         if file_identity(&FileStatus::of_file(&receipt).ok()?) != received_identity {
             return None;
