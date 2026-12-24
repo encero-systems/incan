@@ -35,6 +35,42 @@ def test_contract_registry_manifest_matches_fixture_demand() -> Result[None, str
     return Ok(None)
 
 
+def test_declared_supply_holds_markdown_caseless_and_brotli() -> Result[None, str]:
+    """
+    The release's declared supply binds markdown, caseless and brotli at their pinned versions.
+
+    1. Each of the three Loaves, and the raw-value JSON request beside markdown, binds to exactly one pinned version.
+    2. The brotli offer covers the request `std.compression` makes once its manifest names the Loaf, so the compiled
+       closure of a toolchain built from this supply can serve that standard Loaf.
+    """
+    contracts = match Path("fixtures").is_dir():
+        true => Path(".")
+        false => Path("workspaces/contracts")
+    scripts = contracts.joinpath("../../scripts")
+    pins = parse_json(read(scripts.joinpath("registry-checksums.json"))?)?
+    checksums = json_result(pins.require("checksums"))?
+    offers = bind_declarations(requests(scripts.joinpath("contract-registry.toml"))?, pins, checksums)?
+    # 1. One pinned version per declaration.
+    no_features: list[str] = []
+    assert bound_versions(offers, "crates-io/markdown", ["serde"]) == ["1.0.0"]
+    assert bound_versions(offers, "crates-io/caseless", no_features) == ["0.2.2"]
+    assert bound_versions(offers, "crates-io/brotli", no_features) == ["9.0.0"]
+    assert bound_versions(offers, "crates-io/serde_json", ["raw_value", "unbounded_depth"]) == ["1.0.151"]
+    # 2. The standard compression Loaf's request is served by the declared brotli offer.
+    standard = RegistryRequest(loaf="crates-io/brotli", requirement="9", features=[], default_features=true)
+    mut served = false
+    for offer in offers:
+        if offer.request.loaf == standard.loaf and offer.covers(standard)?:
+            served = true
+    assert served, "no declared offer covers the std.compression brotli request"
+    return Ok(None)
+
+
+def bound_versions(offers: list[RegistryOffer], loaf: str, features: list[str]) -> list[str]:
+    """Name the pinned versions bound to the declaration of `loaf` with exactly `features`."""
+    return [offer.version for offer in offers if offer.request.loaf == loaf and offer.request.features == features]
+
+
 def check_fixture(
     fixture: Fixture, offers: list[RegistryOffer], checksums: JsonValue, mut exercised: set[int],
 ) -> Result[None, str]:
