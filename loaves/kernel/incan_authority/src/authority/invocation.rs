@@ -20,8 +20,17 @@ pub const LAUNCHER_RESERVED_ENVIRONMENT: [&str; 3] =
     [INVOCATION_AUTHORITY_CHANNEL, AUTHORITY_CEILING_FILE, TEST_CASES_CHANNEL];
 
 /// Whether `name` is one of the launcher's reserved environment names.
+///
+/// Windows finds a variable under any spelling of its name's case and keeps the spelling it had first, so there every
+/// spelling is reserved: a launcher that sets a name its caller already spelled otherwise leaves the caller's spelling.
 pub fn launcher_reserved(name: &str) -> bool {
-    LAUNCHER_RESERVED_ENVIRONMENT.contains(&name)
+    LAUNCHER_RESERVED_ENVIRONMENT.iter().any(|reserved| {
+        if cfg!(windows) {
+            reserved.eq_ignore_ascii_case(name)
+        } else {
+            *reserved == name
+        }
+    })
 }
 
 /// A resolved invocation policy bound to the executable payload selected by Oven.
@@ -56,6 +65,21 @@ impl InvocationAuthority {
         match self.ceiling {
             Some(ceiling) => source.with_scoped_ceiling(ceiling.into_iter().collect()),
             None => source,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LAUNCHER_RESERVED_ENVIRONMENT, launcher_reserved};
+
+    /// Each reserved name is recognized, in another case only on a host that ignores it, and a longer name never is.
+    #[test]
+    fn a_reserved_name_is_recognized_as_the_host_finds_it() {
+        for name in LAUNCHER_RESERVED_ENVIRONMENT {
+            assert!(launcher_reserved(name));
+            assert_eq!(launcher_reserved(&name.to_lowercase()), cfg!(windows), "{name}");
+            assert!(!launcher_reserved(&format!("{name}_2")));
         }
     }
 }
