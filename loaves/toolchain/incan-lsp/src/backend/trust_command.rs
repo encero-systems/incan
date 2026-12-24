@@ -5,7 +5,8 @@ use super::{
     IncanLanguageServer, MessageActionItem, MessageType, NumberOrString, Result, json,
 };
 
-use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::Command as Process;
 
 /// The entry kinds that take one operand: a publisher scope, a Loaf identity, a project root or a repository URL.
 const ONE_OPERAND_KINDS: [&str; 4] = ["publisher", "loaf", "project", "repository"];
@@ -163,19 +164,35 @@ fn trust_entry_from_arguments(arguments: &[serde_json::Value]) -> std::result::R
     })
 }
 
+/// Oven beside the language server. Its program and the compiler's are one and take their role from the name they are
+/// started by. Unix starts `incan` under the name `oven`. Windows passes on the name of the file that it starts, so
+/// there the installation's `oven.exe` is started.
+fn oven_beside(server: &Path) -> Process {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+
+        let mut oven = Process::new(server.with_file_name("incan"));
+        oven.arg0("oven");
+        oven
+    }
+    #[cfg(windows)]
+    {
+        Process::new(server.with_file_name("oven.exe"))
+    }
+}
+
 /// Run the sibling compiler under Oven's executable name so the command edits the ordinary user policy.
 fn run_trust_add(entry: &TrustEntry) -> std::result::Result<String, String> {
-    let incan = std::env::current_exe()
-        .map_err(|error| format!("cannot locate the language server: {error}"))?
-        .with_file_name("incan");
-    let output = std::process::Command::new(&incan)
-        .arg0("oven")
+    let server = std::env::current_exe().map_err(|error| format!("cannot locate the language server: {error}"))?;
+    let mut oven = oven_beside(&server);
+    let output = oven
         .arg("trust")
         .arg("add")
         .arg(&entry.kind)
         .args(&entry.operands)
         .output()
-        .map_err(|error| format!("cannot run {}: {error}", incan.display()))?;
+        .map_err(|error| format!("cannot run {}: {error}", Path::new(oven.get_program()).display()))?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
