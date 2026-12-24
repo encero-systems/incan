@@ -3,6 +3,7 @@
 //! An owner is an opaque text that is compared, never read: the user id on Unix, the account's security identifier on
 //! Windows, which has no user numbers.
 
+use std::fs::File;
 use std::io;
 
 #[cfg(windows)]
@@ -40,12 +41,40 @@ pub fn only_owner_reaches(path: &str) -> io::Result<bool> {
     host::only_owner_reaches(path)
 }
 
+/// Create the file at `path`, open for reading and writing, and let only its owner reach it from its first moment.
+///
+/// A path that holds anything already is refused. Unix gives the file mode 0600. Windows creates it with one access
+/// entry, for the user, whatever the folder would pass on. On a file system that keeps no such rights the file is
+/// removed again and the call fails.
+pub fn create_private(path: &str) -> io::Result<File> {
+    let file = host::create_private(path)?;
+    match only_owner_opens(&file) {
+        Ok(true) => Ok(file),
+        kept => {
+            drop(file);
+            std::fs::remove_file(path)?;
+            Err(kept.err().unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("the file system does not keep {path} private"),
+                )
+            }))
+        }
+    }
+}
+
+/// Whether only its owner can reach the open `file`. It judges the file itself, so no other file can take its name
+/// between this check and a read. The file must be open for reading.
+pub fn only_owner_opens(file: &File) -> io::Result<bool> {
+    host::only_owner_opens(file)
+}
+
 /// The Unix side: numbers of users, and permission bits.
 #[cfg(unix)]
 mod host {
-    use std::fs::Permissions;
+    use std::fs::{File, OpenOptions, Permissions};
     use std::io;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
     /// The rights of the group and of others.
     const SHARED: u32 = 0o077;
@@ -69,13 +98,29 @@ mod host {
     pub(super) fn only_owner_reaches(path: &str) -> io::Result<bool> {
         Ok(std::fs::metadata(path)?.permissions().mode() & SHARED == 0)
     }
+
+    /// Create a file with mode 0600, which the process's mask can only narrow.
+    pub(super) fn create_private(path: &str) -> io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    }
+
+    /// Whether the group and others have no right to the open file.
+    pub(super) fn only_owner_opens(file: &File) -> io::Result<bool> {
+        Ok(file.metadata()?.permissions().mode() & SHARED == 0)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{only_owner_reaches, path_owner, restrict_to_owner};
+    use super::{create_private, only_owner_opens, only_owner_reaches, path_owner, restrict_to_owner};
     use incan_stdlib_tempfile::tempdir;
     use std::fs;
+    use std::io::Write;
 
     /// A folder that others could reach is the owner's alone afterwards, with what is created in it.
     #[test]
@@ -97,6 +142,36 @@ mod tests {
         assert_eq!(fs::read_to_string(inner.join("file"))?, "kept");
         assert_private(name, &inner)?;
         assert!(restrict_to_owner(&format!("{name}/missing")).is_err());
+        Ok(())
+    }
+
+    /// A private file is its owner's alone in a folder that others reach, and never takes the place of another file.
+    #[test]
+    fn a_private_file_is_its_owners_alone_from_the_start() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let folder = root.path().join("shared é");
+        fs::create_dir(&folder)?;
+        open_to_others(folder.to_str().ok_or("the folder's name is not Unicode")?)?;
+        let path = folder.join("note");
+        let name = path.to_str().ok_or("the file's name is not Unicode")?;
+
+        let mut file = create_private(name)?;
+        file.write_all(b"kept")?;
+        assert!(only_owner_opens(&file)?);
+        assert!(only_owner_reaches(name)?);
+        assert_eq!(fs::read_to_string(&path)?, "kept");
+        let taken = create_private(name).err().ok_or("a file was replaced")?;
+        assert_eq!(taken.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&path)?, "kept");
+
+        let shared = folder.join("shared");
+        fs::write(&shared, "seen")?;
+        assert!(!only_owner_opens(&fs::File::open(&shared)?)?);
+        #[cfg(windows)]
+        assert_eq!(
+            super::windows::access_list(name)?,
+            format!("D:P(A;;FA;;;{})", path_owner(name)?)
+        );
         Ok(())
     }
 
