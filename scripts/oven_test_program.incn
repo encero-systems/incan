@@ -1,7 +1,7 @@
 """
 Run installed CI's Oven test step through an installed Oven, with isolated projects tested concurrently.
 
-From a checkout, run `incan run scripts/oven_tests.incn -- OVEN EVIDENCE`.
+From a checkout, run `incan run scripts/relink_start/oven_tests.incn -- OVEN EVIDENCE`.
 Optional arguments are `--jobs N`, `--memory GIB`, `--timeout SECONDS`, and `--keep-going`.
 OVEN is the installed command; EVIDENCE is the run's evidence directory. Without `--keep-going` the first failure stops
 the step; with it every planned invocation runs, so one run names every failure. The step runs, one source per

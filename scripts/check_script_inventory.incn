@@ -9,7 +9,7 @@ names each missing and stale row.
 from rust::std::env import args
 from rust::std::process import exit
 from std.fs import Path
-from check_support import repository_root, write_stderr
+from check_support import repository_from_working_directory, write_stderr
 from release_script_tests import inventory
 
 # Where the root sits in the command line `--root ROOT`, after the program.
@@ -31,10 +31,10 @@ def main() -> None:
 
 
 def options() -> Result[Path, str]:
-    """`--root ROOT`, or the repository this script belongs to."""
+    """`--root ROOT`, or the checkout the caller starts it from."""
     arguments = [argument for argument in args()]
     if len(arguments) == 3 and arguments[1] == "--root":
         return Ok(Path(arguments[ROOT_ARGUMENT]))
     if len(arguments) != 1:
         return Err("usage: check_script_inventory.incn [--root ROOT]")
-    return repository_root()
+    return repository_from_working_directory()

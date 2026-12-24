@@ -1,0 +1,32 @@
+"""A relink's phase timings and the durations of the install steps that run no native child."""
+
+from rust::std::time import Instant
+from std.fs import Path
+from release_support import append_timing
+
+
+pub def record_step(timings: Path, name: str, started: Instant) -> Result[None, str]:
+    """
+    Append one step's wall duration since `started` to the relink's `timings.tsv`, as each native step's row is
+    appended. A caller that keeps no timings passes an empty path, and nothing is written.
+    """
+    if timings.0 == "":
+        return Ok(None)
+    return append_timing(timings, name, started.elapsed().as_secs_f64())
+
+
+pub def relink_timing_lines(timings: list[tuple[str, float]]) -> list[str]:
+    """One `relink timing PHASE: SECONDS` line for each phase, in order."""
+    return [f"relink timing {name}: {seconds}" for name, seconds in timings]
+
+
+pub def relink_timings(prepared: float, compiled: float, ended: float, installed: bool) -> list[tuple[str, float]]:
+    """
+    A relink's phases from when it began: its setup until compiling, compiling the driver and the tools beside it, and
+    installing them when it installs (`installed`), then its total.
+    """
+    mut timings = [("setup", prepared), ("compilation", compiled - prepared)]
+    if installed:
+        timings.append(("install", ended - compiled))
+    timings.append(("total", ended))
+    return timings

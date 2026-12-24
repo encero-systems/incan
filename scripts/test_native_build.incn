@@ -202,6 +202,9 @@ def test_oven_starts_first_and_never_waits_for_the_debug_providers_it_does_not_r
         assert plan.child.environment["INCAN_HOME"] == home, phase
         assert "OVEN_ENGINE_BINARY" in plan.child.environment, f"{phase}: worker launcher is inherited"
         assert plan.child.environment["OVEN_ENGINE_BINARY"] == builder, phase
+        assert plan.child.environment["INCAN_ENGINE_TRACE"] == "evidence", f"{phase}: the engine trace is its evidence"
+        assert plan.child.environment["INCAN_NATIVE_TIMING"] == "1", phase
+        assert "OVEN_TRACE" not in plan.child.environment, f"{phase}: the former trace setting is gone"
         assert release_profile(plan.child.arguments), f"{phase} compiles outside the release profile: {plan.child.arguments}"
     return verify_candidate_release_wave()
 

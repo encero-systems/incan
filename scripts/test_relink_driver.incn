@@ -22,8 +22,6 @@ from relink import (
     readmit,
     refresh_compiler_home,
     relink_arguments,
-    relink_timing_lines,
-    relink_timings,
     run,
     seed_candidate_toolchain,
     selected_driver_build,
@@ -32,6 +30,7 @@ from relink import (
 )
 from relink_home import require_one_generation
 from relink_test_fixture import MANIFEST_HEAD, executable, manifest_path, write_manifest
+from relink_timing import relink_timing_lines, relink_timings
 from relink_seed import native_sources_changed, select_seed_source
 from relink_source import OVEN_SOURCE, oven_source_answer, oven_source_decision
 from relink_test_rust import (
@@ -701,7 +700,7 @@ def test_a_version_step_authenticates_the_seed_before_building_its_helper() -> R
         Err(reason) =>
             assert "the installed toolchain was not built from a commit in this history" in reason, reason
             assert f"incan_lang ({older_digest})" in reason, reason
-            assert "SELFBUILD_SEED_SOURCE=<commit>" in reason, reason
+            assert "SELFBUILD_SEED_SOURCE=<full commit name>" in reason, reason
     assert not requests.exists(), "a refused version step started a child"
     assert installation_state(home)? == refused_state, "a refused lookup changed the installation"
 
@@ -713,7 +712,9 @@ def test_a_version_step_authenticates_the_seed_before_building_its_helper() -> R
         Ok(_) => assert false, "the fixture stops at the helper build"
         Err(reason) => assert "stop at the helper build" in reason, reason
     actual = read(requests)?
-    assert actual == "source\nhelper:seed:installed\n", actual
+    # The search names the Oven sources of the one ancestor that passes the native check, once in the lookup above and
+    # once in the relink, and the relink then asks for this tree's.
+    assert actual == "source\nsource\nsource\nhelper:seed:installed\n", actual
     assert installation_state(home)? == seed_state, "the helper build changed the installation"
     return Ok(None)
 
@@ -758,6 +759,8 @@ def test_a_home_whose_compiler_reads_another_unit_record_takes_the_helper_from_b
     _ = fixture_git(repo, ["add", "."])?
     _ = fixture_git(repo, ["commit", "--quiet", "--no-gpg-sign", "-m", "unit records"])?
     home = observed_home(root, true)?
+    # The home's Oven names each candidate's Oven sources, as an installed Oven does.
+    executable(home.joinpath("bin/incan"), home_oven("unadmitted_rust"))?
     toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
     manifest = toolchain.joinpath("toolchain.json")
     externs = "\"externs\":[{\"name\":\"incan_lang\",\"path\":\"native/lang/libincan_lang.rlib\"}]"

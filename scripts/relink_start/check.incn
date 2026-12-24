@@ -1,0 +1,8 @@
+"""Start one of the repository's check programs on the installed seed."""
+
+from seed_scripts import run_seed_check
+
+
+def main() -> None:
+    """Run the named check with the installed seed's Platform and standard Loaves."""
+    run_seed_check()

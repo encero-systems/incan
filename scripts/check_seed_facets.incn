@@ -16,7 +16,7 @@ from rust::std::env import args
 from rust::std::process import exit
 from std.fs import Path
 from build_toolchain_pin import BuildToolchainPin, PIN_FILE, read_pin
-from check_support import git, read, repository_root, write_stderr
+from check_support import git, read, repository_from_working_directory, write_stderr
 
 const STANDARD_CRATE: str = "incan_std_"
 const IMPORT_START: str = "from rust::incan_std_"
@@ -65,7 +65,7 @@ def options() -> Result[tuple[Path, str], str]:
         index += 2
     selected = match root:
         Some(path) => path
-        None => repository_root()?
+        None => repository_from_working_directory()?
     return Ok((selected, seed))
 
 
