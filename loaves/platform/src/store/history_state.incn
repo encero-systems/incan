@@ -39,22 +39,28 @@ pub def check_policy(policy: HistoryPolicy) -> Result[None, StoreError]:
 
 pub def with_commits(
     known: Borrowed[dict[str, ViewHistory]], changed: list[str], defaults: dict[str, HistoryPolicy],
-    generation: int, digest: str, root: Path, pages: PageWriter,
+    generation: int, digest: str, root: Path, pages: PageWriter, held: list[str],
 ) -> Result[dict[str, ViewHistory], StoreError]:
     """
     Replace only changed view heads and release newly unprotected history in the next manifest. New index pages join
     the commit's own `pages`; `with_installed_roots` names their roots once that pack is installed.
+
+    A history starts with the manifest `generation` as its first revision only when that manifest `held` the view; a
+    view this commit creates has no earlier revision, so its history starts empty.
     """
     mut histories: dict[str, ViewHistory] = {}
     if len(known) == 0 and len(defaults) == 0:
         return Ok(histories)
     now = history_clock(root, checkpoint=true)?
+    existing = set(held)
     for name in changed:
         if name not in known and name not in defaults:
             continue
         mut state = match known.get(name):
             Some(found) => found
-            None => ViewHistory(head=generation, policy=defaults[name])
+            None => ViewHistory(head=0, policy=defaults[name])
+        if name not in known and name in existing:
+            state.head = generation
         mut addition: Option[HistoricalRevision] = None
         if state.head > 0:
             mut last = state.last_replaced_at

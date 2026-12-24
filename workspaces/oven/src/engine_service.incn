@@ -7,6 +7,7 @@ from rust::std::process import id as own_process
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.encoding.hex import hexlify
+from std.environ import get_or as launch_setting
 from std.fs import Path
 from pub::incan_platform.file_limits import raise_open_file_limit
 from pub::incan_platform.ipc import AcceptError, Listener, listen, open_entropy, read_session_id, stale, wait_for_reads
@@ -29,7 +30,7 @@ from engine_environment import decode_entries, environment_order
 from engine_messages import Cancel, EnvironmentPage, EnvironmentRequest
 from engine_messages import Accepted, Cancelled, Event, Message, Refused, BindingOutcome, EffectDisposition
 from engine_state import Identity, Interest, ServiceState, records_generation
-from engine_slot import Activation, Lease, LeaseRelease, Queued, Slot
+from engine_slot import Activation, Lease, LeaseRelease, Queued, Slot, idle_end, settlement_room
 from engine_settlement import SettlementProgram
 from engine_programs import read_program
 from engine_messages import Resolve, Resolution
@@ -59,6 +60,11 @@ from error_text import intake_result
 const ACCEPT_RETRY_MS: int = 25
 # How long a retiring settlement process has to exit on its own before it is ended, in milliseconds.
 const RETIRE_GRACE_MS: int = 2000
+# How long a settlement process stays idle before it ends, in milliseconds: its exit is what returns the freed heap its
+# allocator keeps resident, and a request within this time reuses it warm. Set at the engine's launch by
+# `SETTLEMENT_IDLE_SETTING`, zero for an end as soon as it is idle.
+const SETTLEMENT_IDLE_MS: int = 30000
+const SETTLEMENT_IDLE_SETTING: str = "INCAN_ENGINE_SETTLEMENT_IDLE_MILLIS"
 # The most characters of unfinished work a `Stopping` answer names, well inside one frame.
 const STOPPING_REPORT_CHARACTERS: int = 8192
 # Where each operand of the internal engine role sits: its store directory, store id, profile, service and compiler
@@ -261,6 +267,8 @@ class Coordinator:
     accept_after: Option[int] = None
     # Whether a client has reached this engine. Until then its starter is still connecting.
     reached: bool = false
+    # How long a settlement process stays idle before it ends (`SETTLEMENT_IDLE_MS`).
+    settlement_idle_ms: int = SETTLEMENT_IDLE_MS
 
     @staticmethod
     pub def run(mut listener: Listener, state: ServiceState, records: str, idle: int) -> Result[None, Refusal]:
@@ -271,6 +279,7 @@ class Coordinator:
             resources=CoordinatorResources.start(HostReading.observe(), BudgetSettings.from_environment(), 0),
             started=Instant.now(),
             program=SettlementProgram.current()?,
+            settlement_idle_ms=settlement_idle_ms()?,
         )
         mut entropy = open_entropy().map_err(transport)?
         # Open any requested trace before accepting connections that may exhaust descriptors.
@@ -300,6 +309,7 @@ class Coordinator:
             self.meter()
             if not self.state.stopping:
                 self.dispatch_units()
+                self.end_idle_slots()
             # 3. Drain also waits for pending interests and reader leases. Stop admits no new work.
             self.state.clients = len(self.clients) + len(greetings)
             self.state.workers = len([slot for slot in self.slots if slot.active is not None or slot.closed])
@@ -373,7 +383,7 @@ class Coordinator:
         """
         Milliseconds until this engine has something to do that no socket announces, or -1 for none: the next usage
         sample while an activation runs, the next pressure reading while work waits for its budget, a greeting's
-        handshake bound, an accept retry, a retiring settlement's grace, or its own idle exit.
+        handshake bound, an accept retry, a retiring settlement's grace, an idle settlement's end, or its own idle exit.
         """
         mut deadlines: list[int] = []
         if let Some(retry) = self.accept_after:
@@ -387,8 +397,10 @@ class Coordinator:
         for greeting in greetings:
             deadlines.append(greeting.accepted + int(HANDSHAKE_SECONDS) * 1000)
         for slot in self.slots:
-            if slot.retirement is not None:
+            if slot.retirement is not None or slot.ending:
                 deadlines.append(slot.retire_by)
+            elif slot.idle_since >= 0:
+                deadlines.append(slot.idle_since + self.settlement_idle_ms)
         if len(deadlines) == 0:
             return -1
         return max([0, min(deadlines) - self.now])
@@ -655,11 +667,9 @@ class Coordinator:
 
     def slot_available(self) -> bool:
         """Whether an idle settlement process exists, or the pool has room to start another."""
-        for slot in self.slots:
-            if not slot.closed and slot.active is None and slot.releasing is None:
-                return true
         # If host sizing refused, let reservation admission deliver its reason to the caller.
-        return len(self.slots) < max([1, self.resources.limits.settlements()])
+        facts = [slot.facts(false) for slot in self.slots]
+        return settlement_room(facts, self.resources.limits.settlements())
 
     def take_slot(mut self) -> Result[int, Refusal]:
         """Reuse an idle settlement process first; otherwise start one in the room `slot_available` found."""
@@ -703,15 +713,55 @@ class Coordinator:
                     self.finish_lost_slot(slot, reason, end)
                     slot.retirement = None
                     closed = true
+            elif slot.ending:
+                if let Some(end) = self.poll_retirement(slot):
+                    trace(f"engine settlement ended idle: settlement={slot.process.pid()} {end.describe()}")
+                    _ = flush_trace()
+                    self.settle_charge(slot, end)
+                    slot.ending = false
+                    closed = true
             elif let Err(reason) = self.poll_slot(slot):
                 self.lose_slot(slot, reason)
             self.slots[index] = slot
         if closed:
             self.remove_closed_slots()
 
+    def end_idle_slots(mut self) -> None:
+        """
+        End each settlement process that has stayed idle for `settlement_idle_ms`, once the turn's waiting work has
+        had the chance to take it. Its stream is closed at once, so no later work can choose it: a request that arrives
+        while it ends reuses another idle process or starts a new one, and the ending process exits on its own.
+        """
+        for index in range(len(self.slots)):
+            mut slot = self.slots[index].clone()
+            since, due = idle_end(slot.facts(self.slot_idle(slot)), self.now, self.settlement_idle_ms)
+            slot.idle_since = since
+            if due:
+                slot.retire(self.now + RETIRE_GRACE_MS)
+                slot.ending = true
+                trace(f"engine settlement idle: coordinator={own_process()} settlement={slot.process.pid()}")
+                _ = flush_trace()
+            self.slots[index] = slot
+
+    def slot_idle(self, slot: Borrowed[Slot]) -> bool:
+        """
+        Whether a settlement process is idle: no request is active in it, so none of its units runs, and no execution
+        lease it holds is out, in a caller's hands or in a release still in flight or queued.
+        """
+        if slot.closed or slot.active is not None or slot.releasing is not None:
+            return false
+        for pending in self.releases:
+            if pending.lease.slot == slot.identity:
+                return false
+        for client in self.clients:
+            for held in client.pins:
+                if held.slot == slot.identity:
+                    return false
+        return true
+
     def remove_closed_slots(mut self) -> None:
         """Keep exact settlement identities routed to the remaining workers after a departure."""
-        self.slots = [slot for slot in self.slots if not slot.closed or slot.retirement is not None]
+        self.slots = [slot for slot in self.slots if not slot.closed or slot.retirement is not None or slot.ending]
         self.settlements = {self.slots[index].identity: index for index in range(len(self.slots))}
 
     def worker_has_credit(self, slot: Borrowed[Slot]) -> bool:
@@ -967,3 +1017,13 @@ def normalized(submit: Submit) -> Result[tuple[Submit, str], str]:
 def refusal_reply(reason: Refusal) -> Message:
     """Keep private channel failures typed when reporting an activation to the public client."""
     return Message.Refused(Refused(code=refusal_code(reason.kind), command="unit-record", detail=reason.detail))
+
+
+def settlement_idle_ms() -> Result[int, Refusal]:
+    """How long a settlement process stays idle before it ends: `SETTLEMENT_IDLE_SETTING` when set, else the default."""
+    value = launch_setting(SETTLEMENT_IDLE_SETTING, "")
+    if value == "":
+        return Ok(SETTLEMENT_IDLE_MS)
+    if len(value) > 9 or not digits_only(value):
+        return Err(transport(f"{SETTLEMENT_IDLE_SETTING} must be a whole number of milliseconds, not `{value}`"))
+    return Ok(int(value))

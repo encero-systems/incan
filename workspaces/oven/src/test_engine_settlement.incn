@@ -15,6 +15,7 @@ from engine_client_fixtures import (
 )
 from engine_endpoint import endpoint, connect_with
 from engine_messages import Submit
+from engine_slot import SlotFacts, idle_end, settlement_room
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from home import owners_dir
@@ -34,6 +35,10 @@ const WORKER_RETIRE_MILLIS: u64 = 10000
 # polled every 2 ms used about 4 ms each second.
 const IDLE_SECONDS: u64 = 2
 const IDLE_CPU_NS: int = 2_000_000
+# How long the idle-end case lets a settlement stay idle, and the hang guard on its waits for an end, in milliseconds.
+const SETTLEMENT_IDLE_SETTING: str = "INCAN_ENGINE_SETTLEMENT_IDLE_MILLIS"
+const TEST_SETTLEMENT_IDLE_MILLIS: str = "1500"
+const IDLE_END_BOUND_MILLIS: u64 = 120000
 
 
 pub def test_a_resident_started_from_a_deleted_directory_still_serves() -> Result[None, str]:
@@ -77,6 +82,75 @@ pub def test_a_resident_started_from_a_deleted_directory_still_serves() -> Resul
     # A worker's starter records where it listens, so a stop from another environment finds it.
     assert recorded_live_worker(owners_dir()?)?, "no compiler worker of the home recorded where it listens"
     return Ok(None)
+
+
+pub def test_an_idle_settlement_ends_and_the_next_request_starts_another() -> Result[None, str]:
+    """
+    A settlement with no request, so no unit running, and no lease out ends on its own while its engine stays, which
+    returns the freed heap it kept. The next request starts another.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("idle-bakery")
+    trace = root.joinpath("idle-trace")
+    io_result(trace.mkdir(true, true))?
+    source = client_project(root.joinpath("idle-project"))?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    served = idle_rounds(binary, source, store, trace)
+    stopped = stop_example_engine(binary, store)
+    served?
+    stopped?
+    return Ok(None)
+
+
+def idle_rounds(binary: str, source: Path, store: Path, trace: Path) -> Result[None, str]:
+    """Two requests: the first's settlement ends once idle while its engine stays, and the next starts another."""
+    run_with_idle_end(binary, source, store, trace)?
+    first = started_settlements(trace)?
+    assert len(first) == 1, str(first)
+    coordinator = first[0][0]
+    settlement = first[0][1]
+    # A hang guard only: each wait passes as soon as the end it waits for has happened.
+    ended = traced_within(trace, f"engine settlement ended idle: settlement={settlement} ", 1, IDLE_END_BOUND_MILLIS)?
+    assert len(ended) == 1, f"settlement {settlement} did not end while idle"
+    ended_within(settlement, IDLE_END_BOUND_MILLIS)?
+    assert running(coordinator)?, "the engine ended with its idle settlement"
+    # An unchanged request is served from the Bakery with no settlement, so the next one carries an edit.
+    io_result(source.write_text(EDITED_ENTRY, "utf-8", "strict", None))?
+    run_with_idle_end(binary, source, store, trace)?
+    second = started_settlements(trace)?
+    assert len(second) == 2 and second[1][0] == coordinator and second[1][1] != settlement, str(second)
+    return Ok(None)
+
+
+def run_with_idle_end(binary: str, source: Path, store: Path, trace: Path) -> Result[None, str]:
+    """Run the fixture through an engine whose settlements end after the test's short idle time."""
+    mut command = Command.new(binary)
+    command.arg("run").arg(source.0).env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0)
+    command.env(SETTLEMENT_IDLE_SETTING, TEST_SETTLEMENT_IDLE_MILLIS)
+    return check_client_output(command)
+
+
+pub def test_an_ending_settlement_takes_no_room_and_an_idle_one_ends_when_due() -> None:
+    """
+    Decided on the coordinator's facts alone, with no process and no clock: a process ending because it stayed idle
+    leaves room for a new one, so a request that arrives meanwhile never waits for it; a busy one fills the pool; an
+    idle process is timed from the first turn it is idle and ends once its idle time has passed.
+    """
+    assert settlement_room([SlotFacts(ending=true)], 1)
+    assert not settlement_room([SlotFacts()], 1)
+    assert settlement_room([SlotFacts(), SlotFacts(free=true)], 1)
+    assert settlement_room([], 0)
+    since0, due0 = idle_end(SlotFacts(), 500, 0)
+    assert since0 == -1 and not due0
+    since1, due1 = idle_end(SlotFacts(idle=true), 500, 0)
+    assert since1 == 500 and due1
+    since2, due2 = idle_end(SlotFacts(idle=true), 500, 1500)
+    assert since2 == 500 and not due2
+    since3, due3 = idle_end(SlotFacts(idle=true, idle_since=500), 1999, 1500)
+    assert since3 == 500 and not due3
+    since4, due4 = idle_end(SlotFacts(idle=true, idle_since=500), 2000, 1500)
+    assert since4 == 500 and due4
 
 
 def recorded_live_worker(owners: Path) -> Result[bool, str]:

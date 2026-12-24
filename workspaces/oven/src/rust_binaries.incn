@@ -52,6 +52,9 @@ from rust_build import (
 )
 from pub::incan_platform.error_text import io_result
 
+# Codegen units of a Rust test harness: each LLVM job holds a 256th of the crate, not a 16th.
+const TEST_CODEGEN_UNITS: int = 256
+
 
 pub model BuiltBinary:
     """The conventional build view and the exact executable a test invocation owns."""
@@ -331,6 +334,8 @@ pub def binary_arguments(
         selected = library_arguments(declared)
     if testing:
         selected.append("--test")
+        # A test harness compiles every test of its crate; smaller units keep each of its parallel LLVM jobs small.
+        selected.extend(["-C", f"codegen-units={TEST_CODEGEN_UNITS}"])
     mut library = root_library_key.clone()
     if library == "":
         library = facet.key()

@@ -44,6 +44,31 @@ pub model RetainedRegistry:
                 upper = start
         return Ok(false)
 
+    pub def boundary_digest(self) -> Result[Option[str], StoreError]:
+        """
+        The manifest digest of the boundary generation, from the first sorted row that generation's selections wrote;
+        none when the collection that wrote the registry marked no selection of it.
+        """
+        prefix = f"{self.through}-"
+        mut lower = self.start.clone()
+        mut upper = self.mapped.len()
+        mut first = ""
+        while lower < upper:
+            middle = lower + (upper - lower) // 2
+            start = line_start(self.mapped, self.path, lower, middle)?
+            name, following = line_at(self.mapped, self.path, start, LEASE_LINE_BYTES)?
+            if name < prefix:
+                lower = following
+            else:
+                first = name
+                upper = start
+        if not first.startswith(prefix):
+            return Ok(None)
+        fields = first.split("-")
+        if len(fields) != 3 or len(fields[1]) != 64:
+            return Err(invalid(self.path, "malformed retention row"))
+        return Ok(Some(fields[1]))
+
 
 def line_start(mapped: MappedFile, path: Path, lower: int, position: int) -> Result[int, StoreError]:
     """Find the preceding line boundary without traversing beyond one canonical row."""

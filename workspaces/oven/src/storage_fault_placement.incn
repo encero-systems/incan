@@ -7,7 +7,7 @@ from std.primitives.fs import MappedFile
 from std.primitives.locking import LockGuard
 from pub::incan_platform.store.backing import CapturedPayload, StoreBacking
 from pub::incan_platform.store.disk import root as disk_root
-from pub::incan_platform.store.path import StoreContextRef, StorePath, StorePathOps, store_context
+from pub::incan_platform.store.path import StoreContextRef, StoreIoError, StorePath, StorePathOps, store_context
 from pub::incan_platform.store.segment_data import SegmentData
 
 
@@ -233,9 +233,9 @@ def children(_context: StoreContextRef, path: str, maximum: int) -> Result[Optio
         None => return Ok(None)
 
 
-def length(_context: StoreContextRef, path: str) -> Result[int, str]:
-    """Read the disk placement's logical file length without observing file contents."""
-    status = disk_root(path).store_stat().map_err((error) => error.detail)?
+def length(_context: StoreContextRef, path: str) -> Result[int, StoreIoError]:
+    """Read the disk placement's logical file length without observing file contents, keeping its missing result."""
+    status = disk_root(path).store_stat()?
     return Ok(status.length)
 
 

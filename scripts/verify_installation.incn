@@ -78,7 +78,10 @@ from verification_options import (
 from rust_std_dispatch import require_rust_std_dispatch
 
 const GIB: int = 1073741824
+# What one Rust facet's release test build reserves: 2 GiB, or what a facet in LARGE_FACET_RESERVATIONS needs. The
+# frontend's test harness is one rustc process of 6.8 GiB at its peak, in thin-local LTO with every LLVM job running.
 const FACET_RESERVATION_BYTES: int = 2 * GIB
+const LARGE_FACET_RESERVATIONS: FrozenList[tuple[str, int]] = [("loaves/compiler/incan_frontend", 8 * GIB)]
 const SMALL_PROJECT_RESERVATION_BYTES: int = 2 * GIB
 const CENSUS_RUNNER_FAILURE: str = "census-runner-failure.txt"
 const CENSUS_RUNNER_FAILURE_LIMIT: int = 8192
@@ -460,7 +463,7 @@ pub def verification_phase_plans(jobs: int) -> list[VerificationPhasePlan]:
             phase=VerificationPhase.Oven,
             reservation=oven_jobs(jobs) * OVEN_PROJECT_RESERVATION_BYTES,
         ),
-        VerificationPhasePlan(phase=VerificationPhase.RustFacets, reservation=workers * FACET_RESERVATION_BYTES),
+        VerificationPhasePlan(phase=VerificationPhase.RustFacets, reservation=rust_facets_reservation(workers)),
         VerificationPhasePlan(phase=VerificationPhase.DriverIntegration, reservation=LOWERING_RESERVATION_BYTES),
         VerificationPhasePlan(
             phase=VerificationPhase.Census,
@@ -518,6 +521,26 @@ pub def verification_gate_width(jobs: int) -> int:
 pub def verification_phase_names(jobs: int) -> list[str]:
     """The child-process spelling of every planned phase, in plan order."""
     return [verification_phase_name(plan.phase) for plan in verification_phase_plans(jobs)]
+
+
+pub def rust_facets_reservation(workers: int) -> int:
+    """What the Rust facet gate's `workers` concurrent builds can hold together: the largest ones running at once."""
+    large = sorted([reservation for _, reservation in LARGE_FACET_RESERVATIONS])
+    mut total = 0
+    for index in range(workers):
+        if index < len(large):
+            total += large[len(large) - 1 - index]
+        else:
+            total += FACET_RESERVATION_BYTES
+    return total
+
+
+pub def rust_facet_reservation(relative: str) -> int:
+    """What one Rust facet's release test build reserves, by its project path relative to the checkout."""
+    for project, reservation in LARGE_FACET_RESERVATIONS:
+        if project == relative:
+            return reservation
+    return FACET_RESERVATION_BYTES
 
 
 def verification_workers(jobs: int) -> int:
@@ -898,7 +921,7 @@ def run_rust_facets(installation: Installation) -> Result[int, str]:
                     timeout_seconds=installation.timeout_seconds,
                     trace=installation.trace,
                 ),
-                reservation=FACET_RESERVATION_BYTES,
+                reservation=rust_facet_reservation(relative),
             ),
         )
     if len(planned) == 0:

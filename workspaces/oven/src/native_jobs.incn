@@ -1,0 +1,393 @@
+"""
+The LLVM jobs that the rustc processes of one request share: one jobserver, sized from the working budget.
+
+Without a jobserver every rustc runs as many parallel LLVM jobs as it assumes the host has. The pool lives in the
+process that starts rustc for the request: the Oven process of `oven test`, or the engine settlement serving one request
+of `oven build`. It is opened by the request's first rustc and closed when the request ends. It is sized from the
+working budget of the whole host; requests that settlements serve at once each size their own. A unit worker that a
+scheduler starts joins its parent's pool rather than opening one, handed to it in its own start arguments
+(`WorkerJobs`), never through an environment.
+
+An uncontained rustc reads the pool by path and holds what it takes only while a job runs. A contained rustc cannot
+reach the path: it is handed a share of the pool at start through a private pipe (`governed_jobs`), taken through a
+second handle on the pool that never blocks, and runs its own job free. A pool that cannot be opened is traced once and
+the request's rustc processes run without it; a second handle that cannot be opened turns off only the shares.
+A retained native macro compiler takes no share: it lives across the compiles it serves and its pipe is fixed at its
+start, so tokens it took would stay out of the pool while it sits idle. It runs its own job only.
+"""
+
+from rust::std::fs import File, OpenOptions
+from rust::std::io import Write
+from rust::std::process import Command, Stdio
+from rust::std::string import String as RustString
+from rust::std::sync import Arc, Mutex
+from pub::incan_platform.children import open_job_pool_handle
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from engine_resources import BudgetSettings, HostReading, ResourceLimits
+from decimal_text import digits_only
+from observation import trace
+
+const GIB: int = 1073741824
+# What one rustc holds before its LLVM jobs start: the frontend's release test harness, the largest crate on the
+# hand-written route, holds 4.68 GB with one job running after its single-threaded analysis.
+pub const RUSTC_ANALYSIS_BYTES: int = 5 * GIB
+# What each further LLVM job adds to that process with 256 codegen units (80 MB a job on the frontend's harness),
+# rounded up to cover the larger units of a smaller crate.
+pub const RUSTC_JOB_BYTES: int = 268435456
+# Memory mappings per GiB that a rustc holds on Linux.
+pub const RUSTC_MAPPINGS_PER_GIB: int = 6900
+const MAP_COUNT_LIMIT: str = "/proc/sys/vm/max_map_count"
+# The worker start argument that hands over no pool (`WorkerJobs.operand`).
+const NO_POOL: str = "-"
+# The variables rustc and make read a pool's path from.
+const MAKE_VARIABLES: FrozenList[str] = ["CARGO_MAKEFLAGS", "MAKEFLAGS"]
+
+
+pub def job_tokens(cpu_tokens: int, memory_bytes: int, map_limit: int = 0) -> int:
+    """
+    How many LLVM jobs the request's rustc processes may run at once.
+
+    1. Every CPU token when one rustc at that width fits the working budget, so a large host loses nothing.
+    2. Fewer when it does not: what the budget holds beyond one rustc's analysis, one job per `RUSTC_JOB_BYTES`.
+    3. On Linux also what keeps that rustc under the kernel's mapping limit `map_limit`; zero means none was read.
+    4. Never fewer than one: the rustc's own job always runs.
+    """
+    mut bound = (memory_bytes - RUSTC_ANALYSIS_BYTES) // RUSTC_JOB_BYTES
+    if map_limit > 0:
+        mappable = (map_limit * 9 // 10) * GIB // RUSTC_MAPPINGS_PER_GIB
+        bound = min([bound, (mappable - RUSTC_ANALYSIS_BYTES) // RUSTC_JOB_BYTES])
+    return max([1, min([cpu_tokens, bound])])
+
+
+pub def job_share(spare: int, running: int, ready: int) -> int:
+    """
+    The extra jobs one contained compile takes at its start: the pool's spare tokens divided among the compiles
+    running then and the units ready to start in the same round, this one included. There is no floor, since each
+    compile's own job is free: a wide round gives each its own job only, and a lone unit takes every spare token. The
+    share is fixed for the life of the compile, so tokens freed later do not reach it.
+    """
+    return max([0, spare]) // max([1, running + ready])
+
+
+pub def pool_flags(fifo: str, tokens: int) -> str:
+    """The make flags that hand a pool of `tokens` at `fifo` to a rustc; empty when there is no pool."""
+    if fifo == "":
+        return ""
+    return f"-j{tokens} --jobserver-auth=fifo:{fifo}"
+
+
+pub def governed_share(pooled: bool, tokens: int, running: int, ready: int, given: int) -> Option[int]:
+    """
+    The extra jobs a contained compile starting now takes from a pool of `tokens`, beside `running` compiles and
+    `ready` units of its round: the share its scheduler gave it when `given` is not negative, else its `job_share` of
+    the spare tokens. None when there is no pool, whatever share was given.
+    """
+    if not pooled:
+        return None
+    if given >= 0:
+        return Some(given)
+    return Some(job_share(tokens - 1, running, ready))
+
+
+def mapping_limit() -> int:
+    """The kernel's per-process mapping limit on Linux; zero where the host has none to read."""
+    limit = Path(MAP_COUNT_LIMIT)
+    if not limit.is_file():
+        return 0
+    match limit.read_text("utf-8", "strict"):
+        Ok(text) =>
+            value = text.strip()
+            if value != "" and digits_only(value):
+                return int(value)
+        Err(_) => pass
+    return 0
+
+
+def request_limits() -> Result[ResourceLimits, str]:
+    """The request's working budget, with `INCAN_JOBS` and `INCAN_WORKING_MEMORY_BYTES` read from its caller."""
+    return ResourceLimits.select(HostReading.observe(), BudgetSettings.from_environment()?)
+
+
+class JobPool:
+    """One named pipe that holds the request's spare LLVM job tokens; each rustc also runs one job of its own."""
+
+    tokens: int = 0
+    fifo: str = ""
+    held: Arc[Mutex[Option[File]]] = Arc.new(Mutex.new(None))
+    # The second handle, which never blocks, that contained compiles take their jobs through.
+    taker: Arc[Mutex[Option[File]]] = Arc.new(Mutex.new(None))
+    directory: str = ""
+    # Whether this process joined a parent's pool, which the parent removes.
+    joined: bool = false
+    # The share its parent fixed for this worker's contained compiles; negative when this process sized the pool.
+    given_share: int = -1
+    # Contained compiles of this process running now.
+    running: int = 0
+    # Why the request's pool could not be opened; its rustc processes then run without one.
+    unavailable: str = ""
+
+    pub def flags(mut self) -> str:
+        """The make flags that hand the pool to a rustc, opening it on the request's first rustc; empty without one."""
+        if self.fifo == "" and self.unavailable == "":
+            if let Err(reason) = self.open():
+                self.give_up(reason)
+        return pool_flags(self.fifo, self.tokens)
+
+    def open(mut self) -> Result[None, str]:
+        """Size a pool from the request's budget and fill a fresh pipe with the spare tokens."""
+        limits = request_limits()?
+        tokens = job_tokens(limits.cpu_tokens, limits.memory_bytes, mapping_limit())
+        return self.create(tokens, limits.describe())
+
+    def create(mut self, tokens: int, why: str) -> Result[None, str]:
+        """Make a fresh pipe in a private folder and fill it with the spare of `tokens`."""
+        scratch = TemporaryDirectory.try_new().map_err((error) => f"cannot create the job pool: {error.message()}")?
+        directory = scratch.persist().map_err((error) => f"cannot keep the job pool: {error.message()}")?
+        self.directory = directory.0
+        fifo = directory.joinpath("jobs").0
+        made = Command.new("/usr/bin/mkfifo").arg(fifo).stderr(Stdio.null()).status()
+        match made:
+            Ok(status) =>
+                if not status.success():
+                    return Err(f"cannot create the job pool pipe {fifo}")
+            Err(error) => return Err(f"cannot create the job pool pipe {fifo}: {error}")
+        mut options = OpenOptions.new()
+        options.read(true).write(true)
+        mut pipe = options.open(fifo).map_err((error) => f"cannot open the job pool pipe: {error}")?
+        spare = "".join(list.repeat("+", tokens - 1))
+        if spare != "":
+            pipe.write_all(RustString.from(spare).into_bytes()).map_err((error) => f"cannot fill the job pool: {error}")?
+        trace(f"native job pool opened: tokens={tokens} {why}")
+        self.hold(pipe)?
+        match open_job_pool_handle(fifo):
+            Ok(taker) => self.share_through(taker)?
+            Err(error) => trace(f"native job shares off: cannot open the job pool without blocking: {error}")
+        self.tokens = tokens
+        self.fifo = fifo
+        return Ok(None)
+
+    def give_up(mut self, reason: str) -> None:
+        """Run the request's rustc processes without a pool, tracing why once."""
+        self.close()
+        self.unavailable = reason
+        trace(f"native job pool unavailable: {reason}")
+
+    pub def join(mut self, tokens: int, fifo: str, share: int) -> Result[None, str]:
+        """
+        Use the pool a parent scheduler opened, without filling or removing it. A pool that cannot be joined is
+        replaced by a private one of the worker's share, its own job included, so its rustc processes never run wider
+        than its scheduler allowed; only when that cannot be made either is the pool given up.
+        """
+        if let Err(reason) = self.joined_pool(tokens, fifo, share):
+            self.close()
+            private = min([share + 1, tokens])
+            trace(f"native job pool private: tokens={private}, since the parent's could not be joined: {reason}")
+            if let Err(failed) = self.create(private, f"private: {reason}"):
+                self.give_up(failed)
+            return Err(reason)
+        return Ok(None)
+
+    def joined_pool(mut self, tokens: int, fifo: str, share: int) -> Result[None, str]:
+        """
+        Open and hold a parent's pool through one checked open: the platform refuses anything but a named pipe before
+        this process or any rustc reads or writes it, and the held handle is a copy of that same checked handle.
+        """
+        taker = open_job_pool_handle(fifo).map_err((error) => f"cannot join the job pool {fifo}: {error}")?
+        pipe = taker.try_clone().map_err((error) => f"cannot hold the job pool {fifo}: {error}")?
+        self.hold(pipe)?
+        self.share_through(taker)?
+        trace(f"native job pool joined: tokens={tokens} share={share} fifo={fifo}")
+        self.joined = true
+        self.given_share = share
+        self.tokens = tokens
+        self.fifo = fifo
+        return Ok(None)
+
+    def hold(mut self, pipe: File) -> Result[None, str]:
+        """Hold the pool's shared handle for the request."""
+        mut held = self.held.lock().map_err((_) => "the job pool's pipe lock is poisoned")?
+        held.replace(pipe)
+        return Ok(None)
+
+    def share_through(mut self, taker: File) -> Result[None, str]:
+        """Hold the second handle, which never blocks, that contained compiles take their jobs through."""
+        mut taking = self.taker.lock().map_err((_) => "the job pool's pipe lock is poisoned")?
+        taking.replace(taker)
+        return Ok(None)
+
+    pub def contained(mut self, ready: int) -> Option[tuple[File, int]]:
+        """
+        A handle that never blocks and the share for a contained compile starting now, beside `ready` units starting in
+        the same round (itself included); None without a pool or without that handle. A worker takes the share its
+        scheduler gave it.
+        """
+        share = match governed_share(self.flags() != "", self.tokens, self.running, ready, self.given_share):
+            Some(share) => share
+            None => return None
+        mut handle: Option[File] = None
+        match self.taker.lock():
+            Ok(taking) =>
+                if let Some(pipe) = taking.as_ref():
+                    match pipe.try_clone():
+                        Ok(copy) => handle = Some(copy)
+                        Err(error) => trace(f"cannot share the job pool: {error}")
+            Err(_) => trace("cannot share the job pool: lock is poisoned")
+        if let Some(copy) = handle:
+            spare = self.tokens - 1
+            trace(f"native job share: spare={spare} running={self.running} ready={ready} offered={share}")
+            self.running += 1
+            return Some((copy, share))
+        return None
+
+    pub def handed(mut self) -> WorkerJobs:
+        """The pool as a scheduler hands it to the workers it starts, opened first; empty without one."""
+        if self.flags() == "":
+            return WorkerJobs()
+        return WorkerJobs.pooled(self.tokens, self.fifo)
+
+    pub def contained_ended(mut self) -> None:
+        """One contained compile that took a share has ended."""
+        self.running = max([0, self.running - 1])
+
+    pub def close(mut self) -> None:
+        """Drop the pipe and its directory as the request ends; the next request sizes its own pool."""
+        if self.fifo != "":
+            trace(f"native job pool closed: tokens={self.tokens}")
+        match self.held.lock():
+            Ok(mut held) => _ = held.take()
+            Err(_) => trace("cannot close the job pool pipe: lock is poisoned")
+        match self.taker.lock():
+            Ok(mut taking) => _ = taking.take()
+            Err(_) => trace("cannot close the job pool pipe: lock is poisoned")
+        if self.directory != "" and not self.joined:
+            if let Err(error) = Path(self.directory).remove_tree():
+                trace(f"cannot remove the job pool {self.directory}: {error.message()}")
+        self.directory = ""
+        self.fifo = ""
+        self.tokens = 0
+        self.unavailable = ""
+        self.joined = false
+        self.given_share = -1
+        self.running = 0
+
+
+static POOL: JobPool = JobPool()
+
+
+pub def request_job_flags() -> str:
+    """The make flags of the request's job pool; empty when it has none."""
+    return POOL.flags()
+
+
+pub def governed_jobs(ready: int = 1) -> Option[tuple[File, int]]:
+    """
+    A handle on the request's pool that never blocks and the extra jobs a contained compile starting now may take;
+    None without a pool. Call `governed_jobs_ended` once that compile has ended.
+    """
+    return POOL.contained(ready)
+
+
+pub def governed_jobs_ended() -> None:
+    """A contained compile that took a share has ended."""
+    POOL.contained_ended()
+
+
+pub def close_request_jobs() -> None:
+    """End the request's job pool."""
+    POOL.close()
+
+
+pub def apply_request_jobs(mut command: BorrowedMut[Command]) -> None:
+    """Give a rustc the request's job pool through the variables rustc reads it from, when the request has one."""
+    flags = request_job_flags()
+    if flags != "":
+        for name in MAKE_VARIABLES:
+            command.env(name, flags)
+
+
+pub def withhold_request_jobs(mut command: BorrowedMut[Command]) -> None:
+    """
+    Take the pool's path off a command that will run contained, whatever it was given before: a contained rustc
+    reaches the pool only through its private pipe.
+    """
+    for name in MAKE_VARIABLES:
+        command.env_remove(name)
+
+
+pub def join_request_jobs(operand: str) -> Result[None, str]:
+    """
+    Join the pool a scheduler handed this worker in its start arguments (`WorkerJobs.operand`). Without one the worker
+    sizes its own; a pool that cannot be joined is traced and replaced by a private one of the worker's share.
+    """
+    WorkerJobs.from_operand(operand)?.join()
+    return Ok(None)
+
+
+pub class WorkerJobs:
+    """
+    The request's job pool as the Rust unit scheduler hands it to a worker it starts, in the worker's own start
+    arguments and never in an environment: the worker joins the pool, and its contained compiles take the share fixed
+    at its admission.
+    """
+
+    # The pool's tokens and pipe; zero and empty when the request has none.
+    tokens: int = 0
+    fifo: str = ""
+    share: int = 0
+
+    @staticmethod
+    pub def pooled(tokens: int, fifo: str, share: int = 0) -> WorkerJobs:
+        """A hand-over of the pool of `tokens` at `fifo`, with `share` extra jobs for each contained compile."""
+        return WorkerJobs(tokens=tokens, fifo=fifo, share=share)
+
+    @staticmethod
+    pub def for_request() -> WorkerJobs:
+        """The request's pool, opened first if no rustc has opened it yet."""
+        return POOL.handed()
+
+    pub def admitted(self, running: int, ready: int) -> WorkerJobs:
+        """
+        What each of the `ready` workers starting in one round takes beside the `running` ones still running at the poll
+        before it (`job_share`). A unit blocked by a failed dependency starts no worker and is not counted.
+        """
+        return WorkerJobs(tokens=self.tokens, fifo=self.fifo, share=job_share(self.tokens - 1, running, ready))
+
+    pub def held_tokens(self) -> int:
+        """The pool's tokens; zero without a pool."""
+        return self.tokens
+
+    pub def taken_share(self) -> int:
+        """The extra jobs each contained compile of the worker takes."""
+        return self.share
+
+    pub def join(self) -> None:
+        """
+        Join this pool in the worker; without one the worker sizes its own. A pool that cannot be joined is replaced
+        by a private one of the worker's share, and traced.
+        """
+        if self.fifo != "":
+            _ = POOL.join(self.tokens, self.fifo, self.share)
+
+    pub def operand(self) -> str:
+        """The hand-over as one start argument, `SHARE:TOKENS:FIFO`, or `-` without a pool."""
+        if self.fifo == "":
+            return NO_POOL
+        return f"{self.share}:{self.tokens}:{self.fifo}"
+
+    @staticmethod
+    pub def from_operand(value: str) -> Result[WorkerJobs, str]:
+        """Read a hand-over `operand`; the pipe's path may itself hold colons."""
+        if value == NO_POOL:
+            return Ok(WorkerJobs())
+        parts = value.split(":")
+        refused = f"a worker's job pool must be SHARE:TOKENS:FIFO or {NO_POOL}, not `{value}`"
+        if len(parts) < 3:
+            return Err(refused)
+        fifo = ":".join(parts[2:])
+        for number in [parts[0], parts[1]]:
+            if number == "" or not digits_only(number) or len(number) > 9:
+                return Err(refused)
+        if fifo == "" or int(parts[1]) == 0:
+            return Err(refused)
+        return Ok(WorkerJobs(tokens=int(parts[1]), fifo=fifo, share=int(parts[0])))

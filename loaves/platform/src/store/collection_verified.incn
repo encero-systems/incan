@@ -1,0 +1,331 @@
+"""
+The index pages the previous collection checked, found again through the boundary and pack stamps it recorded.
+
+A collection checks every index page it reaches against its content digest before it trusts the page. It then records
+in `RETAINED` the generation it collected and every selection it marked, and in `CHECKED` the identity stamp each index
+pack had when it read pages from it: device, inode, size, mode and modification and change times, the stamp the
+platform takes of every admitted backing. The next collection reads a page without hashing it only when a recorded
+selection reaches it and its pack still has the recorded stamp. Every other page is hashed, so a missing, unreadable or
+different stamp costs a hash, never a refusal; a copied store, or one whose owner changed, is checked once in full. A
+page no recorded selection reaches is matched against the previous collection's tree for the same view, and a child
+counts as checked only when the matching previous page names the same reference. The hashing follows the pages and
+packs written or changed since the previous collection, not the store's size.
+
+A pack that changed since it was checked, through any filesystem write, has another stamp, so its pages are hashed
+again, and damage found that way fails the collection before it unlinks anything. A collection does not look for damage
+on the storage medium that changes no file stamp.
+"""
+
+from rust::std::cell import RefCell
+from rust::std::ops import Deref, DerefMut
+from rust::std::rc import Rc
+from std.primitives.crumb.values import IntegerValue, Value
+from loaf.store import HOME_VIEW, Snapshot, lease_token, read_manifest
+from loaf.store.collection_names import CollectionNames
+from loaf.store.files import StoreError, index_failure, place_barriered, stat_failure
+from loaf.store.index import Page, page_directory, page_file, page_stamp, page_working_bytes, read_collection_page
+from loaf.store.manifest import manifest_path
+from loaf.store.path import StorePath as Path
+from loaf.store.record_rows import StoreRow
+from loaf.store.retained_registry import RetainedRegistry
+from loaf.store.work_budget import WorkBudget, inventory_bytes, reserve_decode
+
+# The record, beside `RETAINED`, of the index pack stamps the last collection observed.
+const STAMPS_RECORD: str = "CHECKED"
+
+
+pub model PageVisit:
+    """One index page to open, and what the previous collection's checking says about it."""
+
+    pub reference: str
+    # The page lies in a selection the previous collection marked, so it and every page below it were checked.
+    pub verified: bool = false
+    # The previous collection's page over the same keys of the same view, when one is known.
+    pub counterpart: str = ""
+
+
+model Boundary:
+    """
+    The previous collection's view and history roots and pack stamps, the stamp of each index pack this collection
+    read pages from, empty for a pack seen with two, and the working bytes all of them are charged.
+    """
+
+    indexes: dict[str, str] = {}
+    histories: dict[str, str] = {}
+    stamps: dict[str, str] = {}
+    observed: dict[str, str] = {}
+    bytes: int = 0
+
+
+pub model VerifiedPages:
+    """
+    The previous collection's boundary: the selections it marked, each view's roots at its generation and the stamp of
+    each index pack it checked; and the stamps this collection observes, shared by every copy of this value. What it
+    holds is charged to the allowance of the collection that opened it, until that collection releases it.
+    """
+
+    registry: Option[RetainedRegistry] = None
+    owner: Option[WorkBudget] = None
+    held: Rc[RefCell[Boundary]] = Rc.new(RefCell.new(Boundary()))
+
+    @staticmethod
+    pub def open(root: Path, latest: Snapshot, work: WorkBudget) -> Result[VerifiedPages, StoreError]:
+        """
+        Read the boundary the previous collection recorded, the view roots of the manifest it collected at and the
+        pack stamps it recorded, once per collection; `latest` serves when nothing was published since. A store never
+        collected knows no checked page. Readers of newer generations need only the registry's first line, so a
+        registry or stamp record that cannot be read leaves the collector knowing no checked page: it then hashes
+        every page it reaches, and the collection replaces both records.
+        """
+        unknown = VerifiedPages(owner=Some(work.clone()))
+        path = root.joinpath("RETAINED")
+        if not path.is_file():
+            return Ok(unknown)
+        registry = match RetainedRegistry.open(path):
+            Ok(opened) => opened
+            Err(_) => return Ok(unknown)
+        digest = match registry.boundary_digest():
+            Ok(Some(found)) => found
+            Ok(None) => return Ok(unknown)
+            Err(_) => return Ok(unknown)
+        mut boundary = Boundary()
+        recorded_stamps(root, registry.through, work, boundary)?
+        if len(boundary.stamps) == 0:
+            return Ok(unknown)
+        mut previous = latest.clone()
+        mut charge = 0
+        if latest.generation != registry.through or latest.digest != digest:
+            manifest = manifest_path(root, registry.through, digest)
+            if not manifest.is_file():
+                # A managed store's publication releases a superseded manifest once no reader holds it, so a
+                # boundary manifest can be gone: recorded selections are still trusted, and other roots are hashed.
+                return Ok(VerifiedPages(
+                    registry=Some(registry), owner=Some(work.clone()), held=Rc.new(RefCell.new(boundary)),
+                ))
+            length = manifest.store_stat().map_err((error) => stat_failure(manifest, error))?.length
+            charge = reserve_decode(work, length, "previous collection manifest")?
+            previous = read_manifest(root, registry.through, digest, HOME_VIEW)?
+        for entry in previous.views.as_ref():
+            boundary.bytes += keep(work, boundary.indexes, entry.view, entry.root, "previous collection roots")?
+        for name in previous.histories.as_ref().keys():
+            index = previous.histories.as_ref()[name].index_root.clone()
+            boundary.bytes += keep(work, boundary.histories, name, index, "previous collection roots")?
+        work.release(charge)?
+        return Ok(VerifiedPages(registry=Some(registry), owner=Some(work.clone()), held=Rc.new(RefCell.new(boundary))))
+
+    pub def visit(self, view: Snapshot, reference: str, history: bool) -> PageVisit:
+        """
+        The root visit of one selection's index, or of its history index when `history` is set. A registry row that
+        cannot be read only leaves the selection to be hashed.
+        """
+        if reference == "":
+            return PageVisit(reference="")
+        if let Some(registry) = self.registry:
+            if view.generation <= registry.through:
+                if let Ok(true) = registry.contains(lease_token(view)):
+                    return PageVisit(reference=reference, verified=true)
+        held = self.held.as_ref().borrow()
+        mut previous = held.deref().indexes.get(view.view)
+        if history:
+            previous = held.deref().histories.get(view.view)
+        if let Some(counterpart) = previous:
+            return PageVisit(reference=reference, counterpart=counterpart.clone())
+        return PageVisit(reference=reference)
+
+    pub def read(self, root: Path, reference: str, trusted: str, work: WorkBudget) -> Result[Page, StoreError]:
+        """
+        Read one page, hashed unless its file still has the `trusted` stamp, and remember, for the collection that
+        opened this value, the stamp of the pack it lies in. A pack seen with two stamps in one collection is
+        remembered with none. A page file of a store written before packs is never remembered, so the stamps stay one
+        per pack and such pages are always hashed. `work` bears only the read itself.
+        """
+        name = page_file(root, reference).map_err(index_failure)?.name()
+        page, stamp = read_collection_page(root, reference, trusted).map_err(index_failure)?
+        if name.endswith(".pack"):
+            if let Some(owner) = self.owner:
+                mut held = self.held.as_ref().borrow_mut()
+                observe(held.deref_mut(), name, stamp, owner)?
+        return Ok(page)
+
+    pub def recorded(self, root: Path, reference: str) -> Result[str, StoreError]:
+        """The stamp the previous collection recorded for the file a page lies in; empty when none."""
+        name = page_file(root, reference).map_err(index_failure)?.name()
+        held = self.held.as_ref().borrow()
+        if let Some(stamp) = held.deref().stamps.get(name):
+            return Ok(stamp.clone())
+        return Ok("")
+
+    pub def observed_stamp(self, root: Path, reference: str) -> Result[str, StoreError]:
+        """The stamp this collection saw when it read the file a page lies in; empty when none."""
+        name = page_file(root, reference).map_err(index_failure)?.name()
+        held = self.held.as_ref().borrow()
+        if let Some(stamp) = held.deref().observed.get(name):
+            return Ok(stamp.clone())
+        return Ok("")
+
+    pub def record(self, root: Path, generation: int, kept: CollectionNames) -> Result[None, StoreError]:
+        """
+        Record, for the boundary `generation`, the stamp of each index pack this collection read pages from and keeps.
+        Called after `RETAINED` names the same generation; a record of another generation is never trusted.
+        """
+        held = self.held.as_ref().borrow()
+        directory = page_directory(root)
+        mut files: list[str] = []
+        mut stamps: list[Value] = []
+        entries = held.deref().observed
+        for name in sorted([name for name in entries.keys()]):
+            stamp = entries[name]
+            if stamp != "" and kept.contains(directory.joinpath(name).value):
+                files.append(name)
+                stamps.append(Value.Text(stamp))
+        data = stamps_shape().encode(STAMPS_RECORD, [
+            Value.Integer(IntegerValue.Signed(generation.saturating_resize[i128]())),
+            Value.List([Value.Text(name) for name in files]),
+            Value.List(stamps),
+        ])?
+        return place_barriered(root.joinpath(STAMPS_RECORD), data)
+
+    pub def release(self) -> Result[None, StoreError]:
+        """
+        Drop the boundary and the observed stamps and return their charge to the collection that opened this value,
+        once it has recorded the stamps; every copy then knows no checked page.
+        """
+        if let Some(owner) = self.owner:
+            boundary = self.held.replace(Boundary())
+            owner.release(boundary.bytes)?
+        return Ok(None)
+
+
+def keep(work: WorkBudget, mut table: dict[str, str], name: str, value: str, object: str) -> Result[int, StoreError]:
+    """Charge and hold one name and its value; the charge is returned for the holder to release."""
+    charge = inventory_bytes(name) + inventory_bytes(value)
+    work.reserve(charge, object)?
+    table[name] = value
+    return Ok(charge)
+
+
+def observe(mut held: BorrowedMut[Boundary], name: str, stamp: str, owner: WorkBudget) -> Result[None, StoreError]:
+    """Remember a file's stamp once; a second, different stamp leaves the file with none."""
+    if name in held.observed:
+        if held.observed[name] != stamp:
+            held.observed[name] = ""
+        return Ok(None)
+    held.bytes += keep(owner, held.observed, name, stamp, "collection pack stamps")?
+    return Ok(None)
+
+
+def recorded_stamps(root: Path, generation: int, work: WorkBudget, mut boundary: Boundary) -> Result[None, StoreError]:
+    """
+    Hold in `boundary` the pack stamps the previous collection recorded for `generation`; none when the record is
+    absent, unreadable or of another generation, so every page is then hashed.
+    """
+    path = root.joinpath(STAMPS_RECORD)
+    if not path.is_file():
+        return Ok(None)
+    length = match path.store_stat():
+        Ok(found) => found.length
+        Err(_) => return Ok(None)
+    charge = reserve_decode(work, length, "previous collection pack stamps")?
+    data = match path.store_read_bytes():
+        Ok(found) => found
+        Err(_) => return work.release(charge)
+    cells = match stamps_shape().decode(path.value, data):
+        Ok(found) => found
+        Err(_) => return work.release(charge)
+    if let Value.Integer(IntegerValue.Signed(recorded)) = cells[0]:
+        if let Value.List(files) = cells[1]:
+            if let Value.List(values) = cells[2]:
+                if recorded == generation.saturating_resize[i128]() and len(files) == len(values):
+                    for index in range(len(files)):
+                        if let Value.Text(name) = files[index]:
+                            if let Value.Text(stamp) = values[index]:
+                                boundary.bytes += keep(work, boundary.stamps, name, stamp, "previous pack stamps")?
+    return work.release(charge)
+
+
+def stamps_shape() -> StoreRow:
+    """The typed record of the index pack stamps one collection observed when it checked their pages."""
+    return StoreRow.define(b"colst1\x00", "incan.store.collection-stamps/1", [
+        ("generation", "i64"), ("files", "list<string>"), ("stamps", "list<string>"),
+    ])
+
+
+pub def open_visit(
+    root: Path, visit: PageVisit, work: WorkBudget, pages: VerifiedPages,
+) -> Result[tuple[Page, list[PageVisit]], StoreError]:
+    """
+    Open one page, hashed unless the previous collection checked it and its file still has the recorded stamp, and
+    name what is known of each child. The caller reserves the page's own decode; previous pages read to match its
+    children are reserved here and released.
+    """
+    if visit.verified:
+        page = pages.read(root, visit.reference, pages.recorded(root, visit.reference)?, work)?
+        return Ok((page, [PageVisit(reference=entry.child, verified=true) for entry in page.entries]))
+    page = pages.read(root, visit.reference, "", work)?
+    if page.level == 0 or len(page.entries) == 0 or not unchanged(root, visit.counterpart, pages)?:
+        return Ok((page, [PageVisit(reference=entry.child) for entry in page.entries]))
+    mut previous = visit.counterpart.clone()
+    mut charge = page_working_bytes(root, previous).map_err(index_failure)?
+    work.reserve(charge, "collection previous page")?
+    mut older = pages.read(root, previous, pages.recorded(root, previous)?, work)?
+    mut matched = true
+    # A taller previous tree is followed down to this page's level along its first key.
+    while matched and older.level > page.level and len(older.entries) > 0:
+        previous = covering(older, page.entries[0].key)
+        work.release(charge)?
+        charge = page_working_bytes(root, previous).map_err(index_failure)?
+        work.reserve(charge, "collection previous page")?
+        matched = unchanged(root, previous, pages)?
+        if matched:
+            older = pages.read(root, previous, pages.recorded(root, previous)?, work)?
+    mut children = [PageVisit(reference=entry.child) for entry in page.entries]
+    if matched and older.level <= page.level and len(older.entries) > 0:
+        children = matched_children(page, older, previous)
+    work.release(charge)?
+    return Ok((page, children))
+
+
+def unchanged(root: Path, reference: str, pages: VerifiedPages) -> Result[bool, StoreError]:
+    """
+    Whether a previous page may be read for matching: its file still has the recorded stamp. A previous file that
+    changed is not read at all, so damage in a page no view reaches any more never stops a collection.
+    """
+    if reference == "":
+        return Ok(false)
+    recorded = pages.recorded(root, reference)?
+    if recorded == "":
+        return Ok(false)
+    return Ok(page_stamp(root, reference).map_err(index_failure)? == recorded)
+
+
+def matched_children(page: Page, older: Page, previous: str) -> list[PageVisit]:
+    """
+    A child the previous page at the same level also names is a checked subtree; every other child is matched next
+    against the previous child over its first key. Below a shorter previous tree, its root is the only match.
+    """
+    mut children: list[PageVisit] = []
+    if older.level < page.level:
+        for entry in page.entries:
+            children.append(PageVisit(
+                reference=entry.child, verified=entry.child == previous, counterpart=previous,
+            ))
+        return children
+    mut known: set[str] = set()
+    for entry in older.entries:
+        known.add(entry.child)
+    for entry in page.entries:
+        if entry.child in known:
+            children.append(PageVisit(reference=entry.child, verified=true))
+        else:
+            children.append(PageVisit(reference=entry.child, counterpart=covering(older, entry.key)))
+    return children
+
+
+def covering(page: Page, key: str) -> str:
+    """The child of an inner page whose keys include `key`: the last entry not above it, else the first entry."""
+    mut selected = page.entries[0].child.clone()
+    for entry in page.entries:
+        if entry.key > key:
+            break
+        selected = entry.child.clone()
+    return selected

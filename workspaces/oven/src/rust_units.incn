@@ -11,7 +11,6 @@ uses those bindings instead of inferring a dependency's identity from an artifac
 
 from rust::incan_loaf_names import artifact_stem, native_crate_name
 from rust::std::cell import RefCell
-from rust::std::env import current_exe
 from rust::std::process import Child, Command, Stdio, id
 from rust::std::rc import Rc
 from rust::std::thread import sleep
@@ -32,6 +31,7 @@ from native_references import native_anchors, rust_native_document
 pub from native_references import closure_search, native_search
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, root_purpose
 from observation import trace
+from native_jobs import WorkerJobs
 from publication import publish
 from request_environment import rust_environment
 from rust_activation import DependencyDomain, TargetConfiguration
@@ -99,7 +99,7 @@ from rust_build import (
     selected_toolchain,
 )
 from rust_binaries import compile_binary
-from rust_scheduler import RustUnitSchedule, unit_reservation
+from rust_scheduler import RustUnitSchedule, scheduler_executable, unit_reservation
 from rust_unit_receipts import baked_caller_plan, read_receipt, receipt_document, receipt_units
 from apple_sdk import defer_sdk_link_diagnostic
 from rust_worker_reply import RustWorkerReply, completed_scheduled_unit
@@ -272,8 +272,12 @@ def settle_rust_dependencies(
     mut built: Dict[str, BuiltUnit] = {}
     mut failed: Dict[str, str] = {}
     mut reasons: Dict[str, str] = {}
+    jobs = WorkerJobs.for_request()
     while not schedule.done():
-        for position in schedule.admit():
+        admitted = schedule.admit()
+        ready = len([position for position in admitted if blocking_unit(dependencies[position], failed) == ""])
+        share = jobs.admitted(len(active.workers), ready)
+        for position in admitted:
             facet = dependencies[position]
             trace(
                 f"Rust scheduler admitted {facet.key()} reservation={unit_reservation(facet)} active={schedule.active_count()}",
@@ -284,7 +288,7 @@ def settle_rust_dependencies(
                 reasons[facet.key()] = f"{facet.project}: blocked by {blocker}"
                 schedule.finish(position)?
                 continue
-            active.workers[position] = start_scheduled_unit(position, facet, request, built, directory, callers)?
+            active.workers[position] = start_scheduled_unit(position, facet, request, built, directory, callers, share)?
         if schedule.done():
             break
         if schedule.stalled():
@@ -327,6 +331,7 @@ def start_scheduled_unit(
     built: Dict[str, BuiltUnit],
     directory: Path,
     callers: CallerPlan,
+    jobs: WorkerJobs = WorkerJobs(),
 ) -> Result[RunningUnit, str]:
     """Start one internal worker with an atomic receipt of exactly the dependencies already completed."""
     inputs = directory.joinpath(f"{position}.inputs.json")
@@ -338,7 +343,7 @@ def start_scheduled_unit(
     executable = scheduler_executable()?
 
     mut command = Command.new(executable)
-    command.arg("__rust-unit").arg(facet.key()).arg(inputs.0).arg(result.0).arg(request.project)
+    command.arg("__rust-unit").arg(facet.key()).arg(inputs.0).arg(result.0).arg(jobs.operand()).arg(request.project)
     command.arg("--profile").arg(request.profile)
     if not request.default_features:
         command.arg("--no-default-features")
@@ -352,18 +357,6 @@ def start_scheduled_unit(
     command.stdin(Stdio.null()).stdout(Stdio.null()).stderr(Stdio.null())
     child = command.spawn().map_err((error) => f"cannot start scheduled build for {facet.project}: {error}")?
     return Ok(RunningUnit(child=Rc.new(RefCell.new(child)), result=result))
-
-
-def scheduler_executable() -> Result[str, str]:
-    """
-    Select an explicit worker or the active executable after the caller authorizes process delegation; a running
-    program that cannot be located is refused with the cause.
-    """
-    configured = get_or("OVEN_ENGINE_BINARY", "")
-    if configured != "":
-        return Ok(configured)
-    found = current_exe().map_err((error) => f"the Rust unit scheduler cannot locate the running Oven: {error}")?
-    return Ok(str(found.to_string_lossy().into_owned()))
 
 
 pub def scheduled_unit(request: RustBuild, facet_key: str, inputs: Path, reply: Path) -> Result[RustWorkerReply, str]:
