@@ -1,6 +1,6 @@
 [project]
 name = "incan_authority"
-version = "0.6.0-dev.15"
+version = "0.6.0-dev.17"
 license = "Apache-2.0"
 description = "Canonical declarations and authority decisions shared by the compiler and native runtime"
 private = true
