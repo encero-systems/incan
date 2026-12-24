@@ -158,6 +158,11 @@ pub from rust::internal_models_native import (
     decode_owned_namespace_view,
     decode_graph_namespace_view,
     record_root,
+    admitted_root,
+    admitted_fields,
+    admitted_reflections,
+    AdmittedCheckerRecord,
+    AdmittedCheckerRecords,
     CompiledBodyOutput,
     encode_compiled_body_rows,
     decode_compiled_body_row,
@@ -253,6 +258,12 @@ pub from executable_body_wire import (
     executable_graph_output_marker,
     prepare_executable_namespace_reader, prepare_executable_owner_reader, read_executable_owner_header,
     prepare_namespace_plan_roster_reader,
+    ExecutableItemReference, NamespacePages, executable_item_root,
+    read_executable_namespace_items, read_executable_namespace_pages, read_executable_namespace_scopes,
+)
+pub from executable_items import (
+    EXECUTABLE_ITEM_DIRECTORY, EXECUTABLE_ITEM_FAMILY, executable_item_key, executable_item_pack,
+    executable_item_pack_path,
 )
 pub from executable_scope import (
     EXECUTABLE_SCOPE_DIRECTORY, EXECUTABLE_SCOPE_FAMILY, ExecutableScopeFault,
@@ -260,8 +271,8 @@ pub from executable_scope import (
     encode_executable_scope, executable_scope_key, prepare_executable_scope_reader,
 )
 pub from executable_snapshot import (
-    ExecutableScopeSelection, ExecutableSnapshot, executable_scope_reference, reopen_executable_snapshot,
-    select_executable_scope,
+    ExecutableScopeSelection, ExecutableSnapshot, executable_scope_reference, hold_executable_reads,
+    release_executable_reads, reopen_executable_snapshot, select_executable_item, select_executable_scope,
 )
 
 pub from compiled_body_rows import compiled_namespace_row_suffix, compiled_owner_row_suffix

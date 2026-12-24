@@ -209,7 +209,9 @@ def checked_template(graph: Snapshot) -> Result[tuple[RecordRequest, str, bytes]
     if checked.module != "shelf.incn" or not checked.call_reads_known or len(checked.lowering_inputs) == 0:
         return Err("the durable shelf namespace has no current checked lowering inputs")
     reader = typed_namespace_reader()?
-    fields = read_executable_namespace_scopes(reader, checked.body_ir)?
+    # The fixture's namespace fits one page of each list, so it names no page beside its directory.
+    no_pages: Dict[str, bytes] = {}
+    fields = read_executable_namespace_scopes(reader, checked.body_ir, no_pages)?
     owner = match fields[0]:
         NamespaceAtom.Text(value) => value
         _ => return Err("the typed shelf namespace requires its owning source")

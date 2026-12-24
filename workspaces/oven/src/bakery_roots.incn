@@ -8,6 +8,7 @@ from bakery_records import (
     staging_root, store_failure,
 )
 from bakery_link_inputs import LinkInputs, collect_link_inputs
+from keyed_test_scopes import KeyedScopes, collect_keyed_scopes
 from bakery_selection_roots import (
     missing_project_views, native_selection_roots, retire_missing_projects, stale_standalone_selectors,
 )
@@ -68,6 +69,7 @@ pub model Collected:
     pub compacted_segments: int = 0
     pub compacted_segment_bytes: int = 0
     pub link_inputs: LinkInputs = LinkInputs()
+    pub keyed_scopes: KeyedScopes = KeyedScopes()
 
 
 pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Result[Collected, str]:
@@ -111,6 +113,7 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
         segment_bytes=collected.segment_bytes,
         live_segment_bytes=collected.live_segment_bytes,
         link_inputs=expired.link_inputs,
+        keyed_scopes=expired.keyed_scopes,
     )
     compact_dead_frames(store, collected, result)?
     # 3. Staging is cleared only under its producer's free claim.
@@ -148,6 +151,7 @@ pub model Expired:
     pub roots: int = 0
     pub tests_superseded: int = 0
     pub link_inputs: LinkInputs = LinkInputs()
+    pub keyed_scopes: KeyedScopes = KeyedScopes()
 
 
 model Registrations:
@@ -241,6 +245,7 @@ def expire_unregistered(store: Path, installed: list[Path]) -> Result[tuple[Expi
     # Link inputs leave while the lock keeps new producers out.
     producing = running_producer(store, facts, registrations.leased)?
     link_inputs = collect_link_inputs(store, facts, expired, producing)?
+    keyed_scopes = collect_keyed_scopes(store, facts, expired, producing)?
     mut index = registration_index(store)?
     if len(registrations.orphaned_slots) > 0:
         store_result(index.remove_slots(registrations.orphaned_slots))?
@@ -251,7 +256,7 @@ def expire_unregistered(store: Path, installed: list[Path]) -> Result[tuple[Expi
         log.unlink().map_err((error) => f"cannot {error.message()}")?
     counts = Expired(
         kept=len(facts) - len(expired), records=len(expired), roots=len(registrations.orphaned),
-        tests_superseded=superseded, link_inputs=link_inputs,
+        tests_superseded=superseded, link_inputs=link_inputs, keyed_scopes=keyed_scopes,
     )
     return Ok((counts, units.ownership))
 

@@ -26,6 +26,7 @@ pub mod compiler_export;
 pub mod compiler_records;
 pub mod crumb_rows;
 mod encoded_descriptions;
+pub mod executable_item_pack;
 pub mod graph_crumb_fields;
 mod hex_text;
 mod incan_debug;
@@ -145,19 +146,21 @@ pub use checker_publication::{
     CheckerRecordCounts, checker_report_suffix, decode_checker_counts, encode_checker_counts,
 };
 pub use checker_record_models::{
-    CanonicalField, CheckedFamily, CheckedHeldStore, CheckedNativeCallback, CheckedNativeLayout, CheckedRecord,
-    CheckedReflection, CheckerFields, CodecFault, CompiledBodyDependencyRead, CompiledBodyFallback,
-    CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue, GraphBodyFields, GraphBodyValue,
-    GraphNamespaceValue, GraphNamespaceView, NativeLayoutKind, SettledCallContract, SettledCallRead,
+    AdmittedCheckerRecord, AdmittedCheckerRecords, CanonicalField, CheckedFamily, CheckedHeldStore,
+    CheckedNativeCallback, CheckedNativeLayout, CheckedRecord, CheckedReflection, CheckerFields, CodecFault,
+    CompiledBodyDependencyRead, CompiledBodyFallback, CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue,
+    GraphBodyFields, GraphBodyValue, GraphNamespaceValue, GraphNamespaceView, NativeLayoutKind, SettledCallContract,
+    SettledCallRead,
 };
 pub use checker_record_rust_calls::rust_artifact_end;
 pub use checker_record_types::{canonical_decimal, checked_type_end, parameters_end};
 pub use checker_records::{
-    CHECKER_PROFILE, CHECKER_SCHEMA, callable_checker_fields, checker_fields, content_digest, decode_graph_body_page,
-    decode_graph_body_values, decode_graph_checking_inputs, decode_graph_namespace_value, decode_graph_namespace_view,
-    decode_owned_namespace_view, decode_owned_record, decode_record, decoded_checker_fields, encode_graph_body_values,
-    encode_graph_checking_pair, encode_graph_namespace_value, encode_record, from_checker_fields, from_native_fields,
-    from_native_final_fields, from_native_local_fields, record_root, semantic_digest, validate_package_roots,
+    CHECKER_PROFILE, CHECKER_SCHEMA, admitted_fields, admitted_reflections, admitted_root, callable_checker_fields,
+    checker_fields, content_digest, decode_graph_body_page, decode_graph_body_values, decode_graph_checking_inputs,
+    decode_graph_namespace_value, decode_graph_namespace_view, decode_owned_namespace_view, decode_owned_record,
+    decode_record, decoded_checker_fields, encode_graph_body_values, encode_graph_checking_pair,
+    encode_graph_namespace_value, encode_record, from_checker_fields, from_native_fields, from_native_final_fields,
+    from_native_local_fields, record_root, semantic_digest, validate_package_roots,
 };
 pub use compiled_body_rows::{CompiledBodyOutput, decode_compiled_body_row, encode_compiled_body_rows};
 pub use compiler_contributors::{CompilerContributors, decode_compiler_contributors, encode_compiler_contributors};
@@ -173,10 +176,11 @@ pub use crumb_rows::{
     ModelField, admit_rows, admit_rows_view, decode_rows, description_field, encode_rows, field_value,
     model_description, operation_budget, required_value,
 };
+pub use executable_item_pack::{encode_executable_item_pack, executable_item_bytes, split_executable_item_pack};
 pub use graph_crumb_fields::{
-    KEY_TYPE, REQUEST_TYPE, admit_graph_row, decode_graph_field, decode_graph_row, encode_graph_row, graph_read_budget,
-    integer, items, items_value, key_value, number, number_value, read_key, read_request, request_value, text,
-    text_value, tuple_items, tuple_items_value,
+    GRAPH_OPERATION_ELEMENTS, KEY_TYPE, REQUEST_TYPE, admit_graph_row, decode_graph_field, decode_graph_row,
+    encode_graph_row, graph_read_budget, integer, items, items_value, key_value, number, number_value, read_key,
+    read_request, request_value, text, text_value, tuple_items, tuple_items_value,
 };
 pub use internal_models_bindings::MappedView;
 pub use manifest_cache::{
@@ -209,10 +213,10 @@ pub use namespace_references::{
 pub use namespace_rows::{
     NamespaceAtom, NamespaceEntry, NamespaceField, NamespaceIdentity, NamespacePublication, PreparedNamespaceReader,
     checked_projection_fields, decode_callable_inventory, decode_checked_projection, decode_checked_projection_view,
-    decode_namespace_interface, decode_prepared_checked_projection, decode_prepared_namespace,
-    decode_prepared_namespace_view, encode_callable_inventory, encode_checked_projection, encode_namespace_interface,
-    identify_prepared_namespace, identify_prepared_namespace_view, namespace_identity, prepare_namespace_reader,
-    publish_namespace_interface,
+    decode_namespace_interface, decode_prepared_checked_item, decode_prepared_checked_projection,
+    decode_prepared_namespace, decode_prepared_namespace_view, encode_callable_inventory, encode_checked_projection,
+    encode_namespace_interface, identify_prepared_namespace, identify_prepared_namespace_view, namespace_identity,
+    prepare_namespace_reader, publish_namespace_interface,
 };
 pub use namespace_schema::{
     CanonicalLayoutSelectors, NAMESPACE_MODULE_NAME, NAMESPACE_MODULE_PATH, NAMESPACE_SCHEMA,
@@ -253,6 +257,8 @@ pub use unit_document::{
     encode_unit_document, read_unit_document_bytes, read_unit_document_text, unit_document_text, unit_schema,
 };
 
+#[cfg(test)]
+mod module_size_tests;
 #[cfg(test)]
 mod namespace_header_tests;
 #[cfg(test)]

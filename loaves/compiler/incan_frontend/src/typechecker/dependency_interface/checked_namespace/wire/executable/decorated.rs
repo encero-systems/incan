@@ -19,7 +19,7 @@ use incan_semantics_core::body_ir::{
     StaticInitializer,
 };
 
-use super::super::{Cell, Project, to_cell};
+use super::super::{Cell, Project};
 use crate::body_ir::{DecoratorApplication, decorated_wrapper, replacement_storage};
 
 /// The persisted form of one decorated binding.
@@ -318,64 +318,28 @@ pub(in super::super) fn expand(module: &mut BodyIrModule, decorated: DecoratedRo
     Ok(())
 }
 
-/// Where an indexed namespace's decorated bindings sit in its frame and storage lists.
-pub(in super::super) struct DecoratedPositions {
-    frames: HashMap<usize, usize>,
-    storage: Vec<(usize, usize)>,
-}
-
-/// A position in the module's static declarations, as the indexed record holds it.
-pub(in super::super) enum StaticRow {
-    /// A declaration the record stores, at this position of its own list.
-    Stored(usize),
-    /// The module storage of this decorated binding, which the record rebuilds.
-    Decorated(usize),
-}
-
 impl DecoratedBindingRow {
-    /// The `frame` field, read alone to find a binding's original.
-    pub(in super::super) const FRAME: &[u8] = b"\x9d\xff\x50\xdf\x08\xc6";
-    /// The `storage` field.
-    const STORAGE: &[u8] = b"\x49\xa2\x5f\x9f\xee\xfa";
-}
+    /// The `frame` field identity.
+    const FRAME: u64 = 0x9dff50df08c6;
+    /// The `storage` field identity.
+    const STORAGE: u64 = 0x49a25f9feefa;
 
-impl DecoratedPositions {
-    /// Read only each binding row's frame and storage positions.
-    pub(in super::super) fn read(
-        count: usize,
-        field: impl Fn(usize, &[u8]) -> Result<internal_models::NamespaceAtom, String>,
-    ) -> Result<Self, String> {
-        let mut positions = Self {
-            frames: HashMap::with_capacity(count),
-            storage: Vec::new(),
+    /// The frame and storage positions of a projected row, read without restoring the rest of it.
+    pub(in super::super) fn positions(row: &Cell) -> Result<(usize, Option<usize>), String> {
+        let Cell::Record(fields) = row else {
+            return Err("expected decorated binding row".into());
         };
-        for binding in 0..count {
-            let frame = usize::restore(to_cell(field(binding, DecoratedBindingRow::FRAME)?)?)?;
-            if positions.frames.insert(frame, binding).is_some() {
-                return Err("decorated bindings share a frame".into());
-            }
-            if let Some(storage) = Option::<usize>::restore(to_cell(field(binding, DecoratedBindingRow::STORAGE)?)?)? {
-                positions.storage.push((storage, binding));
-            }
-        }
-        positions.storage.sort_unstable();
-        if positions.storage.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-            return Err("decorated bindings share a storage declaration".into());
-        }
-        Ok(positions)
-    }
-
-    /// The binding whose wrapper is the frame at this position, if any.
-    pub(in super::super) fn binding_at(&self, frame: usize) -> Option<usize> {
-        self.frames.get(&frame).copied()
-    }
-
-    /// Map a position in the module's static declarations to the record's list or to a decorated binding.
-    pub(in super::super) fn static_row(&self, position: usize) -> StaticRow {
-        match self.storage.binary_search_by_key(&position, |&(storage, _)| storage) {
-            Ok(index) => StaticRow::Decorated(self.storage[index].1),
-            Err(before) => StaticRow::Stored(position - before),
-        }
+        let field = |identity: u64| {
+            fields
+                .iter()
+                .find(|(candidate, _)| *candidate == identity)
+                .map(|(_, cell)| cell.clone())
+                .ok_or("decorated binding row omits a field")
+        };
+        Ok((
+            usize::restore(field(Self::FRAME)?)?,
+            Option::<usize>::restore(field(Self::STORAGE)?)?,
+        ))
     }
 }
 

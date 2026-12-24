@@ -10,8 +10,12 @@ from pub::internal_models import (
     CompiledBodyValue,
     encode_compiled_body_rows,
 )
-from pub::internal_models.checker_records import CheckedFamily
+from pub::internal_models.checker_records import (
+    CHECKER_PROFILE, CanonicalField, CheckedFamily, CheckedRecord, admitted_fields, admitted_reflections, admitted_root,
+    encode_record,
+)
 from checker_record_fixtures import empty_checker_record, executable_owner
+from compiler_rust_witnesses import checked_rust_slots, rust_slot_key
 from compiler_body_rows import read_compiled_body_outputs
 from publication import publish_binary
 from scratch import scratch_directory
@@ -74,6 +78,54 @@ pub def test_a_fallback_row_cannot_name_an_owner_with_a_value_row() -> Result[No
         match read_compiled_body_outputs(output):
             Ok(read) => assert not refused and len(read.values) == 1 and len(read.fallbacks) == 1, module
             Err(message) => assert refused and message.endswith("duplicates an eligible owner"), message
+    return Ok(None)
+
+
+pub def test_an_owner_record_is_decoded_once_and_every_reader_takes_its_admitted_value() -> Result[None, str]:
+    """
+    Reading an owner row authenticates its three checker records and keeps what publication reads from them. The
+    readers of roots, Rust lookups and signature reflections then take that admitted value: they still answer after
+    the record bytes are gone, and an owner that no row decode admitted is refused by the record it lacks.
+    """
+    scratch = scratch_directory()?
+    output = scratch.path().joinpath("admitted-owner")
+    io_result(output.mkdir(true, true))?
+    root = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    lookup = CanonicalField(family="native-read", node="", selector="std::fs::read", values=["absent"])
+    mut records: list[bytes] = []
+    for family in [CheckedFamily.Declaration, CheckedFamily.Local, CheckedFamily.Final]:
+        mut fields: list[CanonicalField] = []
+        if family != CheckedFamily.Local:
+            fields.append(lookup.clone())
+        record = CheckedRecord(profile=CHECKER_PROFILE, owner="main", root=root, family=family, fields=fields)
+        records.append(encode_record(record).map_err((error) => f"{error:?}")?)
+    value = CompiledBodyValue(
+        module="src/main.incn",
+        name="main",
+        identity="main",
+        declaration=records[0],
+        local=records[1],
+        final=records[2],
+        body_ir=executable_owner("src/main.incn", "main", "main")?,
+    )
+    rows = encode_compiled_body_rows(CompiledBodyOutputs(namespaces=[], values=[value.clone()], fallbacks=[])).map_err(
+        (error) => f"the writer refused the owner: {error:?}",
+    )?
+    publish_binary(output.joinpath("00000000.crumb"), rows[0])?
+    mut admitted = read_compiled_body_outputs(output)?.values[0]
+    admitted.declaration = b""
+    admitted.local = b""
+    admitted.final = b""
+    for family in [CheckedFamily.Declaration, CheckedFamily.Local, CheckedFamily.Final]:
+        assert admitted_root(admitted, family)? == root
+    slot = rust_slot_key("origin", "std::fs::read")
+    assert checked_rust_slots(admitted_fields(admitted, CheckedFamily.Declaration)?, "origin") == [(slot.clone(), true)]
+    assert checked_rust_slots(admitted_fields(admitted, CheckedFamily.Final)?, "origin") == [(slot, true)]
+    assert len(admitted_fields(admitted, CheckedFamily.Local)?) == 0
+    assert len(admitted_reflections(admitted)?) == 0
+    match admitted_root(value, CheckedFamily.Declaration):
+        Ok(_) => assert false, "an owner no row decode admitted supplied a root"
+        Err(message) => assert message == "compiled owner main carries no admitted Declaration checker record", message
     return Ok(None)
 
 

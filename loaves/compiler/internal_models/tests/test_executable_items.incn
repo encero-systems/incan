@@ -1,0 +1,68 @@
+"""A pinned snapshot's executable items are mapped and authenticated once while its reader holds the lease."""
+
+from std.hash import sha256
+from std.primitives.hex import hexlify
+from executable_items import executable_item_key
+from executable_scope import ExecutableScopeFault
+from executable_snapshot import (
+    ExecutableSnapshot, hold_executable_reads, release_executable_reads, select_executable_item,
+)
+from records import encode_record_key
+from pub::incan_platform.store import begin, commit, put, read_counts, snapshot as store_snapshot
+from pub::incan_platform.store.memory import root as memory_root
+from pub::incan_platform.store.index import view_hash_work
+from pub::incan_platform.error_text import store_result
+
+const ORIGIN: str = "fixture"
+const MODULE: str = "src/main.incn"
+
+
+pub def test_a_pinned_module_maps_its_segment_once_and_checks_each_item_once() -> Result[None, str]:
+    """Reading every item of a module maps one segment and hashes each frame once; reading them again costs nothing."""
+    mut writes = begin(store_result(store_snapshot(memory_root()))?)
+    mut digests: list[str] = []
+    for index in range(4):
+        payload = "".join([f"item {index};" for _ in range(512)]).encode()
+        digest = hexlify(sha256.digest(payload))
+        writes = put(writes, encode_record_key(executable_item_key(ORIGIN, MODULE, digest)?)?, payload)
+        digests.append(digest)
+    selected = ExecutableSnapshot(graph=store_result(commit(writes))?, origin=ORIGIN)
+    hold_executable_reads()
+    checked = read_twice(selected, digests)
+    release_executable_reads()
+    return checked
+
+
+def read_twice(selected: ExecutableSnapshot, digests: list[str]) -> Result[None, str]:
+    """Count the store's work for a first and a second read of every item inside one held lease."""
+    before = read_counts()
+    hashes = view_hash_work()
+    read_all(selected, digests)?
+    first = read_counts()
+    first_hashes = view_hash_work()
+    assert first.records - before.records == len(digests), "an item was authenticated more than once"
+    assert first.segments - before.segments == 1, "the items' segment was mapped more than once"
+    # One hash per item frame and one per index page checked; an item's value is not hashed again.
+    pages = first.checked - before.checked
+    assert first_hashes.calls - hashes.calls == len(digests) + pages, "an item was hashed more than once"
+    frame_bytes = first.bytes - before.bytes
+    page_bytes = first.index_bytes_checked - before.index_bytes_checked
+    hashed = first_hashes.bytes - hashes.bytes
+    assert hashed >= frame_bytes and hashed - frame_bytes <= page_bytes, "an item's value was hashed after its frame"
+    read_all(selected, digests)?
+    second = read_counts()
+    assert second.records == first.records, "a second read authenticated an item again"
+    assert second.segments == first.segments, "a second read mapped a segment again"
+    assert view_hash_work().calls == first_hashes.calls, "a second read hashed an item again"
+    return Ok(None)
+
+
+def read_all(selected: ExecutableSnapshot, digests: list[str]) -> Result[None, str]:
+    """Select each item by the digest that names it."""
+    for digest in digests:
+        match select_executable_item(selected, MODULE, digest):
+            Ok(item) => assert item.value_digest == digest and item.value is not None
+            Err(ExecutableScopeFault.Admission(reason)) => return Err(f"item {digest} refused: {reason}")
+            Err(ExecutableScopeFault.Projection(reason)) => return Err(f"item {digest} not addressed: {reason}")
+            Err(_) => return Err(f"item {digest} is absent")
+    return Ok(None)

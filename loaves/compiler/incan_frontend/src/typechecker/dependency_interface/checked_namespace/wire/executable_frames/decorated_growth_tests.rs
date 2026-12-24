@@ -1,7 +1,8 @@
 //! A decorated binding adds only its checked decorator application to the namespace and planning records.
 
+use super::namespace_directory::NamespaceItems;
 use super::{
-    Body, BodyIrModule, ExecutableScopeRecords, GraphExecutableBodyRows, SharedIdentities,
+    Body, BodyIrModule, EncodedExecutableNamespace, ExecutableScopeRecords, GraphExecutableBodyRows, SharedIdentities,
     encode_graph_executable_namespace, encode_namespace_plan_roster, open_graph_executable_scope,
     open_namespace_plan_roster, planning_roster, restore_graph_executable_namespace, static_initializer_scope_range,
     to_atom, verify_positioned_planning,
@@ -73,8 +74,9 @@ pub(super) fn checked_module(source: &str) -> Result<BodyIrModule, Box<dyn std::
 
 /// The encoded namespace record and planning roster of one module, with its scope records.
 pub(super) struct Records {
-    pub(super) namespace: Vec<u8>,
-    roster: Vec<u8>,
+    pub(super) namespace: EncodedExecutableNamespace,
+    pub(super) items: NamespaceItems,
+    roster: super::EncodedPlanRoster,
     scopes: ExecutableScopeRecords,
 }
 
@@ -85,10 +87,32 @@ impl Records {
         let namespace = encode_graph_executable_namespace(SOURCE, module, &scopes.digests, &scopes.slots)?;
         let roster = encode_namespace_plan_roster(SOURCE, module, &scopes, &[])?;
         Ok(Self {
+            items: NamespaceItems::new(&namespace),
             namespace,
             roster,
             scopes,
         })
+    }
+
+    /// The stored bytes of the roster: its directory and every item.
+    fn roster_size(&self) -> usize {
+        self.roster.directory.len() + self.roster.items.iter().map(Vec::len).sum::<usize>()
+    }
+
+    /// The stored bytes of the namespace: its directory and every item.
+    pub(super) fn namespace_size(&self) -> usize {
+        self.namespace.directory.len() + self.items.bytes()
+    }
+
+    /// Restore the whole namespace from its directory, its items and its scopes.
+    pub(super) fn restore(&self) -> Result<BodyIrModule, String> {
+        let namespace = internal_models::decode_executable_namespace_frame(&self.namespace.directory)?;
+        Ok(restore_graph_executable_namespace(
+            namespace,
+            SOURCE,
+            |addresses| self.items.all(addresses).map_err(String::from),
+            |digest| self.scope(digest),
+        )?)
     }
 
     /// Resolve a scope digest from this module's own scope records.
@@ -152,7 +176,7 @@ fn verify_indexed_rows(module: &BodyIrModule, records: &Records) -> Result<(), S
     let record = encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
         module: SOURCE.into(),
         interface: vec![1],
-        body_ir: records.namespace.clone(),
+        body_ir: records.namespace.directory.clone(),
         lowering_inputs: Vec::new(),
         package_roots: Vec::new(),
         call_reads: Vec::new(),
@@ -171,8 +195,20 @@ fn verify_indexed_rows(module: &BodyIrModule, records: &Records) -> Result<(), S
         records.scopes.slots.len(),
     )?;
     for (position, body) in module.bodies.iter().enumerate() {
-        assert_eq!(rows.body(position, body, |digest| records.scope(digest))?, *body);
+        let restored = rows.body(position, body, |demand| {
+            records.items.supply(demand, |digest| records.scope(digest))
+        })?;
+        assert_eq!(restored, *body);
     }
+    // A position past the directory's bodies is refused before anything is asked of the snapshot.
+    let past = module.bodies.len();
+    let refused = rows.body(past, &module.bodies[0], |_| {
+        Err("a body past the directory asked the snapshot".into())
+    });
+    assert_eq!(
+        refused.err().as_deref(),
+        Some("executable namespace omits a selected declaration")
+    );
     let scope_positions = static_initializer_scope_range(module, records.scopes.slots.len())?;
     let computed =
         module
@@ -184,7 +220,9 @@ fn verify_indexed_rows(module: &BodyIrModule, records: &Records) -> Result<(), S
                 _ => None,
             });
     for ((position, body), scope) in computed.zip(scope_positions) {
-        let restored = rows.static_initializer(position, body, scope, |digest| records.scope(digest))?;
+        let restored = rows.static_initializer(position, body, scope, |demand| {
+            records.items.supply(demand, |digest| records.scope(digest))
+        })?;
         assert_eq!(restored, *body);
     }
     Ok(())
@@ -198,6 +236,7 @@ fn decorated_bindings_grow_records_by_their_application_only() -> Result<(), Box
         let result = open_namespace_plan_roster(
             &legacy,
             SOURCE,
+            std::sync::Arc::new(|_: &[super::ExecutableItemAddress]| Err("no items".into())),
             NamespaceDeclarationUse::NativePreparation(&Default::default()),
             |_, _, _| Err(NamespacePlanningError::MissingScope),
         );
@@ -221,9 +260,8 @@ fn decorated_bindings_grow_records_by_their_application_only() -> Result<(), Box
     let (namespace_applications, roster_applications) = (applications(false)?, applications(true)?);
     let plain_records = Records::of(&mut plain)?;
     let records = Records::of(&mut decorated)?;
-    let growth = |decorated: &[u8], plain: &[u8]| decorated.len().saturating_sub(plain.len());
-    let namespace = growth(&records.namespace, &plain_records.namespace);
-    let roster = growth(&records.roster, &plain_records.roster);
+    let namespace = records.namespace_size().saturating_sub(plain_records.namespace_size());
+    let roster = records.roster_size().saturating_sub(plain_records.roster_size());
     assert!(
         namespace <= namespace_applications + BINDINGS * ROW_BYTES,
         "the namespace grows {namespace} B for {namespace_applications} B of applications"
@@ -233,19 +271,141 @@ fn decorated_bindings_grow_records_by_their_application_only() -> Result<(), Box
         "the roster grows {roster} B for {roster_applications} B of applications"
     );
 
-    let namespace = internal_models::decode_executable_namespace_frame(&records.namespace)?;
-    let restored = restore_graph_executable_namespace(namespace, SOURCE, |digest| records.scope(digest))?;
+    let restored = records.restore()?;
     decorated.published_callables.clear();
     assert_eq!(restored, decorated);
     verify_indexed_rows(&decorated, &records)?;
     let plan_only = NamespaceDeclarationUse::NativePreparation(&Default::default());
-    let native = open_namespace_plan_roster(&records.roster, SOURCE, plan_only, |_, reason, owner| {
-        Err(NamespacePlanningError::Projection(format!(
-            "native preparation opened full nominal bindings of {owner}: {reason}"
-        )))
-    })?;
+    let items = records.roster.supplier();
+    let native = open_namespace_plan_roster(
+        &records.roster.directory,
+        SOURCE,
+        items.clone(),
+        plan_only,
+        |_, reason, owner| {
+            Err(NamespacePlanningError::Projection(format!(
+                "native preparation opened full nominal bindings of {owner}: {reason}"
+            )))
+        },
+    )?;
     assert_eq!(native.decorated_bindings.len(), BINDINGS);
     assert_eq!(native.static_declarations.len(), decorated.static_declarations.len());
-    verify_positioned_planning(SOURCE, &records.roster, &native)?;
+    verify_positioned_planning(SOURCE, &records.roster.directory, items, &native)?;
+    Ok(())
+}
+
+/// A module whose decorated bindings fill more than one page of rows stores them as pages, so its directories stay
+/// small, and it restores and reads by position the same as a module that keeps its rows whole.
+#[test]
+fn decorated_bindings_past_one_page_are_paged() -> Result<(), Box<dyn std::error::Error>> {
+    use super::super::super::CheckedNamespaceInterface;
+    use super::super::{Cell, read_fields, to_cell};
+    use super::field;
+
+    const COPIES: usize = 8_000;
+    assert_eq!(CheckedNamespaceInterface::SCHEMA, 24);
+    let mut module = checked_module(&functions(1, true))?;
+    let binding = module.decorated_bindings[0].clone();
+    let identity = binding.original_body.canonical.clone();
+    let frame = module
+        .bodies
+        .iter()
+        .position(|body| body.canonical == identity)
+        .ok_or("the decorated frame is missing")?;
+    let storage = module
+        .static_declarations
+        .iter()
+        .position(|declaration| matches!(&declaration.initial, StaticInitializer::Computed(body) if body.canonical == identity))
+        .ok_or("the decorated storage is missing")?;
+    let (wrapper, stored) = (
+        module.bodies[frame].clone(),
+        module.static_declarations[storage].clone(),
+    );
+    for _ in 1..COPIES {
+        module.bodies.push(wrapper.clone());
+        module.static_declarations.push(stored.clone());
+        module.decorated_bindings.push(binding.clone());
+    }
+    let records = Records::of(&mut module)?;
+    // Both directories hold the top page of each binding list, which names the pages below it, never the rows.
+    for (directory, roster) in [(&records.namespace.directory, false), (&records.roster.directory, true)] {
+        let atom = if roster {
+            let reader = internal_models::prepare_namespace_plan_roster_reader()?;
+            internal_models_native::namespace_rows::decode_prepared_checked_projection(&reader, directory)?
+        } else {
+            internal_models::decode_executable_namespace_frame(directory)?
+        };
+        let Cell::Record(fields) = to_cell(atom)? else {
+            return Err("expected a directory".into());
+        };
+        let Some((_, Cell::Tuple(lists))) = fields.into_iter().find(|(identity, _)| *identity == field(b"bindng"))
+        else {
+            return Err("expected decorated binding lists".into());
+        };
+        for list in lists {
+            let Cell::Record(page) = list else {
+                return Err("expected a list page".into());
+            };
+            let [Cell::List(entries), Cell::List(pages)] = read_fields(page, [field(b"entrs_"), field(b"pages_")])?
+            else {
+                return Err("expected a list page".into());
+            };
+            assert!(
+                entries.is_empty() && pages.len() > 1,
+                "a binding list of {COPIES} entries is one page"
+            );
+        }
+    }
+    let restored = records.restore()?;
+    module.published_callables.clear();
+    assert_eq!(restored, module);
+    verify_indexed_rows(&module, &records)?;
+    let items = records.roster.supplier();
+    let native = open_namespace_plan_roster(
+        &records.roster.directory,
+        SOURCE,
+        items.clone(),
+        NamespaceDeclarationUse::NativePreparation(&Default::default()),
+        |_, reason, owner| {
+            Err(NamespacePlanningError::Projection(format!(
+                "native preparation opened full nominal bindings of {owner}: {reason}"
+            )))
+        },
+    )?;
+    assert_eq!(native.decorated_bindings.len(), COPIES);
+    // A receiver demand opens the first copy's frame as its wrapper, through one page of the frame lookup and one of
+    // the rows; finishing the placement reads every row.
+    let record =
+        internal_models_native::checker_records::encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
+            module: SOURCE.into(),
+            interface: vec![1],
+            body_ir: records.roster.directory.clone(),
+            lowering_inputs: Vec::new(),
+            package_roots: Vec::new(),
+            call_reads: Vec::new(),
+            call_reads_known: true,
+            identity_proof: Vec::new(),
+            stored_callable_evidence: Vec::new(),
+        })
+        .map_err(|error| format!("{error:?}"))?;
+    let view = internal_models_native::checker_records::decode_owned_namespace_view(&record)
+        .map_err(|error| format!("{error:?}"))?;
+    let roster = super::NamespacePlanRoster::open(view.body_ir, SOURCE, items)?;
+    let mut positioned = roster.positioned()?.ok_or("missing positioned declarations")?;
+    let target = identity.as_ref().ok_or("the decorated original has no identity")?;
+    let opened = positioned
+        .read(crate::checker_records::NamespaceReceiverDemand::Method(target))?
+        .ok_or("missing positioned declaration")?;
+    let crate::checker_records::NamespaceReceiverRow::Body(body) = opened.as_ref() else {
+        return Err("the demand opened a row outside the bodies".into());
+    };
+    assert_eq!(body, &native.bodies[frame]);
+    drop(opened);
+    let prepared = roster.finish_positioned(
+        positioned,
+        NamespaceDeclarationUse::NativePreparation(&Default::default()),
+        |_, _, _| Err(NamespacePlanningError::MissingScope),
+    )?;
+    assert_eq!(prepared, native);
     Ok(())
 }

@@ -3,10 +3,10 @@
 pub use crate::checker_field_grammar::{CanonicalField, CodecFault};
 use crate::checker_field_grammar::{allocated_scope_index, full_digest, validate_field};
 pub use crate::checker_record_models::{
-    CheckedFamily, CheckedHeldStore, CheckedNativeCallback, CheckedNativeLayout, CheckedRecord, CheckedReflection,
-    CheckerFields, CompiledBodyDependencyRead, CompiledBodyFallback, CompiledBodyOutputs, CompiledBodyValue,
-    CompiledNamespaceValue, GraphBodyFields, GraphBodyValue, GraphNamespaceValue, GraphNamespaceView, NativeLayoutKind,
-    SettledCallRead,
+    AdmittedCheckerRecord, AdmittedCheckerRecords, CheckedFamily, CheckedHeldStore, CheckedNativeCallback,
+    CheckedNativeLayout, CheckedRecord, CheckedReflection, CheckerFields, CompiledBodyDependencyRead,
+    CompiledBodyFallback, CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue, GraphBodyFields,
+    GraphBodyValue, GraphNamespaceValue, GraphNamespaceView, NativeLayoutKind, SettledCallRead,
 };
 use crate::crumb_rows::{
     ModelField, admit_rows_view, decode_rows, encode_rows, model_description, operation_budget, required_value,
@@ -324,6 +324,7 @@ fn graph_body_description() -> Description {
             ModelField::new(b"bodyir", "body_ir", "binary"),
             ModelField::new(b"final_", "final", "binary"),
             ModelField::new(b"ident_", "identity", "string"),
+            ModelField::new(b"item__", "item", "binary"),
             ModelField::new(b"local_", "local", "binary"),
         ],
     )
@@ -689,6 +690,7 @@ pub fn encode_graph_body_values(values: &[GraphBodyValue]) -> Result<Vec<u8>, Co
                 required_value(b"bodyir", Value::Binary(value.body_ir.clone())),
                 required_value(b"final_", Value::Binary(value.r#final.clone())),
                 required_value(b"ident_", Value::Text(value.identity.clone())),
+                required_value(b"item__", Value::Binary(value.item.clone())),
                 required_value(b"local_", Value::Binary(value.local.clone())),
             ]),
         });
@@ -730,6 +732,7 @@ pub fn decode_graph_checking_inputs(encoded: &[u8]) -> Result<Vec<GraphBodyField
         local: decoded_checker_fields(&local),
         final_fields: decoded_checker_fields(&settled),
         body_ir: Vec::new(),
+        item: Vec::new(),
     }])
 }
 
@@ -748,24 +751,22 @@ pub fn decode_graph_body_values(encoded: &[u8]) -> Result<Vec<GraphBodyFields>, 
         let Value::Record(fields) = &row.value else {
             return Err(Malformed);
         };
-        if fields.len() != 4 {
+        if fields.len() != 5 {
             return Err(Malformed);
         }
         let value = GraphBodyValue {
             identity: text_value(&fields[2].value)?,
-            local: binary_value(&fields[3].value)?,
+            local: binary_value(&fields[4].value)?,
             r#final: binary_value(&fields[1].value)?,
             body_ir: binary_value(&fields[0].value)?,
+            item: binary_value(&fields[3].value)?,
         };
         if value.identity.is_empty() || value.identity <= previous {
             return Err(Malformed);
         }
-        selected.push(decode_graph_body_page(
-            &value.identity,
-            &value.local,
-            &value.r#final,
-            &value.body_ir,
-        )?);
+        let mut page = decode_graph_body_page(&value.identity, &value.local, &value.r#final, &value.body_ir)?;
+        page.item = value.item;
+        selected.push(page);
         previous = value.identity;
     }
     Ok(selected)
@@ -787,6 +788,7 @@ pub fn decode_graph_body_page(
         local: decoded_checker_fields(&pending),
         final_fields: decoded_checker_fields(&settled),
         body_ir: body_ir.to_vec(),
+        item: Vec::new(),
     })
 }
 
@@ -815,12 +817,7 @@ pub fn encode_graph_namespace_with_warnings(
     value: &GraphNamespaceValue,
     warnings: &[u8],
 ) -> Result<Vec<u8>, CodecFault> {
-    if !value.call_reads_known
-        || value.module.is_empty()
-        || value.interface.is_empty()
-        || value.body_ir.is_empty()
-        || value.lowering_inputs.len() > MAX_FIELDS
-    {
+    if !value.call_reads_known || value.module.is_empty() || value.interface.is_empty() || value.body_ir.is_empty() {
         return Err(Malformed);
     }
     validate_package_roots(&value.package_roots)?;
@@ -1024,6 +1021,68 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
 /// Read one validated checker record's position-free semantic root for its logical record key.
 pub fn record_root(encoded: &[u8]) -> Result<String, CodecFault> {
     Ok(decoded_record(encoded)?.root)
+}
+
+/// The field family whose selectors a publication binds as Rust lookup reads.
+const NATIVE_READ_FAMILY: &str = "native-read";
+/// The field family that carries an owner's checked Rust calls and argument conversions.
+const RUST_ARTIFACT_FAMILY: &str = "artifact-rust";
+
+/// Keep, from one owner's three decoded records, what its publication reads: each root, the Rust lookup reads of the
+/// declaration and final records, and the checked Rust calls and signature reflections of the local record.
+pub(crate) fn admitted_records(
+    declaration: CheckedRecord,
+    local: CheckedRecord,
+    settled: CheckedRecord,
+) -> AdmittedCheckerRecords {
+    AdmittedCheckerRecords {
+        declaration: admitted(declaration, NATIVE_READ_FAMILY, false),
+        local: admitted(local, RUST_ARTIFACT_FAMILY, true),
+        r#final: admitted(settled, NATIVE_READ_FAMILY, false),
+    }
+}
+
+/// Move one record's root, the fields of one family and, when kept, its reflections out of the decoded record.
+fn admitted(record: CheckedRecord, family: &str, reflections: bool) -> AdmittedCheckerRecord {
+    AdmittedCheckerRecord {
+        root: record.root,
+        fields: record
+            .fields
+            .into_iter()
+            .filter(|field| field.family == family)
+            .collect(),
+        reflections: if reflections { record.reflections } else { Vec::new() },
+    }
+}
+
+/// The admitted record of one family, or a refusal that names the owner and record a value was built without.
+fn admitted_record(value: &CompiledBodyValue, family: CheckedFamily) -> Result<&AdmittedCheckerRecord, String> {
+    let Some(records) = &value.admitted else {
+        return Err(format!(
+            "compiled owner {} carries no admitted {family:?} checker record",
+            value.identity
+        ));
+    };
+    Ok(match family {
+        CheckedFamily::Declaration => &records.declaration,
+        CheckedFamily::Local => &records.local,
+        CheckedFamily::Final => &records.r#final,
+    })
+}
+
+/// Read the semantic root of one of an owner's records from the decode that authenticated it.
+pub fn admitted_root(value: &CompiledBodyValue, family: CheckedFamily) -> Result<String, String> {
+    Ok(admitted_record(value, family)?.root.clone())
+}
+
+/// Read the publication-bound fields of one of an owner's records from the decode that authenticated it.
+pub fn admitted_fields(value: &CompiledBodyValue, family: CheckedFamily) -> Result<Vec<CanonicalField>, String> {
+    Ok(admitted_record(value, family)?.fields.clone())
+}
+
+/// Read the signature reflections of an owner's local record from the decode that authenticated it.
+pub fn admitted_reflections(value: &CompiledBodyValue) -> Result<Vec<CheckedReflection>, String> {
+    Ok(admitted_record(value, CheckedFamily::Local)?.reflections.clone())
 }
 
 /// Require a complete checked body transport to supply both the checking pair and executable frame.

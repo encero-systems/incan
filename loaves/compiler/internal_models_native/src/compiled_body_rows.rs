@@ -2,10 +2,10 @@
 
 use crate::checker_field_grammar::full_digest;
 use crate::checker_record_models::{
-    CheckedFamily, CodecFault, CompiledBodyDependencyRead, CompiledBodyFallback, CompiledBodyOutputs,
+    CheckedFamily, CheckedRecord, CodecFault, CompiledBodyDependencyRead, CompiledBodyFallback, CompiledBodyOutputs,
     CompiledBodyValue, CompiledNamespaceValue, SettledCallContract, SettledCallRead,
 };
-use crate::checker_records::{CHECKER_PROFILE, decode_owned_record, validate_package_roots};
+use crate::checker_records::{CHECKER_PROFILE, admitted_records, decode_owned_record, validate_package_roots};
 use crate::crumb_rows::{ModelField, decode_rows, encode_rows, model_description, required_value};
 use crate::graph_crumb_fields::{GraphRowInput, admit_graph_input, graph_read_budget};
 use crate::record_lengths::record_length;
@@ -19,6 +19,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 const MAX_ROW_BYTES: i64 = 67_108_864;
+/// The most imported modules or scope names one record lists. A module's own bodies, members and calls are not
+/// counted: the record's byte and work allowance bounds them.
 const MAX_FIELDS: usize = 4096;
 const MAX_METADATA_BYTES: usize = 65_536;
 /// An over-long fallback reason keeps this many leading characters, at most four bytes each, under the metadata bound.
@@ -200,7 +202,7 @@ pub fn published_namespace_view(path: &std::path::Path) -> Result<MappedView, St
         .map_err(|error| format!("cannot open published namespace row: {error:?}"))
 }
 
-/// Sum the raw field bytes of one namespace, refusing an oversized contract list first.
+/// Sum the raw field bytes of one namespace.
 fn namespace_raw_bytes(value: &CompiledNamespaceValue) -> Result<usize, CodecFault> {
     let mut raw = value.interface.len() + value.body_ir.len() + value.module.len() + value.semantic_interface.len();
     validate_package_roots(&value.package_roots)?;
@@ -209,9 +211,6 @@ fn namespace_raw_bytes(value: &CompiledNamespaceValue) -> Result<usize, CodecFau
     raw += value.dependencies.iter().map(String::len).sum::<usize>();
     raw += value.lowering_inputs.iter().flatten().map(String::len).sum::<usize>();
     if let Some(contracts) = &value.call_contracts {
-        if contracts.len() > MAX_FIELDS {
-            return Err(Limit);
-        }
         raw += contracts
             .iter()
             .map(|c| c.owner.len() + c.reader.len() + c.target.len() + c.digest.len())
@@ -243,11 +242,10 @@ fn encode_compiled_namespace_value(value: Cow<'_, CompiledNamespaceValue>) -> Re
         || value.interface.is_empty()
         || value.body_ir.is_empty()
         || value.dependencies.len() > MAX_FIELDS
-        || value.lowering_inputs.len() > MAX_FIELDS
     {
         return Err(Malformed);
     }
-    if !matches!(value.semantic_interface.len(), 0 | 32) || value.member_witnesses.len() > MAX_FIELDS {
+    if !matches!(value.semantic_interface.len(), 0 | 32) {
         return Err(Malformed);
     }
     require_row_room(namespace_raw_bytes(&value)?)?;
@@ -347,16 +345,13 @@ fn encode_published_namespace(value: Cow<'_, CompiledNamespaceValue>) -> Result<
     {
         return Err(Malformed);
     }
-    if value.member_witnesses.len() > MAX_FIELDS || value.dependencies.len() > MAX_FIELDS {
+    if value.dependencies.len() > MAX_FIELDS {
         return Err(Limit);
     }
     let dependencies = dependency_values(&value.dependencies)?;
     let Some(contracts) = &value.call_contracts else {
         return Err(Malformed);
     };
-    if contracts.len() > MAX_FIELDS {
-        return Err(Limit);
-    }
     let members = member_values(&value.member_witnesses)?;
     let reads = call_read_values(&value.call_reads)?;
     let contracts = contract_values(contracts)?;
@@ -389,8 +384,11 @@ fn decode_published_namespace(value: &Value) -> Result<CompiledNamespaceValue, C
     let fields = record_fields(value, 7)?;
     let dependencies = text_values(&fields[0].value)?;
     let flattened = text_values(&fields[1].value)?;
-    if dependencies.len() > MAX_FIELDS || flattened.len() % 3 != 0 || flattened.len() / 3 > MAX_FIELDS {
+    if dependencies.len() > MAX_FIELDS {
         return Err(Limit);
+    }
+    if flattened.len() % 3 != 0 {
+        return Err(Malformed);
     }
     dependency_values(&dependencies)?;
     let members = member_triples(flattened)?;
@@ -588,7 +586,7 @@ fn decode_compiled_body_value(value: &Value, scoped: bool) -> Result<CompiledBod
         scope_names = text_values(&fields[8].value)?;
         validate_scope_names(&text_value(&fields[7].value)?, &scope_names, &dependency_reads)?;
     }
-    let restored = CompiledBodyValue {
+    let mut restored = CompiledBodyValue {
         module: text_value(&fields[6].value)?,
         name: text_value(&fields[7].value)?,
         identity: text_value(&fields[4].value)?,
@@ -598,11 +596,13 @@ fn decode_compiled_body_value(value: &Value, scoped: bool) -> Result<CompiledBod
         body_ir: binary_value(&fields[0].value)?,
         dependency_reads,
         scope_names,
+        admitted: None,
     };
     if restored.module.is_empty() || restored.name.is_empty() || restored.identity.is_empty() {
         return Err(Malformed);
     }
-    validate_compiled_body_value(&restored)?;
+    let [declaration, local, settled] = validate_compiled_body_value(&restored)?;
+    restored.admitted = Some(admitted_records(declaration, local, settled));
     Ok(restored)
 }
 
@@ -651,15 +651,11 @@ fn contract_values(contracts: &[SettledCallContract]) -> Result<Vec<Value>, Code
     Ok(values)
 }
 
-/// Decode call contract tuples under the same target order, owner and digest rules, refusing more than `MAX_FIELDS`
-/// entries.
+/// Decode call contract tuples under the same target order, owner and digest rules.
 fn read_contracts(value: &Value) -> Result<Vec<SettledCallContract>, CodecFault> {
     let Value::List(entries) = value else {
         return Err(Malformed);
     };
-    if entries.len() > MAX_FIELDS {
-        return Err(Limit);
-    }
     let mut contracts = Vec::with_capacity(entries.len());
     let mut previous = String::new();
     for entry in entries {
@@ -698,7 +694,7 @@ fn decode_compiled_namespace_value(value: &Value, version: i64) -> Result<Compil
     }
     dependency_values(&dependencies)?;
     let flattened = text_values(&fields[3].value)?;
-    if flattened.len() % 2 != 0 || flattened.len() / 2 > MAX_FIELDS {
+    if flattened.len() % 2 != 0 {
         return Err(Malformed);
     }
     let mut lowering_inputs = Vec::with_capacity(flattened.len() / 2);
@@ -712,7 +708,7 @@ fn decode_compiled_namespace_value(value: &Value, version: i64) -> Result<Compil
         previous = identity;
     }
     let flattened_members = text_values(&fields[4].value)?;
-    if flattened_members.len() % 3 != 0 || flattened_members.len() / 3 > MAX_FIELDS {
+    if flattened_members.len() % 3 != 0 {
         return Err(Malformed);
     }
     let members = member_triples(flattened_members)?;
@@ -991,9 +987,10 @@ fn fallback_description(reading: bool) -> Description {
     model_description(FALLBACK_SELECTOR, "incan.checker-compiled-fallback/1", &fields)
 }
 
-/// Require one declaration and a matching local/final pair under the compiler-owned stable identity.
-fn validate_compiled_body_value(value: &CompiledBodyValue) -> Result<(), CodecFault> {
-    // Each checker record is decoded once, through its authenticated semantic root and compiler-owned identity.
+/// Require one declaration and a matching local/final pair under the compiler-owned stable identity, and return the
+/// three decoded records.
+fn validate_compiled_body_value(value: &CompiledBodyValue) -> Result<[CheckedRecord; 3], CodecFault> {
+    // Each checker record is decoded once, here; a decoded row keeps what its readers need as its admitted records.
     let declaration = decode_owned_record(&value.declaration, CHECKER_PROFILE, &value.identity)?;
     let local = decode_owned_record(&value.local, CHECKER_PROFILE, &value.identity)?;
     let settled = decode_owned_record(&value.r#final, CHECKER_PROFILE, &value.identity)?;
@@ -1006,5 +1003,5 @@ fn validate_compiled_body_value(value: &CompiledBodyValue) -> Result<(), CodecFa
     {
         return Err(Malformed);
     }
-    Ok(())
+    Ok([declaration, local, settled])
 }
