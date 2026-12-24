@@ -18,6 +18,28 @@ pub(crate) fn callable_prelude(
     )
 }
 
+/// Lex, parse and check one standalone module in a test and return the checker with its errors; an accepted module
+/// has none. With `callables`, the standard `Callable` declaration is published as the installed prelude publishes it.
+pub(crate) fn checked_source(
+    source: &str,
+    callables: bool,
+) -> Result<(TypeChecker, Vec<CompileError>), Box<dyn std::error::Error>> {
+    let tokens = crate::lexer::lex(source).map_err(|errors| std::io::Error::other(format!("{errors:?}")))?;
+    let program = crate::parser::parse(&tokens).map_err(|errors| std::io::Error::other(format!("{errors:?}")))?;
+    let mut checker = TypeChecker::new();
+    let directory = tempfile::tempdir()?;
+    if callables {
+        checker.set_loaves(callable_prelude(directory.path())?);
+    }
+    let errors = checker.check_test_program(&program).err().unwrap_or_default();
+    Ok((checker, errors))
+}
+
+/// The errors of [`checked_source`].
+pub(crate) fn source_errors(source: &str, callables: bool) -> Result<Vec<CompileError>, Box<dyn std::error::Error>> {
+    Ok(checked_source(source, callables)?.1)
+}
+
 /// Check every compiler-owned text field, including structured values used by tooling and secondary labels.
 #[track_caller]
 fn assert_diagnostic_text_is_source_spelled(diagnostic: &CompileError) {

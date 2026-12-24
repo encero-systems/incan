@@ -305,8 +305,9 @@ pub fn require_native_union_signature(
 
 /// Construct a normalized union only after its nested payload layouts have been retained.
 ///
-/// A source-owned union derives Clone and exposes Debug only when every payload supports the corresponding trait. An
-/// admitted Loaf alias uses its owner's implementations and callable object types.
+/// A source-owned union derives Clone, PartialEq, Eq and Hash, and exposes Debug, only when every payload supports the
+/// corresponding trait. An admitted Loaf alias derives at most Clone and uses its owner's other implementations and
+/// callable object types.
 pub fn lower_union_declaration(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,
@@ -371,13 +372,27 @@ pub fn lower_union_declaration(
             .map(|(index, _)| format!("{name}_callable_{index}"))
             .collect();
     }
-    let (clone, debug) = crate::union_capabilities::capabilities(&members, intrinsics);
-    let member_debug = native_item.is_empty() && debug;
-    let native_derives = if clone {
-        vec![derives::as_str(DeriveId::Clone).into()]
-    } else {
-        Vec::new()
+    let owners = crate::union_capabilities::SourceOwners {
+        nominals: &module.nominal_declarations,
+        enums: &module.enum_declarations,
     };
+    let traits = crate::union_capabilities::capabilities(&members, &owners, intrinsics);
+    let member_debug = native_item.is_empty() && traits.debug;
+    let mut native_derives: Vec<String> = Vec::new();
+    if traits.clone {
+        native_derives.push(derives::as_str(DeriveId::Clone).into());
+    }
+    // A Loaf's union alias names its owner's carrier, which implemented its own equality where it was compiled; the
+    // alias lists only the Clone and Copy capabilities the driver verifies against rustc.
+    if native_item.is_empty() && traits.equality {
+        native_derives.push(derives::as_str(DeriveId::PartialEq).into());
+    }
+    if native_item.is_empty() && traits.total {
+        native_derives.push(derives::as_str(DeriveId::Eq).into());
+    }
+    if native_item.is_empty() && traits.total && traits.hash {
+        native_derives.push(derives::as_str(DeriveId::Hash).into());
+    }
     let mut declaration = EnumDeclaration::new(name, true, variants, native_derives, source_span(file, 1, 1));
     declaration.library_item = native_item;
     declaration.source_type = ty.to_string();

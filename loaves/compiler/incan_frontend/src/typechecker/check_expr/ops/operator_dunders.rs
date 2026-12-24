@@ -5,6 +5,7 @@ use super::{
     ResolvedOperatorKind, ResolvedType, Span, Spanned, TypeBoundInfo, TypeChecker, TypeInfo, binary_operator_dunder,
     builtin_traits, comparison_operator_derive, compound_binary_op, compound_in_place_dunder, derives, errors,
 };
+use crate::typechecker::receiver_change::ReceiverUse;
 
 impl TypeChecker {
     /// Resolve a synthetic protocol hook, retaining the exact trait provenance selected by the source expression.
@@ -70,6 +71,7 @@ impl TypeChecker {
     /// Resolve a user-defined index assignment (`base[index] = value`) through `__setitem__`, if available.
     pub(in crate::typechecker) fn resolve_index_set_dunder(
         &mut self,
+        base: &Spanned<Expr>,
         base_ty: &ResolvedType,
         index: &Spanned<Expr>,
         index_ty: &ResolvedType,
@@ -81,7 +83,16 @@ impl TypeChecker {
         let args = vec![CallArg::Positional(index.clone()), CallArg::Positional(value.clone())];
         let arg_types = vec![index_ty.clone(), value_ty.clone()];
         let expected_return_ty = ResolvedType::Unit;
-        let ret = self.resolve_operator_dunder(base_ty, method, &args, &arg_types, span, Some(&expected_return_ty))?;
+        let ret = self.resolve_receiver_operator_dunder(
+            base,
+            base_ty,
+            method,
+            ReceiverUse::IndexAssign,
+            &args,
+            &arg_types,
+            span,
+            Some(&expected_return_ty),
+        )?;
         if !self.types_compatible(&ret, &expected_return_ty) {
             self.errors.push(errors::type_mismatch(
                 &self.diagnostic_type(&expected_return_ty),
@@ -117,6 +128,25 @@ impl TypeChecker {
         let ret = self.resolve_operator_dunder(receiver_ty, binary, &args, &arg_types, span, Some(receiver_ty))?;
         self.type_info
             .record_resolved_operator_call(span, binary, ResolvedOperatorKind::Binary);
+        Some(ret)
+    }
+
+    /// Resolve an operator hook on the value `receiver` evaluates to, and check what the selected hook does to it as a
+    /// method call's receiver is checked ([`Self::check_receiver_change`]): a hook declared `mut self` changes it.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::typechecker::check_expr) fn resolve_receiver_operator_dunder(
+        &mut self,
+        receiver: &Spanned<Expr>,
+        receiver_ty: &ResolvedType,
+        method: &str,
+        used: ReceiverUse,
+        args: &[CallArg],
+        arg_types: &[ResolvedType],
+        span: Span,
+        expected_return_ty: Option<&ResolvedType>,
+    ) -> Option<ResolvedType> {
+        let ret = self.resolve_operator_dunder(receiver_ty, method, args, arg_types, span, expected_return_ty)?;
+        self.check_receiver_change(receiver, receiver_ty, method, used, span);
         Some(ret)
     }
 
@@ -469,3 +499,7 @@ impl TypeChecker {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "receiver_hook_tests.rs"]
+mod receiver_hook_tests;

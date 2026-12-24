@@ -33,7 +33,8 @@ This page specifies the frozen collection types a `const` holds, `FrozenList[T]`
 | `[expr for item in c]` | `FrozenList[T]`, `FrozenSet[T]`, `FrozenDict[K, V]` | `list[U]`, where `item` is a `T` (a key `K` of a `FrozenDict`) and `expr` is a `U` |
 | `sorted(c)` | `FrozenList[T]`, with `T` a `float` or an ordered type (see [Ord](derives/comparison.md#ord)) | `list[T]`, the elements in ascending order |
 | `min(c)`, `max(c)` | `FrozenList[T]`, with `T` one of `int`, `float`, `bool`, `str`, `FrozenStr` | `T`: the least or greatest element |
-| `enumerate(c)` | `FrozenList[T]` | `list[tuple[int, T]]`: each element with its position, from `0` |
+| `enumerate(c)` | `FrozenList[T]`, `FrozenSet[T]` | `list[tuple[int, T]]`: each element with its stored position, from `0` |
+| `enumerate(d)` | `FrozenDict[K, V]` | `list[tuple[int, K]]`: each key with its stored position, from `0` |
 | `print(c)`, `str(c)`, `f"{c}"` | `FrozenList[T]`, `FrozenSet[T]`, `FrozenDict[K, V]` | The elements' structure, as a `list`, `set` or `dict` displays (see [Display](strings.md#display)) |
 
 - `key` is a `K`, and `x` is a `T`. When `K` or `T` is `str` or `FrozenStr`, `key` or `x` may be any `str` or `FrozenStr` value.

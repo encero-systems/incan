@@ -665,20 +665,33 @@ pub fn lower_generator_member(
     method: IteratorMethodId,
     arguments: &[ArgumentElement],
     destination: &Option<SourcePlace>,
-    receiver_type: PlanType,
+    receiver: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let receiver = argument_place(builder, arguments, 0, span)?;
-    if receiver.projection != Projection::Whole || place_type(&builder.locals, &receiver) != receiver_type {
+    let receiver_type = place_type(&builder.locals, &receiver);
+    if receiver.projection != Projection::Whole {
         return Err("unsupported Body IR generator member receiver".into());
     }
     let mut operands = Vec::with_capacity(arguments.len().saturating_sub(1));
     for index in 1..arguments.len() {
-        operands.push(argument_value(builder, arguments, index, span)?);
+        let operand = if index == 1 && matches!(method, IteratorMethodId::Fold | IteratorMethodId::Reduce) {
+            let value = arguments[index]
+                .as_one()
+                .ok_or("invalid Body IR fold accumulator spread")?;
+            crate::generator_consumers::initial_value(builder, value, span)?
+        } else {
+            argument_value(builder, arguments, index, span)?
+        };
+        operands.push(operand);
     }
     let source = read_place(receiver, true, span);
     if is_generator_consumer(method) {
-        let output = call_destination(builder, destination, consumer_result(method, &receiver_type), span)?;
+        let result = if destination.is_none() {
+            consumer_result(builder, method, &receiver_type, &operands)?
+        } else {
+            PlanType::Unit
+        };
+        let output = call_destination(builder, destination, result, span)?;
         drop_owned(builder, output.local, span);
         return generator_consumer(builder, method, source, operands, output, span);
     }

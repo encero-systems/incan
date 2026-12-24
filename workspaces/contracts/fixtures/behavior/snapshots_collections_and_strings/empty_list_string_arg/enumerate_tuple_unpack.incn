@@ -27,5 +27,95 @@ def show(bindings: list[Binding]) -> None:
 
 
 pub def main() -> None:
+    """1. Show ordinary tuple unpacking. 2. Verify the other eager enumeration inputs."""
+    # 1. Show the existing tuple unpacking results.
     show(bind(["a", "bb"]))
     show(bind_comprehension(["a", "bb"]))
+    # 2. Verify the other inputs without producing additional output.
+    verify_enumeration()
+
+
+model Cursor:
+    """Return an owned cursor after recording one initialization in the source."""
+
+    starts: int
+    current: int
+
+    def __iter__(mut self) -> Cursor:
+        """Record initialization once and return the independent cursor."""
+        self.starts += 1
+        return self
+
+    def __next__(mut self) -> Option[int]:
+        """Yield the first item, then report exhaustion."""
+        if self.current == 0:
+            self.current = 1
+            return Some(7)
+        return None
+
+model Numbers:
+    """One owned structural iterator, independent of the source after initialization."""
+
+    current: int
+
+    def __iter__(self) -> Numbers:
+        """Return an independent cursor value."""
+        return self
+
+    def __next__(mut self) -> Option[int]:
+        """Yield the first item, then report exhaustion."""
+        if self.current == 0:
+            self.current = 1
+            return Some(7)
+        return None
+
+const LABELS: FrozenList[str] = ["a", "b"]
+const KEYS: FrozenSet[str] = {"a", "b"}
+const MAPPING: FrozenDict[str, int] = {"a": 1, "b": 2}
+const ROWS: FrozenList[tuple[int, str]] = [(1, "a")]
+const TEXT: FrozenStr = "hé"
+const DATA: FrozenBytes = b"ab"
+
+def list_values(values: list[str]) -> list[tuple[int, str]]:
+    """Read a list parameter through its borrowed element view."""
+    return enumerate(values)
+
+def frozen_values(values: Borrowed[FrozenList[str]]) -> list[tuple[int, str]]:
+    """Read a lent frozen wrapper while keeping its static backing shared."""
+    return enumerate(values)
+
+def verify_enumeration() -> None:
+    """1. Verify cursor state. 2. Verify empty contexts. 3. Read the other collection views."""
+    # 1. Initialize each owned structural cursor once.
+    mut cursor_state = Cursor(starts=0, current=0)
+    assert enumerate(cursor_state) == [(0, 7)]
+    assert cursor_state.starts == 1 and cursor_state.current == 0
+    assert enumerate(Numbers(current=0)) == [(0, 7)]
+    # 2. Retain the checked item type of empty inputs.
+    assert len(enumerate([])) == 0
+    assert len(enumerate({})) == 0
+    empty: list[tuple[int, str]] = enumerate([])
+    explicit: list[tuple[int, str]] = std.builtins.enumerate([])
+    assert len(explicit) == 0
+    assert len(empty) == 0
+    empty_keys: list[tuple[int, str]] = enumerate({})
+    empty_constructor: list[tuple[int, str]] = enumerate(list())
+    assert len(empty_keys) == 0 and len(empty_constructor) == 0
+    # 3. Read each remaining source through its collection view.
+    assert list_values(["a"]) == [(0, "a")]
+    assert frozen_values(LABELS) == [(0, "a"), (1, "b")]
+    assert enumerate(LABELS) == [(0, "a"), (1, "b")]
+    assert enumerate(ROWS) == [(0, (1, "a"))]
+    assert len(enumerate(KEYS)) == 2
+    assert len(enumerate(MAPPING)) == 2
+    assert enumerate(TEXT) == [(0, "h"), (1, "é")]
+    assert enumerate(DATA) == [(0, 97), (1, 98)]
+    assert len(enumerate({"a", "b"})) == 2
+    assert len(enumerate({"a": 1, "b": 2})) == 2
+    cursor = (value for value in [4, 5])
+    assert enumerate(cursor) == [(0, 4), (1, 5)]
+    assert cursor.count() == 0
+    assert enumerate((value for value in [(1, "a")])) == [(0, (1, "a"))]
+    values: list[u8] = [7, 8]
+    pairs: list[tuple[int, u8]] = enumerate(values)
+    assert pairs[0][1] == 7

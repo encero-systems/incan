@@ -77,7 +77,11 @@ impl ClosureConstructor {
             object_type = PlanType::BorrowingClosure(signature.clone());
         }
         if consumes_environment {
-            object_type = PlanType::ClosureOnce(signature);
+            object_type = if captures.iter().any(borrowed_capture) {
+                PlanType::BorrowingClosureOnce(signature)
+            } else {
+                PlanType::ClosureOnce(signature)
+            };
             kind = CalleeKind::ClosureBodyOnce(lifted.to_owned(), count);
         }
         let parameters = captures

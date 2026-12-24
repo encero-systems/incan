@@ -1,0 +1,71 @@
+# behavior: a generic function matches a Rust enum that only its instances name: HashMap.entry and Bound[T]
+# expect-stdout:
+#   -1
+#   0
+#   -1
+#   0
+#   x
+#   true
+#   4
+
+from rust::std::collections import HashMap
+from rust::std::collections::hash_map import Entry
+from rust::std::ops import Bound
+
+
+def claim[K with (Clone, Eq, Hash)](mut positions: dict[K, int], key: K, next: int) -> int:
+    """Return the position of `key`, or store `next` for it and return -1."""
+    match HashMap.entry(positions, key):
+        Entry.Occupied(found) =>
+            index: int = found.get()
+            return index
+        Entry.Vacant(vacant) =>
+            _ = vacant.insert(next)
+            return -1
+
+
+def claim_text(mut positions: dict[str, int], key: str, next: int) -> int:
+    """The same claim with its key type written out."""
+    match HashMap.entry(positions, key):
+        Entry.Occupied(found) =>
+            index: int = found.get()
+            return index
+        Entry.Vacant(vacant) =>
+            _ = vacant.insert(next)
+            return -1
+
+
+def lower[T](value: T, missing: T) -> T:
+    """Return the value an included lower bound holds."""
+    edge: Bound[T] = Bound.Included(value)
+    match edge:
+        Bound.Included(found) =>
+            return found
+        Bound.Excluded(found) =>
+            return found
+        Bound.Unbounded =>
+            return missing
+
+
+def lower_int(value: int, missing: int) -> int:
+    """The same bound with its type written out."""
+    edge: Bound[int] = Bound.Included(value)
+    match edge:
+        Bound.Included(found) =>
+            return found
+        Bound.Excluded(found) =>
+            return found
+        Bound.Unbounded =>
+            return missing
+
+
+def main() -> None:
+    mut positions: dict[int, int] = {}
+    println(claim(positions, 7, 0))
+    println(claim(positions, 7, 1))
+    mut written: dict[str, int] = {}
+    println(claim_text(written, "a", 0))
+    println(claim_text(written, "a", 1))
+    println(lower("x", ""))
+    println(lower(True, False))
+    println(lower_int(4, -1))

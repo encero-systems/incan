@@ -750,12 +750,11 @@ fn signature_block_classifies_enum_parameter_and_local_list_moves() -> Result<()
         "model Record:\n    profile: str\ndef collect(seed: Owned[int]) -> Record:\n    mut profile = \"\"\n    if seed > 0:\n        profile = \"positive\"\n    else:\n        profile = \"other\"\n    return Record(profile=profile)\n",
     )?;
 
-    require_unavailable(
+    // A shared borrowed input is stored as a copy (RFC 164).
+    let borrowed_value = checked(
         "enum Family:\n    Local\nmodel Field:\n    family: Family\ndef collect(family: Borrowed[Family], proof: Owned[int] = 0) -> Field:\n    return Field(family=family)\n",
-        "collect",
-        source::BORROWED_VALUE_IN_OWNED_FIELD,
-        "family",
     )?;
+    require_checked(&borrowed_value, "collect")?;
     let owned_value = checked(
         "enum Family:\n    Local\nmodel Field:\n    family: Family\ndef collect(seed: Owned[int], family: Owned[Family]) -> Field:\n    return Field(family=family)\n",
     )?;

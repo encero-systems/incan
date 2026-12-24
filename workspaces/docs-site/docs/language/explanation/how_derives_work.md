@@ -36,7 +36,7 @@ Incan separates two cases:
 - **Derives**: default, structural behavior (field-based)
 - **Dunder hooks**: custom behavior (`__str__`, `__eq__`, `__lt__`)
 
-Hashing has only the derive: a set or dict hashes through `@derive(Hash)` or `Hash` in `@rust.derive(...)`, and a method named `__hash__` is an ordinary method that does not provide it.
+Hashing has only the derive: a set or dict hashes through `@derive(Hash)` or `Hash` in `@rust.derive(...)`, and a method named `__hash__` is an ordinary method that does not provide it. Beside a `Hash` derive, an authored `__hash__` is refused, since it would never run, and so is an authored `__eq__` or `__ne__` that compares two values of the type (`(self, other: Self) -> bool`), since it could call two values equal that hash differently.
 
 If you try to do *both* for the same capability, that’s a **conflict** and should be treated as an error: the compiler must not have to guess which implementation “wins”.
 

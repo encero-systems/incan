@@ -62,6 +62,8 @@ def main() -> None:
 
 The compiler checks the reader's complete lifetime. It must finish inside one function, and neither its deferred work nor anything called while it is live may write the static. The same rule covers iterator adapter chains written directly on static collections. Returning, storing or sending a reader, or capturing it in an escaping Callable, prevents this proof. A write after the reader finishes is allowed.
 
+While the reader is live, it also may not use another static whose storage takes a lock: reading it, writing it, calling a function that uses it, using it in the reader's own deferred work, or starting a second reader over it. The reader holds its source's lock until its last use, and taking a second lock then could deadlock with another thread that takes the two in the other order. Use the other static before creating the reader, collect the reader into a list first, or read an explicit snapshot. An `int`, `float`, `bool` or fixed-width numeric static is not affected, and `zip` over two statics takes both locks together in the one global order.
+
 When the proof fails, the checker names the static and the reader and identifies the conflicting write, escape or unproven effect. To keep a reader independent of later writes or let it escape, make the snapshot explicit:
 
 ```incan

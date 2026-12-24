@@ -404,6 +404,7 @@ impl TypeChecker {
                 Some(generator_ty(mapped))
             }
             Some(iterator_methods::IteratorMethodId::Filter) => {
+                self.check_retained_predicate_item(&element, call.span);
                 self.validate_generator_filter_arg(&element, call.args, arg_types, call.span);
                 Some(generator_ty(element))
             }

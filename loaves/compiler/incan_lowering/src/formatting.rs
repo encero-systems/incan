@@ -395,7 +395,7 @@ pub(crate) fn literal_text(value: &SourceConstant) -> Option<&str> {
 }
 
 /// Find the value enum whose retained layout is source enum `index`, or -1 for any other enum.
-fn value_enum_owner(builder: &Builder, index: i64) -> i64 {
+pub(crate) fn value_enum_owner(builder: &Builder, index: i64) -> i64 {
     let Some(declaration) = builder.enums().get(table_position(index)) else {
         return -1;
     };

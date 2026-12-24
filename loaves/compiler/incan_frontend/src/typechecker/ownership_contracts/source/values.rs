@@ -286,8 +286,9 @@ impl Builder<'_> {
         )
     }
 
-    /// Evaluate a checker-selected payload variant as fresh storage. Each payload is fresh, Copy, or an exact
-    /// transferable place; a borrowed place cannot become owned merely by crossing the variant boundary.
+    /// Evaluate a checker-selected payload variant as fresh storage. Each payload is fresh, Copy, an exact
+    /// transferable place, or a place read through a borrow, which the payload receives as a copy (RFC 164). An
+    /// exclusive borrow itself never becomes owned by crossing the variant boundary.
     pub(super) fn variant_construction(
         &mut self,
         arguments: &[CallArg],
@@ -302,7 +303,13 @@ impl Builder<'_> {
                 });
             };
             if !self.fresh_or_copy_field(value) {
-                let Some(place) = self.optional_place(value)? else {
+                // A payload read through a borrow is stored as a copy (RFC 164); the exclusive borrow itself never is.
+                let place = self.optional_place(value)?;
+                let copied = place.as_ref().is_some_and(|place| {
+                    (place.through.is_some() || self.borrowed_inputs.contains(&place.place.root))
+                        && !self.stores_exclusive_borrow(value, place)
+                });
+                let Some(place) = place.filter(|_| !copied) else {
                     let destination = self
                         .checker
                         .type_info
@@ -703,17 +710,26 @@ impl Builder<'_> {
                     incoming = self.expression(value, incoming, false)?;
                     continue;
                 }
-                let borrowed = self
-                    .optional_place(value)?
+                let place = self.optional_place(value)?;
+                let borrowed = place
+                    .as_ref()
                     .is_some_and(|path| path.through.is_some() || self.borrowed_inputs.contains(&path.place.root));
-                self.require_source_profile(Unavailable {
-                    span: value.span,
-                    reason: if borrowed {
-                        super::BORROWED_VALUE_IN_OWNED_FIELD.into()
-                    } else {
-                        "non-Copy constructor field needs checked ownership transfer materialization".into()
-                    },
-                })?;
+                // A value read through a borrow is stored as a copy (RFC 164), as in a list or tuple: a shared borrow
+                // and a place read through an exclusive one alike. The exclusive borrow itself is never
+                // copied.
+                let exclusive = place
+                    .as_ref()
+                    .is_some_and(|path| self.stores_exclusive_borrow(value, path));
+                if !borrowed || exclusive {
+                    self.require_source_profile(Unavailable {
+                        span: value.span,
+                        reason: if borrowed {
+                            super::BORROWED_VALUE_IN_OWNED_FIELD.into()
+                        } else {
+                            "non-Copy constructor field needs checked ownership transfer materialization".into()
+                        },
+                    })?;
+                }
                 let expected = expected.ok_or(Unavailable {
                     span: value.span,
                     reason: "constructor store has no checked field type".into(),
@@ -954,9 +970,11 @@ impl Builder<'_> {
                 .type_info
                 .expr_type(value.span)
                 .is_some_and(|ty| self.checker.type_holds_borrow(ty));
+            // An exclusive borrow itself is no view source: a plain payload never holds it (RFC 164).
             let borrowed_place = self.optional_place(value)?.is_some_and(|path| match &path.place.root {
                 super::Root::Binding(root) => {
-                    self.borrowed_inputs.contains(&path.place.root) || self.graph.dependent_locals.contains_key(root)
+                    (self.borrowed_inputs.contains(&path.place.root) || self.graph.dependent_locals.contains_key(root))
+                        && !self.stores_exclusive_borrow(value, &path)
                 }
                 super::Root::Temporary { .. } | super::Root::DeferredEnvironment { .. } => false,
             });

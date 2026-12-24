@@ -1,4 +1,4 @@
-# behavior: Deferred generators refuse loan-bearing producer inputs and item values before lowering
+# behavior: Deferred generators refuse loans and retained predicate items without Clone before lowering
 # expect-diagnostic: INCAN-T0001
 
 
@@ -14,3 +14,17 @@ def borrow_items() -> None:
     inputs = [loan]
     result = (item for item in inputs).collect()
     assert len(result) == 1
+
+
+def retained(value: Generator[int]) -> bool:
+    """Consume an item that cannot be cloned while a predicate retains it."""
+    return true
+
+def callbacks() -> None:
+    """Selection and find cannot retain a noncloneable item across an owned callback."""
+    first = (value for value in [(item for item in [1])])
+    first.filter(retained)
+    second = (value for value in [(item for item in [1])])
+    second.take_while(retained)
+    third = (value for value in [(item for item in [1])])
+    third.find(retained)

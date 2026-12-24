@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 
-use incan_lang::lang::surface::iterator_methods::IteratorMethodId;
 use incan_mir_plan_native::{ListLeaf, PlanType};
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{
@@ -66,15 +65,15 @@ fn produces_pairs(body: &Body, callee: &Callee, arguments: &[ArgumentElement]) -
     }
 }
 
-/// Match checker-selected `enumerate` and `zip` operations on generators and iterator values.
+/// Keep every lazy pair adapter in generator storage; builtin zip over two lists keeps its snapshot carrier.
 fn is_pair_adapter(target: &MethodTarget) -> bool {
-    if let Some(method) = target.builtin_iterator() {
-        return matches!(method, IteratorMethodId::Enumerate | IteratorMethodId::Zip);
-    }
-    matches!(
-        target.builtin_generator(),
-        Some(IteratorMethodId::Enumerate | IteratorMethodId::Zip)
-    )
+    target
+        .builtin_iterator()
+        .or_else(|| target.builtin_generator())
+        .is_some_and(|method| {
+            method == incan_lang::lang::surface::iterator_methods::IteratorMethodId::Iter
+                || crate::generator_adapters::is_generator_adapter(method)
+        })
 }
 
 /// Require exactly two whole-local operands whose checked types are iterators or generators.

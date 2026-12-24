@@ -25,6 +25,8 @@ mod source_layouts;
 use provider_partitions::ProviderFacts;
 use source_layouts::{ProviderLayouts, append_layouts, merge_layouts, provider_layouts, provider_transitive_semantics};
 #[cfg(test)]
+mod provider_import_tests;
+#[cfg(test)]
 mod restored_provider_tests;
 mod stable_encoding;
 

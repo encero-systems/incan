@@ -4,28 +4,39 @@ use std::sync::OnceLock;
 
 use sha2::{Digest, Sha256};
 
-use super::schema_body_records::SHAPE_BODY_RECORDS_STORED_TYPE;
+use super::schema_body_records::{EXTERNAL_FUNCTION_ITEM, SHAPE_BODY_RECORDS_STORED_TYPE};
 use super::schema_function_records::{
-    CALL_LENDING_CLOSURE, SHAPE_FUNCTION_RECORDS_STORED_FUNCTION, SHAPE_FUNCTION_RECORDS_STORED_TARGET, SHAPE_METADATA,
+    CALL_BORROWING_CLOSURE_ONCE, CALL_LENDING_CLOSURE, SHAPE_FUNCTION_RECORDS_STORED_FUNCTION,
+    SHAPE_FUNCTION_RECORDS_STORED_TARGET, SHAPE_METADATA,
 };
 use super::schema_layout_type_records::{
-    CLOSURE, EXCLUSIVE_CLOSURE, HASHED_ITERATOR, LENDING_CLOSURE, LENDING_CLOSURE_REF,
+    BORROWING_CLOSURE_ONCE, CLOSURE, EXCLUSIVE_CLOSURE, HASHED_ITERATOR, LENDING_CLOSURE, LENDING_CLOSURE_REF,
     SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF, SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_PLAN_TYPE,
     SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
 };
 use super::wire_schema::STORED_FUNCTION_SCHEMA;
 use crate::wire::{Shape, ShapeBody, ShapeField};
 
-/// Append-only module revisions keep the original tags and digest for values using only earlier alternatives.
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+/// Append-only module revisions keep the original tags and digest for values using only earlier alternatives. Every
+/// appended alternative is named here with the revision that admits it; one left out would join `Original` and change
+/// every earlier digest, and with the stored-protocol digest every positioned interface module's address.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Revision {
     Original,
     StoredProtocol,
     Callable,
+    BorrowingOnce,
+    ExternalItem,
 }
 
 impl Revision {
-    const ALL: [Self; 3] = [Self::Original, Self::StoredProtocol, Self::Callable];
+    const ALL: [Self; 5] = [
+        Self::Original,
+        Self::StoredProtocol,
+        Self::Callable,
+        Self::BorrowingOnce,
+        Self::ExternalItem,
+    ];
 
     /// Identify the first module revision that admits this alternative in its owning shape.
     fn for_alternative(shape: &Shape, identity: &[u8]) -> Self {
@@ -38,6 +49,12 @@ impl Revision {
             || (aggregate && [CLOSURE, EXCLUSIVE_CLOSURE].contains(&identity))
         {
             return Self::Callable;
+        }
+        if [CALL_BORROWING_CLOSURE_ONCE, BORROWING_CLOSURE_ONCE].contains(&identity) {
+            return Self::BorrowingOnce;
+        }
+        if identity == EXTERNAL_FUNCTION_ITEM {
+            return Self::ExternalItem;
         }
         Self::Original
     }
@@ -274,3 +291,7 @@ fn shape_index(matches: impl FnMut(&&Shape) -> bool) -> Result<usize, String> {
         .position(matches)
         .ok_or_else(|| "positioned function schema refers to an absent description".to_owned())
 }
+
+#[cfg(test)]
+#[path = "module_schema_tests.rs"]
+mod tests;

@@ -131,7 +131,7 @@ impl TypeChecker {
             return Some(result);
         }
         if let Some(name) = Self::explicit_builtin_member_name(callee) {
-            let result = self.check_explicit_builtin_call(name, args, span);
+            let result = self.check_explicit_builtin_call(name, args, span, call.expected_return_ty);
             if let Some(builtin) = self.type_info.resolved_builtin_call(span)
                 && let Some(identity) = self.symbols.builtin_function_identity(builtin)
             {

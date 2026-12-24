@@ -25,6 +25,7 @@
 #  mut true
 #  mut a,b,c
 #  mut 1,2,3
+#  before a,b
 #  5
 #  6
 #  lit

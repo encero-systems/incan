@@ -12,6 +12,22 @@ pub(crate) const OPEN_MODEL_VARIANTS: &[ShapeVariant] = &[variant(
     ],
 )];
 
+/// A registered Loaf function used as a value: its binding identity and its source span.
+pub(crate) const EXTERNAL_FUNCTION_ITEM: &[u8] = b"D\xa5\xd7\xbb.\xbb";
+
+/// Operations that keep the earlier open aggregate and add a native function item named by its binding identity.
+pub(crate) const EXTERNAL_ITEM_VARIANTS: &[ShapeVariant] = &[
+    OPEN_MODEL_VARIANTS[0],
+    variant(
+        EXTERNAL_FUNCTION_ITEM,
+        "ExternalFunctionItem",
+        &[
+            field(b"_\xec\xebf\xff\xc8", "0", "string"),
+            field(b"k\x86\xb2s\xff4", "1", "record@533bfbed0457"),
+        ],
+    ),
+];
+
 pub(crate) static SHAPE_BODY_RECORDS_STORED_CONSTANT: Shape = Shape {
     selector: b"\xbc\x85PCe\xc3\x00",
     path: "incan.native-plan/5.body_records.StoredConstant",

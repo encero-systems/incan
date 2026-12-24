@@ -1,6 +1,7 @@
 //! Automatic-derive member refusals, hashable collection keys and type arguments, and literal argument bindings.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use super::derive_support::NATIVE_TUPLE_HASH_ARITY;
 use super::{
@@ -8,8 +9,12 @@ use super::{
     DictEntry, Expr, HashMap, HashRemedy, HashedCollectionRole, ListEntry, ParamKind, ResolvedType, Span, Spanned,
     SurfaceTypeId, SymbolKind, Type, TypeBoundInfo, TypeChecker, TypeInfo, collection_type_id, derives, errors,
 };
+use crate::diagnostics::errors::EqualityOwner;
 use crate::symbols::UNION_TYPE_NAME;
+use crate::typechecker::derive_contract::{HASH_DUNDER, adopted_traits, comparison_methods, comparison_supplies_trait};
 use incan_lang::interop::RustCollectionFamily;
+use incan_lang::lang::magic_methods::{self, ComparisonDunderId, MagicMethodId};
+use incan_lang::lang::traits::TraitId;
 
 impl TypeChecker {
     // ========================================================================
@@ -256,6 +261,19 @@ impl TypeChecker {
         let Some((holder, missing)) = self.first_missing_derives(member_ty, &[DeriveId::Eq, DeriveId::Hash]) else {
             return;
         };
+        if let Some(kind) = self.unhashed_union_member(&holder)
+            && union_holds(member_ty, &holder)
+        {
+            let error = errors::union_key_member_not_hashed_yet(
+                role,
+                &self.diagnostic_type(member_ty),
+                &self.diagnostic_type(&holder),
+                kind,
+                span,
+            );
+            self.push_error_once(error);
+            return;
+        }
         let error = errors::collection_member_lacks_hash_derives(
             role,
             &self.diagnostic_type(member_ty),
@@ -265,6 +283,16 @@ impl TypeChecker {
             span,
         );
         self.push_error_once(self.explain_operator_only_comparison(error, &holder, DeriveId::Eq));
+    }
+
+    /// A union member that a union's carrier cannot derive Eq and Hash through: a type parameter, or an imported Rust
+    /// type, whatever its own bounds or implementations provide.
+    pub(super) fn unhashed_union_member(&self, member: &ResolvedType) -> Option<errors::UnhashedUnionMember> {
+        if self.generic_placeholder_name(member).is_some() {
+            return Some(errors::UnhashedUnionMember::TypeParameter);
+        }
+        self.rust_identity_for_type(member)
+            .map(|_| errors::UnhashedUnionMember::RustType)
     }
 
     /// Whether a destination annotation's element or key type lacks `Eq` or `Hash`, so its annotation was refused.
@@ -552,9 +580,12 @@ impl TypeChecker {
         }
     }
 
-    /// Choose the remedy for the type that lacks `Eq` or `Hash`: a declared type adds derives, unless it defines
-    /// `__eq__`, whose custom equality provides neither; a builtin cannot take derives.
-    pub(super) fn hash_remedy(&self, ty: &ResolvedType) -> HashRemedy {
+    /// Choose the remedy for the type that lacks `Eq` or `Hash`: a declared type adds derives, unless it has its own
+    /// equality. One whose `__eq__` or `__ne__` compares two of its values (asked of [`comparison_supplies_trait`]),
+    /// declared, inherited from a base class or supplied by a trait's default body, replaces it with derived `Eq` and
+    /// `Hash` where it comes from; one whose `__eq__` serves only its operator cannot provide `Eq`. One that defines
+    /// only `__hash__` also removes that method, which a set or dict never calls. A builtin cannot take derives.
+    pub(in crate::typechecker) fn hash_remedy(&self, ty: &ResolvedType) -> HashRemedy {
         if matches!(ty, ResolvedType::Tuple(items) if items.len() > NATIVE_TUPLE_HASH_ARITY)
             || matches!(ty, ResolvedType::Generic(name, args)
                 if collection_type_id(name) == Some(CollectionTypeId::Tuple) && args.len() > NATIVE_TUPLE_HASH_ARITY)
@@ -564,15 +595,60 @@ impl TypeChecker {
         let (ResolvedType::Named(name) | ResolvedType::Generic(name, _)) = ty else {
             return HashRemedy::Builtin;
         };
-        let methods = match self.lookup_semantic_type_info(name) {
-            Some(TypeInfo::Model(info)) => &info.methods,
-            Some(TypeInfo::Class(info)) => &info.methods,
-            Some(TypeInfo::Enum(info)) => &info.methods,
-            Some(TypeInfo::Newtype(info)) => &info.methods,
+        let Some((methods, type_params)) = (match self.lookup_semantic_type_info(name) {
             Some(TypeInfo::Builtin | TypeInfo::TypeAlias) | None => return HashRemedy::Builtin,
+            Some(info) => comparison_methods(info),
+        }) else {
+            // A `rusttype`'s comparisons are its Rust type's own.
+            return HashRemedy::AddDerives;
         };
-        if methods.contains_key("__eq__") {
-            HashRemedy::CustomEquality
+        let authored_hash = methods.contains_key(HASH_DUNDER);
+        let adopts_hash = self
+            .lookup_semantic_type_info(name)
+            .map(adopted_traits)
+            .is_some_and(|adoptions| {
+                adoptions
+                    .iter()
+                    .any(|adoption| self.bound_is_builtin_trait(adoption, TraitId::Hash))
+            });
+        let eq = magic_methods::as_str(MagicMethodId::Eq);
+        let ne = magic_methods::comparison_as_str(ComparisonDunderId::Ne);
+        let info = self.lookup_semantic_type_info(name);
+        for dunder in [eq, ne] {
+            let Some(method) = methods.get(dunder) else { continue };
+            if comparison_supplies_trait(method, name, type_params) {
+                let owner = match info {
+                    Some(TypeInfo::Class(class)) => self
+                        .inherited_comparison_owner(class, method)
+                        .map_or(EqualityOwner::Own, |base| EqualityOwner::Base(base.to_owned())),
+                    _ => EqualityOwner::Own,
+                };
+                return HashRemedy::AuthoredEquality {
+                    dunder,
+                    owner,
+                    authored_hash,
+                };
+            }
+            if dunder == eq {
+                return HashRemedy::OperatorEquality;
+            }
+        }
+        // An `__eq__` from a trait's default body, which the type neither declares nor inherits.
+        let gotten = methods.keys().map(String::as_str).collect::<HashSet<_>>();
+        if let Some(info) = info
+            && let Some((trait_name, dunder, _)) = self
+                .trait_default_methods(info, &gotten)
+                .into_iter()
+                .find(|(_, dunder, method)| *dunder == eq && comparison_supplies_trait(method, name, &[]))
+        {
+            return HashRemedy::AuthoredEquality {
+                dunder,
+                owner: EqualityOwner::Trait(trait_name),
+                authored_hash,
+            };
+        }
+        if authored_hash {
+            HashRemedy::AuthoredHash { adopts_hash }
         } else {
             HashRemedy::AddDerives
         }
@@ -590,5 +666,16 @@ impl TypeChecker {
         {
             self.errors.push(error);
         }
+    }
+}
+
+/// Whether `ty` holds a union with `member` among its members, at any depth.
+fn union_holds(ty: &ResolvedType, member: &ResolvedType) -> bool {
+    match ty {
+        ResolvedType::Generic(name, args) if name == UNION_TYPE_NAME && args.contains(member) => true,
+        ResolvedType::Generic(_, args) | ResolvedType::Tuple(args) => args.iter().any(|arg| union_holds(arg, member)),
+        ResolvedType::FrozenList(inner) | ResolvedType::FrozenSet(inner) => union_holds(inner, member),
+        ResolvedType::FrozenDict(key, value) => union_holds(key, member) || union_holds(value, member),
+        _ => false,
     }
 }

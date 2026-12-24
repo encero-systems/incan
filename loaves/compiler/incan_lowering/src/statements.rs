@@ -53,6 +53,15 @@ pub fn is_nominal_type(ty: &PlanType) -> bool {
     }
 }
 
+/// Whether a carrier owns resources, so that a read of it moves and the frame holding it drops it: text, nominals,
+/// generators, zips, tuples holding an owner, owned collections and owned callables. Shared views and scalars copy.
+pub fn owns_resources(ty: &PlanType) -> bool {
+    *ty == PlanType::String
+        || is_nominal_type(ty)
+        || crate::collections::is_owned_collection(ty)
+        || is_owned_callable(ty)
+}
+
 /// Text and source nominals compare only through runtime operations, never through a native binary operator.
 pub fn is_text_or_nominal(ty: &PlanType) -> bool {
     matches!(
@@ -66,6 +75,8 @@ pub fn is_owned_callable(ty: &PlanType) -> bool {
     matches!(
         ty,
         PlanType::Closure(_)
+            | PlanType::ClosureOnce(_)
+            | PlanType::BorrowingClosureOnce(_)
             | PlanType::BorrowingClosure(_)
             | PlanType::ExclusiveClosure(_)
             | PlanType::LendingClosure(_)
@@ -146,8 +157,9 @@ pub fn lower_block(module: &BodyIrModule, builder: &mut Builder, block: &Block) 
     }
     crate::static_loop_loans::prepare(module, builder, block)?;
     // Borrow each statement: a copied statement would copy every block nested inside it.
-    for (index, statement) in block.stmts.iter().enumerate() {
-        if let Err(reason) = lower_statement(module, builder, statement, index) {
+    for (index, group) in crate::assertion_messages::statement_groups(&block.stmts) {
+        let statement = group.statement;
+        if let Err(reason) = lower_statement(module, builder, group, index) {
             builder.refusal_span.get_or_insert(statement.span);
             return Err(reason);
         }
@@ -162,11 +174,15 @@ pub fn lower_block(module: &BodyIrModule, builder: &mut Builder, block: &Block) 
 pub fn lower_statement(
     module: &BodyIrModule,
     builder: &mut Builder,
-    statement: &SourceStatement,
+    group: crate::assertion_messages::StatementGroup<'_>,
     index: usize,
 ) -> Result<(), String> {
     builder.at_helper_site(HelperSite::Statement(index), |builder| {
-        emit_statement(module, builder, statement)
+        if let Some(message) = group.deferred_message {
+            crate::assertions::lower_deferred_message(module, builder, group.statement, message, index)
+        } else {
+            emit_statement(module, builder, group.statement)
+        }
     })
 }
 

@@ -1,0 +1,9 @@
+[project]
+name = "partial_preset_lent_to_a_reading_target"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+clone_counter = { loaf = "clone_counter", path = "../../../.shared/clone_counter" }

@@ -18,4 +18,33 @@ impl TypeChecker {
             .with_hint("Give the generator an owned value or item, for example int(value) for a borrowed int; use an eager list comprehension when the item must remain borrowed."));
         true
     }
+
+    /// A predicate taking an item by value needs one item snapshot when the iterator must retain that item.
+    pub(in crate::typechecker) fn check_retained_predicate_item(&mut self, item: &ResolvedType, span: Span) {
+        if self.is_clone_type(item) {
+            return;
+        }
+        self.errors.push(CompileError::type_error(
+            format!("An iterator predicate that retains its item requires Clone for '{}'", self.diagnostic_type(item)), span,
+        ).with_stable_code("INCAN-T0001")
+            .with_hint("Map the items to owned cloneable values before filtering or finding, or consume each item in a for loop."));
+    }
+
+    /// Fold's source definition clones its initial accumulator even when the iterator is empty.
+    pub(in crate::typechecker) fn check_fold_accumulator(&mut self, ty: &ResolvedType, span: Span) {
+        if self.is_clone_type(ty) {
+            return;
+        }
+        self.errors.push(
+            CompileError::type_error(
+                format!(
+                    "An iterator fold accumulator requires Clone for '{}'",
+                    self.diagnostic_type(ty)
+                ),
+                span,
+            )
+            .with_stable_code("INCAN-T0001")
+            .with_hint("Use an owned cloneable accumulator, or update your accumulator explicitly in a for loop."),
+        );
+    }
 }

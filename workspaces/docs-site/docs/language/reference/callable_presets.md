@@ -194,7 +194,8 @@ A positional preset is syntax error `INCAN-P0001`. Each of the following is erro
 - a partial whose name is already declared in its module or on its type;
 - a target with a rest parameter;
 - a local partial expression of a generic callable that leaves one of its type parameters unfixed;
-- a preset of a borrowed parameter (`Borrowed[T]` or `BorrowedMut[T]`); a closure such as `() => target(value=value)` lends the value instead;
 - a partial whose target resolves back to itself, directly or through symbol aliases;
 - a `pub` partial whose target is private, or whose preset value names a private item;
 - a top-level preset value that is not one of the values listed under [Preset values](#preset-values).
+
+A preset of a borrowed parameter (`Borrowed[T]` or `BorrowedMut[T]`) is error `INCAN-T0123`: a partial holds its presets, and a held preset has no form for a borrow. A closure such as `() => target(value=value)` lends the value instead.

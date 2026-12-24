@@ -1,0 +1,18 @@
+"""A dependency's enums: a hashable text value enum, an integer value enum, and a plain enum deriving Display."""
+
+
+@derive(Hash)
+pub enum Size(str):
+    Small = "small"
+    Large = "large"
+
+
+pub enum Port(int):
+    Http = 80
+    Https = 443
+
+
+@derive(Display)
+pub enum Shape:
+    Round
+    Square

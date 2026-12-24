@@ -1,0 +1,10 @@
+# behavior: A Rust caller enumerates a generic list, set and dictionary of its own types: the open frame requires Clone of the copied items and keys, and of no dictionary value
+# fresh-project:
+# environment:
+#   INCAN_BAKERY=target/case-bakery
+# cli-commands:
+#   oven test app --profile release -k open_enumeration_copies_items_and_keys --fail-on-empty --nocapture
+# expect-stdout-contains:
+#   enumerated
+#   bin-caller_enumerate-tests::open_enumeration_copies_items_and_keys PASSED
+# expect-stderr:

@@ -1,5 +1,5 @@
 # behavior: A local partial refuses a preset of a borrowed parameter and names the closure that lends the value instead
-# expect-diagnostic: INCAN-T0001
+# expect-diagnostic: INCAN-T0123
 
 
 def read_partial_loan(value: Borrowed[int]) -> int:

@@ -1,0 +1,25 @@
+# behavior: A Rust HashMap call on a dict whose values store Callables, an Option of one or a plain one, is instantiated at the dict's own value storage and runs
+# expect-stdout:
+#   7
+#   1
+
+from rust::std::collections import HashMap
+from rust::std::collections::hash_map import Entry
+
+
+def seven() -> int:
+    return 7
+
+
+def main() -> None:
+    mut factories: dict[str, Option[Callable[() -> int]]] = {}
+    factories["a"] = Some(seven)
+    match HashMap.entry(factories, "a"):
+        Entry.Occupied(found) =>
+            match found.get():
+                Some(factory) => println(factory())
+                None => println("no factory")
+        Entry.Vacant(_) => println("none")
+    mut plain: dict[str, Callable[() -> int]] = {}
+    plain["b"] = seven
+    println(HashMap.len(plain))

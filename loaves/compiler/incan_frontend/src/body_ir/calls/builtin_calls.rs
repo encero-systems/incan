@@ -23,6 +23,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> Option<bir::Operand> {
+        if let Some(value) = self.lower_checked_enumeration_value(args, span, scope, out) {
+            return Some(value);
+        }
         if let Some(value) = self.lower_checked_length_call(args, span, scope, out) {
             return Some(value);
         }

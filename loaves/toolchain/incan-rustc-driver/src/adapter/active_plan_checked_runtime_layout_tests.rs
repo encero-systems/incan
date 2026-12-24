@@ -279,7 +279,7 @@ fn verify_collection_runtime_calls(
         "incan_native_runtime::extend_dict",
         "incan_native_runtime::enumerate_text",
         "incan_native_runtime::enumerate_bytes",
-        "incan_native_runtime::enumerate_list",
+        "incan_native_runtime::enumerate_slice",
     ] {
         let expected = placed
             .externals
@@ -576,8 +576,8 @@ fn verify_collection_callback_adapters(
         .collect::<Vec<_>>();
     assert_eq!(
         helpers.len(),
-        17,
-        "expected eight checked evaluator and constructor pairs and one capture-free evaluator"
+        18,
+        "expected eight checked evaluator and constructor pairs and two capture-free evaluators: a callback and the function item lent to a callable"
     );
     for helper in helpers {
         assert!(

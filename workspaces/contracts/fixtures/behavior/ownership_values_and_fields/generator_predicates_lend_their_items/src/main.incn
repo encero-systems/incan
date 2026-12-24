@@ -1,0 +1,62 @@
+# behavior: a generator's filter, take_while, skip_while and find lend each item to a predicate that only reads it, so they copy nothing, with a named function and with a closure alike; a predicate that stores its item takes its own copy of each tested item, and storing it copies it again (8 for 4 items)
+# expect-stdout:
+#   filter 2 clones 0
+#   filter closure 2 clones 0
+#   take_while 2 clones 0
+#   skip_while 2 clones 0
+#   find closure 2 clones 0
+#   find named true clones 0
+#   keeping filter 2 kept 4 clones 8
+
+from rust::clone_counter import Token, clones, token
+
+
+model Boxed:
+    token: Token
+    value: int
+
+
+static KEPT: list[Boxed] = []
+
+
+def boxes(count: int) -> Generator[Boxed]:
+    """Yield fresh models, so the generator itself copies nothing."""
+    for value in range(count):
+        yield Boxed(token=token(value), value=value)
+
+
+def even(item: Boxed) -> bool:
+    """Read the item's field."""
+    return item.value % 2 == 0
+
+
+def small(item: Boxed) -> bool:
+    """Read the item's token."""
+    return item.token.value() < 2
+
+
+def keep(item: Boxed) -> bool:
+    """Store the item, so this predicate takes an owned input."""
+    value = item.value
+    KEPT.append(item)
+    return value < 2
+
+
+def main() -> None:
+    """Print the running copy count after each adapter or terminal."""
+    filtered = boxes(4).filter(even).collect()
+    println(f"filter {len(filtered)} clones {clones()}")
+    closures = boxes(4).filter((item) => item.value % 2 == 1).collect()
+    println(f"filter closure {len(closures)} clones {clones()}")
+    prefix = boxes(4).take_while(small).collect()
+    println(f"take_while {len(prefix)} clones {clones()}")
+    rest = boxes(4).skip_while(small).collect()
+    println(f"skip_while {len(rest)} clones {clones()}")
+    mut found = 0
+    match boxes(4).find((item) => item.value == 2):
+        Some(item) => found = item.value
+        None => pass
+    println(f"find closure {found} clones {clones()}")
+    println(f"find named {boxes(4).find(small).is_some()} clones {clones()}")
+    keeping = boxes(4).filter(keep).collect()
+    println(f"keeping filter {len(keeping)} kept {len(KEPT)} clones {clones()}")

@@ -641,6 +641,7 @@ mod bodies;
 mod derived_clone_copies;
 mod derived_cursors;
 mod enum_types;
+mod enumeration_values;
 mod opaque_returns;
 mod parameter_types;
 mod partial_closures;

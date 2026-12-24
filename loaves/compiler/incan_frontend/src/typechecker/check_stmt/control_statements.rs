@@ -300,11 +300,7 @@ impl TypeChecker {
             }
             (LoopContextKind::Statement, None) => None,
             (LoopContextKind::Expression, Some(value)) => {
-                let value_ty = if let Some(expected) = expected_break_ty.as_ref() {
-                    self.check_expr_with_expected(value, Some(expected))
-                } else {
-                    self.check_expr(value)
-                };
+                let value_ty = self.check_branch_value(value, expected_break_ty.as_ref());
                 Some((value_ty, value.span))
             }
             (LoopContextKind::Expression, None) => Some((ResolvedType::Unit, span)),
@@ -707,7 +703,7 @@ impl TypeChecker {
         }
         if self.is_user_operator_receiver(iter_ty) {
             return self
-                .resolve_iteration_protocol(iter_ty, iter_expr.span)
+                .resolve_iteration_protocol(iter_expr, iter_ty, iter_expr.span)
                 .unwrap_or(ResolvedType::Unknown);
         }
         elem_ty
