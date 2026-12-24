@@ -43,6 +43,7 @@ mod comparison_bridges;
 #[cfg(unix)]
 mod compiler_record_service;
 mod compiler_records;
+mod console;
 mod coroutines;
 mod cross_target;
 mod declarations;
@@ -108,6 +109,8 @@ mod shape_metadata;
 mod shared_callables;
 mod signature_lifetimes;
 mod spans;
+#[cfg(windows)]
+mod standard_handles;
 mod static_native_names;
 mod statics;
 mod terminators;

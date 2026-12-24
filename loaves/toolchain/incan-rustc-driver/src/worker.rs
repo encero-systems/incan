@@ -5,12 +5,13 @@
 //! state restored, so the host answers a typed compiler fault and decides what happens next.
 //!
 //! Bootstrap boundary (DD-0013, "Language and platform boundary", adaptation 3): besides the entry itself, the Rust
-//! kept here is what dev.8 Incan cannot express. Redirecting the process console for one activation (`console`) needs
-//! FFI that Incan refuses as unsafe. Footprint readings live in the platform resource probe, and returning freed heap
-//! in the platform's `release_free_heap`. The caller watch is a thread that observes the caller's socket while the
-//! compiler runs: dev.8 Incan cannot hand a socket to a thread, because a closure for `std::thread::spawn` cannot own a
-//! value without a native `Clone`, and shared carriers (`Arc`, channels, the platform's `Connection`) lack retained
-//! `Send` evidence. What a departed caller means is the host's decision (`incan_worker_host_native::abandon`).
+//! kept here is what dev.8 Incan cannot express. Redirecting the process console for one activation
+//! ([`crate::console`]) needs FFI that Incan refuses as unsafe. Footprint readings live in the platform resource probe,
+//! and returning freed heap in the platform's `release_free_heap`. The caller watch is a thread that observes the
+//! caller's socket while the compiler runs: dev.8 Incan cannot hand a socket to a thread, because a closure for
+//! `std::thread::spawn` cannot own a value without a native `Clone`, and shared carriers (`Arc`, channels, the
+//! platform's `Connection`) lack retained `Send` evidence. What a departed caller means is the host's decision
+//! (`incan_worker_host_native::abandon`).
 
 use std::io::PipeWriter;
 use std::os::fd::{AsRawFd, RawFd};
@@ -22,10 +23,9 @@ use incan_worker_host_native::{
     ActivationOutcome, CallerWatch, CompileRequest, WorkerActivation, WorkerCommand, WorkerHost,
 };
 
+use crate::console;
 use crate::frontend::UnitCompiled;
 use crate::memory_readings::{footprint, live_heap};
-
-pub(crate) mod console;
 
 /// Serve the requests the worker host admits until it retires.
 pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {

@@ -193,7 +193,7 @@ pub(crate) fn serve_worker(arguments: &[String]) -> Result<(), Box<dyn std::erro
         if request? != "compile" {
             return Err("invalid native compiler worker request".into());
         }
-        let console = crate::worker::console::Capture::open_current(&output, &errors)?;
+        let console = crate::console::Capture::open_current(&output, &errors)?;
         let result = compile_packet(
             &packet,
             Some(crate::frontend::CheckedWorker {

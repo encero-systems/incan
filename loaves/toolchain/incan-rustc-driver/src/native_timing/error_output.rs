@@ -8,6 +8,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 
+#[cfg(windows)]
+use crate::standard_handles;
+
 /// A stderr that was pointed elsewhere, with what it was before.
 pub(super) struct Redirected {
     /// The original stream, under a descriptor of its own.
@@ -44,7 +47,7 @@ impl Redirected {
     #[cfg(windows)]
     pub(super) fn to(file: &File) -> io::Result<Self> {
         let original = std::io::stderr().as_raw_handle().addr();
-        set_standard_error(file.as_raw_handle().addr())?;
+        standard_handles::set(standard_handles::ERROR, file.as_raw_handle().addr())?;
         Ok(Self { original })
     }
 
@@ -56,25 +59,8 @@ impl Redirected {
             libc::dup2(self.original.as_raw_fd(), libc::STDERR_FILENO)
         };
         #[cfg(windows)]
-        let _ = set_standard_error(self.original);
+        let _ = standard_handles::set(standard_handles::ERROR, self.original);
     }
-}
-
-/// Make a handle value the process's standard error handle; 0 is a process without one.
-#[cfg(windows)]
-fn set_standard_error(handle: usize) -> io::Result<()> {
-    /// `STD_ERROR_HANDLE`, the slot for standard error.
-    const STANDARD_ERROR: u32 = 0xFFFF_FFF4;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        /// Replace one standard handle of this process; 0 on failure. The previous handle stays open.
-        fn SetStdHandle(slot: u32, handle: *mut std::ffi::c_void) -> i32;
-    }
-    // SAFETY: the call only stores the value. The caller keeps the file open while the value is in use.
-    if unsafe { SetStdHandle(STANDARD_ERROR, std::ptr::with_exposed_provenance_mut(handle)) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 #[cfg(test)]
