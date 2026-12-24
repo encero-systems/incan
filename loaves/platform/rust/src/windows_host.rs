@@ -16,12 +16,14 @@ const SNAPSHOT_THREADS: u32 = 0x4;
 const THREAD_SUSPEND_RESUME: u32 = 0x2;
 /// `POLLRDNORM | POLLRDBAND`: what `POLLIN` means to `WSAPoll`.
 const POLL_READABLE: i16 = 0x300;
+/// The error for a right a handle lacks, and for ending a process that is already ending.
+const ERROR_ACCESS_DENIED: i32 = 5;
 /// Winsock 2.2, the version every supported Windows has.
 const WINSOCK_VERSION: u16 = 0x202;
 
-/// The exit code a group kill gives each process it ends. It is an error code of the range Windows reserves for
+/// The exit code an owner's kill gives each process it ends. It is an error code of the range Windows reserves for
 /// applications, so neither the system nor an ordinary program returns it.
-pub(crate) const GROUP_KILL_EXIT_CODE: i32 = 0xE049_4E43_u32.cast_signed();
+pub(crate) const KILL_EXIT_CODE: i32 = 0xE049_4E43_u32.cast_signed();
 
 /// `THREADENTRY32`: one thread of a snapshot.
 #[repr(C)]
@@ -47,6 +49,7 @@ struct PollSocket {
 unsafe extern "system" {
     fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> RawHandle;
     fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
+    fn TerminateProcess(process: RawHandle, exit_code: u32) -> i32;
     fn TerminateJobObject(job: RawHandle, exit_code: u32) -> i32;
     fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> RawHandle;
     fn Thread32First(snapshot: RawHandle, entry: *mut ThreadEntry) -> i32;
@@ -77,14 +80,27 @@ impl Job {
         Ok(Self(unsafe { OwnedHandle::from_raw_handle(job) }))
     }
 
-    /// End every process in the job with [`GROUP_KILL_EXIT_CODE`]; a job with no process left is not an error.
+    /// End every process in the job with [`KILL_EXIT_CODE`]; a job with no process left is not an error.
     pub(crate) fn kill(&self) -> io::Result<()> {
         // SAFETY: the job handle is owned and open.
-        if unsafe { TerminateJobObject(self.0.as_raw_handle(), GROUP_KILL_EXIT_CODE.cast_unsigned()) } == 0 {
+        if unsafe { TerminateJobObject(self.0.as_raw_handle(), KILL_EXIT_CODE.cast_unsigned()) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
     }
+}
+
+/// End one child with [`KILL_EXIT_CODE`]; a child that has already ended is not an error.
+pub(crate) fn kill_child(child: &Child) -> io::Result<()> {
+    // SAFETY: the child's process handle is owned and open.
+    if unsafe { TerminateProcess(child.as_raw_handle(), KILL_EXIT_CODE.cast_unsigned()) } == 0 {
+        let error = io::Error::last_os_error();
+        // The handle of a started child carries every right, so a denied kill means the child is ending or has ended.
+        if error.raw_os_error() != Some(ERROR_ACCESS_DENIED) {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 /// Start `command` inside a new job. The child is created suspended and resumed once the job holds it, so nothing it

@@ -28,7 +28,7 @@ pub use process_boundary::{
     CancellablePipe, PipeCancellation, ProcessProbe, dial_nonblocking, peer_pid, read_socket, spawn_unmasked,
     wait_socket, write_socket,
 };
-pub use process_group::{ProcessGroup, ended_by_group_kill};
+pub use process_group::{ProcessGroup, ended_by_kill, exit_code, exit_signal, kill_child, signal_name};
 pub use stamp_clock::{settled_change, stamp_clock};
 #[cfg(windows)]
 pub use windows_host::{NOFILE_UNLIMITED, kill_process_group, read_nofile, set_nofile, spawn_unmasked, wait_readable};

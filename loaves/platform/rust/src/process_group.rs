@@ -57,25 +57,116 @@ impl ProcessGroup {
     }
 }
 
-/// Whether `status` is the one a [`ProcessGroup::kill`] leaves, rather than the child's own exit.
+/// End `child` alone, so that [`ended_by_kill`] recognizes its status. A child that has already ended is not an error.
+///
+/// Windows needs this instead of the standard kill, whose exit code 1 is also an ordinary program's own failure.
+pub fn kill_child(child: &mut Child) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        child.kill()
+    }
+    #[cfg(windows)]
+    {
+        crate::windows_host::kill_child(child)
+    }
+}
+
+/// Whether `status` is the one a [`ProcessGroup::kill`] or [`kill_child`] leaves, rather than the child's own exit.
 ///
 /// Unix reports the kill signal. Windows has no signals: the kill sets one exit code that no ordinary program returns.
-pub fn ended_by_group_kill(status: ExitStatus) -> bool {
+pub fn ended_by_kill(status: ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        exit_signal(status) == Some(libc::SIGKILL)
+    }
+    #[cfg(windows)]
+    {
+        status.code() == Some(crate::windows_host::KILL_EXIT_CODE)
+    }
+}
+
+/// The signal that ended a child; none for a child that exited, and always none on Windows, which has no signals.
+pub fn exit_signal(status: ExitStatus) -> Option<i32> {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
 
-        status.signal() == Some(libc::SIGKILL)
+        status.signal()
     }
     #[cfg(windows)]
     {
-        status.code() == Some(crate::windows_host::GROUP_KILL_EXIT_CODE)
+        let _ = status;
+        None
+    }
+}
+
+/// The status code a child exited with. A Unix status that is neither an exit nor a signal gives its raw wait status.
+/// On Windows a program the system stopped, as for an invalid memory access, has the system's negative error code.
+pub fn exit_code(status: ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+
+        status.code().unwrap_or_else(|| status.into_raw())
+    }
+    #[cfg(windows)]
+    {
+        // Every Windows status has a code; the fallback is a failure and is never reached.
+        status.code().unwrap_or(-1)
+    }
+}
+
+/// The name this host gives a signal number, such as `SIGSEGV` for 11; none for a number it does not name, and always
+/// none on Windows.
+pub fn signal_name(signal: i32) -> Option<String> {
+    #[cfg(unix)]
+    {
+        let names = [
+            (libc::SIGHUP, "SIGHUP"),
+            (libc::SIGINT, "SIGINT"),
+            (libc::SIGQUIT, "SIGQUIT"),
+            (libc::SIGILL, "SIGILL"),
+            (libc::SIGTRAP, "SIGTRAP"),
+            (libc::SIGABRT, "SIGABRT"),
+            (libc::SIGBUS, "SIGBUS"),
+            (libc::SIGFPE, "SIGFPE"),
+            (libc::SIGKILL, "SIGKILL"),
+            (libc::SIGUSR1, "SIGUSR1"),
+            (libc::SIGSEGV, "SIGSEGV"),
+            (libc::SIGUSR2, "SIGUSR2"),
+            (libc::SIGPIPE, "SIGPIPE"),
+            (libc::SIGALRM, "SIGALRM"),
+            (libc::SIGTERM, "SIGTERM"),
+            (libc::SIGCHLD, "SIGCHLD"),
+            (libc::SIGCONT, "SIGCONT"),
+            (libc::SIGSTOP, "SIGSTOP"),
+            (libc::SIGTSTP, "SIGTSTP"),
+            (libc::SIGTTIN, "SIGTTIN"),
+            (libc::SIGTTOU, "SIGTTOU"),
+            (libc::SIGURG, "SIGURG"),
+            (libc::SIGXCPU, "SIGXCPU"),
+            (libc::SIGXFSZ, "SIGXFSZ"),
+            (libc::SIGVTALRM, "SIGVTALRM"),
+            (libc::SIGPROF, "SIGPROF"),
+            (libc::SIGWINCH, "SIGWINCH"),
+            (libc::SIGIO, "SIGIO"),
+            (libc::SIGSYS, "SIGSYS"),
+        ];
+        names
+            .iter()
+            .find(|(number, _)| *number == signal)
+            .map(|(_, name)| (*name).to_owned())
+    }
+    #[cfg(windows)]
+    {
+        let _ = signal;
+        None
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ProcessGroup, ended_by_group_kill};
+    use super::{ProcessGroup, ended_by_kill, exit_code, exit_signal, kill_child, signal_name};
     use std::io::Read;
     use std::process::{Command, Stdio};
     use std::time::Duration;
@@ -131,7 +222,7 @@ mod tests {
         group.kill()?;
         assert_eq!(received.recv_timeout(Duration::from_secs(10)), Ok(true));
         reader.join().map_err(|_| "the reader panicked")?;
-        assert!(ended_by_group_kill(child.wait()?));
+        assert!(ended_by_kill(child.wait()?));
         Ok(())
     }
 
@@ -146,7 +237,7 @@ mod tests {
         group.kill()?;
         let status = child.wait()?;
         assert_eq!(status.code(), Some(3));
-        assert!(!ended_by_group_kill(status));
+        assert!(!ended_by_kill(status));
         Ok(())
     }
 
@@ -154,5 +245,45 @@ mod tests {
     #[test]
     fn a_missing_program_starts_no_group() {
         assert!(ProcessGroup::spawn(&mut Command::new("incan-no-such-program")).is_err());
+    }
+
+    /// Ending one child leaves a status its owner recognizes, and ending it twice is not an error. Its own exit gives
+    /// its own code and no signal.
+    #[test]
+    fn a_child_ended_alone_is_told_from_its_own_exit() -> Result<(), Box<dyn std::error::Error>> {
+        let mut running = Command::new(std::env::current_exe()?);
+        running.args(["--exact", "process_group::tests::sleeps_when_asked", "--ignored"]);
+        let mut child = running.stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        kill_child(&mut child)?;
+        kill_child(&mut child)?;
+        assert!(ended_by_kill(child.wait()?));
+        kill_child(&mut child)?;
+        for code in ["0", "1", "3"] {
+            let (shell, option) = if cfg!(windows) {
+                ("cmd", "/c")
+            } else {
+                ("/bin/sh", "-c")
+            };
+            let status = Command::new(shell).args([option, &format!("exit {code}")]).status()?;
+            assert_eq!(exit_code(status).to_string(), code);
+            assert_eq!(exit_signal(status), None);
+            assert!(!ended_by_kill(status));
+        }
+        Ok(())
+    }
+
+    /// The child of the test above: it runs until its owner ends it.
+    #[test]
+    #[ignore = "started as a child by another test"]
+    fn sleeps_when_asked() {
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    /// Unix names its signals; no host names a number that is not one.
+    #[test]
+    fn a_signal_number_has_its_name() {
+        let expected = if cfg!(unix) { Some("SIGKILL".to_owned()) } else { None };
+        assert_eq!(signal_name(9), expected);
+        assert_eq!(signal_name(0), None);
     }
 }
