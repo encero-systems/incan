@@ -35,6 +35,9 @@ pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
         launch_identity = arguments.get(1).map_or("", String::as_str),
     )
     .entered();
+    // The worker outlives the command that started it, so nothing else ends a linker that it leaves behind.
+    #[cfg(windows)]
+    incan_platform_clock::end_children_with_this_process()?;
     let mut host = incan_worker_host_native::start(arguments, footprint())?;
     let home = incan_worker_host_native::selected_home(&host);
     drop(startup);
@@ -105,6 +108,9 @@ pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
 /// the short-lived command exits with: its own status, or the status of a returned error, which [`crate::report`]
 /// prints as `main` does. A panic is contained and reported as such once the adapter's state is usable again.
 fn activate(request: &CompileRequest, host: &WorkerHost) -> ActivationOutcome {
+    // A file that cannot be emptied keeps older text before the new; the request does not depend on it.
+    #[cfg(windows)]
+    let _ = console::empty_error_file();
     let console = match console::Capture::open(
         Path::new(&request.stdout),
         Path::new(&request.stderr),

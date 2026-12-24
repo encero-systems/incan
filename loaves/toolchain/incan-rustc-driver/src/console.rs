@@ -14,6 +14,8 @@ mod windows;
 use unix as host;
 #[cfg(windows)]
 use windows as host;
+#[cfg(windows)]
+pub(crate) use windows::empty_error_file;
 
 /// Saved original streams, restored before the request's completion frame is sent.
 pub(crate) struct Capture {
@@ -124,6 +126,38 @@ mod tests {
         });
         assert!(unwound.is_err());
         say("after")?;
+        Ok(())
+    }
+
+    /// The error file a process started with holds only what came after it was last emptied, from the file's start, and
+    /// an error stream that is a pipe is left alone.
+    #[cfg(windows)]
+    #[test]
+    fn an_error_file_is_emptied_between_requests() -> Result<(), Box<dyn std::error::Error>> {
+        const EMPTIES: &str = "INCAN_TEST_EMPTIES_ERRORS";
+        if std::env::var_os(EMPTIES).is_some() {
+            super::empty_error_file()?;
+            writeln!(io::stderr(), "a first request, longer than the second")?;
+            super::empty_error_file()?;
+            writeln!(io::stderr(), "a second")?;
+            return Ok(());
+        }
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("worker.errors");
+        let mut child = Command::new(std::env::current_exe()?);
+        child
+            .args(["an_error_file_is_emptied_between_requests", "--nocapture"])
+            .env(EMPTIES, "1");
+        assert!(
+            child
+                .stdout(Stdio::null())
+                .stderr(fs::File::create(&path)?)
+                .status()?
+                .success()
+        );
+        assert_eq!(fs::read_to_string(&path)?, "a second\n");
+        let piped = String::from_utf8(child.stderr(Stdio::piped()).output()?.stderr)?;
+        assert_eq!(piped, "a first request, longer than the second\na second\n");
         Ok(())
     }
 

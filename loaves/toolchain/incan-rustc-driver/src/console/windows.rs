@@ -1,11 +1,13 @@
 //! The Windows side of the request console: standard handles.
 //!
-//! LLVM's own messages do not follow a changed handle (see [`crate::standard_handles`]); rustc's and the driver's do,
-//! and so does the output of every program started with an inherited stream.
+//! LLVM's own messages do not follow a changed handle (see [`crate::standard_handles`]) and go to the stream the
+//! process started with; rustc's and the driver's do follow, and so does the output of every program started with an
+//! inherited stream.
 
 use std::fs::{File, OpenOptions};
-use std::io;
-use std::os::windows::io::AsRawHandle;
+use std::io::{self, Seek};
+use std::mem::ManuallyDrop;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 
 use incan_platform_clock::create_private;
@@ -32,6 +34,27 @@ pub(super) fn sink(path: &Path) -> io::Result<File> {
         Err(error) => return Err(error),
     }
     OpenOptions::new().create(true).append(true).open(path)
+}
+
+/// Empty the file that this process has as its error stream; a stream that is no file stays as it is.
+///
+/// Oven starts the resident compiler with a file there, for what LLVM writes past the request's own file, and shows the
+/// file's end when the process dies during a request. Emptied before each request, the file holds what that request
+/// left and cannot grow over the process's life. Call this only while no request has the stream.
+pub(crate) fn empty_error_file() -> io::Result<()> {
+    let handle = io::stderr().as_raw_handle();
+    if handle.is_null() {
+        return Ok(());
+    }
+    // SAFETY: the process keeps its error handle open, and `ManuallyDrop` leaves it open here.
+    let mut file = ManuallyDrop::new(unsafe { File::from_raw_handle(handle) });
+    let is_written = file.metadata().is_ok_and(|found| found.is_file() && found.len() > 0);
+    if is_written {
+        file.set_len(0)?;
+        // LLVM writes at the position that every copy of this handle shares.
+        file.rewind()?;
+    }
+    Ok(())
 }
 
 /// Remember what a standard stream is now.
