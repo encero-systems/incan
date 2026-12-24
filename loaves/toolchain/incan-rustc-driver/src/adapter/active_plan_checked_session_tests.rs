@@ -192,7 +192,7 @@ fn compile_fixture_process(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let executable = std::env::current_exe()?.canonicalize()?;
     let fixture = directory.canonicalize()?;
-    let rustc = inputs.identity.sysroot.join("bin/rustc");
+    let rustc = crate::identity::compiler_program(&inputs.identity.sysroot);
     let mut command = Command::new(&executable);
     command
         .args([
