@@ -8,13 +8,13 @@ A typed error returned when a provider operation is refused before execution.
 | --- | --- | --- |
 | `capability` | `str` | The capability required by the operation. |
 | `operation` | `str` | The qualified operation name. |
-| `reason` | `str` | The runtime decision's reason for refusal. |
+| `reason` | `str` | The runtime decision's reason for refusal, one of the [refusal reasons](../../../tooling/reference/run_time_authority.md#refusal-reasons). |
 
 `message() -> str` describes the refusal.
 
 ## `Restriction`
 
-`Restriction(capability, **scope)` constructs a limit for a runtime dispatch boundary such as [`spawn`](async.md). The first argument names a declared capability. The optional named arguments must match declared scope dimensions and types. A limit intersects the authority already active at the boundary, including in observe and permissive modes. A spawned task inherits its parent's limits.
+`Restriction(capability, **scope)` constructs a limit for a runtime dispatch boundary such as [`spawn`](async.md). The first argument names a declared capability. The optional named arguments must match declared scope dimensions and types. A limit intersects the authority already active at the boundary, including in observe and permissive modes. A limit never adds a [grant](../../../tooling/reference/run_time_authority.md#lexical-restriction). A spawned task inherits its parent's limits.
 
 ## `capabilities.restrict`
 
