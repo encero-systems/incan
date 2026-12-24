@@ -1,11 +1,14 @@
 //! Who owns a file or serves a connection, and what only that owner may reach.
 //!
 //! An owner is an opaque text that is compared, never read: the user id on Unix, the account's security identifier on
-//! Windows, which has no user numbers.
+//! Windows, which has no user numbers. What concerns files alone lives in the standard primitives and is passed on
+//! here.
 
 #[cfg(unix)]
 use std::fs::File;
 use std::io;
+
+pub use incan_std_primitives::ownership::{only_owner_reaches, path_owner, restrict_to_owner};
 
 use crate::LocalStream;
 #[cfg(windows)]
@@ -14,24 +17,6 @@ use crate::windows_ownership as host;
 /// The user of the process at the other end of a connection, as the system reports it.
 pub fn peer_owner(stream: &LocalStream) -> io::Result<String> {
     host::peer_owner(stream)
-}
-
-/// The owner of the file or folder at `path`, following a link.
-pub fn path_owner(path: &str) -> io::Result<String> {
-    host::path_owner(path)
-}
-
-/// Let only the owner reach the file, folder or socket at `path`; what is created in a folder afterwards is as private.
-///
-/// Unix removes every right of the group and of others. Windows replaces the access list with one entry for the user.
-/// A path that belongs to another user is refused. An administrator can still take access, as root can on Unix.
-pub fn restrict_to_owner(path: &str) -> io::Result<()> {
-    host::restrict_to_owner(path)
-}
-
-/// Whether only its owner can reach the file or folder at `path`.
-pub fn only_owner_reaches(path: &str) -> io::Result<bool> {
-    host::only_owner_reaches(path)
 }
 
 /// The system's source of random bytes, opened once so that a later read takes no descriptor.
@@ -64,41 +49,16 @@ impl EntropySource {
     }
 }
 
-/// The Unix side: numbers of users, and permission bits.
+/// The Unix side: numbers of users.
 #[cfg(unix)]
 mod host {
-    use std::fs::Permissions;
     use std::io;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     use crate::LocalStream;
-
-    /// The rights of the group and of others.
-    const SHARED: u32 = 0o077;
 
     /// The effective user id the kernel recorded for the peer.
     pub(super) fn peer_owner(stream: &LocalStream) -> io::Result<String> {
         crate::process_boundary::peer_uid(stream).map(|user| user.to_string())
-    }
-
-    /// The user id that owns the path.
-    pub(super) fn path_owner(path: &str) -> io::Result<String> {
-        Ok(std::fs::metadata(path)?.uid().to_string())
-    }
-
-    /// Give a folder mode 0700 and anything else 0600.
-    pub(super) fn restrict_to_owner(path: &str) -> io::Result<()> {
-        let mode = if std::fs::metadata(path)?.is_dir() {
-            0o700
-        } else {
-            0o600
-        };
-        std::fs::set_permissions(path, Permissions::from_mode(mode))
-    }
-
-    /// Whether the group and others have no right.
-    pub(super) fn only_owner_reaches(path: &str) -> io::Result<bool> {
-        Ok(std::fs::metadata(path)?.permissions().mode() & SHARED == 0)
     }
 }
 
