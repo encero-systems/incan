@@ -4,6 +4,7 @@
 
 use std::fs::File;
 use std::io;
+use std::path::Path;
 
 /// The size of a volume in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,8 +28,8 @@ pub fn volume_space(path: &str) -> io::Result<VolumeSpace> {
 /// moment, else a file link. It stores the target with `\` separators, since Windows does not follow a link that holds
 /// `/`. An ordinary Windows account may not create symbolic links; the call then fails with
 /// [`io::ErrorKind::PermissionDenied`] and makes no copy or junction instead.
-pub fn create_symlink(target: &str, link: &str) -> io::Result<()> {
-    host::create_symlink(target, link)
+pub fn create_symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) -> io::Result<()> {
+    host::create_symlink(target.as_ref(), link.as_ref())
 }
 
 /// Write a file, or the entries of a folder, through to its device.
@@ -79,6 +80,7 @@ fn worded_kind(message: &str) -> &'static str {
 mod host {
     use std::fs::File;
     use std::io;
+    use std::path::Path;
 
     use super::VolumeSpace;
 
@@ -94,7 +96,7 @@ mod host {
     }
 
     /// Store the target as it is given.
-    pub(super) fn create_symlink(target: &str, link: &str) -> io::Result<()> {
+    pub(super) fn create_symlink(target: &Path, link: &Path) -> io::Result<()> {
         std::os::unix::fs::symlink(target, link)
     }
 
@@ -117,9 +119,10 @@ mod host {
 /// The Windows side.
 #[cfg(windows)]
 mod host {
+    use std::ffi::OsString;
     use std::fs::{File, OpenOptions};
     use std::io;
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::Path;
 
@@ -165,9 +168,21 @@ mod host {
     }
 
     /// Pick the link's kind by what the target is now, seen from the link's own folder.
-    pub(super) fn create_symlink(target: &str, link: &str) -> io::Result<()> {
-        let stored = target.replace('/', "\\");
-        let seen = Path::new(link).parent().unwrap_or(Path::new("")).join(&stored);
+    pub(super) fn create_symlink(target: &Path, link: &Path) -> io::Result<()> {
+        // Unit by unit, so a name that is not Unicode is stored unchanged.
+        let units = target.as_os_str().encode_wide();
+        let stored = OsString::from_wide(
+            &units
+                .map(|unit| {
+                    if unit == u16::from(b'/') {
+                        u16::from(b'\\')
+                    } else {
+                        unit
+                    }
+                })
+                .collect::<Vec<_>>(),
+        );
+        let seen = link.parent().unwrap_or(Path::new("")).join(&stored);
         let created = if seen.is_dir() {
             std::os::windows::fs::symlink_dir(&stored, link)
         } else {
