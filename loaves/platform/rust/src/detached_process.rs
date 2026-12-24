@@ -109,7 +109,6 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::spawn_detached;
-    use std::io::Read;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -206,6 +205,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn what_a_service_started_ends_with_it() -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Read;
+
         let mut owner = copy("owner")?.stdout(Stdio::piped()).spawn()?;
         let mut output = owner.stdout.take().ok_or("the owner has no output")?;
         let mut text = String::new();
