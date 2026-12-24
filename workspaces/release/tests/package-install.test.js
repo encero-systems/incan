@@ -8,7 +8,7 @@ const path = require("node:path");
 const test = require("node:test");
 
 const releaseRoot = path.resolve(__dirname, "..");
-const version = "0.6.0-dev.16";
+const version = "0.6.0-dev.17";
 const target = process.platform === "darwin" ? "aarch64-apple-darwin" : "x86_64-unknown-linux-gnu";
 const signer = `https://github.com/encero-systems/incan/.github/workflows/release.yml@refs/tags/v${version}`;
 const template = fs.readFileSync(process.env.TEST_INSTALLER || path.join(releaseRoot, "install-incan.sh"), "utf8");
