@@ -30,9 +30,14 @@ pub use process_boundary::{
     peer_pid, read_socket, spawn_unmasked, stream_descriptor, wait_socket, write_socket,
 };
 pub use process_group::{ProcessGroup, ended_by_kill, exit_code, exit_signal, kill_child, signal_name};
+pub use process_leases::{hold_lease, open_free_lease};
 pub use stamp_clock::{settled_change, stamp_clock};
 #[cfg(windows)]
 pub use windows_host::{NOFILE_UNLIMITED, kill_process_group, read_nofile, set_nofile, spawn_unmasked, wait_readable};
+#[cfg(windows)]
+pub use windows_measurements::{
+    barrier_sync, current_process_footprint, raw_uptime_ns, windows_boot_session, windows_physical_memory,
+};
 #[cfg(windows)]
 pub use windows_pipes::{CancellablePipe, PipeCancellation};
 #[cfg(windows)]
@@ -54,9 +59,12 @@ mod ownership;
 #[cfg(unix)]
 mod process_boundary;
 mod process_group;
+mod process_leases;
 mod stamp_clock;
 #[cfg(windows)]
 mod windows_host;
+#[cfg(windows)]
+mod windows_measurements;
 #[cfg(windows)]
 mod windows_ownership;
 #[cfg(windows)]
@@ -256,7 +264,7 @@ pub fn current_process_footprint() -> io::Result<u64> {
 }
 
 /// Refuse a footprint reading on a target without an implemented resource probe.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn current_process_footprint() -> io::Result<u64> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -563,7 +571,7 @@ pub fn raw_uptime_ns() -> io::Result<u64> {
 }
 
 /// Unsupported targets refuse observation instead of substituting another clock contract.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn raw_uptime_ns() -> io::Result<u64> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "raw host clock unavailable"))
 }
@@ -585,9 +593,38 @@ pub fn barrier_sync(path: &str) -> io::Result<()> {
 }
 
 /// Elsewhere `fsync` (`sync_all`) already reaches stable storage in the order it is called.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn barrier_sync(path: &str) -> io::Result<()> {
     std::fs::File::open(path)?.sync_all()
+}
+
+/// Submit a file's data or a directory's entries with ordinary filesystem synchronization: `fsync`, which on Apple
+/// hosts does not flush the drive's cache. Windows has no weaker flush by name, so there this is [`barrier_sync`].
+pub fn ordered_sync(path: &str) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::File::open(path)?;
+        // SAFETY: `file` keeps its descriptor open for the call.
+        if unsafe { libc::fsync(file.as_raw_fd()) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    barrier_sync(path)
+}
+
+/// Refuse the Windows boot identity on another host.
+#[cfg(not(windows))]
+pub fn windows_boot_session() -> io::Result<String> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "not a Windows host"))
+}
+
+/// Refuse the Windows memory size on another host.
+#[cfg(not(windows))]
+pub fn windows_physical_memory() -> io::Result<u64> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "not a Windows host"))
 }
 
 /// Identify a writable local APFS mount through the filesystem record returned for the selected directory.
@@ -879,6 +916,26 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(!exists(process), "an exited retained child was not released");
+        Ok(())
+    }
+
+    /// A file and a folder are flushed by name, and a missing one is not found.
+    #[test]
+    fn files_and_folders_are_flushed_by_name() -> std::io::Result<()> {
+        let folder = std::env::temp_dir().join(format!("incan-flush-{}", std::process::id()));
+        std::fs::create_dir_all(&folder)?;
+        let file = folder.join("file");
+        std::fs::write(&file, "x")?;
+        for path in [&file, &folder] {
+            let path = path.to_str().ok_or_else(|| std::io::Error::other("not Unicode"))?;
+            super::ordered_sync(path)?;
+            super::barrier_sync(path)?;
+        }
+        std::fs::remove_dir_all(&folder)?;
+        let missing = file.to_str().ok_or_else(|| std::io::Error::other("not Unicode"))?;
+        for result in [super::ordered_sync(missing), super::barrier_sync(missing)] {
+            assert_eq!(result.map_err(|error| error.kind()), Err(std::io::ErrorKind::NotFound));
+        }
         Ok(())
     }
 }
