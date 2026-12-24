@@ -36,10 +36,11 @@ from freshness_fixtures import Fixture, fixture, make_executable, publish_manife
 from target_selection import targets_apple
 from pub::incan_platform.error_text import io_result, store_result
 
-# The description digest of `ordinary_unit()` before units could declare rustc-internal access, for an Apple target,
-# whose descriptions carry the Darwin UUID salt, and for any other target.
-const ORDINARY_DIGEST: str = "11e94de6d5495e1294faa8119ce1552b76aca18fb52cc3d2c42b2726bc9be470"
-const ORDINARY_DIGEST_UNSALTED: str = "8a2ae9bf5e2ee616f003213004d6c948e1fdbe2322832c9a4eae33e814a427e5"
+# The description digest of `ordinary_unit()`, which declares no rustc-internal access, with the debug profile's native
+# flags as they are (line tables only, the default debug information), for an Apple target, whose descriptions carry
+# the Darwin UUID salt, and for any other target.
+const ORDINARY_DIGEST: str = "d1d4ca0f3ab636f1ed18ee89a586c65d24ae9fbd9f21ed98aacec8a72fa5a8f9"
+const ORDINARY_DIGEST_UNSALTED: str = "8650d0fe223cc498007f8a8791bb8455f3886d286621b0a4ef7bf19d20d8ce21"
 
 
 def ordinary_digest() -> str:
@@ -221,7 +222,7 @@ def verify_descriptor_selection(setup: Fixture) -> Result[None, str]:
     one = write_unit(setup.unit, "app", None, described_by(first))?
     two = write_unit(other, "app", None, described_by(second))?
     assert one.0 != two.0
-    assert setup.unit.source in read(one)? and other.source in read(two)?
+    assert read_unit_document(one)?.source == setup.unit.source and read_unit_document(two)?.source == other.source
     return Ok(None)
 
 
@@ -337,7 +338,7 @@ def verify_declared_access(setup: Fixture) -> Result[None, str]:
     3. A declared sysroot library needs no producer record, because the compiler fingerprint identifies it; the same
        library undeclared refuses the unit's identity.
     """
-    # 1. The digest was recorded from the description of this unit before declarations existed.
+    # 1. The recorded digest names no declaration, so declarations leave an undeclared unit's identity unchanged.
     ordinary = description_digest(ordinary_unit())?
     assert ordinary == ordinary_digest(), f"an ordinary unit's description digest is now {ordinary}"
     access = ordinary_unit().record().toolchain_access

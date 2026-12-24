@@ -39,6 +39,8 @@ pub enum Operation(str):
     GraphExport = "graph_export"
     EngineCapture = "engine_capture"
     StoreLock = "store_lock"
+    # A compile waiting for another compile of the same unit to release the unit's native session.
+    NativeSessionWait = "native_session_wait"
     StorePublication = "store_publication"
     StoreFileSync = "store_file_sync"
     StoreFileWrite = "store_file_write"

@@ -19,6 +19,12 @@ from json_fields import required_text, string_value
 from pub::incan_platform.error_text import io_result
 from bakery_registration import canonical_digest
 from shared_link import library_witness
+from runtime_source_positions import DEBUG_BUNDLE_TRACE
+from rust::std::fs import read_link
+from bakery import candidate_facts, fact_member
+from store_path_conversion import payload_path
+from mach64_layout import little_u32
+from darwin_debug_positions import debug_map_link_inputs, write_authored_debug_bundle
 
 # Where each column sits in a native plan report's `mono-item` line, as the driver writes it: the item's category, its
 # codegen unit count and units, its definition and its symbol.
@@ -57,7 +63,9 @@ pub def test_development_link_does_not_rehash_an_unchanged_regular_object() -> R
     if root.joinpath("bakery/CURRENT").is_file():
         stop_example_engine(binary, root.joinpath("bakery"))?
     outcome?
-    return exercise_query_edits(root, binary)
+    exercise_query_edits(root, binary)?
+    exercise_library_positions(root, binary)?
+    return exercise_moved_bakery(root, binary)
 
 
 pub def test_a_c_object_keeps_its_own_debug_version() -> Result[None, str]:
@@ -178,13 +186,69 @@ def link_edit(root: Path, binary: str, greeting: str, seen: list[str]) -> Result
     executable = root.joinpath("target/incan/debug/bin/main")
     if greeting == "hello":
         require_loader_witness(executable)?
-    mapped = Command.new("/usr/bin/dsymutil").args(["--dump-debug-map", executable.0]).output().map_err((error) => str(error))?
+    linked = linked_image(executable, bakery)?
+    # The map names each input relative to the Bakery's native-shared store; the dump joins the store it is read from.
+    shared = bakery.joinpath("native-shared").0
+    mapped = Command.new("/usr/bin/dsymutil")
+        .args(["--dump-debug-map", "--oso-prepend-path", shared, linked.0])
+        .output()
+        .map_err((error) => str(error))?
     if not mapped.status.success() or mapped.stderr != b"":
         return Err("could not read the actual selected program's debug map")
     debug_map = from_utf8(mapped.stdout).map_err((error) => str(error))?
+    require_named_link_inputs(linked, debug_map, bakery)?
     main = select_callable(native, debug_map, source, bakery, "main")?
     changed = select_callable(native, debug_map, source, bakery, "greeting")?
     return issued_hash_counts(root, trace, seen, main, changed)
+
+
+def require_named_link_inputs(image: Path, debug_map: str, bakery: Path) -> Result[None, str]:
+    """
+    Collection keeps every link input the image's debug map names, the same ones the joined dump opens, and still names
+    one that is gone. The bundle writer refuses a map whose input it cannot open instead of writing a shorter bundle.
+    """
+    named = debug_map_link_inputs(image)?
+    marker = bakery.joinpath("native-shared/link-inputs/sha256").0 + "/"
+    mut dumped: list[str] = []
+    for line in debug_map.split("\n"):
+        if line.strip().startswith("- filename:") and marker in line:
+            name = line.split(marker)[1][3:69]
+            if name not in dumped:
+                dumped.append(name)
+    assert len(dumped) > 0, "the debug map names no link input"
+    for name in dumped:
+        assert name in named, f"collection would not keep the link input {name}"
+    for name in named:
+        assert name in dumped, f"collection keeps {name}, which the debug map does not name"
+    # An input that cannot be opened: moved aside for these two reads, then put back for the next link.
+    missing = Path(marker + dumped[0][:2] + "/" + dumped[0])
+    aside = Path(missing.0 + ".aside")
+    _ = io_result(missing.rename(aside))?
+    still = debug_map_link_inputs(image)
+    scratch = bakery.parent().joinpath("missing-input")
+    io_result(scratch.mkdir(true, true))?
+    positions: Dict[str, list[LineAnchor]] = {}
+    written = write_authored_debug_bundle(bakery, image, positions, scratch, scratch.joinpath("main.dSYM"))
+    _ = io_result(aside.rename(missing))?
+    assert dumped[0] in still?, f"collection no longer names the missing link input {dumped[0]}"
+    match written:
+        Ok(_) => return Err(f"the bundle writer wrote a bundle without the link input {dumped[0]}")
+        Err(reason) => assert dumped[0] in reason, f"the bundle writer's refusal names another input: {reason}"
+    return Ok(None)
+
+
+def linked_image(executable: Path, bakery: Path) -> Result[Path, str]:
+    """
+    The linker's own image of a placed debug executable, in the Bakery. The placed copy's debug map is replaced by
+    the bundle beside it; the Bakery's image keeps the map that names the linked objects.
+    """
+    link = read_link(executable.0).map_err((error) => f"{executable.0}: {error}")?
+    selected = Path(str(link.to_string_lossy().into_owned()))
+    identity = selected.parent().parent().name()
+    for fact in candidate_facts(bakery, identity)?:
+        if let Some(member) = fact_member(fact, executable.name()):
+            return Ok(payload_path(bakery, member.digest))
+    return Err(f"{executable.0} names no Bakery image under {identity}")
 
 
 model MachOLoads:
@@ -308,6 +372,198 @@ def verify_query_edits(root: Path, binary: str) -> Result[None, str]:
     verify_fresh_edit(root, binary, "body", "str", '"hullo"', "hullo", 1, body_bytes)?
     verify_fresh_edit(root, binary, "discarded", "str", '"hullo"', "hullo", 2, discarded_bytes)?
     return verify_fresh_edit(root, binary, "signature", "int", "1234567", "1234567", 2, signature_bytes)
+
+
+def exercise_library_positions(root: Path, binary: str) -> Result[None, str]:
+    """A debug test's frame in its project library names the authored line, as a program's frame does."""
+    project = root.joinpath("positions")
+    bakery = project.joinpath("bakery")
+    outcome = verify_library_positions(project, bakery, binary)
+    if bakery.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, bakery)?
+    return outcome
+
+
+def verify_library_positions(project: Path, bakery: Path, binary: str) -> Result[None, str]:
+    """
+    Fail tests and a program through a library function that sits below a docstring and blank lines, on line 10.
+
+    1. Under the runner, a test that expects a failure prints nothing, and each failing test of either profile reports
+       the authored line. A debug test there runs contained and reads its position table from its mapped image.
+    2. Run directly, the debug tests' failures each report the authored line once, inside the failing test's own
+       section, with library frames at the authored line.
+    """
+    write_position_probe(project)?
+    library = "source/loaves/positions_project_library/src/probe_helpers.incn:10:5"
+    expected = "out of range for list of length 1"
+    # 1. The expected failures index a list of length 1; the failing tests index one of length 2.
+    for profile in ["debug", "release"]:
+        tested = probe_output(Command.new(binary).args(["test", "--profile", profile]), project, bakery)?
+        assert not tested[0], f"the probe's failing tests must fail their {profile} run"
+        assert expected not in tested[1], f"a {profile} test that expects a failure prints it: {tested[1]}"
+        reported = len(tested[1].split(f"--> {library}")) - 1
+        assert reported == 2, f"each failing {profile} test reports the authored line: {tested[1]}"
+    # 2. A direct run is libtest's default parallel run, which captures each test's output into its own section.
+    tests = project.joinpath("target/incan/debug/tests/test_positions/positions")
+    require_mapped_positions(read_bytes(tests)?)?
+    run = probe_output(Command.new(tests.0), project, bakery)?
+    assert expected not in run[1], f"a direct run prints an expected failure: {run[1]}"
+    assert len(run[1].split(f"--> {library}")) == 3, f"each failing test reports once: {run[1]}"
+    sections = run[1].split("---- ")
+    for name in ["test_panics", "__incan_test_test_async_panics"]:
+        owned = [section for section in sections if section.startswith(f"{name} stdout ----")]
+        assert len(owned) == 1, f"{name} has no section of its own: {run[1]}"
+        assert f"--> {library}" in owned[0], f"{name}'s report is outside its section: {run[1]}"
+    lines = [line.strip() for line in run[1].split("\n")]
+    frames = [line for line in lines if line.startswith("at ") and "probe_helpers.incn" in line]
+    assert len(frames) > 0, f"the backtrace has no frame in the project library: {run[1]}"
+    for frame in frames:
+        assert frame.endswith("src/probe_helpers.incn:10:5"), f"a library frame is off its authored line: {run[1]}"
+    return verify_program_report(project, bakery, binary)
+
+
+def verify_program_report(project: Path, bakery: Path, binary: str) -> Result[None, str]:
+    """A debug program's failure reports the authored line, then the backtrace it was asked for."""
+    built = probe_output(Command.new(binary).args(["build", "--profile", "debug"]), project, bakery)?
+    assert built[0], f"the probe program must build: {built[1]}"
+    executable = project.joinpath("target/incan/debug/bin/positions")
+    require_mapped_positions(read_bytes(executable)?)?
+    program = probe_output(Command.new(executable.0), project, bakery)?
+    assert "--> source/src/probe_helpers.incn:10:5" in program[1], f"the program's report: {program[1]}"
+    assert "stack backtrace:" in program[1], f"the program prints no requested backtrace: {program[1]}"
+    assert "at source/src/probe_helpers.incn:10:5" in program[1], f"the program's frame line: {program[1]}"
+    return Ok(None)
+
+
+def require_mapped_positions(image: bytes) -> Result[None, str]:
+    """The signed image's position footer ends inside `__LINKEDIT`'s mapped size, where the hook reads it."""
+    mut at = 32
+    mut mapped_end = -1
+    mut table_end = -1
+    for _command in range(little_u32(image, 16)?):
+        kind = little_u32(image, at)?
+        if kind == 25 and image[at + 8:at + 24] == b"__LINKEDIT\x00\x00\x00\x00\x00\x00":
+            mapped_end = little_u64(image, at + 40)? + little_u64(image, at + 32)?
+        if kind == 2:
+            table_end = little_u32(image, at + 16)? + little_u32(image, at + 20)?
+        at += little_u32(image, at + 4)?
+    assert table_end > 0 and mapped_end > 0, "the positioned image has its string table and link-edit segment"
+    assert table_end <= mapped_end, f"the position footer ends at {table_end}, past the mapped size {mapped_end}"
+    return Ok(None)
+
+
+def little_u64(image: bytes, offset: int) -> Result[int, str]:
+    """One little-endian 64-bit Mach-O field, from its two 32-bit halves."""
+    return Ok(little_u32(image, offset)? + little_u32(image, offset + 4)? * 4294967296)
+
+
+def write_position_probe(project: Path) -> Result[None, str]:
+    """A program and a test module that call `lookup`, declared on line 9 of the project library."""
+    io_result(project.joinpath("src").mkdir(true, true))?
+    io_result(project.joinpath("tests").mkdir(true, true))?
+    manifest = "[project]\nname = \"positions\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n"
+    write(project.joinpath("loaf.toml"), manifest)?
+    imported = "from probe_helpers import lookup\n\n\n"
+    write(project.joinpath("src/main.incn"), imported + "def main() -> None:\n    println(lookup([1], 5))\n")?
+    padding = "".join(list.repeat("\n", 7))
+    lookup = "pub def lookup(values: list[int], index: int) -> int:\n    return values[index]\n"
+    write(project.joinpath("src/probe_helpers.incn"), "\"\"\"Helpers.\"\"\"\n" + padding + lookup)?
+    return write(
+        project.joinpath("tests/test_positions.incn"),
+        "from std.testing import assert_raises\n" + imported
+        + "def test_passes() -> None:\n    assert lookup([1, 2], 1) == 2\n\n\n"
+        + "def test_panics() -> None:\n    assert lookup([1, 2], 5) == 0\n\n\n"
+        + "async def test_async_panics() -> None:\n    assert lookup([1, 2], 5) == 0\n\n\n"
+        + "def out_of_range() -> None:\n    lookup([1], 5)\n\n\n"
+        + "def test_expects_failure() -> None:\n    assert_raises[IndexError](out_of_range)\n\n\n"
+        + "async def test_async_expects_failure() -> None:\n    assert_raises[IndexError](out_of_range)\n",
+    )
+
+
+def probe_output(mut command: Command, project: Path, bakery: Path) -> Result[tuple[bool, str], str]:
+    """
+    Whether `command` succeeded, and what it printed, with a backtrace requested. The harness prints a failed test's
+    captured report on stdout, and a report that bypasses its capture is on stderr, so both are read.
+    """
+    output = command.current_dir(project.0)
+        .env("INCAN_BAKERY", bakery.0)
+        .env("RUST_BACKTRACE", "1")
+        .output()
+        .map_err((error) => str(error))?
+    printed = from_utf8(output.stdout).map_err((error) => str(error))?
+    errors = from_utf8(output.stderr).map_err((error) => str(error))?
+    return Ok((output.status.success(), str(printed) + str(errors)))
+
+
+def exercise_moved_bakery(root: Path, binary: str) -> Result[None, str]:
+    """
+    A debug program whose Incan code is all in its own unit keeps its backtrace's authored lines after its Bakery
+    moves, and an unchanged rebuild writes no debug bundle. Its bytes depend on neither the route nor the Bakery's
+    path: an edit taken back and a cold build in a Bakery elsewhere both give the first build's bytes.
+    """
+    project = root.joinpath("moved")
+    bakery = project.joinpath("bakery")
+    other = project.joinpath("other-bakery")
+    outcome = verify_moved_bakery(project, bakery, other, binary)
+    for used in [bakery, other]:
+        if used.joinpath("CURRENT").is_file():
+            stop_example_engine(binary, used)?
+    return outcome
+
+
+def verify_moved_bakery(project: Path, bakery: Path, other: Path, binary: str) -> Result[None, str]:
+    """Build twice with one Bakery, edit and take back, move the Bakery, then build once more in another Bakery."""
+    io_result(project.mkdir(true, true))?
+    source = project.joinpath("main.incn")
+    executable = project.joinpath("target/incan/debug/bin/main")
+    padding = "".join(list.repeat("\n", 7))
+    lookup = "def lookup(values: list[int], index: int) -> int:\n    return values[index]\n\n\n"
+    probe = "\"\"\"Probe.\"\"\"\n" + padding + lookup + "def main() -> None:\n    println(lookup([1], 5))\n"
+    write(source, probe)?
+    for build in ["first", "unchanged"]:
+        written = build_moved_probe(binary, project, bakery, build)?
+        assert written == (build == "first"), f"the {build} build wrote a debug bundle: {written}"
+    first = read_bytes(executable)?
+    write(source, probe.replace("[1], 5", "[1], 6"))?
+    _ = build_moved_probe(binary, project, bakery, "edit")?
+    write(source, probe)?
+    _ = build_moved_probe(binary, project, bakery, "taken-back")?
+    assert read_bytes(executable)? == first, "an edit taken back gave other executable bytes than the first build"
+    stop_example_engine(binary, bakery)?
+    _ = io_result(bakery.rename(project.joinpath("moved-bakery")))?
+    program = probe_output(Command.new(executable.0), project, bakery)?
+    lines = [line.strip() for line in program[1].split("\n")]
+    frames = [line for line in lines if line.startswith("at ") and "main.incn" in line]
+    authored = [frame for frame in frames if frame.endswith("main.incn:10:5")]
+    assert len(authored) > 0, f"the moved program's backtrace has no authored frame: {program[1]}"
+    _ = build_moved_probe(binary, project, other, "elsewhere")?
+    assert read_bytes(executable)? == first, "a cold build in a Bakery at another path gave other executable bytes"
+    return Ok(None)
+
+
+def build_moved_probe(binary: str, project: Path, bakery: Path, build: str) -> Result[bool, str]:
+    """Build the moved-Bakery probe with its own trace folder; whether the build wrote a debug bundle."""
+    trace = project.joinpath(f"trace-{build}")
+    io_result(trace.mkdir(true, true))?
+    built = Command.new(binary)
+        .args(["build", project.joinpath("main.incn").0, "--profile", "debug"])
+        .current_dir(project.0)
+        .env("INCAN_BAKERY", bakery.0)
+        .env("INCAN_ENGINE_TRACE", trace.0)
+        .output()
+        .map_err((error) => str(error))?
+    assert built.status.success(), f"the {build} build of the moved-Bakery probe failed"
+    return traced(trace, DEBUG_BUNDLE_TRACE)
+
+
+def traced(trace: Path, text: str) -> Result[bool, str]:
+    """Whether any file of a request's engine trace mentions `text`."""
+    if not trace.is_dir():
+        return Ok(false)
+    for entry in io_result(trace.iterdir())?:
+        if entry.is_file() and text in read(entry)?:
+            return Ok(true)
+    return Ok(false)
 
 
 def native_edit_bytes(root: Path) -> Result[NativeEditBytes, str]:

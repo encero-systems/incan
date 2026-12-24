@@ -6,10 +6,10 @@ from std.tempfile import NamedTemporaryFile
 from compiler_plan_frames import canonical_digest
 from files import json_text, make_directory, read_json
 from json_fields import required_int, required_items, required_text
-from observation import file_digest, trace
+from observation import file_digest, observed_metadata, trace
 from pub::incan_platform.error_text import io_result
 from publication import place, publish
-from retained_readings import installed_digest
+from retained_readings import installed_digest, retain_placed_digest
 
 const PREDECESSOR: str = "native-link-predecessor.json"
 const CONTENT: str = "link-inputs/sha256"
@@ -34,7 +34,7 @@ pub def stage_link_objects(records: Path, store: Path, cache: Path) -> Result[in
         if not source.is_file():
             continue
         if digest not in kept:
-            transfer_object(source, object_path(cache, digest), digest)?
+            _ = transfer_object(source, object_path(cache, digest), digest)?
             kept.add(digest)
         products.append(product)
     # 3. The next turn sees only the current predecessor's objects and receipt.
@@ -131,8 +131,7 @@ pub def publish_link_objects(scratch: Path, store: Path, admitted: Path) -> Resu
                 if suffix != ".o" or selected.0 != expected.0 or not target.is_file():
                     return Err(f"unexpected native link object alias: {source.0}")
                 reused += 1
-            elif not target.is_file() or target.is_symlink() or installed_digest(target)? != digest:
-                transfer_object(source, target, digest)?
+            elif transfer_object(source, target, digest)?:
                 published += 1
     trace(f"native link objects published: count={published} reused={reused}")
     return Ok(None)
@@ -152,18 +151,25 @@ def object_shards(scratch: Path) -> Result[list[Path], str]:
     return Ok(shards)
 
 
-def transfer_object(source: Path, target: Path, digest: str) -> Result[None, str]:
-    """Copy one immutable object into its new store, accepting an already authenticated member."""
+def transfer_object(source: Path, target: Path, digest: str) -> Result[bool, str]:
+    """
+    Copy one immutable object into its new store, accepting an already authenticated member; whether it copied.
+    The member's digest is checked here alone, so a caller never hashes the same target first.
+    """
     if source.is_symlink() or source.parent().is_symlink() or not source.is_file():
         return Err(f"selected native link object is not a regular file: {source.0}")
     if target.is_file() and not target.is_symlink() and installed_digest(target)? == digest:
-        return Ok(None)
+        return Ok(false)
     make_directory(target.parent())?
     staged = io_result(NamedTemporaryFile.try_new_with(".native-link-object-", "", Some(target.parent())))?
     _ = io_result(source.copy(staged.path(), follow_symlinks=false, preserve_metadata=true))?
+    # The copy is observed before it is hashed, so the placed file keeps this digest for its next check.
+    hashed = observed_metadata(staged.path())?
     if file_digest(staged.path())? != digest:
         return Err(f"selected native link object differs from its content digest: {source.0}")
-    return place(staged.path(), target)
+    place(staged.path(), target)?
+    retain_placed_digest(target, hashed, digest)
+    return Ok(true)
 
 
 def prune_link_objects(root: Path, kept: set[str]) -> Result[None, str]:

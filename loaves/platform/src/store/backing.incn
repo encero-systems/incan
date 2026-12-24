@@ -1,7 +1,6 @@
 """An immutable placement generation observed before authenticating an index extent."""
 
 from rust::std::fs import File, Metadata, metadata
-from rust::std::os::fd import AsRawFd
 from rust::std::os::unix::fs import MetadataExt
 from rust::incan_std_primitives::mapping import MappedFile as NativeMapping
 from std.primitives.views import MappedFile
@@ -67,9 +66,10 @@ pub model StoreBacking:
                     return Err("index backing is not a regular file")
                 self.generation = disk_generation(found)
                 self.length = int(found.size())
-                # The mapping opens the same descriptor again, so it reads the inode that was just observed.
-                descriptor = int(file.as_raw_fd())
-                native = NativeMapping.open(f"/dev/fd/{descriptor}")?
+                # The mapping maps this descriptor itself, so it reads the inode that was just observed. A second open,
+                # by name or through /dev/fd, could reach another file, and a contained program may not reopen a
+                # descriptor through /dev/fd at all.
+                native = NativeMapping.map_open(file)?
                 mapped = MappedFile(native)
                 self.source = BackingSource.Mapped(mapped)
                 return Ok(mapped)

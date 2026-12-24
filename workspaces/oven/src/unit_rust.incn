@@ -74,6 +74,7 @@ from loaf.unit_compiler import (
     NativeLibraryReuse, PreparedUnitCompletion, UnitCompileOptions, compile_prepared_unit_completion,
 )
 from provider_body_work import ProviderBodyWork
+from retained_receipt_selection import RetainedCheck
 from callable_products import retain_callable_products
 from preparation_evidence import PreparationEvidence
 from compiler_rust_records import bind_provider_rust_records, bind_request_rust_records, supports_rust_records
@@ -96,6 +97,8 @@ from compile_time_trust import MissingTrust, combine as combine_trust, decide, d
 const NATIVE_LIBRARY_INPUTS: str = ".native-library-inputs"
 # Follows a reuse report when the Fact was sealed after this command first looked for it.
 const BUILT_MEANWHILE: str = " (built meanwhile by another command)"
+# Reports a unit another command sealed while a request that compares a changed capture waited for its claim.
+pub const SEALED_MEANWHILE: str = "sealed meanwhile by another command; runs again on the graph it published"
 pub const NATIVE_LIBRARY_CODE_GENERATED: str = "native library code generation: "
 pub const NATIVE_LIBRARY_WORK_UNAVAILABLE: str = "native library work unavailable for "
 
@@ -477,6 +480,8 @@ pub model RecordedLibrary:
 
     pub completion: PreparedUnitCompletion
     pub baked: bool = false
+    # Another command sealed the identity while this request waited for its claim: see `obtain_recorded_library`.
+    pub sealed_meanwhile: bool = false
     pub identity: str
     pub warnings: str = ""
     pub claim: Option[Rc[LockGuard]] = None
@@ -488,6 +493,7 @@ pub model RecordedLibrary:
 pub def obtain_recorded_library(
     store: Path, library: UnitDescription, toolchain: Toolchain, output: Path, key: Key, records: LibraryRecords,
     ranked: Option[RankedBuildInputs], plan_reads: PlanReads, recompile: bool, documents: SignatureDocSelection,
+    retained_check: RetainedCheck = RetainedCheck(),
 ) -> Result[RecordedLibrary, str]:
     """
     Obtain a library through the records route, under the same identity and Fact as an ordinary library compile
@@ -495,7 +501,11 @@ pub def obtain_recorded_library(
 
     1. Register the identity and reuse its sealed Fact, unless the capture changed what the retained records were
        made from (`recompile`).
-    2. Otherwise claim it and compile it with the selected records and the ranked pages of its changed owners.
+    2. Otherwise claim it and compile it with the selected records and the ranked pages of its changed owners, once
+       `retained_check` finds those records current; a stale one compiles nothing, and the caller reads it from the
+       check. A Fact another command sealed while this one waited is reused; with `recompile` this request's capture
+       was compared against a graph that command has since published to, so it compiles nothing and the caller runs
+       it again on that graph (`sealed_meanwhile`).
     3. Prepare the Fact without sealing it: the caller's commit publishes it with the library's records, then views
        it (`view_library`) and commits the registration.
     """
@@ -509,6 +519,7 @@ pub def obtain_recorded_library(
             ))
     # 2. One bake of the identity at a time; a Fact another command sealed meanwhile is reused.
     prior = previous_native_library(store, output.parent(), library, toolchain)?
+    sealed_before = recompile and find(store, identity)? is not None
     held = claim(store, identity)?
     if not recompile:
         if let Some(reused) = reused_library(
@@ -517,6 +528,16 @@ pub def obtain_recorded_library(
             return Ok(RecordedLibrary(
                 completion=reused, identity=identity, warnings=warnings, registration=registration,
             ))
+    elif not sealed_before and find(store, identity)? is not None:
+        trace(f"unit {library.package} library: {SEALED_MEANWHILE}")
+        return Ok(RecordedLibrary(
+            completion=PreparedUnitCompletion(code=0), sealed_meanwhile=true, identity=identity, warnings=warnings,
+            registration=registration,
+        ))
+    if not retained_check.compiles()?:
+        return Ok(RecordedLibrary(
+            completion=PreparedUnitCompletion(code=0), identity=identity, warnings=warnings, registration=registration,
+        ))
     mut pages = records.pages.clone()
     mut methods: Dict[str, list[MethodLookup]] = {}
     mut witnesses = ""

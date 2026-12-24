@@ -97,9 +97,9 @@ from view_lock import read_view_lock, read_view_locks
 pub from view_directory import view_directory
 from view_directory import admit_view, admit_views, clone, is_record, view_file
 pub from bakery_views import forget_view
-from bakery_views import ViewSelection, layout_identity, read_view, write_view
+from bakery_views import LayoutScheme, ViewSelection, layout_identity, read_view, write_view
 
-const VERIFY: int = -2
+pub const VERIFY: int = -2
 const RECORD_SUFFIX: str = ".oven-unit"
 # Where the digest and the replacement file sit in `oven bakery repair-payload SHA256 FILE`.
 const REPAIR_DIGEST_ARGUMENT: int = 1
@@ -770,16 +770,20 @@ pub def selected_view(directory: Path) -> Result[Option[ViewSelection], str]:
 pub def bind_library_fact(store: Path, fact: Fact) -> Result[Path, str]:
     """Bind the exact fact a producer selected, independently of any later project view."""
     canonical = store.resolve().map_err((error) => f"cannot {error.message()}")?
-    return bind_library(canonical, fact, layout_identity(fact, false)?, false)
+    return bind_library(canonical, fact, layout_identity(fact)?, LayoutScheme.Current)
 
 
 pub def bind_selected_library(store: Path, marker: ViewSelection, fact: Fact) -> Result[Path, str]:
-    """Bind a verified library fact to the immutable artifact layout selected by its marker."""
+    """
+    Bind a verified library fact to the immutable artifact layout selected by its marker. A legacy layout stays
+    selected; a layout of the retired scheme was verified under that scheme and is bound to its content's layout.
+    """
     canonical = store.resolve().map_err((error) => f"cannot {error.message()}")?
-    layout, legacy = match marker.recorded_layout():
-        None => (layout_identity(fact, false)?, false)
-        Some(recorded) => (recorded, marker.legacy)
-    return bind_library(canonical, fact, layout, legacy)
+    if marker.recorded_layout() is not None:
+        match marker.scheme:
+            LayoutScheme.Legacy => return bind_library(canonical, fact, marker.layout, LayoutScheme.Legacy)
+            _ => pass
+    return bind_library(canonical, fact, layout_identity(fact)?, LayoutScheme.Current)
 
 
 pub def library_fact(store: Path, marker: ViewSelection) -> Result[Option[Fact], str]:
@@ -793,7 +797,7 @@ pub def library_fact(store: Path, marker: ViewSelection) -> Result[Option[Fact],
             Ok(fact) =>
                 if (
                     marker.identity != fact.identity
-                    or marker.layout != layout_identity(fact, marker.legacy)?
+                    or marker.layout != marker.scheme.layout(fact)?
                 ):
                     return Err("library layout names another payload set")
                 for file in fact.files:
@@ -803,7 +807,7 @@ pub def library_fact(store: Path, marker: ViewSelection) -> Result[Option[Fact],
     return find(store, marker.identity)
 
 
-def bind_library(store: Path, fact: Fact, layout: str, legacy: bool = false) -> Result[Path, str]:
+def bind_library(store: Path, fact: Fact, layout: str, scheme: LayoutScheme) -> Result[Path, str]:
     """Complete immutable filename bindings under a claim before returning the library to any consumer."""
     held = claim(store, layout_claim(layout))?
     selected = layout_directory(store, layout)
@@ -845,7 +849,8 @@ def bind_library(store: Path, fact: Fact, layout: str, legacy: bool = false) -> 
         else:
             link_payload(store, source, target)?
     if read_view(selected)? is None:
-        write_view(selected, ViewSelection(identity=fact.identity, layout=layout, snapshot=encode_fact(fact, "library bindings")?, legacy=legacy))?
+        snapshot = encode_fact(fact, "library bindings")?
+        write_view(selected, ViewSelection(identity=fact.identity, layout=layout, snapshot=snapshot, scheme=scheme))?
     admit_views(fact.files, selected, "")?
     return Ok(selected)
 

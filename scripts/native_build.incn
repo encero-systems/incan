@@ -828,6 +828,8 @@ pub def common_environment(context: NativeContext) -> Dict[str, str]:
         "OVEN_ENGINE_BINARY": context.builder,
         "RUSTUP_TOOLCHAIN": RUST_RELEASE,
         "INCAN_RUST_INCREMENTAL": "0",
+        # Shipped debug artifacts keep line tables, whatever the caller selects for its own builds.
+        "INCAN_DEBUG_INFO": "lines",
         "DEV8_LANE": context.lane.0,
         "SELFBUILD_HOME": context.home.0,
         "SELFBUILD_OVEN": context.builder,

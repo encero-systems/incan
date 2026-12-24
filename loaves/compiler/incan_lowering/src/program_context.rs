@@ -35,6 +35,28 @@ pub enum DisplaySelection {
     Native(String),
 }
 
+/// The tests a test unit's session collected: their names in the unit's entry file, the only file they are read from.
+#[derive(Clone, Debug, Default)]
+pub struct CollectedTests {
+    entry_file: String,
+    names: BTreeSet<String>,
+}
+
+impl CollectedTests {
+    /// The collected names of the entry file; a program or library unit collects none.
+    pub fn new(entry_file: &str, names: &[String]) -> Self {
+        Self {
+            entry_file: entry_file.to_owned(),
+            names: names.iter().cloned().collect(),
+        }
+    }
+
+    /// Whether the frame of `name` in `file` is a collected test's entry.
+    pub(crate) fn contains(&self, file: &str, name: &str) -> bool {
+        file == self.entry_file && self.names.contains(name)
+    }
+}
+
 /// Checked tables, body positions, arithmetic policy and diagnostic policy shared across frames.
 #[derive(Clone)]
 pub struct ProgramContext {
@@ -75,6 +97,8 @@ pub struct ProgramContext {
     pub recorded: Arc<RecordedLayouts>,
     /// Authenticated positions and coverage reasons for the dependencies of this request.
     pub dependency_diagnostics: Arc<ExecutableDiagnosticFacts>,
+    /// The test entries of a test unit, which install the panic hook as a program's entry does.
+    pub collected_tests: Arc<CollectedTests>,
 }
 
 /// Share the storage roster across frames without copying any computed initializer statements.
@@ -97,6 +121,13 @@ fn static_storage_declaration(declaration: &StaticDeclaration) -> StaticDeclarat
             initial: StaticInitializer::Computed(Box::new(body.declaration_view())),
         },
         _ => declaration.clone(),
+    }
+}
+
+impl ProgramContext {
+    /// Record the tests a test unit's session collected from its entry file.
+    pub fn collect_tests(&mut self, entry_file: &str, names: &[String]) {
+        self.collected_tests = Arc::new(CollectedTests::new(entry_file, names));
     }
 }
 
@@ -124,6 +155,7 @@ pub fn synthetic_program_context(module: &BodyIrModule, constructors: Arc<Constr
         described: Arc::default(),
         recorded: Arc::default(),
         dependency_diagnostics: Arc::default(),
+        collected_tests: Arc::default(),
     }
 }
 

@@ -18,6 +18,7 @@ from rust::std::os::unix::process import CommandExt
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.fs import Path
+from project_files import MANIFEST_NAME, project_file, refuse_misnamed_entries
 from std.json import JsonValue
 from files import parse_json, read, read_bytes, write
 from bakery import bakery, fact_file
@@ -68,12 +69,14 @@ pub def directory_test_sources(directory: Path) -> Result[list[Path], str]:
     if not directory.is_dir():
         return Ok([])
     mut found: list[str] = []
-    for entry in directory.iterdir().map_err((error) => f"cannot {error.message()}")?:
+    entries = directory.iterdir().map_err((error) => f"cannot {error.message()}")?
+    refuse_misnamed_entries(entries, MANIFEST_NAME)?
+    for entry in entries:
         name = entry.name()
         if name.startswith(".") or name == "target":
             continue
         if entry.is_dir():
-            if not entry.joinpath("loaf.toml").is_file():
+            if not project_file(entry.joinpath(MANIFEST_NAME))?:
                 for nested in directory_test_sources(entry)?:
                     found.append(nested.0)
         elif is_test_source(entry):
@@ -676,6 +679,16 @@ model Running:
     group: Option[Rc[RefCell[GroupCapture]]] = None
     monitor_group: bool = false
 
+    def discard_fixtures(self) -> None:
+        """
+        Remove the `incan-test-<pid>` directory the test process kept its built-in fixtures' directories in, when the
+        runner ended it at its time limit or a signal ended it, so its exit hook never ran. A contained test's directory
+        is in its private temporary directory, which the scratch removes with the rest.
+        """
+        directory = Path(str(temp_dir().display())).joinpath(f"incan-test-{self.child.borrow().id()}")
+        if directory.is_dir():
+            _ = directory.remove_tree()
+
 
 model Finished:
     """One settled test: its outcome, what it printed and why it failed when its output does not say."""
@@ -699,6 +712,7 @@ def execute(selected: list[TestCase], runner: RunnerOptions, mut owners: Dict[st
         # A refused spawn, poll, or capture read leaves every previously started child here.
         _ = item.child.borrow_mut().kill()
         _ = item.child.borrow_mut().wait()
+        item.discard_fixtures()
     retired = retire_remaining(selected, owners)
     cleanup = scratch.remove_tree().map_err((error) => f"test output directory: cannot {error.message()}")
     result = outcomes?
@@ -830,6 +844,8 @@ def reaped(
             mut capture: BorrowedMut[GroupCapture] = held.deref_mut()
             ended = capture.observe(selected, item, runner, ended)?
             if let Some(terminal) = ended:
+                if let ChildTerminal.Signaled(_) = terminal:
+                    item.discard_fixtures()
                 settle_group(selected, item, terminal, elapsed, runner, capture, settled)?
                 for member in item.members:
                     if let Some(finished) = settled[member]:
@@ -841,6 +857,8 @@ def reaped(
         limit = selected[item.position].limit(runner)
         match ended:
             Some(terminal) =>
+                if let ChildTerminal.Signaled(_) = terminal:
+                    item.discard_fixtures()
                 finished = selected[item.position].judged(item, terminal, elapsed, runner)?
                 failed = failed or finished.outcome.failed()
                 settled[item.position] = Some(finished)
@@ -848,6 +866,7 @@ def reaped(
                 if limit > 0 and elapsed >= limit:
                     _ = item.child.borrow_mut().kill()
                     _ = item.child.borrow_mut().wait()
+                    item.discard_fixtures()
                     settled[item.position] = Some(selected[item.position].timed_out(item, elapsed, limit)?)
                     failed = true
                 else:

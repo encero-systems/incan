@@ -44,11 +44,17 @@ impl MappedFile {
     /// dropped; `std.primitives.fs` states this as the contract of `map_read`. Replacing the path with another inode
     /// does not change this mapping.
     pub fn open(path: &str) -> Result<Self, String> {
-        let file = File::open(path).map_err(|error| error.to_string())?;
+        Self::map_open(&File::open(path).map_err(|error| error.to_string())?)
+    }
+
+    /// Map a file the caller already holds open, so the mapping reads exactly the inode that descriptor names and no
+    /// second open, by path or through `/dev/fd`, is needed. The same immutability contract as [`MappedFile::open`]
+    /// applies; the caller may close its descriptor afterwards, since the mapping keeps the pages itself.
+    pub fn map_open(file: &File) -> Result<Self, String> {
         // SAFETY: the inode is not modified or truncated while any handle or view of this mapping lives. That is the
         // documented contract of every caller; the bakery store meets it because its objects are content-named and
         // never rewritten in place.
-        let mapping = unsafe { Mmap::map(&file) }.map_err(|error| error.to_string())?;
+        let mapping = unsafe { Mmap::map(file) }.map_err(|error| error.to_string())?;
         if i64::try_from(mapping.len()).is_err() {
             return Err("mapping length exceeds the supported signed offset range".into());
         }
@@ -204,6 +210,23 @@ mod tests {
         // The test retains the file and never writes or truncates its inode after this call.
         let mapping = MappedFile::open(path)?;
         Ok((file, mapping))
+    }
+
+    /// A file mapped through the descriptor its caller holds reads that inode, even after its name names another file
+    /// and the descriptor is closed.
+    #[test]
+    fn an_open_file_maps_the_inode_it_names() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = incan_stdlib_tempfile::tempdir()?;
+        let path = directory.path().join("pack");
+        std::fs::write(&path, b"first")?;
+        let file = std::fs::File::open(&path)?;
+        std::fs::remove_file(&path)?;
+        std::fs::write(&path, b"second inode")?;
+        let mapping = MappedFile::map_open(&file)?;
+        drop(file);
+        assert_eq!(mapping.as_bytes(), b"first");
+        assert_eq!(mapping.len(), 5);
+        Ok(())
     }
 
     /// Views share addresses and keep the mapping alive after the original handle and parent view are dropped.

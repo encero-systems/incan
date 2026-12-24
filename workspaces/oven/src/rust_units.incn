@@ -35,6 +35,7 @@ from observation import trace
 from publication import publish
 from request_environment import rust_environment
 from rust_activation import DependencyDomain, TargetConfiguration
+from rust_test_edges import production_facet
 from rust_target import target_configuration
 from toml_fields import read_manifest, required_string
 from toolchain import NativeCrate, Toolchain
@@ -53,7 +54,7 @@ from rust_library_identity import installed_symbols, rust_library_producer_key
 pub from rust_library_identity import rust_library_graph_key
 from rust_library_items import graph_members, publish_rust_graph, record_graph_observation, registry_crates
 from registry_units import RegistryUnits
-from rust_portable import portable_reusable, record_portable
+from rust_portable import portable_reusable, portable_staleness, record_portable
 from rust_publisher_inputs import observed_publisher_externs, publisher_arguments, publisher_paths
 from rust_bakery import (
     baked_rust, claim_rust, macro_library_evidence, rust_store, rust_unit_name, seal_rust, stored_library, view_prior_evidence,
@@ -789,9 +790,10 @@ def installed_rust_library(
     outputs = [artifact] + graph_members(graph) + [dependencies]
     stamp = state.joinpath("library.oven-inputs")
     graph_stamp = state.joinpath("installed.graph-inputs")
-    why = staleness(outputs, installed_stamp(directory, stamp), key)?
+    mut why = staleness(outputs, installed_stamp(directory, stamp), key)?
     if why != "":
         if not portable_reusable(directory, key, outputs, Some(state))?:
+            why = portable_staleness(directory, key, why)?
             source = Path(declared.library)
             if not source.is_file():
                 return Err(
@@ -868,7 +870,8 @@ pub def library_compile_arguments(
         context = fingerprint([unit, declared.package, declared.version])?
         metadata = rust_metadata(profile, context)
     outputs = ["--out-dir", directory.0, "-C", metadata, "-C", f"extra-filename=-{unit}"]
-    linked = linking_with_profile(facet, request, built, search, profile)?
+    # The library is the production unit in a test activation too: a test-only edge is linked by the test program.
+    linked = linking_with_profile(production_facet(facet, request.manifests)?, request, built, search, profile)?
     mut unit_options: list[str] = []
     # A published registry unit is compiled as its authors released it: its lints never fail a consumer's build.
     if request.publisher is not None:

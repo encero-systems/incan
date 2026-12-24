@@ -1,0 +1,27 @@
+"""`oven bakery gc` and `oven bakery verify`: the bakery command, then the stores of generations no longer in use."""
+
+from std.fs import Path
+from bakery import VERIFY, bakery_command
+from bakery_generations import retire_orphaned_generations
+from home_paths import bakery_location, home
+from installation_page import admitted_identity
+
+
+pub def gc_command(request: int, installed: list[Path] = []) -> Result[i32, str]:
+    """
+    Verify or collect the bakery as `bakery_command` does. A collection then removes the stores of the older
+    generations in the home's default location once every toolchain installed in the home is recorded in this
+    generation's catalog, and prints one line for each store it removed.
+    """
+    status = bakery_command(request, installed)?
+    if request == VERIFY:
+        return Ok(status)
+    location = bakery_location()?
+    for line in retire_orphaned_generations(location, home()?, (toolchain) => recorded_installation(toolchain))?:
+        println(line)
+    return Ok(status)
+
+
+def recorded_installation(toolchain: Path) -> Result[bool, str]:
+    """Whether this generation's catalog records the installation at `toolchain`."""
+    return Ok(admitted_identity(toolchain)?.is_some())

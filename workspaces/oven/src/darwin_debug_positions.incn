@@ -3,14 +3,13 @@
 from rust::object::read::archive import ArchiveFile
 from rust::std::process import Command
 from rust::std::str import from_utf8
-from std.encoding.hex import hexlify
 from std.fs import Path
-from std.hash import sha256
 from pub::incan_platform.error_text import io_result
 from loaf.dwarf_line_program import LineAnchor
 from loaf.files import make_directory, write
 from loaf.macho_debug_object import authored_debug_object
 from loaf.mach64_layout import little_u32
+from loaf.retained_readings import installed_content
 
 const XCRUN: str = "/usr/bin/xcrun"
 const MACHO_MAGIC: int = 4277009103
@@ -28,8 +27,9 @@ class DebugArchive:
         if self.path == path:
             return Ok(None)
         location = Path(path)
-        data = io_result(location.read_bytes())?
-        if location.name() != hexlify(sha256.digest(data)) + ".a":
+        # The archive's digest is retained once per file generation for the home, so a later link only reads it.
+        data, digest = installed_content(location)?
+        if location.name() != digest + ".a":
             return Err(f"{path}: debug-map archive differs from its link-input digest")
         self.path = path
         self.data = data
@@ -56,27 +56,29 @@ class DebugArchive:
 
 pub def write_authored_debug_bundle(
     store: Path, image: Path, positions: Dict[str, list[LineAnchor]], scratch: Path, bundle: Path,
-) -> Result[bool, str]:
+) -> Result[None, str]:
     """
-    Prepare a dSYM with authored line rows that still match the executable's native addresses and UUID.
+    Prepare a dSYM with authored line rows that still match the executable's native addresses and UUID. With no
+    remapped member the inventory is the linker's own, and the bundle carries the linked objects' lines unchanged.
 
-    1. Read the linker-recorded object inventory from the selected executable.
+    1. Read the linker-recorded object inventory from the selected executable, refusing one that left inputs out.
     2. Prepare private authored rows for the selected archive members.
     3. Run the existing platform debug linker over those members.
     """
-    # 1. Keep the platform's symbol addresses and executable UUID exactly as it recorded them.
-    dump = debug_tool(["--dump-debug-map", image.0])?
+    # 1. Keep the platform's symbol addresses and executable UUID exactly as it recorded them. The map names each
+    #    input relative to the store's native-shared folder, and the dump writes the joined paths.
+    shared = store.joinpath("native-shared")
+    dump = debug_tool(["--dump-debug-map", "--oso-prepend-path", shared.0, image.0])?
+    require_whole_inventory(image, dump)?
     # 2. Translate only archive members that contain selected Incan source files.
-    rewritten, changed = remap_inventory(store, dump, scratch, positions)?
-    if not changed:
-        return Ok(false)
+    rewritten, _ = remap_inventory(store, dump, scratch, positions)?
     inputs = scratch.joinpath("debug-inventory")
     make_directory(inputs)?
     inventory = inputs.joinpath(image.name())
     write(inventory, rewritten)?
     # 3. The debug linker consumes copied records and has no compiler input or executable output.
     _ = debug_tool(["-y", "--no-object-timestamp", "-o", bundle.0, inventory.0])?
-    return Ok(true)
+    return Ok(None)
 
 
 pub def retire_link_debug_map(image: Path) -> Result[None, str]:
@@ -133,15 +135,35 @@ def archive_member(line: str, archives: Path) -> Result[Option[tuple[str, str]],
     return Ok(Some((archive, member)))
 
 
+def require_whole_inventory(image: Path, dump: str) -> Result[None, str]:
+    """
+    The dump keeps every link input the debug map names. dsymutil leaves out an input it cannot open with a warning
+    only, so a bundle from a shorter dump would lose that input's lines without a word.
+    """
+    mut opened: set[str] = set()
+    for line in dump.split("\n"):
+        if let Some(name) = dumped_link_input(line):
+            opened.add(name)
+    for name in debug_map_link_inputs(image)?:
+        if name not in opened:
+            return Err(f"the debug map of {image.0} names the link input {name}, which the debug linker cannot open")
+    return Ok(None)
+
+
 pub def debug_map_link_inputs(image: Path) -> Result[list[str], str]:
     """
     The content names of the link inputs a Mach-O executable's debug map names, an archive member by its archive.
-    Any other file has no debug map.
+    The names come from the map's own entries, so an input counts whether or not it can be opened now, and in either
+    spelling: relative to the store or, from older links, absolute. Any other file has no debug map.
     """
     if not macho_image(image)?:
         return Ok([])
+    output = Command.new(XCRUN).args(["nm", "-ap", image.0]).output().map_err((error) => str(error))?
+    if not output.status.success():
+        errors = str(from_utf8(output.stderr).map_err((error) => str(error))?)
+        return Err(f"nm cannot read the debug map of {image.0}: {errors}")
     mut names: list[str] = []
-    for line in debug_tool(["--dump-debug-map", image.0])?.split("\n"):
+    for line in str(from_utf8(output.stdout).map_err((error) => str(error))?).split("\n"):
         if let Some(name) = mapped_link_input(line):
             names.append(name)
     return Ok(names)
@@ -155,17 +177,40 @@ def macho_image(path: Path) -> Result[bool, str]:
         Err(_) => return Ok(false)
 
 
-def mapped_link_input(line: str) -> Option[str]:
-    """The content-named object or archive one debug map filename names, under whichever Bakery linked it."""
-    if not line.startswith("  - filename:"):
+pub def mapped_link_input(line: str) -> Option[str]:
+    """The content-named object or archive one `nm -ap` debug map entry (`... OSO <path>`) names."""
+    entry = line.split(" OSO ")
+    if len(entry) != 2:
         return None
-    parts = line.split(LINK_INPUTS)
+    return content_link_input(entry[1])
+
+
+def dumped_link_input(line: str) -> Option[str]:
+    """The content-named object or archive one `dsymutil --dump-debug-map` object entry names."""
+    entry = line.split("  - filename:")
+    if len(entry) != 2:
+        return None
+    quoted = entry[1].strip()
+    if len(quoted) < 2 or not quoted.startswith("'") or not quoted.endswith("'"):
+        return None
+    return content_link_input(quoted[1:len(quoted) - 1].replace("''", "'"))
+
+
+def content_link_input(path: str) -> Option[str]:
+    """
+    The content name of a link input under whichever store linked it, in any spelling: relative to the store,
+    absolute, or with the store's leading slash cut off. An archive member names its archive.
+    """
+    parts = ("/" + path).split(LINK_INPUTS)
     if len(parts) != 2:
         return None
     shard = parts[1][:3]
     name = parts[1][3:69]
     if shard != name[:2] + "/" or not (name.endswith(".o") or name.endswith(".a")):
         return None
+    for character in name[:64]:
+        if character not in "0123456789abcdef":
+            return None
     return Some(name)
 
 

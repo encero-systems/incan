@@ -28,7 +28,7 @@ pub from pub::incan_platform.store import (
     snapshot as store_snapshot,
     store_identity,
 )
-from pub::incan_platform.store import lease
+from pub::incan_platform.store import FORMAT_GENERATION, lease, view_descriptor
 pub from pub::incan_platform.store.disk import root as disk_root
 pub from pub::incan_platform.store.files import StoreError
 pub from pub::incan_platform.store.view_layers import visible_value_length
@@ -126,6 +126,11 @@ pub def try_worker_slot(path: str) -> Result[Option[FileLock], str]:
 pub def store_error_text(error: StoreError) -> str:
     """The store failure's bounded detail."""
     return error.message()
+
+
+pub def home_view_descriptor() -> str:
+    """The file in an Incan home that binds the home's view of this store generation's Bakery."""
+    return view_descriptor(FORMAT_GENERATION)
 
 
 pub def pin_lease(mut view: Snapshot) -> Result[None, StoreError]:

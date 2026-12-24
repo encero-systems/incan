@@ -1,6 +1,6 @@
 """The first program capture and its native descriptor use the compiler's selected source graph."""
 
-from rust::incan_stdlib::testing import TestEnv
+from rust::incan_std_testing import TestEnv
 from rust::std::fs import File, FileTimes
 from rust::std::process import Command
 from rust::std::process import id as process_id

@@ -5,6 +5,7 @@ from rust::std::string import String as RustString
 from std.environ import get_or
 from std.fs import Path
 from files import make_directory, write
+from pub::incan_platform.error_text import io_result
 from scratch import scratch_directory
 
 from runner_options import ReportFormat, duration_ms, split_runner_options
@@ -238,11 +239,50 @@ def test_d_deadline(shared: int, slow_setup: int) -> None:
     return Ok(None)
 
 
-def run_cases(root: Path, options: list[str]) -> Result[tuple[bool, str], str]:
-    """Exercise the runner's public command with a fixture that owns its local filesystem."""
+pub def test_a_test_run_leaves_nothing_in_the_temporary_directory() -> Result[None, str]:
+    """
+    A run whose passing, failing and overrunning tests use `tmp_path` and `tmp_workdir` leaves no entry in its
+    temporary directory: neither the texts its test files were checked as nor the fixtures' directories, also of the
+    test the runner ended at its time limit.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("project")
+    temporary = scratch.path().joinpath("temporary")
+    make_directory(root)?
+    make_directory(temporary)?
+    write(root.joinpath("test_fixture_directories.incn"), """from rust::std::path import PathBuf
+from rust::std::thread import sleep
+from rust::std::time import Duration
+from std.testing import timeout
+
+def test_a_passes(tmp_path: PathBuf, tmp_workdir: PathBuf) -> None:
+    assert tmp_path.is_dir() and tmp_workdir.is_dir()
+
+def test_b_fails(tmp_path: PathBuf) -> None:
+    assert not tmp_path.is_dir(), "a failing test that used tmp_path"
+
+@timeout("500ms")
+def test_c_overruns(tmp_path: PathBuf) -> None:
+    assert tmp_path.is_dir()
+    sleep(Duration.from_millis(30000))
+""")?
+    passed, report = run_cases(root, [], temporary.0)?
+    assert not passed and "test_b_fails FAILED" in report and "test_a_passes PASSED" in report, report
+    assert "test_c_overruns FAILED (timed out after 500ms)" in report, report
+    left = [entry.name() for entry in io_result(temporary.iterdir())?]
+    assert len(left) == 0, f"the run left {left} in its temporary directory"
+    return Ok(None)
+
+
+def run_cases(root: Path, options: list[str], temporary: str = "") -> Result[tuple[bool, str], str]:
+    """Exercise the runner's public command with a fixture that owns its local filesystem, and its temporary one."""
     oven = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
-    result = Command.new(oven).args(["test", ".", "--profile", "release", "--jobs", "2", "--mode", "permissive"] + options)
-        .current_dir(root.0).output().map_err((error) => str(error))?
+    mut command = Command.new(oven)
+    command.args(["test", ".", "--profile", "release", "--jobs", "2", "--mode", "permissive"] + options)
+    command.current_dir(root.0)
+    if temporary != "":
+        command.env("TMPDIR", temporary)
+    result = command.output().map_err((error) => str(error))?
     printed = str(RustString.from_utf8_lossy(result.stdout))
     errors = str(RustString.from_utf8_lossy(result.stderr))
     return Ok((result.status.success(), printed + errors))

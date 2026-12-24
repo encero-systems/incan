@@ -11,7 +11,7 @@ from bakery_link_inputs import LinkInputs, collect_link_inputs
 from bakery_selection_roots import (
     missing_project_views, native_selection_roots, retire_missing_projects, stale_standalone_selectors,
 )
-from bakery_views import layout_identity
+from bakery_views import layout_names
 from compiler_evaluation_history import settle_evaluation_history
 from editor_view_owners import retire_unowned_editors
 from engine_proof_lifetime import settle_legacy_proofs
@@ -273,15 +273,16 @@ def remove_expired_layouts(
     store: Path, facts: Borrowed[dict[str, list[Fact]]], expired: Borrowed[dict[str, bool]],
 ) -> Result[None, str]:
     """
-    Remove the filename bindings of each expired library, with the authored archive published beside them. Their
-    payloads leave in the same collection, so no binding could still be read.
+    Remove the filename bindings of each expired library, with the authored archive published beside them, under
+    every name a layout of it can have: earlier schemes named the same library otherwise. Their payloads leave in the
+    same collection, so no binding could still be read.
     """
     canonical = store.resolve().map_err((error) => f"cannot {error.message()}")?
     for identity in expired.keys():
         for fact in facts[identity]:
-            layout = layout_identity(fact, false)?
-            if layout_directory(canonical, layout).is_dir():
-                remove_layout(canonical, layout)?
+            for layout in layout_names(fact)?:
+                if layout_directory(canonical, layout).is_dir():
+                    remove_layout(canonical, layout)?
     return Ok(None)
 
 
@@ -353,11 +354,18 @@ def installed_units(store: Path, installed: list[Path], facts: dict[str, list[Fa
         return Ok([])
     mut units: list[str] = []
     for identity in facts.keys():
-        for fact in facts[identity]:
-            if layout_identity(fact, false)? in layouts:
-                units.append(identity)
-                break
+        if installed_layout(facts[identity], layouts)?:
+            units.append(identity)
     return Ok(units)
+
+
+def installed_layout(variants: Borrowed[list[Fact]], layouts: Borrowed[set[str]]) -> Result[bool, str]:
+    """Whether a layout of any variant of a unit, under any scheme that named one, holds an installed library."""
+    for fact in variants:
+        for name in layout_names(fact)?:
+            if name in layouts:
+                return Ok(true)
+    return Ok(false)
 
 
 def expiring(

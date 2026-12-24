@@ -1,0 +1,3 @@
+"""The stored name and type of a directory entry, read without following a final symbolic link."""
+
+pub from rust::incan_platform_clock import named_entry

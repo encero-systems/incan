@@ -1,7 +1,7 @@
 """Anchored native-closure references resolve in every home that shares a bakery."""
 
 from rust::std::process import Command
-from rust::incan_stdlib::testing import TestEnv
+from rust::incan_std_testing import TestEnv
 from rust::std::str import from_utf8
 from files import json_text, make_directory, read
 from freshness_fixtures import write

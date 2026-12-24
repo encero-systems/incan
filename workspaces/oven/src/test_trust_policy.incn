@@ -1,6 +1,6 @@
 """Compile-time trust policy, digest exemption and configuration mutation contracts."""
 
-from rust::incan_stdlib::testing import TestEnv
+from rust::incan_std_testing import TestEnv
 from std.fs import Path
 from compile_time_trust import TrustDecision, compile_time_loaves, covered
 from features import FeatureRequest

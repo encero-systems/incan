@@ -1,0 +1,150 @@
+"""
+Bakery library layouts are named by their content: the same units sealed in another Bakery, or built again cold, have
+the same layout and key their consumers' products the same.
+"""
+
+from rust::incan_std_testing import TestEnv
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from std.primitives.crumb.values import Value
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import encode_graph_row
+from bakery import bind_library_fact, find, library_directory, seal, staging
+from bakery_records import Fact, encode_fact
+from bakery_roots import collect
+from bakery_views import VIEW_RECORD, layout_identity, read_view
+from callable_products import retain_callable_products
+from files import make_directory, write
+from freshness_fixtures import fixture
+from home_paths import BAKERY_OVERRIDE
+from publication import publish_binary
+from scratch import scratch_directory
+from toolchain import NativeCrate
+from unit_freshness import fingerprint
+from unit_publication import record_payload
+
+
+def sealed_library(store: Path) -> Result[Fact, str]:
+    """
+    Seal one Rust library unit the way a producer does, unless `store` has it: its archive with the producer record its
+    publication wrote, which names the archive's file generation and location in this Bakery, and the receipt of the
+    compiler process that made it, which names that process.
+    """
+    identity = fingerprint(["bakery-layout-fixture"])?
+    if let Some(fact) = find(store, identity)?:
+        return Ok(fact)
+    staged = staging(store, identity)?
+    archive = staged.joinpath("libdep.rlib")
+    write(archive, "dependency archive")?
+    record_payload(archive, identity, [archive.0])?
+    write(staged.joinpath("libdep.rlib.macro-compiler.json"), f"compiler process for {store.0}")?
+    return seal(store, identity, staged, "rust", identity, [], "test")
+
+
+pub def test_the_same_units_sealed_in_two_bakeries_have_one_layout() -> Result[None, str]:
+    """The layout of a unit is a function of its content, not of the Bakery's location or its files' generations."""
+    scratch = scratch_directory()?
+    mut layouts: list[str] = []
+    mut directories: list[str] = []
+    for location in ["first-bakery", "elsewhere/second-bakery"]:
+        store = scratch.path().joinpath(location)
+        fact = sealed_library(store)?
+        layouts.append(layout_identity(fact)?)
+        directories.append(bind_library_fact(store, fact)?.name())
+    assert layouts[0] == layouts[1], "the same units sealed in two Bakeries have different layout identities"
+    assert directories == layouts, "a library was bound outside the layout its identity names"
+    return Ok(None)
+
+
+pub def test_a_retired_layout_is_verified_rebound_and_collected() -> Result[None, str]:
+    """
+    A layout an earlier Oven recorded under the retired scheme is verified under that scheme and rebound to the
+    layout its content names. Collecting the unit removes both directories.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    fact = sealed_library(store)?
+    snapshot = encode_fact(fact, "library bindings")?
+    retired = hexlify(sha256.digest(snapshot))
+    previous = store.joinpath("libraries").joinpath(retired)
+    make_directory(previous)?
+    write_view_row(previous, "incan.bakery.view/2", fact.identity, retired, snapshot)?
+    selected = library_directory(store, previous)?
+    assert retired != layout_identity(fact)?, "the retired scheme names the same layout"
+    assert selected.name() == layout_identity(fact)?, "a retired layout was not rebound to its content's layout"
+    match read_view(selected)?:
+        Some(view) => assert view.layout == selected.name()
+        None => return Err("the rebound layout has no view")
+    collected = collect(store, -1)?
+    assert collected.removed == 1, "the unregistered unit was kept"
+    assert not selected.exists(), "an expired library's layout was kept"
+    assert not previous.exists(), "an expired library's retired layout was kept"
+    return Ok(None)
+
+
+pub def test_a_view_of_a_newer_version_is_refused_with_the_versions_this_oven_reads() -> Result[None, str]:
+    """A view row of a version after the current one is refused, naming the versions read and what to do."""
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    fact = sealed_library(store)?
+    layout = layout_identity(fact)?
+    directory = store.joinpath("libraries").joinpath(layout)
+    make_directory(directory)?
+    write_view_row(directory, "incan.bakery.view/4", fact.identity, layout, encode_fact(fact, "library bindings")?)?
+    match read_view(directory):
+        Ok(_) => return Err("a view of a newer version was read")
+        Err(reason) =>
+            assert "incan.bakery.view/3" in reason and "incan.bakery.view/2" in reason, reason
+            assert "its own home" in reason, reason
+    return Ok(None)
+
+
+def write_view_row(directory: Path, version: str, identity: str, layout: str, snapshot: bytes) -> Result[None, str]:
+    """Write a view row of `version` with the fields of `incan.bakery.view/2`, a layout of no legacy scheme."""
+    description = model_description(
+        b"bakvie\x00",
+        version,
+        [
+            ModelField(identity=b"ident_", name="identity", storage="string"),
+            ModelField(identity=b"layout", name="layout", storage="string"),
+            ModelField(identity=b"legacy", name="legacy_layout", storage="boolean"),
+            ModelField(identity=b"snapsh", name="snapshot", storage="binary"),
+        ],
+    )
+    data = encode_graph_row(
+        b"bakvie\x00",
+        description,
+        [
+            required_value(b"ident_", Value.Text(identity)),
+            required_value(b"layout", Value.Text(layout)),
+            required_value(b"legacy", Value.Boolean(false)),
+            required_value(b"snapsh", Value.Binary(snapshot)),
+        ],
+    )?
+    return publish_binary(directory.joinpath(VIEW_RECORD), data)
+
+
+pub def test_a_dependency_layout_keys_lowering_the_same_cold_and_warm(mut env: TestEnv) -> Result[None, str]:
+    """
+    A unit that links a Rust library from a Bakery layout gets the same lowering context when the library is sealed
+    again in another Bakery, as a cold build does, and when the build's own Bakery is not the one holding the library,
+    as for an installed library in the home's Bakery: its products keep their keys.
+    """
+    scratch = scratch_directory()?
+    setup = fixture(scratch.path())?
+    mut contexts: list[Option[str]] = []
+    # Each case names the build's Bakery and the Bakery that holds the library.
+    for selected, holding in [("warm", "warm"), ("cold/bakery", "cold/bakery"), ("other", "warm")]:
+        env.set(BAKERY_OVERRIDE, scratch.path().joinpath(selected).0)
+        store = scratch.path().joinpath(holding)
+        layout = bind_library_fact(store, sealed_library(store)?)?
+        mut unit = setup.unit.clone()
+        unit.loaves = []
+        unit.externs = setup.unit.externs + [NativeCrate(name="dep", path=layout.joinpath("libdep.rlib").0)]
+        unit.search = [layout.0]
+        contexts.append(retain_callable_products(unit, setup.toolchain)?.lowering_context)
+    assert contexts[0] is not None, "the selection named no lowering context"
+    assert contexts[0] == contexts[1], "the same dependency in another Bakery changed the lowering context"
+    assert contexts[0] == contexts[2], "a dependency outside the build's Bakery changed the lowering context"
+    return Ok(None)

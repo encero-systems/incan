@@ -1,0 +1,28 @@
+"""A seed's toolchain answers a newer one with its driver's capabilities in lines the newer one reads back exactly."""
+
+from installation_capability import DriverProfiles
+from seed_driver_answer import profile_lines, read_profile_lines
+
+
+pub def test_a_seed_driver_answer_reads_back_every_capability() -> Result[None, str]:
+    """Every capability survives the answer, and an answer that misses, repeats or misspells one is refused."""
+    profiles = DriverProfiles(
+        plan_selection=true, library_local=false, provider_body_count=true, paged_plan_selection=false,
+        native_library_reuse=true, checker_profile="incan.checker/7=a",
+    )
+    read = read_profile_lines(profile_lines(profiles))?
+    assert read.plan_selection and not read.library_local and read.provider_body_count
+    assert not read.paged_plan_selection and read.native_library_reuse
+    assert read.checker_profile == "incan.checker/7=a", read.checker_profile
+    whole = profile_lines(profiles)
+    lines = whole.split("\n")
+    for broken in [
+        "\n".join(lines[1:]),
+        whole + "\n" + lines[0],
+        whole.replace("plan_selection=true", "plan_selection=yes"),
+        whole.replace("library_local", "library_locale"),
+    ]:
+        match read_profile_lines(broken):
+            Ok(_) => return Err(f"a broken answer was read:\n{broken}")
+            Err(_) => pass
+    return Ok(None)
