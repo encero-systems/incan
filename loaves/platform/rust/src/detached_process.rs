@@ -106,6 +106,10 @@ mod windows {
     }
 }
 
+/// A console for the tests, read and typed into as a person would.
+#[cfg(all(test, windows))]
+mod console_tests;
+
 #[cfg(test)]
 mod tests {
     use super::spawn_detached;
@@ -135,6 +139,25 @@ mod tests {
         match std::env::var(ROLE).as_deref() {
             Ok("service") => std::thread::sleep(LIFE),
             Ok("starter") => println!("service {}.", spawn_detached(&mut copy("service")?, None)?.id()),
+            #[cfg(windows)]
+            Ok("echo") => {
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line)?;
+                println!("out {}.", line.trim_end());
+                eprintln!("err {}.", line.trim_end());
+            }
+            #[cfg(windows)]
+            Ok("runner") => run_after_a_service()?,
+            #[cfg(windows)]
+            Ok("console runner") => {
+                let console = super::console_tests::Console::take()?;
+                console.enter("typed\r")?;
+                console.enter("typed\r")?;
+                run_after_a_service()?;
+                let shown = console.text()?;
+                assert_eq!(shown.matches("out typed.").count(), 2, "{shown}");
+                assert_eq!(shown.matches("err typed.").count(), 2, "{shown}");
+            }
             #[cfg(windows)]
             Ok("speaker") => eprintln!("a last word"),
             #[cfg(windows)]
@@ -176,6 +199,87 @@ mod tests {
         }
         #[cfg(unix)]
         assert!(id > 0);
+        Ok(())
+    }
+
+    /// Start a service, then one child plainly and one in a job, both with this process's own three streams.
+    #[cfg(windows)]
+    fn run_after_a_service() -> Result<(), Box<dyn std::error::Error>> {
+        let mut service = spawn_detached(&mut copy("service")?, None)?;
+        let plain = copy("echo")?.status();
+        let held = crate::ProcessGroup::spawn(&mut copy("echo")?).and_then(|(mut child, _group)| child.wait());
+        service.kill()?;
+        service.wait()?;
+        assert!(plain?.success() && held?.success());
+        Ok(())
+    }
+
+    /// A child that is started after a service with the starter's own streams reads its input and writes to its output
+    /// and errors. The standard library gives such a child inheritable copies of the handles, whatever the state of
+    /// the handles themselves, which is why the starter may keep them. The input holds one line, which the first of
+    /// the two children reads; the second finds the end.
+    #[cfg(windows)]
+    #[test]
+    fn a_later_child_has_its_starter_s_pipes_and_files() -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write;
+
+        let mut starter = copy("runner")?
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        starter
+            .stdin
+            .take()
+            .ok_or("the starter has no input")?
+            .write_all(b"given\n")?;
+        let output = starter.wait_with_output()?;
+        let (out, err) = (String::from_utf8(output.stdout)?, String::from_utf8(output.stderr)?);
+        assert!(output.status.success(), "{err}");
+        assert!(out.contains("out given.") && out.contains("out ."), "{out}");
+        assert!(err.contains("err given.") && err.contains("err ."), "{err}");
+
+        let folder = std::env::temp_dir().join(format!("incan-later-child-{}", std::process::id()));
+        std::fs::create_dir(&folder)?;
+        let path = |name: &str| folder.join(name);
+        std::fs::write(path("in"), "given\n")?;
+        let status = copy("runner")?
+            .stdin(std::fs::File::open(path("in"))?)
+            .stdout(std::fs::File::create(path("out"))?)
+            .stderr(std::fs::File::create(path("err"))?)
+            .status()?;
+        let (out, err) = (
+            std::fs::read_to_string(path("out"))?,
+            std::fs::read_to_string(path("err"))?,
+        );
+        std::fs::remove_dir_all(&folder)?;
+        assert!(status.success(), "{err}");
+        assert!(out.contains("out given.") && out.contains("out ."), "{out}");
+        assert!(err.contains("err given.") && err.contains("err ."), "{err}");
+        Ok(())
+    }
+
+    /// The same for a starter whose three streams are a console, which here has no window.
+    #[cfg(windows)]
+    #[test]
+    fn a_later_child_has_its_starter_s_console() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::process::CommandExt;
+
+        /// `CREATE_NO_WINDOW`: a console of its own that is not shown.
+        const HIDDEN_CONSOLE: u32 = 0x0800_0000;
+        let folder = std::env::temp_dir().join(format!("incan-console-child-{}", std::process::id()));
+        std::fs::create_dir(&folder)?;
+        let status = copy("console runner")?
+            .env(super::console_tests::REPORT, folder.join("report"))
+            .creation_flags(HIDDEN_CONSOLE)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        let report = std::fs::read_to_string(folder.join("report")).unwrap_or_default();
+        std::fs::remove_dir_all(&folder)?;
+        assert!(status.success(), "the console showed: {report}");
+        assert!(report.contains("out typed."), "the console showed: {report}");
         Ok(())
     }
 
