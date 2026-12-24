@@ -181,40 +181,96 @@ impl PublicationFacts {
 
     /// Move unretained exports, API, registry and native-query collections into the ordinary package projection.
     pub(super) fn absorb_module(&mut self, contribution: ModulePublication, checker: &TypeChecker) {
-        self.collect_native_rust_items(contribution.native_queries, &contribution.public_native, checker);
-        self.collect_provider_operations(&contribution.operations);
-        self.collect_capability_declarations(&contribution.capabilities);
-        self.made_private_types.extend(contribution.made_private_types);
-        self.api_modules.push(contribution.api);
-        self.alias_modules.push(contribution.aliases);
-        self.registry_modules.push(contribution.registries);
-        self.exports_by_source_module
-            .push((contribution.module_path, contribution.exports));
-        self.program_entries.extend(contribution.program_entry);
+        let ModulePublication {
+            module_path,
+            exports,
+            api,
+            aliases,
+            registries,
+            registry_types,
+            made_private_types,
+            operations,
+            capabilities,
+            native_queries,
+            public_native,
+            program_entry,
+            ..
+        } = contribution;
+        let kept = KeptRows {
+            native_queries,
+            made_private_types,
+            api,
+            aliases,
+            registries,
+            exports: (module_path, exports),
+            program_entry,
+        };
+        let read = ReadRows {
+            public_native: &public_native,
+            operations: &operations,
+            capabilities: &capabilities,
+            registry_types: &registry_types,
+        };
+        self.fold_module(kept, read, checker);
     }
 
     /// Feed the ordinary package projection with either a freshly checked or an admitted module contribution.
     /// API, registry and native-query projections are copied at their mutable package boundary; exports share one
     /// payload.
     pub fn admit_module(&mut self, contribution: &ModulePublication, checker: &TypeChecker) {
-        self.collect_native_rust_items(
-            contribution.native_queries.clone(),
-            &contribution.public_native,
-            checker,
-        );
-        self.collect_provider_operations(&contribution.operations);
-        self.collect_capability_declarations(&contribution.capabilities);
-        self.made_private_types
-            .extend(contribution.made_private_types.iter().cloned());
-        self.api_modules.push(contribution.api.clone());
-        self.alias_modules.push(contribution.aliases.clone());
-        let mut registries = contribution.registries.clone();
-        for (entry, types) in registries.entries.iter_mut().zip(&contribution.registry_types) {
+        let kept = KeptRows {
+            native_queries: contribution.native_queries.clone(),
+            made_private_types: contribution.made_private_types.clone(),
+            api: contribution.api.clone(),
+            aliases: contribution.aliases.clone(),
+            registries: contribution.registries.clone(),
+            exports: (contribution.module_path.clone(), Arc::clone(&contribution.exports)),
+            program_entry: contribution.program_entry.clone(),
+        };
+        let read = ReadRows {
+            public_native: &contribution.public_native,
+            operations: &contribution.operations,
+            capabilities: &contribution.capabilities,
+            registry_types: &contribution.registry_types,
+        };
+        self.fold_module(kept, read, checker);
+    }
+
+    /// The one fold of a module contribution into the package projection, for a checked and an admitted module alike.
+    /// Registry entries take their closed value types from the contribution's aligned list, which a stored
+    /// contribution keeps apart from its portable registry projection.
+    fn fold_module(&mut self, mut kept: KeptRows, read: ReadRows<'_>, checker: &TypeChecker) {
+        self.collect_native_rust_items(kept.native_queries, read.public_native, checker);
+        self.collect_provider_operations(read.operations);
+        self.collect_capability_declarations(read.capabilities);
+        self.made_private_types.extend(kept.made_private_types);
+        self.api_modules.push(kept.api);
+        self.alias_modules.push(kept.aliases);
+        for (entry, types) in kept.registries.entries.iter_mut().zip(read.registry_types) {
             entry.owner_types = types.clone();
         }
-        self.registry_modules.push(registries);
-        self.exports_by_source_module
-            .push((contribution.module_path.clone(), Arc::clone(&contribution.exports)));
-        self.program_entries.extend(contribution.program_entry.iter().cloned());
+        self.registry_modules.push(kept.registries);
+        self.exports_by_source_module.push(kept.exports);
+        self.program_entries.extend(kept.program_entry);
     }
+}
+
+/// What the package projection keeps of one module contribution: moved out of an owned contribution, or copied from a
+/// shared one.
+struct KeptRows {
+    native_queries: BTreeSet<String>,
+    made_private_types: Vec<super::MadePrivateTypeExport>,
+    api: super::CheckedApiMetadata,
+    aliases: super::CheckedApiMetadata,
+    registries: super::CheckedRegistryMetadataModule,
+    exports: (Vec<String>, Arc<[super::CheckedNamedExport]>),
+    program_entry: Option<super::ProgramEntryExport>,
+}
+
+/// What the fold of one module contribution only reads.
+struct ReadRows<'a> {
+    public_native: &'a BTreeSet<String>,
+    operations: &'a [incan_frontend::typechecker::ProviderOperationDeclarationInfo],
+    capabilities: &'a [incan_frontend::typechecker::CapabilityDeclarationInfo],
+    registry_types: &'a [Option<Arc<incan_semantics_core::registry_value_types::RegistryValueTypes>>],
 }

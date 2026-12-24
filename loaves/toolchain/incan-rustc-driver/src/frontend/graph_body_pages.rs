@@ -91,6 +91,7 @@ pub(super) fn decode_body_page(
         record,
         stored,
         scope_digest,
+        item_bytes: 0,
     })
 }
 
@@ -108,7 +109,7 @@ impl GraphBodyRecordPages {
     }
 
     /// Open a page's named body item and its scope in one request to the snapshot. The page keeps the opened body,
-    /// which its digest names, for later requests; the scope stays this request's.
+    /// which its digest names, for later requests, and counts the item's bytes; the scope stays this request's.
     fn open_named_body(
         &self,
         mut page: decoded_pages::DecodedBodyPage,
@@ -125,12 +126,19 @@ impl GraphBodyRecordPages {
         };
         let source = owner.source().to_owned();
         let identity = owner.identity().to_owned();
+        let mut item_bytes = 0;
         let opened = owner
             .restore(|demand| {
-                self.namespaces
+                let supplied = self
+                    .namespaces
                     .scope_access
                     .fetch(&source, demand, "selected checked owner")
-                    .map_err(String::from)
+                    .map_err(String::from)?;
+                item_bytes = supplied
+                    .items
+                    .iter()
+                    .fold(0, |sum: u64, item| sum.saturating_add(recorded_length(item.len())));
+                Ok(supplied)
             })
             .map_err(|error| {
                 RecordAdapterFault::InvalidField(format!(
@@ -142,6 +150,7 @@ impl GraphBodyRecordPages {
         let mut kept = opened.frame.clone();
         kept.body.named_type_identities = Default::default();
         page.record.body_ir = Some(kept);
+        page.item_bytes = item_bytes;
         bound.body_ir = Some(opened.frame);
         Ok((page, Some(bound)))
     }
@@ -229,7 +238,7 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
         let Some(bakery) = &self.bakery else {
             return Ok(());
         };
-        let snapshot = self.root.join("reopen-snapshot.crumb");
+        let snapshot = self.root.join(internal_models::reopen_selection_name());
         if !snapshot.try_exists().map_err(|error| PeerReopenError::Inspect {
             path: snapshot.clone(),
             source: error,

@@ -666,16 +666,17 @@ fn rust_extraction_follows_only_consumer_observable_private_bodies() -> TestResu
 
     let cache = RustAbiCache::from_facts("provider_native", &facts)?;
     for path in ["provider_native::symbol", "provider_native::compile_time_helper"] {
-        if let Some(selected) = cache.get_with_origin(path, &NoAdmittedSets)? {
-            assert_eq!(
-                selected.item.visibility,
-                incan_lang::interop::RustVisibility::Restricted
-            );
-            assert!(
-                selected.declaration.is_none(),
-                "visibility fence {path} grants declaration access"
-            );
-        }
+        let selected = cache
+            .get_with_origin(path, &NoAdmittedSets)?
+            .ok_or_else(|| format!("the private item {path} is not in the cache, so its fence is not checked"))?;
+        assert_eq!(
+            selected.item.visibility,
+            incan_lang::interop::RustVisibility::Restricted
+        );
+        assert!(
+            selected.declaration.is_none(),
+            "visibility fence {path} grants declaration access"
+        );
     }
     Ok(())
 }

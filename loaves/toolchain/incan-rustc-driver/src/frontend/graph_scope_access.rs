@@ -451,7 +451,7 @@ fn open_snapshot(request: &Path, bakery: Option<&Path>) -> Result<ExecutableSnap
     let bakery = bakery
         .and_then(Path::to_str)
         .ok_or("executable scopes require a UTF-8 Bakery anchor")?;
-    let path = request.join("reopen-snapshot.crumb");
+    let path = request.join(internal_models::reopen_selection_name());
     let input = std::fs::File::open(&path)
         .map_err(|error| format!("cannot open executable scope snapshot {}: {error}", path.display()))?;
     let described = input

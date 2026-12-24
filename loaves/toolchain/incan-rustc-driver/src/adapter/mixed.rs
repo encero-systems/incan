@@ -308,6 +308,7 @@ where
 
     /// Run the ordinary native plan observer after both languages pass rustc analysis.
     fn after_analysis(&mut self, compiler: &Compiler, tcx: TyCtxt<'_>) -> rustc_driver::Compilation {
+        crate::lowered_call_check::verify(tcx);
         if let Some(output) = &self.graph {
             match crate::rust_codegraph::stage_mixed(tcx, &self.project, output) {
                 Ok(observation) => self.observation = Some(observation),
