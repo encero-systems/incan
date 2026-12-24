@@ -1,5 +1,6 @@
-# behavior: a field read through a BorrowedMut input is a read of a place the caller sees, so a plain owned field of an owned result receives a copy of it (RFC 164, F160)
-# expect-accepted:
+# behavior: a field read through a BorrowedMut input is a read of a place the caller sees, so a plain owned field of an owned result receives a copy of it (RFC 164)
+# expect-stdout:
+#   h
 
 model Selected:
     pub home: str

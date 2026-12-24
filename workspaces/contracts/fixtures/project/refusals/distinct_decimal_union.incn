@@ -1,5 +1,12 @@
 # behavior: Anonymous unions refuse decimal formats that share one erased native carrier
-# expect-diagnostic: INCAN-T0001
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   An anonymous union cannot distinguish multiple decimal precision/scale formats
+#   --> <project>/src/main.incn:14:17
+#   --> <project>/src/main.incn:18:23
+#   --> <project>/src/main.incn:22:24
 
 """Use a named enum when distinct decimal formats require distinct alternatives."""
 

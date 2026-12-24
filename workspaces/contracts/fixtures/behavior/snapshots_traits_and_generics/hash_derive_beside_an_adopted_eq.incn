@@ -1,5 +1,6 @@
 # behavior: A type that derives Eq and Hash may adopt Eq or Ord: the trait's default __ne__ follows the derived equality, so it hashes as the derive does
-# expect-accepted:
+# expect-stdout:
+#   1
 
 @derive(Eq, Hash)
 model Key with Eq:

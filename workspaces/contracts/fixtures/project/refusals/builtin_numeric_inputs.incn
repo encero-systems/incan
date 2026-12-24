@@ -1,5 +1,26 @@
 # behavior: Builtin input contracts reject a collection as a scalar conversion input, text range bounds, unpacking, wrong arities and undetermined enumeration items
-# expect-diagnostic: INCAN-T0001
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   Type mismatch: expected 'number, bool or str', found 'List[Int]'
+#   Type mismatch: expected 'int range bound', found 'Str'
+#   Builtin `int` accepts positional arguments only
+#   str() expects at most 1 argument(s), got 2
+#   read_file() expects 1 argument(s), got 0
+#   write_file() expects 2 argument(s), got 1
+#   Type mismatch: expected 'value with a length', found 'Option[Int]'
+#   Type mismatch: expected 'value with a length', found '() -> Int'
+#   Type parameter 'item' of 'enumerate' is not determined
+#   --> <project>/src/main.incn:30:16
+#   --> <project>/src/main.incn:35:18
+#   --> <project>/src/main.incn:40:17
+#   --> <project>/src/main.incn:45:12
+#   --> <project>/src/main.incn:50:12
+#   --> <project>/src/main.incn:55:12
+#   --> <project>/src/main.incn:60:16
+#   --> <project>/src/main.incn:65:16
+#   --> <project>/src/main.incn:71:23
 
 """Keep builtin input failures in checking at the original source expressions."""
 
