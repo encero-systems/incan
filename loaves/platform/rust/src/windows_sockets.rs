@@ -4,8 +4,10 @@
 //! meaning, so one caller serves every host.
 
 use std::ffi::c_void;
+use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{
     AsRawHandle, AsRawSocket, FromRawHandle, FromRawSocket, OwnedHandle, OwnedSocket, RawHandle,
 };
@@ -50,20 +52,19 @@ const WAIT_FAILED: u32 = u32::MAX;
 const REPARSE_POINT: u32 = 0x400;
 /// `IO_REPARSE_TAG_AF_UNIX`: the reparse tag of a Unix-domain socket file.
 const SOCKET_TAG: u32 = 0x8000_0023;
-/// `INVALID_HANDLE_VALUE`, which `FindFirstFileW` returns when it finds nothing.
-const NO_FIND: RawHandle = usize::MAX as RawHandle;
+/// `FILE_READ_ATTRIBUTES`: enough to read what kind of entry a file is, which no other open file denies.
+const READ_ATTRIBUTES: u32 = 0x80;
+/// `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`: open the entry itself, a folder included.
+const OPEN_ENTRY: u32 = 0x0020_0000 | 0x0200_0000;
+/// `FileAttributeTagInfo`.
+const ATTRIBUTE_TAG: i32 = 9;
 
-/// `WIN32_FIND_DATAW`: what `FindFirstFileW` reports of one directory entry. `reparse_tag` is the record's
-/// `dwReserved0`, which holds the tag when the entry is a reparse point.
+/// `FILE_ATTRIBUTE_TAG_INFO`: an entry's attributes, and its reparse tag when it is a reparse point.
 #[repr(C)]
-struct FindData {
+#[derive(Default)]
+struct AttributeTag {
     attributes: u32,
-    times: [u32; 6],
-    size: [u32; 2],
     reparse_tag: u32,
-    reserved: u32,
-    name: [u16; 260],
-    short_name: [u16; 14],
 }
 
 /// `SOCKADDR_UN`: a socket's path in UTF-8, ended by a zero.
@@ -111,8 +112,7 @@ unsafe extern "system" {
         user: *mut u64,
     ) -> i32;
     fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
-    fn FindFirstFileW(name: *const u16, found: *mut FindData) -> RawHandle;
-    fn FindClose(handle: RawHandle) -> i32;
+    fn GetFileInformationByHandleEx(file: RawHandle, class: i32, information: *mut AttributeTag, size: u32) -> i32;
 }
 
 /// Report the last socket error unless `status` is zero, which every status call here returns on success.
@@ -381,22 +381,16 @@ pub fn listener_descriptor(listener: &LocalListener) -> i64 {
 /// Windows such a file reads as a plain file to the standard library. The entry itself is read, whatever `follow` says:
 /// a socket file is never reached through a link here, so a link in its place is not a socket.
 pub fn is_socket(path: &str, _follow: bool) -> io::Result<bool> {
-    if path.contains('\0') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "a path holds a zero character",
-        ));
-    }
-    let name: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: an all-zero find record is a valid value of the plain integer record the call fills.
-    let mut found: FindData = unsafe { std::mem::zeroed() };
-    // SAFETY: the name is zero-ended and the record is writable for its size.
-    let handle = unsafe { FindFirstFileW(name.as_ptr(), &raw mut found) };
-    if handle == NO_FIND {
+    let entry = OpenOptions::new()
+        .access_mode(READ_ATTRIBUTES)
+        .custom_flags(OPEN_ENTRY)
+        .open(path)?;
+    let mut found = AttributeTag::default();
+    let size = u32::try_from(size_of::<AttributeTag>()).map_err(io::Error::other)?;
+    // SAFETY: the file is open for the call, and the record is writable for the size given.
+    if unsafe { GetFileInformationByHandleEx(entry.as_raw_handle(), ATTRIBUTE_TAG, &raw mut found, size) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: the handle came from FindFirstFileW and is closed once; a failed close changes nothing read.
-    unsafe { FindClose(handle) };
     Ok(found.attributes & REPARSE_POINT != 0 && found.reparse_tag == SOCKET_TAG)
 }
 

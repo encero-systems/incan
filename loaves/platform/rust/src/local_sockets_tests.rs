@@ -250,6 +250,34 @@ fn a_socket_file_is_told_from_a_plain_file() -> TestResult {
     Ok(())
 }
 
+/// A path names one entry: a pattern that would match a socket names none, and a folder, a file with a long path and
+/// one of a listener that is gone are each told as they are.
+#[test]
+fn a_socket_check_reads_exactly_the_named_entry() -> TestResult {
+    let folder = SocketPath::new("exact");
+    let deep = folder.0.join("d".repeat(130)).join("e".repeat(130));
+    std::fs::create_dir_all(&deep)?;
+    let result = named_entries(&folder.0, &deep);
+    std::fs::remove_dir_all(&folder.0)?;
+    result
+}
+
+/// The assertions of the test above, over folders it removes afterwards.
+fn named_entries(folder: &std::path::Path, deep: &std::path::Path) -> TestResult {
+    let check = |path: PathBuf| is_socket(path.to_str().unwrap_or_default(), false);
+    drop(LocalListener::bind(
+        folder.join("s.sock").to_str().ok_or("not Unicode")?,
+    )?);
+    assert!(check(folder.join("s.sock"))?, "a socket file without a listener");
+    assert!(check(folder.join("s.*")).is_err(), "a pattern named a socket");
+    assert!(!check(folder.to_path_buf())?);
+    std::fs::write(deep.join("plain"), "")?;
+    assert!(!check(deep.join("plain"))?);
+    let missing = check(deep.join("missing")).err().map(|error| error.kind());
+    assert_eq!(missing, Some(ErrorKind::NotFound));
+    Ok(())
+}
+
 /// The short folder for sockets is an absolute path that names nothing of another owner.
 #[test]
 fn the_short_socket_folder_is_absolute() -> TestResult {
