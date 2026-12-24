@@ -38,6 +38,7 @@ pub mod strings;
 pub mod sync;
 pub mod task;
 pub mod time;
+pub mod tree_removal;
 pub use incan_crumb_codec::unicode_names;
 pub mod validation;
 
