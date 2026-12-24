@@ -357,8 +357,8 @@ mod tests {
         }
     }
 
-    /// macOS words a move to another volume so; `move` then copies and removes the source. The number is not read there,
-    /// and on Windows the same number is another failure.
+    /// macOS words a move to another volume so; `move` then copies and removes the source. The number is not read
+    /// there, and on Windows the same number is another failure.
     #[cfg(unix)]
     #[test]
     fn a_unix_failure_is_read_by_its_words_beside_a_number() {
