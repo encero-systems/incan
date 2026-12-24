@@ -20,6 +20,12 @@ pub struct File {
 }
 
 impl File {
+    /// Take over a file that Rust code opened, such as one end of [`pipe_files`]. `writes` says whether the handle was
+    /// opened to write or append; a file does not tell, and it decides what a synchronizing call does on Windows.
+    pub fn from_std(file: RustFile, writes: bool) -> Self {
+        Self { inner: file, writes }
+    }
+
     /// Open an owned read-only handle.
     pub fn open_read_native(path: &str) -> io::Result<Self> {
         RustFile::open(path).map(|inner| Self { inner, writes: false })
@@ -213,6 +219,19 @@ mod tests {
     use incan_stdlib_tempfile::tempdir;
     use std::fs;
     use std::io::ErrorKind;
+
+    /// A file made from the read end of a pipe reads what the write end received, then the end.
+    #[test]
+    fn a_pipe_end_reads_as_a_file() -> Result<(), Box<dyn std::error::Error>> {
+        let (reader, writer) = super::pipe_files()?;
+        let (mut reader, mut writer) = (File::from_std(reader, false), File::from_std(writer, true));
+        writer.write_all(b"abcdef")?;
+        drop(writer);
+        assert_eq!(reader.read_chunk(4)?, b"abcd");
+        assert_eq!(reader.read_chunk(4)?, b"ef");
+        assert_eq!(reader.read_chunk(4)?, b"");
+        Ok(())
+    }
 
     /// Bounded reads permit short final chunks, report EOF and keep independent cursors.
     #[test]
