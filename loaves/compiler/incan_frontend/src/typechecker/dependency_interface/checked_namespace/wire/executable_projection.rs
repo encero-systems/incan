@@ -92,6 +92,7 @@ model_with_omissions! { Body {
 
 module_projection! { BodyIrModule {
     decorated_bindings: 0x68a753a71d25,
+    decorator_applications: 0xec8cb90e5996,
     entrypoint_effects: 0x515c29b485ab,
     string_conversion_contract: 0x50568e7e9b8d,
     constant_declarations: 0xaddd2957ee60,
@@ -330,7 +331,8 @@ model! { ConstructorTarget {
 model! { DecoratedBindingRow {
     frame: 0x9dff50df08c6,
     storage: 0x49a25f9feefa,
-    application: 0x1fe289205936,
+    application: 0x81cff2a8c1d3,
+    relative: 0xedaf3a73817f,
     frame_scope: 0x093c63f0e426,
 } }
 

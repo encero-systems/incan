@@ -66,7 +66,8 @@ pub use facts::{
     SymbolNamespace, SymbolOrigin, canonical_module_identity, module_identity_for_path, package_module_identity,
 };
 pub use hir::{
-    DeclarationVisibility, HirDeclaration, HirDeclarationKind, HirModule, HirSourceSpan, SemanticModuleSnapshot,
+    DeclarationVisibility, HirDeclaration, HirDeclarationKind, HirModule, HirSourceSpan, PACKAGE_PATH_ROW,
+    SemanticModuleSnapshot,
 };
 pub use types::{
     AbiV0Ownership, AbiV0Representation, AbiV0ReservedFacts, AbiV0RuntimeRequirement, AbiV0TypeFacts,

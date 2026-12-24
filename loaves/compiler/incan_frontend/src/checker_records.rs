@@ -2,6 +2,7 @@
 //! these bootstrap adapters expose existing checked values and current native position bindings as field primitives.
 
 use crate::body_ir::{SettledCallError, SettledCallRead};
+use crate::loaf_index::LoafIndex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -56,6 +57,22 @@ pub trait GraphNamespaceInterface: std::fmt::Debug + Send + Sync {
     /// Materialize and validate all declarations before another checker observes their lookup tables.
     fn installable(&self) -> Result<Arc<crate::typechecker::ModuleDependencyInterface>, String>;
 
+    /// Materialize the declarations for a checker whose Loaves resolve the package paths a stored namespace names.
+    fn installable_in(&self, _: &Arc<LoafIndex>) -> Result<Arc<crate::typechecker::ModuleDependencyInterface>, String> {
+        self.installable()
+    }
+
+    /// The Loaf interfaces the installed declarations were resolved against; empty when none was needed or none yet.
+    fn package_interfaces(&self) -> crate::package_paths::PackageInterfaces {
+        Vec::new()
+    }
+
+    /// Materialize a library contribution only when library publication consumes the admitted namespace.
+    fn publication(&self) -> Result<Option<Arc<crate::library_publication::ModulePublication>>, String>;
+
+    /// Supply only the declaring nominal-name scope needed by library API documentation.
+    fn publication_type_info(&self) -> Result<Option<Arc<crate::typechecker::TypeCheckInfo>>, String>;
+
     /// Project the checked member authorities only when retained generic requests need them.
     fn lowering_member_owners(&self) -> Result<BTreeMap<incan_semantics_core::CanonicalSymbolId, String>, String>;
 }
@@ -67,6 +84,16 @@ impl GraphNamespaceInterface for crate::typechecker::CheckedNamespaceInterface {
 
     fn installable(&self) -> Result<Arc<crate::typechecker::ModuleDependencyInterface>, String> {
         self.installable().map_err(String::from)
+    }
+
+    /// Lend the same source-owned contribution as the namespace's typed record.
+    fn publication(&self) -> Result<Option<Arc<crate::library_publication::ModulePublication>>, String> {
+        Ok(self.publication())
+    }
+
+    /// Supply the retained nominal names without reconstructing expression-checking facts.
+    fn publication_type_info(&self) -> Result<Option<Arc<crate::typechecker::TypeCheckInfo>>, String> {
+        Ok(self.publication_type_info())
     }
 
     fn lowering_member_owners(&self) -> Result<BTreeMap<incan_semantics_core::CanonicalSymbolId, String>, String> {
@@ -95,6 +122,17 @@ pub struct GraphNamespaceHeader {
     pub lowering_inputs: Arc<[(incan_semantics_core::CompilerNodeId, String)]>,
     /// Independently authenticated input for replaying the source namespace's imported calls.
     pub planning: Option<Arc<dyn NamespacePlanningSource>>,
+}
+
+/// What a request names about the Loaf interfaces one offered namespace was checked against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NamespaceLoafInterfaces {
+    /// The namespace was selected by a source graph, whose receipts witness what it read; or nothing was offered.
+    NotOffered,
+    /// The namespace was selected by a key alone; each Loaf it read and that Loaf's interface digest.
+    Named(Vec<internal_models_native::LoafInterfaceRead>),
+    /// The row is of another model or damaged: the namespace cannot be admitted.
+    Unreadable,
 }
 
 /// An unchanged namespace admitted by its header. Its interface is materialized when a consumer needs it.
@@ -145,6 +183,12 @@ pub trait GraphBodyRecordSource: std::fmt::Debug + Send + Sync {
     /// surface, whose frame is opened only when a checker installs it. `None` when the request offers no header for
     /// `source`; the caller then reads the complete namespace.
     fn read_namespace_header(&self, _source: &str) -> Result<Option<GraphNamespaceAdmission>, RecordAdapterFault> {
+        Ok(None)
+    }
+
+    /// The encoded row naming the Loaf interfaces a namespace selected by a key alone was checked against, when the
+    /// request offers one for `source`. The caller decodes it, so an unreadable row reaches the checker as a miss.
+    fn read_namespace_loaf_interfaces(&self, _source: &str) -> Result<Option<Vec<u8>>, RecordAdapterFault> {
         Ok(None)
     }
 
@@ -588,6 +632,21 @@ impl GraphBodyRecords {
                 .insert(source.to_owned(), Arc::clone(&admitted.call_reads));
         }
         Ok(admission)
+    }
+
+    /// The Loaf interfaces the request names for a namespace it selected by a key alone (see
+    /// [`NamespaceLoafInterfaces`]).
+    pub fn namespace_loaf_interfaces(&self, source: &str) -> Result<NamespaceLoafInterfaces, RecordAdapterFault> {
+        let Some(records) = &self.source else {
+            return Ok(NamespaceLoafInterfaces::NotOffered);
+        };
+        Ok(match records.read_namespace_loaf_interfaces(source)? {
+            None => NamespaceLoafInterfaces::NotOffered,
+            Some(encoded) => match internal_models_native::decode_namespace_loaf_interfaces(&encoded, source) {
+                Ok(named) => NamespaceLoafInterfaces::Named(named),
+                Err(_) => NamespaceLoafInterfaces::Unreadable,
+            },
+        })
     }
 
     /// Return only the call contracts of a namespace actually restored by this attempt.

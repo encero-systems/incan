@@ -481,13 +481,19 @@ pub(super) fn take_captured_texts(program: &mut CheckedProgram) -> BTreeMap<Stri
 
 /// Resolve explicit program sources to checked main identities before joining module contexts. Ordinary imported
 /// functions named main remain ordinary calls; only these selected identities acquire program entry semantics.
+/// A program whose entry module its project library holds selects that module's `main` from the library, the identity
+/// its root bound from the library's program entries.
 pub(super) fn program_entrypoints(
     unit: &UnitDescription,
+    loaves: &LoafIndex,
     bodies: &[BodyIrModule],
     files: &[String],
 ) -> Result<Vec<CanonicalSymbolId>, String> {
     if !unit.program_entries.is_empty() && unit.kind != UnitKind::Program {
         return Err("program entries require a program unit".into());
+    }
+    if let Some(entry) = library_program_entry(unit, loaves) {
+        return Ok(vec![entry]);
     }
     let mut entries = Vec::new();
     for source in &unit.program_entries {
@@ -520,6 +526,20 @@ pub(super) fn program_entrypoints(
         entries.push(identity);
     }
     Ok(entries)
+}
+
+/// The library identity of this program's entry `main` when its project library holds the entry module and lists that
+/// module's program entry: the identity the program's generated root bound, which the program links rather than
+/// compiles. A library that lists none leaves the program without an entry, which is refused as such.
+pub(super) fn library_program_entry(unit: &UnitDescription, loaves: &LoafIndex) -> Option<CanonicalSymbolId> {
+    let module = unit.library_entry_module(&unit.source)?;
+    let manifest = loaves.manifest(unit.project_library.as_deref()?)?;
+    manifest
+        .package_internal
+        .as_ref()?
+        .program_entry(&module)?
+        .identity
+        .hydrate()
 }
 
 /// Retain the producer's checked public identities for returning dependency edges. A foreign artifact gains no

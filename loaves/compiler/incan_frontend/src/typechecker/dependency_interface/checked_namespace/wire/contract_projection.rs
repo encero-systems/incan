@@ -7,9 +7,9 @@ use crate::api_metadata::{
 use crate::contract_metadata::{CanonicalModelBundle, CanonicalModelField, ContractMetadataPackage};
 use crate::library_manifest::{
     ClassReceiverSectionExport, CompiledProviderMetadata, ExecutableRepresentationExport, LibraryContractMetadata,
-    MemberPartialExport, PackageInternalExports, ProviderDependencyKind, ProviderDependencyMetadata, ProviderFactKind,
-    ProviderFactRequirement, ProviderFeatureMetadata, ProviderModuleClaim, ProviderOperationMetadata,
-    SourceDefaultExport, StoredCallableWitnessExport,
+    MemberPartialExport, PackageInternalExports, ProgramEntryExport, ProviderDependencyKind,
+    ProviderDependencyMetadata, ProviderFactKind, ProviderFactRequirement, ProviderFeatureMetadata,
+    ProviderModuleClaim, ProviderOperationMetadata, SourceDefaultExport, StoredCallableWitnessExport,
 };
 use crate::registry_metadata::{
     CheckedRegistryDefinition, CheckedRegistryDictEntry, CheckedRegistryEntry, CheckedRegistryMetadataModule,
@@ -322,6 +322,13 @@ model! { PackageInternalExports {
     schema_version: 0x8c08b3c1c990,
     source_defaults: 0x6ca96320f51d,
     member_partials: 0x6c622523b6dd,
+    program_entries: 0xb24c0b2f6a38,
+} }
+
+model! { ProgramEntryExport {
+    module_path: 0x815194995bb8,
+    identity: 0x689f6a627384,
+    function: 0x78f9ac018e55,
 } }
 
 model! { SourceDefaultExport {

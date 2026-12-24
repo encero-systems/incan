@@ -126,6 +126,11 @@ impl CheckedUnit<'_> {
                 program.signature_documentation.as_deref(),
                 Some(&recorded),
             )?;
+            if let (Some(pages), Some(output)) =
+                (&self.dependencies.namespace_pages, &self.dependencies.graph_body_output)
+            {
+                pages.publish_completed_layouts(program, &self.project_root, output, Arc::make_mut(&mut recorded))?;
+            }
         }
         if let Some(pages) = &self.dependencies.namespace_pages {
             for retained in &program.retained_namespaces {

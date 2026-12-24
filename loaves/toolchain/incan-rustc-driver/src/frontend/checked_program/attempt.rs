@@ -7,10 +7,10 @@ use super::{
     BTreeMap, BTreeSet, BodyIrModule, CanonicalSymbolId, CheckedProgram, CheckedSourceMetadata, CompilationAnalysis,
     CompilationSession, LibraryManifest, PathBuf, PublicationFacts, RefusalReceipt, RetainedNamespaceBody, RootOrigin,
     RuntimeDependencyContext, RustFactsSetup, UnitDescription, UnitKind, callable_products, canonical_lowering_inputs,
-    checked_local_identities, collect_test_entries, complete_dependency_context, graph_body_output, load_loaf_modules,
-    lower_authored_modules, program_entrypoints, required_loaf_identities, retained_body_call_requirements,
-    retained_generated_member_owners, retained_namespace_bodies, runtime_declarations, settle_lowering_witnesses,
-    validate_module_declarations,
+    checked_local_identities, collect_test_entries, complete_dependency_context, graph_body_output,
+    library_program_entry, load_loaf_modules, lower_authored_modules, program_entrypoints, required_loaf_identities,
+    retained_body_call_requirements, retained_generated_member_owners, retained_namespace_bodies, runtime_declarations,
+    settle_lowering_witnesses, validate_module_declarations,
 };
 
 #[path = "lowering_inputs.rs"]
@@ -162,6 +162,7 @@ fn finish_checked_attempt(
     )?;
     let authored_declaration_sources = program.complete_entry(
         unit,
+        session.loaves(),
         modules,
         manifest.as_mut(),
         string_conversion_contract,
@@ -299,6 +300,9 @@ impl AnalyzedAttempt {
             self.observers
                 .checked_manifest(&self.modules, self.entry, request.unit, &self.analysis, &self.session)?;
         let mut requested = required_loaf_identities(&self.modules, &self.analysis, &request.unit.package)?;
+        // A program that links its entry from its project library resolves that entry's published frame as it
+        // resolves any linked declaration, so lowering can call it.
+        requested.extend(library_program_entry(request.unit, self.session.loaves()));
         let checked_local = checked_local_identities(manifest.as_ref());
         let (runtime_callable_bindings, runtime_binding_scopes) =
             runtime_declarations(&self.session, manifest.as_ref())?;
@@ -864,6 +868,7 @@ impl ProgramBodies {
     fn complete_entry(
         &mut self,
         unit: &UnitDescription,
+        loaves: &incan_frontend::loaf_index::LoafIndex,
         modules: Vec<incan_frontend::ParsedModule>,
         manifest: Option<&mut LibraryManifest>,
         string_conversion_contract: incan_semantics_core::body_ir::StringConversionContract,
@@ -877,7 +882,7 @@ impl ProgramBodies {
             Default::default()
         };
         self.sources.extend(modules.into_iter().map(|module| module.source));
-        let program_entrypoints = program_entrypoints(unit, &self.bodies, &self.files)?;
+        let program_entrypoints = program_entrypoints(unit, loaves, &self.bodies, &self.files)?;
         let entry_module = self
             .bodies
             .get_mut(self.entry)

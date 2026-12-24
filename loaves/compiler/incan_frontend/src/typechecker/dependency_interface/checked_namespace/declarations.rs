@@ -196,3 +196,27 @@ pub(super) fn namespace_exports(declaration: &crate::api_metadata::ApiDeclaratio
         crate::api_metadata::ApiDeclaration::Partial(item) => vec![ExportedSymbol::Function(item.name.clone())],
     }
 }
+
+/// Require a complete representable declaration surface. A capability's checked source contract is supplied only
+/// by a library publication capsule; ordinary editable namespaces retain their existing supported forms.
+pub(super) fn supports_namespace(program: &crate::ast::Program, publication: bool) -> bool {
+    use crate::ast::Declaration;
+    program.declarations.iter().all(|declaration| {
+        matches!(
+            declaration.node,
+            Declaration::Function(_)
+                | Declaration::Model(_)
+                | Declaration::Class(_)
+                | Declaration::Trait(_)
+                | Declaration::Enum(_)
+                | Declaration::Newtype(_)
+                | Declaration::TypeAlias(_)
+                | Declaration::Const(_)
+                | Declaration::Static(_)
+                | Declaration::Alias(_)
+                | Declaration::Partial(_)
+                | Declaration::Import(_)
+                | Declaration::Docstring(_)
+        ) || publication && matches!(declaration.node, Declaration::Capability(_))
+    })
+}

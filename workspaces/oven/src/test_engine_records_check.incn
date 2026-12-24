@@ -47,6 +47,36 @@ pub def test_records_engine_check_uses_the_build_route_without_codegen() -> Resu
     return check_explicit_standard_sources(binary, root)
 
 
+pub def test_a_library_check_reports_what_its_build_refuses() -> Result[None, str]:
+    """
+    A library project's check covers every module its build compiles, imported by its root or not, so a type error in a
+    public module nothing imports fails the check with the diagnostic the build gives.
+    """
+    scratch = scratch_directory()?
+    project = scratch.path().joinpath("library")
+    source = project.joinpath("src")
+    io_result(source.mkdir(true, true))?
+    write(project.joinpath("loaf.toml"), "[project]\nname = \"unimported_library\"\nversion = \"0.1.0\"\n")?
+    write(source.joinpath("lib.incn"), "pub def value() -> int:\n    return 1\n")?
+    write(source.joinpath("extra.incn"), "pub def shown() -> int:\n    return 2\n\n\ndef broken() -> int:\n    return \"x\"\n")?
+    store = scratch.path().joinpath("store")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    checked = Command
+        .new(binary)
+        .arg("check")
+        .arg(project.0)
+        .env("INCAN_BAKERY", store.0)
+        .output()
+        .map_err((error) => str(error))
+    if store.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, store)?
+    output = checked?
+    report = lossy(output.stdout) + lossy(output.stderr)
+    assert not output.status.success(), f"the check passed a library its build refuses: {report}"
+    assert "Return type mismatch" in report and "extra.incn" in report, report
+    return Ok(None)
+
+
 def checked_census(greeting: str) -> str:
     """An accepted census source that calls into its sibling module, greeting with `greeting`."""
     return (

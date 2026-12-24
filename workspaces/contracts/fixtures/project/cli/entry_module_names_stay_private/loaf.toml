@@ -1,0 +1,6 @@
+[project]
+name = "entry_module_names_stay_private"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"

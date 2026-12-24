@@ -15,7 +15,7 @@ use incan_frontend::testing_markers::{TestingMarkerKind, TestingMarkerSemantics,
 use super::types::{DiscoveryResult, FixtureInfo, FixtureScope, ParametrizeCase, TestInfo, TestMarker};
 
 /// Return whether `path` uses the conventional standalone test-file naming scheme.
-fn is_named_test_file(path: &Path) -> bool {
+pub(crate) fn is_named_test_file(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     (name.starts_with("test_") || name.ends_with("_test.incn")) && name.ends_with(".incn")
 }

@@ -679,6 +679,9 @@ impl TypeChecker {
             caller: caller.clone(),
             span: call,
             mutable_reach: mutable,
+            root: Self::written_place_root(receiver)
+                .map(str::to_owned)
+                .or_else(|| Self::self_rooted_place(receiver).map(|_| "self".to_owned())),
         });
     }
 

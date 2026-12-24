@@ -3,8 +3,8 @@
 use super::{
     CanonicalSymbolId, DeriveId, Expr, HashSet, NewtypeInfo, PUBLIC_LIBRARY_NAMESPACE, ResolvedType,
     SemanticSourceTargetKind, Span, Spanned, StaticInfo, Symbol, SymbolKind, SymbolOrigin, TraitInfo, TypeBoundInfo,
-    TypeChecker, TypeInfo, VariableInfo, builtin_derives, canonicalize_library_declaration_module_path,
-    derive_requirements, errors, split_canonical_public_library_type_name, stdlib,
+    TypeChecker, TypeInfo, VariableInfo, builtin_derives, derive_requirements, errors,
+    split_canonical_public_library_type_name, stdlib,
 };
 
 impl TypeChecker {
@@ -780,16 +780,13 @@ impl TypeChecker {
 /// Whether an adoption a compiled package's type recorded names the package trait declared in `module_path` as `name`.
 ///
 /// The caller has already proved that the bound and adopting type come from the same package. Compare their declaring
-/// module and declaration name after normalizing the library entrypoint spelling used on each side of the manifest.
+/// module and declaration name.
 pub(super) fn adoption_names_declaration(adoption: &TypeBoundInfo, module_path: &[String], name: &str) -> bool {
     let trait_name = adoption
         .source_name
         .as_deref()
         .unwrap_or_else(|| adoption.name.rsplit('.').next().unwrap_or(adoption.name.as_str()));
-    adoption.module_path.as_deref().is_some_and(|adoption_module| {
-        canonicalize_library_declaration_module_path(adoption_module)
-            == canonicalize_library_declaration_module_path(module_path)
-    }) && trait_name == name
+    adoption.module_path.as_deref() == Some(module_path) && trait_name == name
 }
 
 /// Whether a trait adoption that records its trait's module names the trait a bound resolved to.

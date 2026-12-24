@@ -79,13 +79,6 @@ pub model PreparedSourceInputs:
     # Authored changes confined to a published dependency's documentation or trivia.
     pub provider_trivia_only: set[Tuple[str, str]] = set()
 
-    pub def changes_declarations(self, origin: str) -> bool:
-        """Whether the capture changes the declarations of one of the unit's own modules: a signature, not a body."""
-        for key in self.keys:
-            if key.origin == origin and key.family == SourceFamily.DeclarationIndex.value():
-                return true
-        return false
-
     pub def changes_plan_inputs(self, origin: str) -> Result[bool, str]:
         """
         Whether the capture changes something the selected graph's retained plans were made from, as each family

@@ -215,7 +215,7 @@ pub(crate) fn produce_local_record(
         .ok_or_else(|| NodeBindingError::InvalidField("projected local record is absent".into()))
 }
 
-/// Recover the project module of a top-level function from the selected record's stable owner. Both producers
+/// Recover a source function's package and module from the selected record's stable owner. Both producers
 /// subsequently bind the complete identity and syntax root against the freshly collected owner before using it.
 fn projected_checker(name: &str, fields: &Fields) -> Result<TypeChecker, NodeBindingError> {
     let identity = fields
@@ -230,10 +230,20 @@ fn projected_checker(name: &str, fields: &Fields) -> Result<TypeChecker, NodeBin
         .strip_prefix("function:")
         .ok_or(NodeBindingError::WrongOwner)?;
     let (module, function) = qualified.rsplit_once("::").ok_or(NodeBindingError::WrongOwner)?;
-    if function != name || module.starts_with("pub::") || module.starts_with("rust::") {
+    if function != name || module.starts_with("rust::") {
         return Err(NodeBindingError::WrongOwner);
     }
     let mut checker = TypeChecker::new();
+    let module = if let Some(published) = module.strip_prefix("pub::") {
+        let (package, module) = published.split_once("::").unwrap_or((published, ""));
+        if package.is_empty() {
+            return Err(NodeBindingError::WrongOwner);
+        }
+        checker.set_current_package_identity(Some(package.to_owned()));
+        module
+    } else {
+        module
+    };
     if !module.is_empty() {
         let path: Vec<_> = module.split("::").map(str::to_owned).collect();
         if path.iter().any(String::is_empty) {

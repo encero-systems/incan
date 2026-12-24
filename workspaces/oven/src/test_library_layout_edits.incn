@@ -1,0 +1,57 @@
+"""A warm `oven test` follows an edit that moves a project library function without changing its interface."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from files import make_directory, write
+from lowering_record_fixtures import stop_example_engine
+from scratch import scratch_directory
+
+const TEST: str = """from helpers import lookup
+
+
+def test_lookup() -> None:
+    assert lookup([1, 2], 1) == 2
+"""
+
+
+pub def test_a_library_test_follows_a_function_that_an_edit_moved() -> Result[None, str]:
+    """
+    `helpers.lookup` is first at line 4. The first edit changes its body on that one line, which changes the extent of
+    its declaration; the second moves it down five lines and gives it another body. The library's interface stays the
+    same each time, while the span the test module's stored check names for `lookup` is gone. Each `oven test` in the
+    same Bakery must pass and refuse nothing.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("cells")
+    store = scratch.path().joinpath("bakery")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    make_directory(root.joinpath("src"))?
+    make_directory(root.joinpath("tests"))?
+    write(root.joinpath("loaf.toml"), "[project]\nname = \"cells\"\nversion = \"1.0.0\"\n")?
+    write(root.joinpath("tests/test_lookup.incn"), TEST)?
+    outcome = run_layouts(binary, root, store)
+    stopped = stop_example_engine(binary, store)
+    outcome?
+    return stopped
+
+
+def run_layouts(binary: str, root: Path, store: Path) -> Result[None, str]:
+    """Test the library with `lookup` in place, with another body on its line, then moved; each run passes unrefused."""
+    layouts = [
+        ("", "    return values[index]\n"),
+        ("", "    return values[index + 0]\n"),
+        ("\n\n\n\n\n", "    first = 0\n    return values[index + first]\n"),
+    ]
+    for blank, body in layouts:
+        helpers = f"\"\"\"Helpers.\"\"\"\n\n{blank}\npub def lookup(values: list[int], index: int) -> int:\n{body}"
+        write(root.joinpath("src/helpers.incn"), helpers)?
+        ran = Command.new(binary).args(["test"]).current_dir(root.0).env("INCAN_BAKERY", store.0).output()
+            .map_err((error) => str(error))?
+        stdout = str(from_utf8(ran.stdout).map_err((error) => str(error))?)
+        stderr = str(from_utf8(ran.stderr).map_err((error) => str(error))?)
+        moved = f"lookup after {len(blank)} added lines with the body {body.strip()}"
+        assert "INCAN-N0102" not in stdout + stderr, f"{moved} was refused: {stdout}{stderr}"
+        assert ran.status.success(), f"{moved}: {stdout}{stderr}"
+    return Ok(None)

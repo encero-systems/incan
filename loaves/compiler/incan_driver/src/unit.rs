@@ -63,10 +63,10 @@ pub struct UnitDescription {
     /// Further test modules a test unit compiles beside its entry module, in run order: the modules that share a plain
     /// session-scoped `conftest.incn` fixture with it, whose tests run in one process so the fixture is set up once.
     pub test_batch: Vec<PathBuf>,
-    /// The dependency key under which a test unit's `loaves` bind its project's shared library unit. That library
-    /// holds every module of the source root but `excluded_sources` and the root entry files, so a project-local
-    /// import of any of them names the library: the test unit compiles only its own modules, and the rest compile
-    /// once.
+    /// The dependency key under which a test or program unit's `loaves` bind its project's shared library unit. That
+    /// library holds every module of the source root but `excluded_sources` and a root `lib.incn`, entry modules
+    /// included, so a project-local import of any of them names the library: the unit compiles only its own
+    /// modules, and the rest compile once.
     pub project_library: Option<String>,
     /// Source files the project's shared library leaves out: its test modules. The library unit omits them from its
     /// module set, and a test unit naming `project_library` compiles them as its own modules.
@@ -271,6 +271,34 @@ pub struct UnitLoaf {
 }
 
 impl UnitDescription {
+    /// The module path of this program's entry when the project's shared library provides that module and `file` is
+    /// the entry: a program unit naming a project library, without explicit program entries, whose entry file is under
+    /// the source root and not excluded. Such a program compiles none of its own source; its root binds the entry's
+    /// `main` from the library, and only its entry module may (DD-0007).
+    ///
+    /// Collection and checking ask this for every module, and only the entry can answer, so a file is first matched
+    /// against the entry: the source root and the excluded sources are resolved only for the entry itself.
+    pub fn library_entry_module(&self, file: &Path) -> Option<Vec<String>> {
+        if self.kind != UnitKind::Program || !self.program_entries.is_empty() || self.project_library.is_none() {
+            return None;
+        }
+        let canonical = |path: &Path| path.canonicalize().ok();
+        let file = canonical(file)?;
+        if canonical(&self.source).as_ref() != Some(&file) {
+            return None;
+        }
+        let root = canonical(&self.source_root)?;
+        if !file.starts_with(&root)
+            || self
+                .excluded_sources
+                .iter()
+                .any(|source| canonical(source).as_ref() == Some(&file))
+        {
+            return None;
+        }
+        incan_frontend::module::logical_module_segments_from_file(&root, &file)
+    }
+
     /// Read a unit description Oven wrote.
     pub fn read(path: &Path) -> CliResult<Self> {
         Self::read_with_bytes(path).map(|(unit, _)| unit)

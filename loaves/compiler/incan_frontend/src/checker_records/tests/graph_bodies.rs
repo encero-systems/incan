@@ -178,6 +178,7 @@ fn ordinary_nominal_methods_publish_their_own_checked_records() -> Result<(), Bo
     Ok(())
 }
 
+/// Owner call reads keep exact reader authority and classify the declaring library as local source.
 #[test]
 fn per_owner_call_reads_survive_without_a_namespace_and_refuse_another_reader() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -262,7 +263,51 @@ fn per_owner_call_reads_survive_without_a_namespace_and_refuse_another_reader() 
         &[],
         Some(&witness),
     )?);
-    check_reopened_call_reads(&owner.identity, &source, &read.reader, record, &reads)
+    check_reopened_call_reads(&owner.identity, &source, &read.reader, record, &reads)?;
+    check_library_source_dependencies()
+}
+
+/// The owner's own package reads source signatures, while a different provider retains its package boundary.
+fn check_library_source_dependencies() -> Result<(), Box<dyn std::error::Error>> {
+    let (loaves, _directory) = super::provider_index("pub def remote() -> int:\n    return 7\n")?;
+    let parsed = program(concat!(
+        "from pub::provider import remote\n\ndef callee() -> int:\n    return 1\n\n",
+        "def caller() -> int:\n    return callee() + remote()\n",
+    ))?;
+    let module = vec!["main".to_owned()];
+    let mut checker = TypeChecker::new();
+    checker.set_loaves(loaves);
+    checker.set_current_module_path(Some(module.clone()));
+    checker.set_current_package_identity(Some("own_library".to_owned()));
+    checker
+        .check_test_program(&parsed)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let owner = checked_owner_record_outputs(&parsed, &checker, &module)?
+        .into_iter()
+        .find_map(|output| match output {
+            CheckedOwnerRecordOutput::Value(owner) if owner.name == "caller" => Some(owner),
+            _ => None,
+        })
+        .ok_or("missing library caller")?;
+    let local = owner
+        .dependency_reads
+        .iter()
+        .find(|read| read.declaration_name == "callee")
+        .ok_or("missing source callee read")?;
+    assert_eq!(local.package, None);
+    assert_eq!(local.module_path, module);
+    assert!(
+        local
+            .declaration_identity
+            .starts_with("function:pub::own_library::main::callee|")
+    );
+    let foreign = owner
+        .dependency_reads
+        .iter()
+        .find(|read| read.declaration_name == "remote")
+        .ok_or("missing foreign provider read")?;
+    assert_eq!(foreign.package.as_deref(), Some("provider"));
+    Ok(())
 }
 
 /// Check owner-only call reads across a current retry and an independently reopened caller.
