@@ -60,7 +60,7 @@ from pub::incan_platform.store.backing import disk_generation_stamp
 from pub::incan_platform.store.files import failure
 from pub::incan_platform.store.payloads import PayloadGeneration, PayloadInput
 from pub::incan_platform.store.repair import quarantine_record
-from pub::incan_platform.path_components import names_no_entry
+from pub::incan_platform.path_components import is_portable_relative_path, names_no_entry
 from store_path_conversion import (
     claim as claim_key,
     payload_intact,
@@ -500,7 +500,7 @@ def staged_payload(path: Path) -> Result[PayloadInput, str]:
             if found.is_file() and found.advances() and found.changed_ns % nanos != 0 and found.settled_for_capture(0):
                 if let Ok(proof) = packing_payload(path, found.stamp()):
                     stamp = disk_generation_stamp(
-                        found.device, found.inode, found.size, found.mode,
+                        found.device, found.inode, found.inode_high, found.size, found.mode,
                         found.modified_ns // nanos, found.modified_ns % nanos,
                         found.changed_ns // nanos, found.changed_ns % nanos,
                     )
@@ -813,7 +813,7 @@ def bind_library(store: Path, fact: Fact, layout: str, scheme: LayoutScheme) -> 
     selected = layout_directory(store, layout)
     make_directory(selected)?
     for file in fact.files:
-        if file.path == "" or file.path.startswith("/") or ".." in file.path.split("/"):
+        if not is_portable_relative_path(file.path):
             return Err("library member is not a relative filename")
         source = payload_path(store, file.digest)
         target = selected.joinpath(file.path)

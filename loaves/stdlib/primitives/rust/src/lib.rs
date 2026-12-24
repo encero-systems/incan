@@ -17,6 +17,7 @@ pub mod crumb;
 pub mod directory;
 pub mod errors;
 pub mod file;
+pub mod file_status;
 pub mod frozen;
 mod image_load;
 pub mod iter;

@@ -34,6 +34,9 @@ pub enum GraphArtifactError {
     /// The output could not accept an encoded graph section.
     #[error("cannot write graph artifact: {0}")]
     Write(#[from] io::Error),
+    /// The graph's source root names a file Windows cannot address without the verbatim prefix.
+    #[error("cannot use the graph's source root: {0}")]
+    Root(io::Error),
     /// The artifact's origins row, column envelope or a record violates the versioned layout.
     #[error("malformed graph artifact: {0}")]
     Malformed(String),
@@ -80,12 +83,13 @@ pub fn graph_identities(
     records: &[CodegraphRecord],
     root: &Path,
 ) -> Result<BTreeMap<String, String>, GraphArtifactError> {
-    paths::identities(records, &canonical_root(root))
+    paths::identities(records, &canonical_root(root)?)
 }
 
-/// The source root a graph's portable paths are relative to.
-fn canonical_root(root: &Path) -> PathBuf {
-    root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
+/// The source root a graph's portable paths are relative to, in its physical spelling: as given when it does not
+/// resolve, and refused when Windows cannot address it without the verbatim prefix.
+fn canonical_root(root: &Path) -> Result<PathBuf, GraphArtifactError> {
+    incan_loaf_names::physical_or_unresolved(root).map_err(GraphArtifactError::Root)
 }
 
 /// An incremental graph writer. Each pushed record is projected to its portable wire value and shredded into its
@@ -102,7 +106,7 @@ impl GraphEncoder {
     /// Start a graph whose source anchors are relative to `root`, with the export's portable identities.
     pub fn new(root: &Path, ids: BTreeMap<String, String>) -> Result<Self, GraphArtifactError> {
         Ok(Self {
-            root: canonical_root(root),
+            root: canonical_root(root)?,
             ids,
             portable: PortableWriter::new()?,
         })

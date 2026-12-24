@@ -15,6 +15,7 @@ from git_sources import commit_id, repository_url
 from git_store import GitOrigin
 from home_paths import TOOLCHAIN
 from authority_config import authority_location
+from pub::incan_platform.path_components import path_within
 pub from authority_config import organization_config, refuse_project_config, user_config
 from installation_codec import Installation
 from loaf_identity import is_adopted_scope, validate_loaf_identity
@@ -65,7 +66,7 @@ pub def toolchain_defaults() -> Result[list[str], str]:
 
 pub def load(project_root: Option[Path] = None) -> Result[TrustPolicy, str]:
     """Load the installed defaults and the host's organization and user entries for an optional consuming project."""
-    return read_policy(user_config()?, organization_config(), toolchain_defaults()?, project_root)
+    return read_policy(user_config()?, Some(organization_config()?), toolchain_defaults()?, project_root)
 
 
 pub def read_policy(
@@ -253,7 +254,7 @@ pub def coverage(
             if let Some(root) = source_root:
                 selected = authority_location(Path(root))?
                 trusted = authority_location(Path(entry.value))?
-                if selected.0 == trusted.0 or selected.0.startswith(trusted.0 + "/"):
+                if path_within(selected.0, trusted.0):
                     return Ok(Some(f"entry trust.projects.{entry.value}"))
     return Ok(None)
 

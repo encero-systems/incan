@@ -495,13 +495,14 @@ impl NativeDesugarerRuntime {
         self.evidence.push(row);
     }
 
-    /// Spell a module path relative to the consumer root, or by its file name when it lies outside that root.
+    /// Spell a module path relative to the consumer root, or by its file name when it lies outside that root, with `/`
+    /// between components on every host.
     fn scoped_module(&self, module: &str) -> String {
         let path = Path::new(module);
-        path.strip_prefix(&self.project_root)
-            .unwrap_or_else(|_| Path::new(path.file_name().unwrap_or_default()))
-            .to_string_lossy()
-            .into_owned()
+        incan_loaf_names::portable(
+            path.strip_prefix(&self.project_root)
+                .unwrap_or_else(|_| Path::new(path.file_name().unwrap_or_default())),
+        )
     }
 }
 
@@ -662,7 +663,9 @@ enum PipeFailure {
 }
 
 impl Worker {
-    /// Start a host-native worker with no inherited environment, stdin protocol and drained private stderr.
+    /// Start a host-native worker with no inherited environment, stdin protocol and drained private stderr. Nothing
+    /// is passed on, on any host: a desugarer must not depend on the environment, and a reply is keyed by the
+    /// vocabulary unit and the request alone.
     fn start(path: &Path) -> Result<Self, String> {
         let mut child = Command::new(path)
             .env_clear()
@@ -946,6 +949,48 @@ mod tests {
         worker.retire();
         assert!(started.elapsed() < Duration::from_secs(3));
         assert!(worker.input.is_none() && worker.output.is_none() && worker.pumps.is_empty());
+        Ok(())
+    }
+
+    /// A worker starts with an empty environment: none of the compiler's own variables reaches it. The shell that
+    /// runs this probe sets a few names of its own, which are the only names its dump may hold.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_starts_with_an_empty_environment() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let root = tempfile::tempdir()?;
+        let executable = root.path().join("worker");
+        let dump = root.path().join("environment");
+        let written = root.path().join("written");
+        std::fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\n/usr/bin/env > '{}'\n: > '{}'\nexec /bin/sleep 30\n",
+                dump.display(),
+                written.display()
+            ),
+        )?;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))?;
+        let mut worker = super::Worker::start(&executable)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !written.exists() {
+            assert!(Instant::now() < deadline, "the worker did not write its environment");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        worker.retire();
+        let shell_own = ["PWD", "OLDPWD", "SHLVL", "_"];
+        let reached: Vec<String> = std::fs::read_to_string(&dump)?
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name.to_owned()))
+            .filter(|name| !shell_own.contains(&name.as_str()))
+            .collect();
+        assert!(reached.is_empty(), "the worker received {reached:?}");
+        assert!(
+            std::env::var_os("PATH").is_some(),
+            "the probe needs a variable of its own to withhold"
+        );
         Ok(())
     }
 }

@@ -28,7 +28,8 @@ pub(super) fn identities(
             _ => None,
         })
         .unwrap_or_default();
-    let physical_root = root.is_absolute().then(|| root.to_string_lossy());
+    // Record IDs spell their files with `/` between components, so the root is matched in that spelling.
+    let physical_root = root.is_absolute().then(|| incan_loaf_names::portable(root));
     // A stable identity names one declaration, except overloads whose source signature cannot be projected, such as
     // one naming a `rusttype`: they share every field. Each such overload adds its collision-local ordinal in export
     // order, which stays put while the overloads keep their order.
@@ -81,11 +82,12 @@ fn stable_declaration(record: &CodegraphRecord) -> Result<Option<Vec<u8>>, Graph
     })
 }
 
-/// Relativize a source anchor lexically, including legitimate shared sources outside a Loaf's own directory.
+/// Relativize a source anchor lexically, including legitimate shared sources outside a Loaf's own directory, and
+/// spell it with `/` between components on every host.
 fn relative(root: &Path, path: &str) -> String {
     let path = Path::new(path);
     if !path.is_absolute() {
-        return path.to_string_lossy().into_owned();
+        return incan_loaf_names::portable(path);
     }
     let mut normalized = PathBuf::new();
     for component in path.components() {
@@ -102,7 +104,7 @@ fn relative(root: &Path, path: &str) -> String {
     let mut prefix = PathBuf::new();
     while !path.starts_with(base) {
         let Some(parent) = base.parent() else {
-            return path.to_string_lossy().into_owned();
+            return incan_loaf_names::portable(path);
         };
         base = parent;
         prefix.push("..");
@@ -112,7 +114,7 @@ fn relative(root: &Path, path: &str) -> String {
     if result.as_os_str().is_empty() {
         ".".into()
     } else {
-        result.to_string_lossy().into_owned()
+        incan_loaf_names::portable(&result)
     }
 }
 

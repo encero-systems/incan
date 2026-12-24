@@ -158,7 +158,10 @@ fn command_of(arguments: &[String]) -> Result<WorkerCommand, String> {
     if arguments.len() < minimum {
         return Err(format!("a compiler worker {flag} request is incomplete"));
     }
-    if absolute.iter().any(|index| !arguments[*index].starts_with('/')) {
+    if absolute
+        .iter()
+        .any(|index| !std::path::Path::new(&arguments[*index]).is_absolute())
+    {
         return Err("compiler worker unit, output and sysroot paths must be absolute".to_owned());
     }
     Ok(command)
@@ -168,7 +171,9 @@ fn command_of(arguments: &[String]) -> Result<WorkerCommand, String> {
 fn absolute_field(document: &serde_json::Value, name: &str) -> Result<String, String> {
     match text(document, name) {
         None => Err(format!("missing `{name}`")),
-        Some(path) if !path.starts_with('/') => Err(format!("compiler worker `{name}` path must be absolute")),
+        Some(path) if !std::path::Path::new(&path).is_absolute() => {
+            Err(format!("compiler worker `{name}` path must be absolute"))
+        }
         Some(path) => Ok(path),
     }
 }
@@ -341,7 +346,10 @@ fn compile_packet(packet: &Packet) -> Result<CompileRequest, String> {
     let cwd = field_text(value_of(packet, b"cwd___")?)?;
     let stdout = field_text(value_of(packet, b"stdout")?)?;
     let stderr = field_text(value_of(packet, b"stderr")?)?;
-    if !cwd.starts_with('/') || !stdout.starts_with('/') || !stderr.starts_with('/') {
+    if ![&cwd, &stdout, &stderr]
+        .iter()
+        .all(|path| std::path::Path::new(path.as_str()).is_absolute())
+    {
         return Err("compiler worker console paths and working directory must be absolute".to_owned());
     }
     Ok(CompileRequest {

@@ -3,6 +3,7 @@
 from rust::std::env::consts import OS
 from std.fs import Path
 from home_paths import home
+from pub::incan_platform.path_components import path_within
 
 
 pub const USER_CONFIG: str = "config.toml"
@@ -13,13 +14,16 @@ pub def user_config() -> Result[Path, str]:
     return Ok(home()?.joinpath(USER_CONFIG))
 
 
-pub def organization_config() -> Option[Path]:
-    """The read-only host-wide organization configuration file on supported desktop and server hosts."""
+pub def organization_config() -> Result[Path, str]:
+    """
+    The read-only host-wide organization configuration file. A host with no known place for it is refused by name, so
+    no authority decision is made as if the organization had written nothing.
+    """
     if OS == "macos":
-        return Some(Path("/Library/Application Support/Incan/config.toml"))
+        return Ok(Path("/Library/Application Support/Incan/config.toml"))
     if OS == "linux":
-        return Some(Path("/etc/incan/config.toml"))
-    return None
+        return Ok(Path("/etc/incan/config.toml"))
+    return Err(f"Oven has no organization configuration location on {OS}, so it cannot decide external authority")
 
 
 pub def refuse_project_config(file: Path, project_root: Option[Path], authority: str = "trust") -> Result[None, str]:
@@ -27,7 +31,7 @@ pub def refuse_project_config(file: Path, project_root: Option[Path], authority:
     if let Some(root) = project_root:
         configured = authority_location(file)?
         project = authority_location(root)?
-        if configured.0 == project.0 or configured.0.startswith(project.0 + "/"):
+        if path_within(configured.0, project.0):
             return Err(f"{file.0}: {authority} configuration must not be inside the consuming project {project.0}")
     return Ok(None)
 

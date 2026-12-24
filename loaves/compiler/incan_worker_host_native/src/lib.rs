@@ -54,6 +54,17 @@ pub use record_snapshot::{
 };
 pub use worker_packets::PREFIX;
 
+/// A path that is absolute on this host, for this crate's tests: `/p/x` as written on macOS and Linux, and the same
+/// path on drive `C:` on Windows, spelled with `/` so that a JSON text holds it without an escape.
+#[cfg(test)]
+pub(crate) fn host_absolute(path: &str) -> String {
+    if cfg!(windows) {
+        format!("C:{path}")
+    } else {
+        path.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod activation_tests;
 #[cfg(test)]

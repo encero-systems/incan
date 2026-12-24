@@ -1,0 +1,35 @@
+"""Which members of a toolchain archive, and which paths of its manifest, an installation admits."""
+
+from pub::incan_platform.path_components import portable_path_problem, starts_with_entry
+from pub::incan_platform.toolchain_location import OVEN_MEMBER
+from toolchain_switch import DECOMPRESSED_ARCHIVE, SIGNER_DIRECTORY
+
+
+pub def admit_archive_member(member: str) -> Result[None, str]:
+    """
+    Admit a member as `tar -t` lists it, reserving the locally bound runtime, Oven and verified trust record.
+
+    The listing writes the archive root as `./`, may lead each member with `./` and ends a directory with `/`. Those
+    three spellings are read once; what is left must be a portable relative path that names no reserved entry.
+    """
+    if member == "./":
+        return Ok(None)
+    start = match member.startswith("./"):
+        true => 2
+        false => 0
+    end = match member.endswith("/"):
+        true => len(member) - 1
+        false => len(member)
+    if end < start or admit_toolchain_path(member[start:end]).is_err():
+        return Err(f"unsafe toolchain archive member: {member}")
+    return Ok(None)
+
+
+pub def admit_toolchain_path(path: str) -> Result[None, str]:
+    """Admit a portable relative path inside a toolchain that names none of the entries an installation binds itself."""
+    if let Some(problem) = portable_path_problem(path):
+        return Err(f"{path} {problem}")
+    for reserved in ["sysroot", SIGNER_DIRECTORY, DECOMPRESSED_ARCHIVE, OVEN_MEMBER]:
+        if starts_with_entry(path, reserved):
+            return Err(f"{path} names the entry `{reserved}`, which the installation binds itself")
+    return Ok(None)

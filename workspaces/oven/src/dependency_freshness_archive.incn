@@ -8,7 +8,8 @@ from freshness_fixtures import write
 from home_paths import TOOLCHAIN
 from rust_macro_files import macro_receipt_name
 from rust_target import decoded
-from toolchain_archive import ToolchainStage, admit_archive_member, require_rust_components
+from toolchain_archive import ToolchainStage, require_rust_components
+from toolchain_members import admit_archive_member
 from unit_publication import record_payload
 from pub::incan_platform.directory_retention import remove_retained_tree
 from pub::incan_platform.error_text import io_result
@@ -24,11 +25,16 @@ pub def verify_archive_members(scratch: Path) -> Result[None, str]:
     4. Remove the home with the Rust runtime the installer retained in it read-only, which the scratch cannot remove.
     """
     # 1. A nested C sysroot stays ordinary content; no root-link or staging escape spelling is admitted.
-    for member in ["c/sysroot", "./c/sysroot", "c/sysroot/usr/include/stdio.h"]:
+    # The listing's own spellings are read once: the root `./`, a leading `./` and a directory's trailing `/`.
+    for member in ["c/sysroot", "./c/sysroot", "c/sysroot/usr/include/stdio.h", "./", "./bin/", "bin/incan-link-a1"]:
         admit_archive_member(member)?
+    # Every host reads a member one way, so drive, backslash, colon, Windows-dropped and device spellings are refused
+    # here as well, and a reserved entry is found in any case.
     for member in [
         "sysroot", "./sysroot", "sysroot/lib/rustlib", "../outside", "c/../../outside", "/outside",
-        "bin/incan", "./bin/./incan", ".admitted/release-signer.json",
+        "bin/incan", "./bin/./incan", ".admitted/release-signer.json", "a/./b", "a//b", "./../x", ".//", "/",
+        "C:\\x", "C:x", "D:x", "\\x", "..\\x", "a\\..\\..\\x", "sysroot\\x", "bin\\incan", "c/file:stream",
+        "Sysroot/x", "BIN/incan", ".Admitted/key", "x.", "a/x /b", "NUL", "c/com1.h",
     ]:
         match admit_archive_member(member):
             Ok(_) =>

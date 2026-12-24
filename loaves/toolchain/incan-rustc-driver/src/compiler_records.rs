@@ -120,6 +120,7 @@ pub(crate) fn export(arguments: &[String]) -> Result<(), Box<dyn std::error::Err
     };
     let installed = Path::new(installed);
     let output = Path::new(output);
+    addressable_output(output, std::path::MAIN_SEPARATOR)?;
     match output.symlink_metadata() {
         Ok(_) => return Err(format!("compiler-record export already exists: {}", output.display()).into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -137,6 +138,14 @@ pub(crate) fn export(arguments: &[String]) -> Result<(), Box<dyn std::error::Err
     publish_export(staging.path(), output)?;
     let _ = staging.keep();
     Ok(())
+}
+
+/// Refuse a destination Windows cannot address by its plain spelling, such as `out.`, which the publish would resolve
+/// to another name (`out`), or a name that is not valid Unicode, which the compiler cannot read back. The path
+/// helper owns both rules; where `separator` is `/` every name is accepted.
+fn addressable_output(output: &Path, separator: char) -> io::Result<()> {
+    incan_loaf_names::path_spelling::check_addressable(output, separator)
+        .map_err(|refusal| io::Error::new(io::ErrorKind::InvalidInput, refusal))
 }
 
 /// Build all selected objects and their index inside the unpublished export directory.
@@ -219,17 +228,94 @@ fn publish_export(staged: &Path, output: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Windows refuses replacement of an existing directory when renaming a directory.
+/// Windows errors of a move that a handle held open by another process refuses for a moment: access denied (5) for a
+/// file open inside the staged tree, a sharing violation (32) for a process whose working folder is the staged tree.
+/// A scanner or indexer that opens a fresh file causes them too. No other error is retried.
+#[cfg(target_os = "windows")]
+const TRANSIENT_MOVE_ERRORS: [i32; 2] = [5, 32];
+/// Moves tried before a transient refusal is returned: enough to outlast a scanner's brief look, bounded so that a
+/// handle held for good fails the export within about half a second.
+#[cfg(target_os = "windows")]
+const PUBLISH_ATTEMPTS: u32 = 10;
+/// The pause between two moves after a transient refusal.
+#[cfg(target_os = "windows")]
+const PUBLISH_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Publish the completed tree without replacing a destination another invocation has claimed.
+///
+/// A plain rename is not exclusive on Windows: it replaces an empty directory and a file. `MoveFileExW` without
+/// flags refuses every existing destination, and Rust reports that refusal as `AlreadyExists`. Both paths are passed
+/// in verbatim form, so a path of any length moves as it did through `fs::rename`. A refusal in
+/// [`TRANSIENT_MOVE_ERRORS`] is tried again, at most [`PUBLISH_ATTEMPTS`] times in all; the operating system's error
+/// is returned unchanged.
 #[cfg(target_os = "windows")]
 fn publish_export(staged: &Path, output: &Path) -> io::Result<()> {
-    fs::rename(staged, output)
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// Move a file or directory to a free name; with no flags an existing destination is refused.
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    let from = wide_path(staged)?;
+    let to = wide_path(output)?;
+    let mut attempt = 1;
+    loop {
+        // SAFETY: both are live, zero-terminated UTF-16 paths; flags 0 neither replaces nor copies across volumes.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        let transient = error
+            .raw_os_error()
+            .is_some_and(|code| TRANSIENT_MOVE_ERRORS.contains(&code));
+        if !transient || attempt == PUBLISH_ATTEMPTS {
+            return Err(error);
+        }
+        attempt += 1;
+        std::thread::sleep(PUBLISH_PAUSE);
+    }
+}
+
+/// Encode a path as the zero-terminated, verbatim UTF-16 text a wide Windows call reads.
+///
+/// `std::path::absolute` applies the host's own rule for separators and dot components and resolves no link.
+#[cfg(target_os = "windows")]
+fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    if path.as_os_str().encode_wide().any(|unit| unit == 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path contains a zero character: {}", path.display()),
+        ));
+    }
+    let absolute = std::path::absolute(path)?;
+    let mut wide = verbatim_units(&absolute.as_os_str().encode_wide().collect::<Vec<_>>());
+    wide.push(0);
+    Ok(wide)
+}
+
+/// Give an absolute Windows path its verbatim form: `\\?\` before a drive path, `\\?\UNC\` in place of a network
+/// path's leading `\\`, and a verbatim or device path unchanged. Works on UTF-16 units, so no name is lost.
+#[cfg(any(target_os = "windows", test))]
+fn verbatim_units(absolute: &[u16]) -> Vec<u16> {
+    const SEPARATOR: u16 = b'\\' as u16;
+    let verbatim = [SEPARATOR, SEPARATOR, u16::from(b'?'), SEPARATOR];
+    let device = [SEPARATOR, SEPARATOR, u16::from(b'.'), SEPARATOR];
+    if absolute.starts_with(&verbatim) || absolute.starts_with(&device) {
+        return absolute.to_vec();
+    }
+    let (prefix, rest) = match absolute.strip_prefix(&[SEPARATOR, SEPARATOR]) {
+        Some(rest) => (r"\\?\UNC\", rest),
+        None => (r"\\?\", absolute),
+    };
+    prefix.encode_utf16().chain(rest.iter().copied()).collect()
 }
 
 #[cfg(test)]
 mod export_tests {
-    use super::{export, fs, publish_export};
+    use super::{addressable_output, export, fs, io, publish_export, verbatim_units};
 
-    /// A failed export leaves the requested destination free for a retry and preserves any competing directory.
+    /// A failed export leaves the requested destination free for a retry, and a publish never replaces a competitor.
     #[test]
     fn compiler_record_export_is_retryable_and_exclusive() -> Result<(), Box<dyn std::error::Error>> {
         let parent = tempfile::tempdir()?;
@@ -248,13 +334,228 @@ mod export_tests {
         verify_digest_gates(&malformed, &arguments, &output)?;
         export(&arguments)?;
         assert!(output.join("index.json").is_file());
-        let staged = parent.path().join("staged");
-        let competitor = parent.path().join("competitor");
+        verify_exclusive_publish(parent.path())
+    }
+
+    /// Every existing destination is refused and left as it was: an empty directory, a file and a directory with
+    /// content. A path with a zero character is invalid input. Only a free name receives the staged tree.
+    fn verify_exclusive_publish(parent: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+        let staged = parent.join("staged");
         fs::create_dir(&staged)?;
-        fs::create_dir(&competitor)?;
-        assert!(publish_export(&staged, &competitor).is_err());
-        assert!(staged.is_dir() && competitor.is_dir());
+        fs::write(staged.join("index.json"), b"staged")?;
+        let empty = parent.join("empty");
+        fs::create_dir(&empty)?;
+        let file = parent.join("file");
+        fs::write(&file, b"competitor")?;
+        let filled = parent.join("filled");
+        fs::create_dir(&filled)?;
+        fs::write(filled.join("index.json"), b"competitor")?;
+        for competitor in [&empty, &file, &filled] {
+            let error = publish_export(&staged, competitor)
+                .err()
+                .ok_or_else(|| format!("publish replaced {}", competitor.display()))?;
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::AlreadyExists,
+                "{}: {error}",
+                competitor.display()
+            );
+        }
+        assert_eq!(fs::read(staged.join("index.json"))?, b"staged");
+        assert_eq!(fs::read_dir(&empty)?.count(), 0);
+        assert_eq!(fs::read(&file)?, b"competitor");
+        assert_eq!(fs::read_dir(&filled)?.count(), 1);
+        assert_eq!(fs::read(filled.join("index.json"))?, b"competitor");
+        let zero = publish_export(&staged, &parent.join("free\0name"))
+            .err()
+            .ok_or("publish accepted a path with a zero character")?;
+        assert_eq!(zero.kind(), io::ErrorKind::InvalidInput);
+        let free = parent.join("free");
+        publish_export(&staged, &free)?;
+        assert!(!staged.exists());
+        assert_eq!(fs::read(free.join("index.json"))?, b"staged");
         Ok(())
+    }
+
+    /// A destination Windows would resolve to another name, or one that is not valid Unicode, is refused before any
+    /// work with the path helper's reason; a plain name is accepted, and a host whose separator is `/` accepts all.
+    #[test]
+    fn a_destination_windows_cannot_address_is_refused() {
+        for name in [r"C:\work\out.", r"C:\work\out ", r"C:\work\nul", r"C:\work.\out"] {
+            let error = addressable_output(std::path::Path::new(name), '\\')
+                .err()
+                .unwrap_or_else(|| panic!("{name} was accepted"));
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name}");
+            assert!(error.to_string().contains("no plain spelling"), "{name}: {error}");
+            assert!(addressable_output(std::path::Path::new(name), '/').is_ok(), "{name}");
+        }
+        #[cfg(unix)]
+        let not_unicode = {
+            use std::os::unix::ffi::OsStrExt;
+            std::path::Path::new(std::ffi::OsStr::from_bytes(b"work/a\xffb/out")).to_path_buf()
+        };
+        #[cfg(windows)]
+        let not_unicode = {
+            use std::os::windows::ffi::OsStringExt;
+            let mut units = r"C:\work\a".encode_utf16().collect::<Vec<_>>();
+            units.extend([0xD800, u16::from(b'b')]);
+            std::path::PathBuf::from(std::ffi::OsString::from_wide(&units))
+        };
+        let error = addressable_output(&not_unicode, '\\')
+            .err()
+            .unwrap_or_else(|| panic!("{} was accepted", not_unicode.display()));
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("is not valid Unicode"), "{error}");
+        assert!(addressable_output(&not_unicode, '/').is_ok());
+        for name in [r"C:\work\out", r"\\server\share\out", r"\\?\C:\work\out", "out"] {
+            assert!(addressable_output(std::path::Path::new(name), '\\').is_ok(), "{name}");
+        }
+    }
+
+    /// Drive and network paths take the verbatim prefix; verbatim and device paths are kept; a unit that is not
+    /// Unicode passes through.
+    #[test]
+    fn windows_paths_take_the_verbatim_form() {
+        let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        for (absolute, expected) in [
+            (r"C:\work\export", r"\\?\C:\work\export"),
+            (r"\\server\share\export", r"\\?\UNC\server\share\export"),
+            (r"\\.\pipe\export", r"\\.\pipe\export"),
+            (r"\\?\C:\work\export", r"\\?\C:\work\export"),
+            (r"\\?\UNC\server\share", r"\\?\UNC\server\share"),
+        ] {
+            assert_eq!(verbatim_units(&units(absolute)), units(expected), "{absolute}");
+        }
+        let mut lone = units(r"C:\work\");
+        lone.push(0xD800);
+        let mut expected = units(r"\\?\C:\work\");
+        expected.push(0xD800);
+        assert_eq!(verbatim_units(&lone), expected);
+    }
+
+    /// A destination whose full path passes 260 characters is published onto a free name and refused when an empty
+    /// directory, a file or a directory with content holds that name.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn long_destinations_are_published_exclusively() -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::tempdir()?;
+        let segment = "d".repeat(100);
+        let root = parent.path().join(&segment);
+        let output = root.join(&segment).join(&segment).join("export");
+        assert!(output.as_os_str().len() > 260);
+        fs::create_dir_all(output.parent().ok_or("long destination has no parent")?)?;
+        let staged = parent.path().join("staged");
+        fs::create_dir(&staged)?;
+        fs::write(staged.join("index.json"), b"staged")?;
+        let refused = |competitor: &str| -> Result<(), Box<dyn std::error::Error>> {
+            let error = publish_export(&staged, &output)
+                .err()
+                .ok_or_else(|| format!("publish replaced a long {competitor}"))?;
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{competitor}: {error}");
+            assert_eq!(fs::read(staged.join("index.json"))?, b"staged");
+            Ok(())
+        };
+        fs::create_dir(&output)?;
+        refused("empty directory")?;
+        assert_eq!(fs::read_dir(&output)?.count(), 0);
+        fs::remove_dir(&output)?;
+        fs::write(&output, b"competitor")?;
+        refused("file")?;
+        assert_eq!(fs::read(&output)?, b"competitor");
+        fs::remove_file(&output)?;
+        fs::create_dir(&output)?;
+        fs::write(output.join("index.json"), b"competitor")?;
+        refused("filled directory")?;
+        assert_eq!(fs::read(output.join("index.json"))?, b"competitor");
+        fs::remove_dir_all(&output)?;
+        publish_export(&staged, &output)?;
+        assert!(!staged.exists());
+        assert_eq!(fs::read(output.join("index.json"))?, b"staged");
+        fs::remove_dir_all(verbatim_path(&root)?)?;
+        Ok(())
+    }
+
+    /// A handle another thread holds open inside the staged tree delays the publish while it is shorter than the
+    /// retry bound, and fails it with the operating system's error, leaving the staged tree whole, when it is longer.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_briefly_held_staged_file_delays_the_publish() -> Result<(), Box<dyn std::error::Error>> {
+        use super::{PUBLISH_ATTEMPTS, PUBLISH_PAUSE, TRANSIENT_MOVE_ERRORS};
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::sync::mpsc;
+
+        let parent = tempfile::tempdir()?;
+        let staged = parent.path().join("staged");
+        fs::create_dir(&staged)?;
+        let held = staged.join("index.json");
+        fs::write(&held, b"staged")?;
+        let bound = PUBLISH_PAUSE * (PUBLISH_ATTEMPTS - 1);
+        let hold = |release: mpsc::Receiver<()>| -> Result<std::thread::JoinHandle<()>, Box<dyn std::error::Error>> {
+            let (opened, wait) = mpsc::channel();
+            let held = held.clone();
+            let holder = std::thread::spawn(move || {
+                let file = fs::OpenOptions::new().read(true).share_mode(0).open(&held);
+                let _ = opened.send(file.is_ok());
+                let _ = release.recv();
+            });
+            assert!(wait.recv()?, "the holder could not open the staged file");
+            Ok(holder)
+        };
+        let (release, released) = mpsc::channel();
+        let holder = hold(released)?;
+        let error = publish_export(&staged, &parent.path().join("late"))
+            .err()
+            .ok_or("publish moved a tree with a file held open past the bound")?;
+        assert!(
+            error
+                .raw_os_error()
+                .is_some_and(|code| TRANSIENT_MOVE_ERRORS.contains(&code)),
+            "{error}"
+        );
+        release.send(())?;
+        holder.join().map_err(|_| "the holder panicked")?;
+        assert_eq!(fs::read(&held)?, b"staged");
+        let (release, released) = mpsc::channel();
+        let holder = hold(released)?;
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(bound / 3);
+            let _ = release.send(());
+        });
+        let published = parent.path().join("published");
+        publish_export(&staged, &published)?;
+        releaser.join().map_err(|_| "the releaser panicked")?;
+        holder.join().map_err(|_| "the holder panicked")?;
+        assert_eq!(fs::read(published.join("index.json"))?, b"staged");
+        Ok(())
+    }
+
+    /// On Windows an export to `out.` is refused before anything is staged; it is never published as `out`.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn an_export_to_a_trailing_dot_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::tempdir()?;
+        let installed = parent.path().join("installed");
+        fs::create_dir(&installed)?;
+        let output = parent.path().join("out.");
+        let arguments = [
+            installed.to_string_lossy().into_owned(),
+            output.to_string_lossy().into_owned(),
+        ];
+        let error = export(&arguments).err().ok_or("export accepted a trailing dot")?;
+        assert!(error.to_string().contains("ends in a dot"), "{error}");
+        assert!(!parent.path().join("out").exists());
+        assert_eq!(fs::read_dir(parent.path())?.count(), 1);
+        Ok(())
+    }
+
+    /// The verbatim form of a path, which every file operation accepts at any length.
+    #[cfg(target_os = "windows")]
+    fn verbatim_path(path: &std::path::Path) -> io::Result<std::path::PathBuf> {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        let absolute = std::path::absolute(path)?;
+        let units = verbatim_units(&absolute.as_os_str().encode_wide().collect::<Vec<_>>());
+        Ok(std::ffi::OsString::from_wide(&units).into())
     }
     /// A valid transport and a valid logical roster are independently required before objects become visible.
     fn verify_digest_gates(

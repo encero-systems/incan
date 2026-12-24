@@ -28,7 +28,7 @@ pub model RegistryConfiguration:
 
 pub def configured_registries(project_root: Path) -> Result[list[RegistryConfiguration], str]:
     """Load registrations from Oven's user config and supported host organization config."""
-    return read_registries(user_config()?, organization_config(), project_root)
+    return read_registries(user_config()?, Some(organization_config()?), project_root)
 
 
 pub def read_registries(

@@ -528,7 +528,7 @@ fn decode_store_view(source: &str) -> Result<StoreView, String> {
 
 /// Refuse a binding without a store identity, an absolute locator or a home view; pass any other through unchanged.
 fn validate_store_view(binding: StoreView) -> Result<StoreView, String> {
-    if binding.store_id.is_empty() || !binding.locator.starts_with('/') || binding.home_view.is_empty() {
+    if binding.store_id.is_empty() || !Path::new(&binding.locator).is_absolute() || binding.home_view.is_empty() {
         return Err("bakery view requires an absolute locator and a home view".to_owned());
     }
     Ok(binding)

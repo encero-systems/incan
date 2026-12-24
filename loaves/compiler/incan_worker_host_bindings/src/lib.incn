@@ -4,6 +4,7 @@ from pub::incan_platform.error_text import io_result
 from rust::std::sync import Arc
 from std.fs import Path
 pub from std.fs.locking import FileLock
+pub from rust::incan_std_primitives::file_status import FileStatus
 
 pub from pub::incan_platform.ipc import Connection, Listener, SocketFile, dial, listen, reachable, socket_file, withdraw
 from pub::incan_platform.ipc import wait_for_reads
