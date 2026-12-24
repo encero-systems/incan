@@ -51,7 +51,8 @@ from rust_freshness import (
 from rust_graph_refresh import retain_rust_library_graph
 from rust_library_identity import installed_symbols, rust_library_producer_key
 pub from rust_library_identity import rust_library_graph_key
-from rust_library_items import graph_members, publish_rust_graph, record_graph_observation
+from rust_library_items import graph_members, publish_rust_graph, record_graph_observation, registry_crates
+from registry_units import RegistryUnits
 from rust_portable import portable_reusable, record_portable
 from rust_publisher_inputs import observed_publisher_externs, publisher_arguments, publisher_paths
 from rust_bakery import (
@@ -1205,6 +1206,7 @@ def compile_incan_library(
                 facet.features,
                 artifact.0,
                 selected,
+                linked_libraries(providers, request.registry)?,
                 loaves,
                 dependency_search,
                 toolchain,
@@ -1246,6 +1248,18 @@ def compile_incan_library(
     if let Some(work) = accounting:
         work.record(facet.project, completed.provider_body_count)
     return Ok(library)
+
+
+def linked_libraries(built: Dict[str, BuiltUnit], registry: RegistryUnits) -> Result[list[Tuple[str, str]], str]:
+    """The crates a provider links, by name and artifact: each unit built for its graph, then each registry entry."""
+    mut linked: list[Tuple[str, str]] = []
+    for key in sorted([key for key in built.keys()]):
+        unit = built[key]
+        if unit.artifact != "":
+            linked.append((unit.crate_name, unit.artifact))
+    for native in registry_crates(registry)?:
+        linked.append((native.name, native.path))
+    return Ok(linked)
 
 
 def provider_dependencies(

@@ -9,84 +9,13 @@ use incan_lang::interop::{
 };
 
 use super::{
-    HEADER_LENGTH, LibraryDeclarationKey, LibraryDeclarationKind, NativeDeclaration, NativeFacts,
-    RUST_ABI_CACHE_VERSION, RustAbiCache, RustAbiCacheError, SHIPPED_INDEX_VERSION, ShippedRustAbiCache,
-    encode_native_facts, encode_rust_abi_cache, pack, section_lengths, unpack,
+    LibraryDeclarationKey, LibraryDeclarationKind, NativeDeclaration, NativeFacts, NoAdmittedSets,
+    RUST_ABI_CACHE_VERSION, RustAbiCache, RustAbiCacheError,
 };
 
-/// Alter only the physical dictionary's hash for the selected declaration kind, leaving its cells intact.
-fn with_unknown_schema(mut bytes: Vec<u8>, kind: LibraryDeclarationKind) -> Result<Vec<u8>, RustAbiCacheError> {
-    let [(index, _), (symbols, _), (stored, raw)] = section_lengths(&bytes)?;
-    let start = HEADER_LENGTH + index + symbols;
-    let end = start + stored;
-    let mut directory = unpack(&bytes[start..end], raw)?;
-    let earlier = (1u16 << (kind.slot() - 1)) - 1;
-    let present = u16::from_le_bytes([directory[0], directory[1]]);
-    let hash_position = 2 + super::position((present & earlier).count_ones())? * 32;
-    directory[hash_position] ^= 0x80;
-    let directory = pack(&directory)?;
-    bytes[36..44].copy_from_slice(&super::widen(directory.len())?.to_le_bytes());
-    bytes.splice(start..end, directory);
-    Ok(bytes)
-}
-
-/// Write the index sections of the selected predecessor. The reader requests those paths without decoding payloads.
-fn predecessor_index(current: &[u8], version: u32) -> Result<Vec<u8>, RustAbiCacheError> {
-    use internal_models_native::library_declaration_index::{
-        encode_library_blocks, encode_library_index, encode_library_symbols,
-    };
-
-    if version >= 15 {
-        // These layouts share the index sections while their declaration payload codecs differ.
-        let mut bytes = current.to_vec();
-        bytes[..4].copy_from_slice(&version.to_le_bytes());
-        return Ok(bytes);
-    }
-    let payload_start = HEADER_LENGTH
-        + section_lengths(current)?
-            .iter()
-            .map(|(stored, _)| stored)
-            .sum::<usize>();
-    let mut cache = RustAbiCache::decode(current)?;
-    for block in &mut cache.directory {
-        block.offset -= super::widen(payload_start)?;
-    }
-    let index = cache
-        .index
-        .into_iter()
-        .map(|(path, at)| (path, u64::from(at.block), u64::from(at.offset), u64::from(at.length)))
-        .collect();
-    let sections = [
-        encode_library_index(index).map_err(RustAbiCacheError::Record)?,
-        encode_library_symbols(cache.strings).map_err(RustAbiCacheError::Record)?,
-        encode_library_blocks(
-            cache
-                .directory
-                .into_iter()
-                .map(|at| (at.offset, at.length, at.raw_length)),
-        )
-        .map_err(RustAbiCacheError::Record)?,
-    ];
-    let stored = sections
-        .iter()
-        .map(|section| pack(section))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut bytes = version.to_le_bytes().to_vec();
-    for (raw, stored) in sections.iter().zip(&stored) {
-        bytes.extend_from_slice(&super::widen(stored.len())?.to_le_bytes());
-        bytes.extend_from_slice(&super::widen(raw.len())?.to_le_bytes());
-    }
-    for section in stored {
-        bytes.extend(section);
-    }
-    bytes.extend_from_slice(&current[payload_start..]);
-    Ok(bytes)
-}
-
-/// A declaration admits its own kind's schema and reports the exact stored and expected hashes on refusal.
+/// A re-export published for one crate reads its definition and the type names in the sets the unit admitted.
 #[test]
-fn a_rust_declaration_names_the_unknown_schema() -> Result<(), String> {
-    use internal_models_native::library_declaration_rows::library_declaration_schema_hash;
+fn a_reexport_reads_its_definition_in_the_admitted_sets() -> Result<(), String> {
     let path = "provider::VALUE".to_owned();
     let key = LibraryDeclarationKey {
         kind: LibraryDeclarationKind::Const,
@@ -116,24 +45,10 @@ fn a_rust_declaration_names_the_unknown_schema() -> Result<(), String> {
             fields: Vec::new(),
         },
     );
-    let bytes = encode_native_facts(&facts)?;
-    assert!(RustAbiCache::decode(&bytes)?.get(&path)?.is_some());
-    let cache = RustAbiCache::decode_owned(with_unknown_schema(bytes, key.kind)?)?;
-    let Err(refusal) = cache.get(&path) else {
-        return Err("unknown schema was admitted".into());
-    };
-    let expected = library_declaration_schema_hash(key.kind)?.to_vec();
-    let mut actual = expected.clone();
-    actual[0] ^= 0x80;
-    let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-    let refusal = refusal.to_string();
     assert!(
-        refusal.contains(&format!(
-            "unknown schema for record `{path}` (const): recorded {}, expected {}",
-            hex(&actual),
-            hex(&expected),
-        )),
-        "{refusal}"
+        RustAbiCache::from_facts("provider", &facts)?
+            .get(&path, &NoAdmittedSets)?
+            .is_some()
     );
 
     let alias = "facade::VALUE".to_owned();
@@ -171,20 +86,24 @@ fn a_rust_declaration_names_the_unknown_schema() -> Result<(), String> {
     let publications = scratch.path().join("native-records");
     crate::library_manifest::write_rust_library_records(&publications, &BTreeSet::from(["facade".into()]), &facts)
         .map_err(|error| error.to_string())?;
-    let library = RustAbiCache::open(&publications.join("facade/facade.incnlib"))?;
-    assert!(library.covers_crate("facade"));
-    assert!(!library.covers_crate("provider"));
-    let provider = RustAbiCache::open(&publications.join("provider/provider.incnlib"))?;
+    let library = Arc::new(RustAbiCache::open(&publications.join("facade/facade.incnlib"))?);
+    assert!(library.publishes_library("facade"));
+    assert!(!library.publishes_library("provider"));
+    let provider = Arc::new(RustAbiCache::open(&publications.join("provider/provider.incnlib"))?);
+    // The re-export's definition, and the type names, are read in the sets the unit admitted, never beside them.
+    let sets = vec![Arc::clone(&library), Arc::clone(&provider)];
     let facade_names = library
-        .type_names()?
+        .type_names(&sets)?
         .ok_or("missing native names in the re-exporting crate")?;
     let provider_names = provider
-        .type_names()?
+        .type_names(&sets)?
         .ok_or("missing native names in the defining crate")?;
     assert!(std::ptr::eq(facade_names, provider_names));
     assert_eq!(facade_names.definitions.get("provider::Type"), Some(&type_identity));
+    // Without the defining set, the re-export is not answered here and is left for extraction.
+    assert!(library.get_with_origin(&alias, &NoAdmittedSets)?.is_none());
     let lookup = library
-        .get_with_origin(&alias)?
+        .get_with_origin(&alias, &sets)?
         .ok_or("published Rust alias disappeared")?;
     assert_eq!(lookup.item, exported);
     declaration.signature_digest = Some(declaration.digest_signature(true, &exported.kind)?);
@@ -286,7 +205,7 @@ fn items() -> BTreeMap<String, RustItemMetadata> {
 }
 
 #[test]
-fn an_alias_lookup_does_not_restore_the_whole_item() -> Result<(), String> {
+fn a_type_alias_lookup_answers_from_its_alias_payload() -> Result<(), String> {
     let alias_path = "demo::Result";
     let nominal_path = "demo::Container";
     let items = BTreeMap::from([
@@ -296,11 +215,10 @@ fn an_alias_lookup_does_not_restore_the_whole_item() -> Result<(), String> {
         ),
         (nominal_path.to_owned(), type_item(nominal_path, None, 10_000)),
     ]);
-    let bytes = encode_rust_abi_cache(&items)?;
-    let cache = RustAbiCache::decode(&bytes)?;
+    let cache = RustAbiCache::from_facts("demo", &NativeFacts::from(items))?;
 
     let alias = cache
-        .get_type_alias(alias_path)?
+        .get_type_alias(alias_path, &NoAdmittedSets)?
         .ok_or_else(|| "the cache omitted its alias item".to_owned())?
         .into_alias()
         .ok_or_else(|| "the type alias was classified as another item".to_owned())?;
@@ -308,12 +226,10 @@ fn an_alias_lookup_does_not_restore_the_whole_item() -> Result<(), String> {
     assert_eq!(alias.type_params, ["T"]);
     assert_eq!(alias.target, "core::result::Result<T, std::io::Error>");
     let nominal = cache
-        .get_type_alias(nominal_path)?
+        .get_type_alias(nominal_path, &NoAdmittedSets)?
         .ok_or_else(|| "the cache omitted its nominal item".to_owned())?;
     assert_eq!(nominal, super::RustTypeAliasLookup::NotAlias);
-    assert_eq!(cache.full_item_restorations(), 0);
-    assert!(cache.get(nominal_path)?.is_some());
-    assert_eq!(cache.full_item_restorations(), 1);
+    assert!(cache.get(nominal_path, &NoAdmittedSets)?.is_some());
     let object_path = "dyn demo::Owner";
     let mut facts = NativeFacts::from([
         (alias_path.to_owned(), type_item(alias_path, Some(&alias.target), 2)),
@@ -351,19 +267,24 @@ fn an_alias_lookup_does_not_restore_the_whole_item() -> Result<(), String> {
     let libraries = BTreeSet::from(["demo".into()]);
     crate::library_manifest::write_rust_library_records(&output, &libraries, &facts)
         .map_err(|error| error.to_string())?;
-    let native = RustAbiCache::open(&output.join("demo/demo.incnlib"))?;
+    let native = Arc::new(RustAbiCache::open(&output.join("demo/demo.incnlib"))?);
+    // The implementations a fixture names by content are published as the crate `synthetic`'s, which the unit admits.
+    let synthetic = Arc::new(RustAbiCache::open(&output.join("synthetic/synthetic.incnlib"))?);
+    let sets = vec![Arc::clone(&native), synthetic];
     assert_eq!(
         native
-            .get_type_alias(alias_path)?
+            .get_type_alias(alias_path, &sets)?
             .and_then(super::RustTypeAliasLookup::into_alias),
         Some(alias)
     );
-    assert_eq!(native.get_type_alias(nominal_path)?, Some(nominal));
-    assert_eq!(native.get(alias_path)?.as_ref(), facts.items.get(alias_path));
-    assert_eq!(native.get(object_path)?.as_ref(), facts.items.get(object_path));
-    let bytes = encode_native_facts(&facts).map_err(|error| error.to_string())?;
-    let bounded = RustAbiCache::decode(&bytes)?;
-    assert_eq!(bounded.get(alias_path)?.as_ref(), facts.items.get(alias_path));
+    assert_eq!(native.get_type_alias(nominal_path, &sets)?, Some(nominal));
+    assert_eq!(native.get(alias_path, &sets)?.as_ref(), facts.items.get(alias_path));
+    assert_eq!(native.get(object_path, &sets)?.as_ref(), facts.items.get(object_path));
+    let bounded = RustAbiCache::from_facts("demo", &facts)?;
+    assert_eq!(
+        bounded.get(alias_path, &NoAdmittedSets)?.as_ref(),
+        facts.items.get(alias_path)
+    );
     let alias_item = facts.items.get_mut(alias_path).ok_or("missing alias fixture")?;
     let original = serde_json::to_vec(&alias_item).map_err(|error| error.to_string())?;
     let RustItemKind::Type(info) = &mut alias_item.kind else {
@@ -465,7 +386,7 @@ fn a_mixed_loaf_reads_its_reexports_from_its_own_records() -> Result<(), String>
     std::fs::write(publication.with_extension("incnfacts"), facts.receipt).map_err(|error| error.to_string())?;
     std::fs::write(&publication, header).map_err(|error| error.to_string())?;
     let library = RustAbiCache::open_mixed(&publication, &revision)?;
-    assert!(library.get(alias)?.is_some());
+    assert!(library.get(alias, &NoAdmittedSets)?.is_some());
     let expected_authority = Some(Some((
         "demo".to_owned(),
         LibraryDeclarationKey {
@@ -478,14 +399,14 @@ fn a_mixed_loaf_reads_its_reexports_from_its_own_records() -> Result<(), String>
     assert_eq!(library.declaration_identity("demo::Missing")?, None);
     for spelling in [path, alias] {
         let declaration = library
-            .get_with_origin(spelling)?
+            .get_with_origin(spelling, &NoAdmittedSets)?
             .and_then(|lookup| lookup.declaration)
             .ok_or("missing published Rust declaration")?;
         assert_eq!(declaration.signature_digest, Some(signature));
     }
     let spellings = [(path, "std::os::fd::AsFd"), (carrier_path, "rustix::fd::AsFd")];
     for (spelling, expected) in spellings.into_iter().chain(spellings) {
-        let item = library.get(spelling)?.ok_or("missing checked type")?;
+        let item = library.get(spelling, &NoAdmittedSets)?.ok_or("missing checked type")?;
         let RustItemKind::Type(info) = item.kind else {
             return Err("expected a checked type".into());
         };
@@ -540,7 +461,7 @@ fn check_shared_native_templates(
     let view = RustSignatureView::Witness(implementations.for_reader(&library));
     for spelling in [path, alias] {
         let lookup = library
-            .get_projected(spelling, Some(&select), view)?
+            .get_projected(spelling, Some(&select), view, &NoAdmittedSets)?
             .ok_or("missing projected type")?;
         let (RustItemKind::Type(projected), Some(RustItemKind::Type(defining))) =
             (lookup.item.kind, lookup.defining_kind)
@@ -615,13 +536,13 @@ fn rust_witness_projection_survives_a_shared_template_hit() -> Result<(), Box<dy
         );
     }
 
-    let cache = Arc::new(RustAbiCache::decode_owned(encode_native_facts(&facts)?)?);
+    let cache = Arc::new(RustAbiCache::from_facts("demo", &facts)?);
     let select = |name: &str| (name == "demo::Original").then(|| "facade::Public".to_owned());
     let mut implementations = CheckedImplementations::default();
     let view = RustSignatureView::Witness(implementations.for_reader(&cache));
     for path in paths {
         let found = cache
-            .get_projected(path, Some(&select), view)?
+            .get_projected(path, Some(&select), view, &NoAdmittedSets)?
             .ok_or("the declared test selector is missing")?;
         assert_eq!(
             found.defining_kind,
@@ -671,14 +592,15 @@ fn native_layout_identity_follows_the_definition_row() -> Result<(), RustAbiCach
         ]),
         declarations: BTreeMap::from([(path.to_owned(), definition), (alias.to_owned(), exported)]),
         type_names: super::RustTypeNames::default(),
+        forwards: BTreeMap::new(),
+        producer: None,
     };
-    let cache = RustAbiCache::decode_owned(encode_native_facts(&facts)?)?;
+    let cache = RustAbiCache::from_facts("demo", &facts)?;
     let selected = Some(Some(("demo".to_owned(), key)));
     assert_eq!(cache.declaration_identity(path)?, selected);
     assert_eq!(cache.declaration_identity(alias)?, selected);
     assert_eq!(cache.declaration_identity("demo::Projection")?, Some(None));
     assert_eq!(cache.declaration_identity("demo::Missing")?, None);
-    assert_eq!(cache.full_item_restorations(), 0);
     let mut index = LoafIndex::default();
     index.add_rust_abi_cache(Arc::new(cache));
     let definition = checked_implementation(&index, path).map_err(RustAbiCacheError::Record)?;
@@ -707,30 +629,22 @@ fn legacy_inline_rust_sizes_remain_known() -> Result<(), serde_json::Error> {
 
 const ABI_ITEMS_CASES: &[MutRow<BTreeMap<String, RustItemMetadata>, String>] = &[
     MutRow {
-        name: "a_cache_round_trips_across_blocks_and_stays_small",
+        name: "a_publication_round_trips_its_items",
         check: |items| {
-            let bytes = encode_rust_abi_cache(&items)?;
-            let cache = RustAbiCache::decode(&bytes)?;
-            assert!(cache.directory.len() > 1, "the records span more than one block");
+            let cache = RustAbiCache::from_facts("demo", &NativeFacts::from(items.clone()))?;
             assert_eq!(cache.len(), items.len());
-            assert_eq!(cache.get("demo::module_1500")?, items.get("demo::module_1500").cloned());
-            assert_eq!(cache.get("demo::absent")?, None);
-            assert!(cache.covers_crate("demo"));
-            let plain: usize = items
-                .values()
-                .map(|item| postcard::to_allocvec(item).map_or(0, |bytes| bytes.len()))
-                .sum();
-            assert!(
-                bytes.len() * 10 < plain,
-                "{} encoded bytes against {plain} plain",
-                bytes.len()
+            assert_eq!(
+                cache.get("demo::module_1500", &NoAdmittedSets)?,
+                items.get("demo::module_1500").cloned()
             );
-            assert_eq!(cache.into_items()?, items);
+            assert_eq!(cache.get("demo::absent", &NoAdmittedSets)?, None);
+            assert!(cache.publishes_library("demo"));
+            assert_eq!(cache.into_items(&NoAdmittedSets)?, items);
             Ok(())
         },
     },
     MutRow {
-        name: "a_file_backed_cache_reads_records_on_demand",
+        name: "a_file_backed_publication_reads_records_on_demand",
         check: |items| {
             let directory = std::env::temp_dir().join(format!("incan-abi-cache-test-{}", std::process::id()));
             std::fs::create_dir_all(&directory).map_err(|error| {
@@ -739,18 +653,19 @@ const ABI_ITEMS_CASES: &[MutRow<BTreeMap<String, RustItemMetadata>, String>] = &
                     directory.display()
                 )
             })?;
-            let path = directory.join("demo.rustabi");
-            std::fs::write(&path, encode_rust_abi_cache(&items)?)
-                .map_err(|error| format!("cannot write test ABI cache {}: {error}", path.display()))?;
-            let cache = RustAbiCache::open(&path)?;
+            let marker = directory.join("demo.incnlib");
+            crate::library_manifest::write_rust_fact_set(&marker, "demo", &NativeFacts::from(items.clone()))
+                .map_err(|error| format!("cannot write test Rust facts {}: {error}", marker.display()))?;
+            let path = marker.with_extension("incnrecords");
+            let cache = RustAbiCache::open(&marker)?;
             for probe in ["demo::module_0000", "demo::module_2999", "demo::module_0001"] {
-                assert_eq!(cache.get(probe)?, items.get(probe).cloned());
+                assert_eq!(cache.get(probe, &NoAdmittedSets)?, items.get(probe).cloned());
             }
-            let changed_cache = RustAbiCache::open(&path)?;
+            let changed_cache = RustAbiCache::open(&marker)?;
             std::fs::write(&path, b"changed")
                 .map_err(|error| format!("cannot replace test ABI cache {}: {error}", path.display()))?;
             let changed = changed_cache
-                .get("demo::module_0000")
+                .get("demo::module_0000", &NoAdmittedSets)
                 .err()
                 .ok_or_else(|| "a changed file-backed cache was accepted".to_owned())?
                 .to_string();
@@ -766,49 +681,14 @@ const ABI_ITEMS_CASES: &[MutRow<BTreeMap<String, RustItemMetadata>, String>] = &
             Ok(())
         },
     },
-    MutRow {
-        name: "an_older_shipped_cache_is_a_miss_and_a_newer_one_is_refused",
-        check: |items| {
-            let current = encode_rust_abi_cache(&items)?;
-            let mut legacy = current.clone();
-            legacy[0..4].copy_from_slice(&(SHIPPED_INDEX_VERSION - 1).to_le_bytes());
-            assert!(matches!(
-                RustAbiCache::decode_shipped(legacy),
-                Err(RustAbiCacheError::Unextractable(version)) if version == SHIPPED_INDEX_VERSION - 1
-            ));
-            for version in SHIPPED_INDEX_VERSION..RUST_ABI_CACHE_VERSION {
-                let stale_paths = match RustAbiCache::decode_shipped(predecessor_index(&current, version)?)? {
-                    ShippedRustAbiCache::Previous(paths) => paths,
-                    ShippedRustAbiCache::Current(_) => {
-                        return Err(format!("layout {version} was decoded as current records"));
-                    }
-                };
-                assert_eq!(stale_paths, items.keys().cloned().collect());
-            }
-            // A linked cache is read only at the version its own toolchain writes; an earlier one is refused.
-            let mut previous = current.clone();
-            previous[0..4].copy_from_slice(&(RUST_ABI_CACHE_VERSION - 1).to_le_bytes());
-            assert!(matches!(
-                RustAbiCache::decode(&previous),
-                Err(RustAbiCacheError::Version(version)) if version == RUST_ABI_CACHE_VERSION - 1
-            ));
-            let mut newer = current;
-            newer[0..4].copy_from_slice(&(RUST_ABI_CACHE_VERSION + 1).to_le_bytes());
-            let error = match RustAbiCache::decode_shipped(newer) {
-                Ok(_) => return Err("a newer layout was accepted".to_owned()),
-                Err(error) => error,
-            };
-            assert!(
-                matches!(error, RustAbiCacheError::Version(version) if version == RUST_ABI_CACHE_VERSION + 1),
-                "{error}"
-            );
-            // A linked cache of another version is refused, never extracted again, so the message names the fix.
-            let message = error.to_string();
-            assert!(
-                message.contains(&format!("version {}", RUST_ABI_CACHE_VERSION + 1)) && message.contains("relink"),
-                "{message}"
-            );
-            Ok(())
-        },
-    },
 ];
+
+#[test]
+fn a_graphs_fact_set_file_names_the_layout_it_holds() {
+    // A toolchain looks only for the file of the layout it reads: an earlier one finds none and extracts.
+    let set = super::graph_fact_set(std::path::Path::new("published/numbers.incngraph"));
+    assert_eq!(
+        set,
+        std::path::Path::new(&format!("published/numbers.incngraph.{RUST_ABI_CACHE_VERSION}.incnlib"))
+    );
+}

@@ -276,7 +276,7 @@ impl TypeChecker {
         };
         let proven = paths.iter().any(|path| {
             let definition = self.rust_definition_for_path(path);
-            Self::rust_type_metadata_implements_trait(&metadata, path, definition.as_deref())
+            self.rust_type_proves_trait(ty, &metadata, path, definition.as_deref())
         });
         if proven {
             DeriveSupport::Supported
@@ -859,7 +859,7 @@ pub(in crate::typechecker) mod tests {
 
     use super::{DeriveId, DeriveSupport, ResolvedType, RustItemKind, TypeChecker};
     use crate::loaf_index::LoafIndex;
-    use crate::rust_abi_cache::{RustAbiCache, encode_rust_abi_cache};
+    use crate::rust_abi_cache::{NativeFacts, RustAbiCache};
 
     /// How many types the deepest nested type holds one inside the other.
     const DEPTH: usize = 40;
@@ -976,7 +976,10 @@ pub(in crate::typechecker) mod tests {
             })
             .collect::<BTreeMap<_, _>>();
         let mut loaves = LoafIndex::default();
-        loaves.add_rust_abi_cache(Arc::new(RustAbiCache::decode_owned(encode_rust_abi_cache(&items)?)?));
+        loaves.add_rust_abi_cache(Arc::new(RustAbiCache::from_facts(
+            "fixture",
+            &NativeFacts::from(items),
+        )?));
         Ok(Arc::new(loaves))
     }
 

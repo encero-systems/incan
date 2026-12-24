@@ -61,6 +61,51 @@ pub def test_a_test_unit_selects_its_parent_conftest_inputs() -> Result[None, st
     return verify_completed_plan_events(project)
 
 
+pub def test_a_unit_with_its_own_rust_extraction_reads_every_member_of_its_fact_set() -> Result[None, str]:
+    """
+    A governed compiler opens the extraction's marker, then its receipt and records beside it, and nothing else in
+    that folder: a grant of the folder, or of any folder above it, would let it read a file it was not handed.
+    """
+    scratch = scratch_directory()?
+    project = io_result(scratch.path().resolve())?
+    for directory in ["src", "extraction"]:
+        make_directory(project.joinpath(directory))?
+    entry = project.joinpath("src/main.incn")
+    write(entry, "# fixture input\n")?
+    extraction = project.joinpath("extraction")
+    members = ["facts.incnlib", "facts.incnfacts", "facts.incnrecords"]
+    for name in members + ["unrelated.bin"]:
+        write(extraction.joinpath(name), "fact set member")?
+    unit = UnitDescription(
+        kind="program",
+        source=entry.0,
+        project_root=project.0,
+        source_root=project.joinpath("src").0,
+        package="sample",
+        version="1",
+        profile="debug",
+        declared_features=[],
+        active_features=[],
+        loaves=[],
+        rust_crates=[],
+        contract_models=[],
+        c_headers=[],
+        graph_rust_cache=extraction.joinpath("facts.incnlib").0,
+    )
+    mut toolchain = load_toolchain()?
+    toolchain.driver = project.joinpath("installed/bin/incan-rustc-driver").0
+    reads = unit_compiler_reads(unit, toolchain, descriptor_path(project, "sample"))?
+    granted = [extraction.joinpath(name).0 for name in members]
+    for path in granted:
+        assert path in reads.files, f"the grant leaves out {path} of the unit's own extraction"
+    for path in reads.files + reads.directories:
+        above = (extraction.0 + "/").startswith(path + "/")
+        assert not above, f"the grant holds a whole folder of the extraction: {path}"
+        if path.startswith(extraction.0 + "/"):
+            assert path in granted, f"the grant holds a file of the extraction it was not handed: {path}"
+    return Ok(None)
+
+
 def verify_completed_plan_events(project: Path) -> Result[None, str]:
     """The census preserves sorted products and transfers them once without retaining a second event vector."""
     report = project.joinpath("plan-report")

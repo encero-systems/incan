@@ -79,10 +79,7 @@ impl Summary {
                         .chain(abi.binding_paths.iter().cloned())
                         .collect::<BTreeSet<_>>()
                 })
-                .unwrap_or_default()
-                .into_iter()
-                .chain(artifact.stale_rust_paths.iter().cloned())
-                .collect(),
+                .unwrap_or_default(),
             rust_abi_cache_declared: manifest
                 .rust_abi
                 .as_ref()
@@ -359,9 +356,7 @@ impl IndexedLoaf {
             return Ok(self.demand()?.artifact.rust_abi_cache.clone());
         };
         self.rust_abi
-            .get_or_init(|| {
-                LoafArtifact::read_digested_rust_abi_cache(&self.dir, &self.name, expected).map(|(cache, _)| cache)
-            })
+            .get_or_init(|| LoafArtifact::read_digested_rust_abi_cache(&self.dir, &self.name, expected))
             .clone()
     }
 

@@ -91,6 +91,7 @@ pub mod record_lengths;
 pub mod record_scope;
 pub mod record_service;
 pub mod runtime_requirement_rows;
+pub mod rust_fact_sets;
 /// The finalizer's directory of native scalar definition events.
 pub mod scalar_definition_roster;
 pub mod selection_bindings;
@@ -232,6 +233,7 @@ pub use record_service::{
     Preparation, PreparedInputs, Produced, ProducerCounters, ProducerProfile, ProducerRank, ProducerStage,
     RECORD_SERVICE_SCHEMA, RankCertificate, ReadyWork, RecordRoot, SemanticRefusal, ValueReference, prepared_reader,
 };
+pub use rust_fact_sets::RUST_FACT_SET_LAYOUT;
 pub use selection_bindings::{encode_binding, read_binding};
 pub use settled_call_reads::{call_read_values, decode_owner_call_reads, decoded_call_reads, encode_owner_call_reads};
 pub use source_value_records::{

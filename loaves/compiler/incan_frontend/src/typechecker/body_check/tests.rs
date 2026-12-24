@@ -16,7 +16,6 @@ fn rust_record_reads_stay_with_each_checked_owner() -> Result<(), Box<dyn std::e
     let mut loaves = crate::loaf_index::LoafIndex::default();
     use crate::rust_abi_cache::{
         LibraryDeclarationKey, LibraryDeclarationKind, NativeDeclaration, NativeFacts, RustAbiCache,
-        encode_native_facts,
     };
     use incan_lang::interop::{RustFunctionSig, RustItemKind, RustItemMetadata, RustVisibility};
     let mut facts = NativeFacts::new();
@@ -55,9 +54,7 @@ fn rust_record_reads_stay_with_each_checked_owner() -> Result<(), Box<dyn std::e
             },
         );
     }
-    loaves.add_rust_abi_cache(super::Arc::new(RustAbiCache::decode_owned(encode_native_facts(
-        &facts,
-    )?)?));
+    loaves.add_rust_abi_cache(super::Arc::new(RustAbiCache::from_facts("native", &facts)?));
     loaves.capture_rust_lookup_witnesses(&Default::default());
     let mut checker = TypeChecker::new();
     checker.set_loaves(super::Arc::new(loaves));

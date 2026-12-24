@@ -19,7 +19,7 @@ from graph_exports import (
 from graph_store import ROWS_ENTRY, claim_owner
 from publication import publish, publish_binary
 from rust_metadata_admission import RustMetadataInputs, write_metadata_unit
-from rust_library_items import append_linked_record_sets
+from rust_library_items import append_linked_record_sets, registry_crates
 from rust_manifest import rust_facet
 from compiler_rust_records import supports_rust_records
 from unit_freshness import (
@@ -315,6 +315,10 @@ pub def prepared_unit(
         own_name = native.name
         selected.search.append(Path(native.path).parent().0)
     checking = [loaf.name for loaf in source_loaves]
+    # A selected set may forward to any crate the unit links: each built crate and each selected registry entry.
+    selected.linked_crates = selected.linked_crates + [built[name] for name in sorted([key for key in built.keys()])]
+    if let Some(units) = registry:
+        selected.linked_crates = selected.linked_crates + registry_crates(units)?
     mut ready = selected.clone()
     if metadata_only:
         ready = prepare_linked_inputs(selected, toolchain, checking, registry, metadata_only=true)?
@@ -327,7 +331,9 @@ pub def prepared_unit(
         ready.externs = [item for item in ready.externs if item.name != name] + [native]
         ready.search.append(Path(native.path).parent().0)
     if supports_rust_records(toolchain):
-        append_linked_record_sets(ready.externs, ready.rust_crates, ready.rust_abi, toolchain.driver)?
+        append_linked_record_sets(
+            ready.externs, ready.rust_crates, ready.rust_abi, toolchain.driver, ready.linked_crates,
+        )?
     return Ok(ready)
 
 
